@@ -1,16 +1,16 @@
 # The AeroFTP Wrapper Stack
 
-> _Last updated: 2026-10-26_
+_Last updated: 2026-10-26_
 
-> Status: living document. Covers the at-rest transformation pipeline shared by
-> AeroVault (static container) and, progressively, AeroSync (streaming engine).
->
-> The structure of this page, the wrapper-versus-step taxonomy, the corrected
-> avalanche framing, the algorithm-versioning clause, the small-file-packing
-> model and the chunking trade analysis are a sustained design contribution by
-> **Ehud Kirsh** in the AeroFTP COMMUNITY ROADMAP thread
-> ([issue #162](https://github.com/axpdev-lab/aeroftp/issues/162)). The
-> conversation shaped both the architecture and this document. Credit is his.
+Status: living document. Covers the at-rest transformation pipeline shared by
+AeroVault (static container) and, progressively, AeroSync (streaming engine).
+
+The structure of this page, the wrapper-versus-step taxonomy, the corrected
+avalanche framing, the algorithm-versioning clause, the small-file-packing
+model and the chunking trade analysis are a sustained design contribution by
+**Ehud Kirsh** in the AeroFTP COMMUNITY ROADMAP thread
+([issue #162](https://github.com/axpdev-lab/aeroftp/issues/162)). The
+conversation shaped both the architecture and this document. Credit is his.
 
 ## Why this document exists
 
@@ -143,6 +143,7 @@ The AeroVault v3 defaults are:
 | `cipher_hash` | `blake3-256` | 1 |
 | `ecc` | absent in v3 (reserved extension slot) | n/a |
 
+> [!NOTE]
 > **Naming: EC, not ECC.** In prose, error correction is abbreviated **EC**, and
 > **ECC** is left to mean Elliptic Curve Cryptography. The `ecc` field above is the
 > Reed-Solomon parity that repairs a damaged vault, not an elliptic-curve primitive:

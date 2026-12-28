@@ -1,7 +1,8 @@
 # AeroFTP Provider Integration Guide
 
-> A comprehensive technical reference for implementing cloud storage providers in Rust using AeroFTP's `StorageProvider` trait architecture. Written for developers and AI agents integrating new protocols.
+A comprehensive technical reference for implementing cloud storage providers in Rust using AeroFTP's `StorageProvider` trait architecture. Written for developers and AI agents integrating new protocols.
 
+> [!NOTE]
 > **For storage providers and integrators**: this is the only public reference of its kind in the file-client space: a complete blueprint that lets a new cloud or self-hosted storage service ship a first-class native integration in AeroFTP without reverse-engineering the codebase. If you run a storage service and want a dedicated provider entry (instead of a generic preset), this guide is the contract. We're already collaborating with one provider on a native integration using exactly this document; we welcome more. Reach out via [GitHub Issues](https://github.com/axpdev-lab/aeroftp/issues) and we'll review the API together.
 
 **Version**: 4.3.0
@@ -269,6 +270,7 @@ pub struct RemoteEntry {
 }
 ```
 
+> [!TIP]
 > `RemoteEntry` derives `Default`, so new providers can build entries with
 > `RemoteEntry { name, path, is_dir, size, ..Default::default() }`.
 
@@ -388,7 +390,8 @@ impl ProviderFactory {
 **Providers** (the `OAuthProvider` enum): Google Drive, Google Photos, Dropbox, OneDrive, Yandex Disk, Box, pCloud, Zoho WorkDrive
 **Crate**: `oauth2 = "5"` with PKCE S256
 
-> Note: Koofr is **not** an `OAuthProvider`. Its primary auth is an App Password over HTTP Basic (it can also accept an OAuth2 Bearer token, but the dedicated PKCE flow in `oauth2.rs` does not cover it).
+> [!NOTE]
+> Koofr is **not** an `OAuthProvider`. Its primary auth is an App Password over HTTP Basic (it can also accept an OAuth2 Bearer token, but the dedicated PKCE flow in `oauth2.rs` does not cover it).
 
 #### Flow
 
@@ -506,6 +509,7 @@ let port = listener.local_addr()?.port();
 let redirect_uri = format!("http://127.0.0.1:{}/callback", port);
 ```
 
+> [!IMPORTANT]
 > **OneDrive exception**: Microsoft Entra ID requires `http://localhost` (not `127.0.0.1`). This is the only provider with this constraint.
 
 #### Token Storage Hierarchy
@@ -592,6 +596,7 @@ pub fn sign(method: &str, url: &str, params: &[(String, String)],
 3. POST /oauth/access_token          → oauth_token + oauth_token_secret (permanent)
 ```
 
+> [!TIP]
 > **Key lesson**: 4shared uses ID-based file paths, not string paths. Every file/folder has a numeric ID that must be resolved before operations.
 
 ### 3.3 AWS Signature Version 4
@@ -630,7 +635,8 @@ pub fn sign(method: &str, url: &str, params: &[(String, String)],
 let use_path_style = config.extra.get("path_style").map_or(false, |v| v == "true");
 ```
 
-> **Gotcha**: Some S3-compatible providers (MinIO, Ceph) require path-style addressing. The `path_style` config flag controls this.
+> [!WARNING]
+> Some S3-compatible providers (MinIO, Ceph) require path-style addressing. The `path_style` config flag controls this.
 
 ### 3.4 Azure Shared Key
 
@@ -693,6 +699,7 @@ let response = self.client.get(&url)
 | Jottacloud | `Authorization: Bearer {token}` | `SecretString` |
 | Drime | `Authorization: Bearer {token}` | `SecretString` |
 
+> [!NOTE]
 > Concrete field names vary per provider; all sensitive values are wrapped in `secrecy::SecretString`. Check the provider's `Config`/state struct for the exact field name.
 
 ### 3.6 HTTP Digest Authentication
@@ -712,7 +719,8 @@ WebDAV servers may negotiate HTTP Digest auth (RFC 2617) instead of Basic:
 //                         cnonce="...", qop=auth
 ```
 
-> **Security note**: MD5-based Digest auth is a server-negotiated protocol limitation. When possible, prefer HTTPS with Basic auth (TLS protects the credential).
+> [!WARNING]
+> MD5-based Digest auth is a server-negotiated protocol limitation. When possible, prefer HTTPS with Basic auth (TLS protects the credential).
 
 ### 3.7 E2E Encrypted Providers
 
@@ -748,6 +756,7 @@ Four providers implement client-side encryption where the server never sees plai
 6. Download: GET /v3/file/download → decrypt chunks (AES-256-GCM)
 ```
 
+> [!IMPORTANT]
 > **Key lesson**: E2E providers require downloading the entire file to decrypt. No partial reads, no server-side search, no thumbnails. Every operation is fundamentally different from cleartext REST APIs.
 
 #### Credential scope and stored 2FA secrets
@@ -902,6 +911,7 @@ let opened: OpenUploadResponse = self.post_form(
 // Step 4: Finalize with close_file_upload.json
 ```
 
+> [!WARNING]
 > **OpenDrive quirks**: `RequireHashOnly=true` is not sufficient reason to skip chunk upload for non-empty files in practice, and `TempLocation` from `open_file_upload` is more reliable than assuming the value from `create_file`.
 
 ### 4.3 Resumable Upload
@@ -974,6 +984,7 @@ The table covers common providers and is not exhaustive; for other providers see
 | Filen | Unlimited | Encrypt + single PUT per chunk | 1 MB |
 | OpenDrive | Unlimited | `create_file` → `open_file_upload` → `upload_file_chunk2` → `close_file_upload` | Provider-defined single/few chunks |
 
+> [!NOTE]
 > **What "Simple Upload Limit" means here:** the largest file a provider's
 > simple (single-request, non-chunked) upload API accepts before the "Large File
 > Strategy" column kicks in. It is an API and protocol ceiling, not an account
@@ -1048,7 +1059,8 @@ pub async fn response_bytes_with_limit(resp: Response, limit: u64) -> Result<Vec
 }
 ```
 
-> **Safety**: `MAX_DOWNLOAD_TO_BYTES = 500 MB`. This prevents OOM when a remote file is unexpectedly large. For larger files, always use the streaming `download()` method.
+> [!IMPORTANT]
+> `MAX_DOWNLOAD_TO_BYTES = 500 MB`. This prevents OOM when a remote file is unexpectedly large. For larger files, always use the streaming `download()` method.
 
 ---
 
@@ -1099,13 +1111,14 @@ loop {
 | Koofr | - | None (full list) | - | Returns all files at once |
 | OpenDrive | - | None (full list) | - | Returns folders/files for a folder ID in one response |
 
-> **Lesson**: Never assume a provider returns all results in one call. Always implement pagination, even if the current test folder is small.
+> [!IMPORTANT]
+> Never assume a provider returns all results in one call. Always implement pagination, even if the current test folder is small.
 
 ---
 
 ## 7. XML Parsing with quick-xml
 
-Three providers return XML instead of JSON: **WebDAV** (PROPFIND), **S3** (ListObjectsV2), and **Azure Blob** (EnumerateBlobs). AeroFTP uses `quick-xml 0.42` with event-based parsing.
+Three providers return XML instead of JSON: **WebDAV** (PROPFIND), **S3** (ListObjectsV2), and **Azure Blob** (EnumerateBlobs). AeroFTP uses `quick-xml 0.43` with event-based parsing.
 
 ### Pattern: State Machine Parser
 
@@ -1199,6 +1212,7 @@ Depth: 1
 </d:multistatus>
 ```
 
+> [!NOTE]
 > **Migration note**: AeroFTP migrated from regex-based XML parsing to quick-xml in v2.4.0. The event-based approach is more robust against malformed XML and handles edge cases (CDATA, entities, namespaces) that regex misses.
 
 ---
@@ -1730,7 +1744,7 @@ mod tests {
 |-------|---------|---------|----------|
 | `suppaftp` | **=13.1.0** | FTP/FTPS | **PINNED** (exact), and patched to a fork commit (v13.1.0 plus `buffered_reply_bytes()`); the exit condition and upstream status are in the `[patch.crates-io]` comment of `src-tauri/Cargo.toml` |
 | `russh` / `russh-sftp` | 0.67.1 / 4.0.0 | SSH/SFTP | Resolved versions in the v4.3.0 Cargo.lock |
-| `quick-xml` | 0.42 | XML parsing (WebDAV, S3, Azure) | |
+| `quick-xml` | 0.43 | XML parsing (WebDAV, S3, Azure) | |
 | `oauth2` | 5 | OAuth2 PKCE flow | |
 | `hmac` / `sha1` / `sha2` | >=0.1 | HMAC signing (OAuth1, Azure, S3) | |
 | `base64` | >=0.20 | Encoding (Azure, S3, MEGA) | |

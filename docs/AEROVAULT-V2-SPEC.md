@@ -1,12 +1,13 @@
 # AeroVault v2 Format Specification
 
-> _Last updated: 2026-06-22_
+_Last updated: 2026-06-22_
 
 **Version**: 2.2
 **Status**: Stable
 **Date**: 2026-05-01
 **Authors**: axpdev-lab
 
+> [!NOTE]
 > Canonical source: [`aerovault` crate on crates.io](https://crates.io/crates/aerovault)
 > Reference implementation: [github.com/axpdev-lab/aerovault](https://github.com/axpdev-lab/aerovault)
 
@@ -174,7 +175,8 @@ All HKDF derivations use SHA-256 with:
 | `AeroVault v2 AES-SIV filename encryption` | 64 bytes | AES-256-SIV key for filenames |
 | `AeroVault v2 ChaCha20-Poly1305 cascade` | 32 bytes | ChaCha20-Poly1305 key for cascade |
 
-> **Note**: These labels match the constants in the [reference implementation](https://github.com/axpdev-lab/aerovault/blob/main/aerovault/src/constants.rs). Third-party implementations MUST use these exact byte strings.
+> [!NOTE]
+> These labels match the constants in the [reference implementation](https://github.com/axpdev-lab/aerovault/blob/main/aerovault/src/constants.rs). Third-party implementations MUST use these exact byte strings.
 
 ---
 

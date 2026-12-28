@@ -1,6 +1,6 @@
 # AeroFTP Hosting Provider Integration Guide
 
-> Generate `.aeroftp` connection profiles from your control panel so customers can import pre-configured connections with a single click.
+Generate `.aeroftp` connection profiles from your control panel so customers can import pre-configured connections with a single click.
 
 **Version**: 1.0
 **Last Updated**: 2026-12-28

@@ -1,6 +1,6 @@
 # Community Benchmark
 
-> _Last updated: 2026-06-28_
+_Last updated: 2026-06-28_
 
 Help AeroFTP build a real-world protocol comparison dataset without giving up
 your privacy.

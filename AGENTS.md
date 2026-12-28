@@ -1,7 +1,8 @@
 # AeroFTP CLI and GUI - Agent Integration Guide
 
-> _Last updated: 2026-12-28_
+_Last updated: 2026-12-28_
 
+> [!NOTE]
 > This file is for AI coding agents (Claude Code, Cursor, Codex, Devin, OpenClaw).
 > It describes CLI operations and available in-app GUI control without exposing saved credentials.
 > Development and pre-push gates live in CONTRIBUTING.md, not here.

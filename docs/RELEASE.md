@@ -30,8 +30,10 @@ Never push `main` and the tag in one command: macOS builds but does not publish 
 | 6 | `snap/snapcraft.yaml` | `version: 'X.Y.Z'` | Path is `snap/`, NOT root |
 | 7 | `public/splash.html` | Hardcoded in `.version` div | Tauri IPC not available in splash |
 
+> [!IMPORTANT]
 > All seven are enforced by the **R10 check** in `.github/scripts/pre-push-gate.sh`, which fails the gate on any divergence. Bump them in one block rather than one at a time.
 
+> [!IMPORTANT]
 > **AUR is maintained in a separate repository**, not the in-repo `aur/` folder (that copy is stale and no longer the source of truth). The AUR `PKGBUILD` / `.SRCINFO` are bumped and pushed from that separate checkout after CI publishes the `.deb` (see Post-CI: AUR Update). Do not treat the in-repo `aur/` files as a release gate.
 
 ### Metadata & Release Notes (2 files)
@@ -114,6 +116,7 @@ git push origin vX.Y.Z
 
 The AUR package is `aeroftp-bin`, maintained in its own checkout (`ssh://aur@aur.archlinux.org/aeroftp-bin.git`), separate from this repo. The package installs the `.deb` payload (not the AppImage, which hit `EGL_BAD_PARAMETER` on some GPU drivers). After GitHub Actions publishes the release artifacts:
 
+> [!IMPORTANT]
 > **Always `git fetch` the AUR checkout first.** A local copy can be a release behind if a previous bump was pushed from another machine; a stale base makes the push fail non-fast-forward. Rebase the bump onto `origin/master`, never force.
 
 ### 1. Compute SHA-256 for the .deb
@@ -126,6 +129,7 @@ curl -L -o /tmp/AeroFTP.deb \
 sha256sum /tmp/AeroFTP.deb
 ```
 
+> [!WARNING]
 > `sha256sums[1]` is **deliberately `SKIP`** and must stay that way. The Sigstore bundle is authenticated in `prepare()` by `cosign verify-blob`, pinned to the release workflow identity and the GitHub OIDC issuer, so a swapped bundle either fails cosign or attests a different artifact than the hash-pinned `.deb`. A checksum there would be redundant. This is the one place the "never leave SKIP" rule does not apply.
 
 ### 2. Update PKGBUILD and .SRCINFO (in the AUR checkout)
@@ -144,6 +148,7 @@ sha256sum /tmp/AeroFTP.deb
 
 It refuses the push when the `PKGBUILD` does not parse, when `.SRCINFO` disagrees with it on any value (sources and checksums compared one by one, expanded, not just the scalar fields), when `sha256sums[0]` is not a full 64 hex digest, when a source was left on the previous version, or when a release URL does not answer 200. Off Arch it evaluates the `PKGBUILD` so that `${pkgver}` inside a URL is compared expanded, slicing out the top level assignments first rather than sourcing the file: a preflight reads as "only checks" and must not run a package's code.
 
+> [!TIP]
 > **Install it as the pre-push hook of the AUR checkout**, once per machine, so a bad package cannot leave even in a hurry:
 >
 > ```bash
@@ -224,6 +229,7 @@ Two gates enforce this on every snap build:
 | **G1** `scripts/snap-abi-check.sh` | Every ELF in the built snap must fit the glibc ceiling *derived from the base snap itself* | Deterministic, ~5 s, catches the mismatch before publishing |
 | **G2** install + smoke | `snap install --dangerous`, then `aeroftp ls --help` | Proves the payload actually loads at runtime |
 
+> [!NOTE]
 > G2 deliberately uses a CLI subcommand. `aeroftp --version` is **not** a valid smoke
 > test: a leading dash routes to `DispatchRoute::Gui` (which needs a display), and the
 > dispatcher can answer without the payload ever being loaded.

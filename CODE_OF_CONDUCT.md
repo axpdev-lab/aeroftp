@@ -1,6 +1,6 @@
 # Contributor Covenant Code of Conduct
 
-> _Last updated: 2026-06-22_
+_Last updated: 2026-06-22_
 
 ## Our Pledge
 

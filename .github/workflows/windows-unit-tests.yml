@@ -209,12 +209,17 @@ jobs:
       # The cache is restored but never saved on a branch (save-if below), so
       # cold is the case to budget for; once this lands on main and main saves,
       # the compile here is mostly a restore.
+      #
+      # No debug information for our own crate: on 2026-12-28 rustc ran out of
+      # memory here, writing it for the whole library and its tests. The
+      # dependencies keep theirs, so the cache still serves them. Every
+      # `cargo test` below names the same setting, or it would build again.
       - name: Build the test binary (MSVC)
         working-directory: src-tauri
         timeout-minutes: 40
         env:
           AEROFTP_EMBED_TEST_MANIFEST: "1"
-        run: cargo test --locked --lib --no-default-features --features aerorsync,proton-native --no-run --config 'build.warnings="deny"'
+        run: cargo test --locked --lib --no-default-features --features aerorsync,proton-native --config 'profile.dev.package.aeroftp.debug=0' --no-run --config 'build.warnings="deny"'
 
       # The step after this one must run the binary built above and compile
       # nothing. Until 2026-10-11 it recompiled the whole lib first, 6m42s to
@@ -236,7 +241,7 @@ jobs:
           AEROFTP_EMBED_TEST_MANIFEST: "1"
           CARGO_LOG: cargo::core::compiler::fingerprint=info
         run: |
-          $messages = cargo test --locked --lib --no-default-features --features aerorsync,proton-native --no-run --message-format=json
+          $messages = cargo test --locked --lib --no-default-features --features aerorsync,proton-native --config 'profile.dev.package.aeroftp.debug=0' --no-run --message-format=json
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $artifacts = @($messages | ForEach-Object { $_ | ConvertFrom-Json } |
             Where-Object { $_.reason -eq 'compiler-artifact' })
@@ -268,7 +273,7 @@ jobs:
         # Its own budget, like the expensive steps in the delta-sync Linux jobs:
         # if this step dies it has to die naming itself.
         timeout-minutes: 45
-        run: cargo test --locked --lib --no-default-features --features aerorsync,proton-native --no-fail-fast
+        run: cargo test --locked --lib --no-default-features --features aerorsync,proton-native --config 'profile.dev.package.aeroftp.debug=0' --no-fail-fast
 
       # These tests register a Cloud Files sync root of their own for the
       # runner's user, no MSIX package needed, so they are `#[ignore]`d for
@@ -290,7 +295,7 @@ jobs:
           New-Item -ItemType Directory -Force $env:AEROFTP_CLOUD_FILES_LIVE_DIR | Out-Null
           $failed = $false
           foreach ($run in @(@{ filter = '::first_activation_'; tests = 2 }, @{ filter = 'cloud_filter_packaged::windows_tests::live_'; tests = 8 })) {
-            cargo test --locked --lib --no-default-features --features aerorsync,proton-native -- --ignored --test-threads=1 --nocapture $run.filter | Tee-Object -Variable output
+            cargo test --locked --lib --no-default-features --features aerorsync,proton-native --config 'profile.dev.package.aeroftp.debug=0' -- --ignored --test-threads=1 --nocapture $run.filter | Tee-Object -Variable output
             if ($LASTEXITCODE -ne 0 -or -not ($output -match "test result: ok\. $($run.tests) passed")) {
               Write-Host "::error::expected $($run.tests) Cloud Files tests to pass for $($run.filter)"
               $failed = $true

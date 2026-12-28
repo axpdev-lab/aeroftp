@@ -1,6 +1,6 @@
 # Contributing to AeroFTP
 
-> _Last updated: 2026-10-26_
+_Last updated: 2026-10-26_
 
 First off, thank you for considering contributing to AeroFTP!
 
@@ -139,6 +139,7 @@ Platform-specific native build tools:
   systems that use the linked backend.
 - **macOS**: Xcode Command Line Tools (`xcode-select --install`).
 
+> [!NOTE]
 > First build note: `npm run tauri dev` compiles the full Rust dependency tree,
 > including OpenSSL and whisper.cpp from source. The first run can take many
 > minutes even on a fast CPU and looks like it has stalled. This is expected;

@@ -1,15 +1,15 @@
 # AeroFTP Protocol Features Matrix
 
-> Last Updated: 28 December 2026
-> Version: v4.3.0
->
-> **Note**: AeroFTP organizes integrations on three tiers:
->
-> 1. **8 transport protocols** (FTP, FTPS, SFTP, SCP, WebDAV, S3, Azure Blob, OpenStack Swift) - native wire-level support;
-> 2. **27 native provider integrations** with dedicated OAuth2 / API key / SDK code paths (Google Drive, Dropbox, OneDrive, MEGA, Proton Drive, Box, pCloud, Filen, Zoho WorkDrive, Internxt, kDrive, Koofr, Jottacloud, FileLu, Yandex Disk, OpenDrive, 4shared, Drime, Backblaze B2, GitHub, GitLab, Immich, ImageKit, Uploadcare, Cloudinary, Twake Drive, Dosya);
-> 3. **65 pre-configured presets** in the Discover catalog, generated into [`PROVIDER-INVENTORY.json`](PROVIDER-INVENTORY.json): S3-compatible (Amazon S3, Google Cloud Storage, Cloudflare R2, Backblaze B2 S3, Wasabi, DigitalOcean Spaces, IDrive e2, Filebase, Tigris, Fastly Object Storage, Coritan Object Storage, Dosya, STRG, Telnyx Cloud Storage, Edge Storage, Altare U3, Scaleway Object Storage, Neon Object Storage, MEGA S4, FileLu S5, Filen Desktop S3, Storj, S3Drive, Quotaless, MinIO, Oracle Cloud, Alibaba OSS, Tencent COS, Yandex Object Storage, IBM Cloud Object Storage), WebDAV-compatible (Nextcloud, TAB.DIGITAL, Felicloud, Murena Workspace, Seafile, InfiniCLOUD, CloudMe, DriveHQ, Jianguoyun, Mail.ru Cloud, GMX, mail.com, Dosya WebDAV, Koofr WebDAV, FileLu WebDAV, Yandex Disk WebDAV, OpenDrive WebDAV, pCloud WebDAV, 4shared WebDAV, Quotaless WebDAV, MEGAcmd WebDAV, Filen Desktop WebDAV, Puter, LifetimeCloud), FTP, FTPS and SFTP (Hetzner Storage Box, Dosya SFTP, SourceForge, FileLu FTP, FileLu FTPS), MEGA, Dosya (native API), Blomp (Swift) and the media services (Cloudinary, ImageKit, Uploadcare).
->
-> The feature matrix tables below cover the core production set. SCP capabilities and server requirements are detailed in the dedicated section below. GitHub, GitLab, Immich, ImageKit, Uploadcare, and Cloudinary have repository / media-specific semantics and are documented inline in their dedicated sections.
+_Last updated: 28 December 2026_
+Version: v4.3.0
+
+**Note**: AeroFTP organizes integrations on three tiers:
+
+1. **8 transport protocols** (FTP, FTPS, SFTP, SCP, WebDAV, S3, Azure Blob, OpenStack Swift) - native wire-level support;
+2. **27 native provider integrations** with dedicated OAuth2 / API key / SDK code paths (Google Drive, Dropbox, OneDrive, MEGA, Proton Drive, Box, pCloud, Filen, Zoho WorkDrive, Internxt, kDrive, Koofr, Jottacloud, FileLu, Yandex Disk, OpenDrive, 4shared, Drime, Backblaze B2, GitHub, GitLab, Immich, ImageKit, Uploadcare, Cloudinary, Twake Drive, Dosya);
+3. **65 pre-configured presets** in the Discover catalog, generated into [`PROVIDER-INVENTORY.json`](PROVIDER-INVENTORY.json): S3-compatible (Amazon S3, Google Cloud Storage, Cloudflare R2, Backblaze B2 S3, Wasabi, DigitalOcean Spaces, IDrive e2, Filebase, Tigris, Fastly Object Storage, Coritan Object Storage, Dosya, STRG, Telnyx Cloud Storage, Edge Storage, Altare U3, Scaleway Object Storage, Neon Object Storage, MEGA S4, FileLu S5, Filen Desktop S3, Storj, S3Drive, Quotaless, MinIO, Oracle Cloud, Alibaba OSS, Tencent COS, Yandex Object Storage, IBM Cloud Object Storage), WebDAV-compatible (Nextcloud, TAB.DIGITAL, Felicloud, Murena Workspace, Seafile, InfiniCLOUD, CloudMe, DriveHQ, Jianguoyun, Mail.ru Cloud, GMX, mail.com, Dosya WebDAV, Koofr WebDAV, FileLu WebDAV, Yandex Disk WebDAV, OpenDrive WebDAV, pCloud WebDAV, 4shared WebDAV, Quotaless WebDAV, MEGAcmd WebDAV, Filen Desktop WebDAV, Puter, LifetimeCloud), FTP, FTPS and SFTP (Hetzner Storage Box, Dosya SFTP, SourceForge, FileLu FTP, FileLu FTPS), MEGA, Dosya (native API), Blomp (Swift) and the media services (Cloudinary, ImageKit, Uploadcare).
+
+The feature matrix tables below cover the core production set. SCP capabilities and server requirements are detailed in the dedicated section below. GitHub, GitLab, Immich, ImageKit, Uploadcare, and Cloudinary have repository / media-specific semantics and are documented inline in their dedicated sections.
 
 ---
 
@@ -168,6 +168,7 @@ The hybrid ML-DSA host and user keys `ssh-mldsa44-ed25519` and `ssh-mldsa87-p384
 
 ### Security Features by Protocol
 
+> [!NOTE]
 > Tables below group OAuth providers (Google Drive · Dropbox · OneDrive · Box · pCloud · Zoho WorkDrive · Koofr · Jottacloud · Yandex Disk) under a single "OAuth Providers" column when the security semantics are identical. Protocols with distinctive semantics (E2E encryption, OAuth 1.0, etc.) keep dedicated columns.
 
 | Feature | FTP | FTPS | SFTP | WebDAV | S3 | OAuth Providers | MEGA | Box | pCloud | Azure | 4shared | Filen | Internxt | kDrive | FileLu | Yandex | OpenDrive |
@@ -552,6 +553,7 @@ Three image / media-CDN integrations now share a dedicated tier in IntroHub Disc
 | CDN transformations | Passthrough URL parameters | Effects pipeline | URL-based transformations (`f_auto`, `q_auto`, etc.) |
 | Used as | Media-CDN + storage | EU-friendly media storage | Image / video CDN + AI media services |
 
+> [!NOTE]
 > Activity Log "Authenticated as ..." now renders public account identifiers (ImageKit URL endpoint, Uploadcare project, Cloudinary cloudname) in the clear instead of being mis-masked as a 3-char prefix; the credential masker detects `https://...` and returns `host + pathname` unmasked.
 
 ---
@@ -600,7 +602,7 @@ Compression levels use the 7-Zip canonical presets (Store=0, Fastest=1, Fast=3, 
 | Format | Compress | Extract | Browse | Selective Extract | Encryption | Levels | Backend |
 |--------|----------|---------|--------|-------------------|------------|--------|---------|
 | **ZIP** | Yes (Store/Deflate) | Yes (+ BZip2, LZMA, Deflate64, Zstd, XZ members) | Yes | Yes | AES-256 (read+write) | Store/Fastest/Fast/Normal/Maximum/Ultra | `zip` v9 |
-| **7z** | Yes (LZMA2/LZMA/PPMd/BZip2 + dictionary, solid, threads) | Yes | Yes | Yes | AES-256 + encrypted header (read+write) | Fastest/Fast/Normal/Maximum/Ultra | `sevenz-rust2` v0.28 |
+| **7z** | Yes (LZMA2/LZMA/PPMd/BZip2 + dictionary, solid, threads) | Yes | Yes | Yes | AES-256 + encrypted header (read+write) | Fastest/Fast/Normal/Maximum/Ultra | `sevenz-rust2` v0.30 |
 | **TAR** | Yes | Yes (safe symlinks) | Yes | Yes | No | - | `tar` v0.4 |
 | **TAR.GZ** | Yes | Yes | Yes | Yes | No | Fastest/Fast/Normal/Maximum/Ultra | `tar` + `flate2` v1.0 |
 | **TAR.XZ** | Yes | Yes | Yes | Yes | No | Fastest/Fast/Normal/Maximum/Ultra | `tar` + `xz2` v0.1 |
@@ -722,6 +724,7 @@ Bidirectional directory synchronization compares local and remote files by times
 | **Koofr** | Yes | Yes | Yes | Yes | Via `StorageProvider` trait |
 | **FileLu** | Yes | Yes | Yes | Yes | Via `StorageProvider` trait |
 
+> [!TIP]
 > For transfer-scheduler capabilities per protocol (parallel streams, chunked/segmented/delta paths, session pooling), see [CLI-GUIDE: Transfer Capabilities by Protocol](CLI-GUIDE.md#transfer-capabilities-by-protocol). That matrix is the single source and is not duplicated here.
 
 ### Sync Modes

@@ -1032,6 +1032,28 @@ jobs:
         self.assertEqual(len(steps), 2)
         self.assertNotEqual(steps[1]["if"], "matrix.target == 'linux'")
 
+    def test_windows_unit_tests_build_without_our_debug_information(self):
+        """rustc ran out of memory on the Windows runner on 2026-12-28 while it wrote
+        the debug information of our crate. Every command names the same setting: one
+        that did not would compile the crate again, with it."""
+        content = (WORKFLOWS_DIR / "windows-unit-tests.yml").read_text(encoding="utf-8")
+        commands = [
+            line.strip()
+            for line in content.splitlines()
+            if "cargo test --locked" in line and not line.strip().startswith("#")
+        ]
+        self.assertEqual(len(commands), 4, commands)
+        setting = "--config 'profile.dev.package.aeroftp.debug=0'"
+
+        def cargo_receives_it(command: str) -> bool:
+            # Not what follows a comment sign, nor what follows `--`: that goes to the tests.
+            return setting in re.split(r"\s#|\s--\s", command)[0]
+
+        for command in commands:
+            self.assertTrue(cargo_receives_it(command), command)
+        self.assertFalse(cargo_receives_it(f"cargo test --locked --lib # {setting}"))
+        self.assertFalse(cargo_receives_it(f"cargo test --locked --lib -- {setting}"))
+
     def test_windows_workflows_purge_transient_whisper_artifacts(self):
         # 1. windows-unit-tests.yml
         content_wut = (WORKFLOWS_DIR / "windows-unit-tests.yml").read_text(encoding="utf-8")

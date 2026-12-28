@@ -1,8 +1,8 @@
 # AeroFTP CLI - User Guide
 
-> **Binary**: `aeroftp-cli` (ships alongside the GUI)
-> **Version reference**: v4.3.0 - reviewed against the release snapshot on 28 December 2026
-> **License**: GPL-3.0
+**Binary**: `aeroftp-cli` (ships alongside the GUI)  
+**Version reference**: v4.3.0 - reviewed against the release snapshot on 28 December 2026  
+**License**: GPL-3.0
 
 ---
 
@@ -259,7 +259,8 @@ Passwords can be provided in several ways (in order of preference, first match w
 
 An `s3://` URL follows its own order after the flag and stdin: the secret in the URL, `AEROFTP_PASSWORD`, the AWS variables, the AWS files, then the prompt. A secret left in the URL therefore wins over the environment.
 
-> **Security**: stdin passwords are limited to 4 KB. A warning is shown when passwords appear in URLs.
+> [!IMPORTANT]
+> Stdin passwords are limited to 4 KB. A warning is shown when passwords appear in URLs.
 
 ---
 
@@ -527,8 +528,10 @@ aeroftp-cli get sftp://user@host /var/www/ ./backup/ -r
 aeroftp-cli get sftp://user@host /var/www/index.html ./local-copy.html --delta
 ```
 
+> [!TIP]
 > **Glob patterns**: Quote the remote path to prevent shell expansion. The CLI expands `*` and `?` patterns server-side. Only the last part of the path is a pattern. A file whose name is exactly what you typed comes first, so `get "/data/what?.txt"` downloads `what?.txt` when it exists, and a note says how many other files match; `put` reads its local path the same way.
 
+> [!NOTE]
 > **`--delta`**: routes the transfer through `AerorsyncDeltaTransport` (native rsync wire protocol 31 over SSH). Falls back to the classic transfer when the provider does not expose a delta transport (every provider except SFTP for downloads), the file is too small (< 1 MiB), or the SFTP session is not delta-eligible (no host key fingerprint pinned from this session; password authentication is not a reason, a delta batch opens over a password-only server too). No-op for recursive / glob downloads (use `aeroftp sync --delta` for those). See [AeroRsync section](#aerorsync---delta-sync-engine) for the full surface.
 
 ### pget - Segmented Parallel Download
@@ -567,12 +570,16 @@ aeroftp-cli put sftp://user@host ./report.pdf /uploads/report.pdf --delta
 aeroftp-cli put opendrive://user@host ./secret.pdf /docs/ --access private
 ```
 
+> [!NOTE]
 > **`--delta`**: same semantics as on `get` (see above). On a successful delta upload the CLI prints `bytes_on_wire / total` and the delta speedup ratio so you can confirm the saving.
 
+> [!NOTE]
 > **`--delta` on S3**: uploading a file larger than 200 MiB over an object this client uploaded before sends only the parts that changed. The client keeps a local record of per-part digests of what it uploaded (`s3_delta_baselines.db` in the AeroFTP data directory, `~/.config/aeroftp/` on Linux, at most 10,000 objects), compares the local file against it without reading the object back, and rebuilds the object with a multipart upload in which the unchanged parts are server-side copies pinned to the object's ETag. It falls back to a normal upload when the file is 200 MiB or smaller, when there is no record for the object, when the object changed since it was recorded (ETag or size) or no part still matches, when the object is in an archive storage class, when the endpoint does not support multipart upload or ranged copy (a refusal is remembered for 5 minutes by the running process), and on a profile with a crypt overlay. An authentication or permission refusal is reported as an error (exit 4) rather than a fallback. Downloads with `--delta` stay SFTP only.
 
+> [!NOTE]
 > **`-n, --no-clobber`**: leave an existing remote file alone. Honoured by the single-file `put`, by `put -r` and by `put` with a glob, which run on one connection per worker for it (the pooled uploader has no existence check). A skip ends the run with exit 0, or 9 when every file was skipped. A file whose existence check loses the connection is not written, since the upload would reconnect and overwrite it: in a batch it is tried once more on a new connection, which checks again: a file that is there is skipped, and one that is not is uploaded, and a single `put` exits with the provider's code (1, which `--retries` retries). Any other failure of the check (a timeout on a live connection, a permission error, a server without `stat`) lets the upload go on, as it always has. A file that an earlier attempt of the same command (`--retries`) failed on is reported as an error instead of skipped, since it may be that attempt's partial. That record lives only as long as the command: a manual rerun, or a script or agent that invokes the command again (`--json` runs one attempt), does not know about it and skips the partial. `--immutable` catches it on any run when its size differs from the local file's and the provider's size can be trusted; a partial that already has the local file's size is skipped like a complete one, since a size check cannot tell the two apart.
 
+> [!NOTE]
 > **`--access <private|public|hidden>`** (issue #252): on providers that model a three-level access scheme (OpenDrive today), sets the uploaded file's privacy. When omitted on an OpenDrive target the upload defaults to **private** (max-privacy, opt out with `--access public`), mirroring rclone's `--opendrive-access`. Applies to single-file uploads; for recursive/glob uploads set the destination folder privacy with `mkdir --access`, which cascades to children. Ignored, with a note, on providers that do not model access.
 
 ### mkdir - Create Directory
@@ -584,6 +591,7 @@ aeroftp-cli mkdir sftp://user@host /var/www/new-folder
 aeroftp-cli mkdir opendrive://user@host /private-docs --access private
 ```
 
+> [!NOTE]
 > **`--access <private|public|hidden>`** (issue #252): on OpenDrive, sets the created folder's privacy, which cascades to existing children server-side. Defaults to **private** when omitted on an OpenDrive target.
 
 ### access - Set Privacy of an Existing File or Folder
@@ -706,7 +714,8 @@ aeroftp-cli cat sftp://user@host /etc/config.ini | grep DB_HOST
 aeroftp-cli cat sftp://user@host /data/export.csv > local.csv
 ```
 
-> **Safety**: Files larger than 256 MB are rejected to prevent OOM.
+> [!IMPORTANT]
+> Files larger than 256 MB are rejected to prevent OOM.
 
 ### stat - File Metadata
 
@@ -1550,6 +1559,7 @@ aeroftp-cli extract secret.7z ./out -p "secret"
 
 Local-only archive operations (no connection). Supported formats: `zip`, `7z`, `tar`, `tar.gz` (alias `tgz`), `tar.xz` (alias `txz`), `tar.bz2` (alias `tbz2`, also inferred from `.tbz`), the single-file codecs `gz` (alias `gzip`), `xz` and `bz2` (alias `bzip2`) (compress and extract; `compress` takes one input file for them), and `rar` (extract only). The format is inferred from the file extension unless `--archive-format` is given. Only `zip` and `7z` accept an AES-256 `--password`; the tar family is unencrypted. `--level`/`-l` (0-9, default 5 = 7-Zip "Normal"; 0 = store) applies to zip, 7z, and the tar.gz/tar.xz/tar.bz2 families; for 7z it maps onto the LZMA2 preset. The 7-Zip canonical presets are 1 Fastest, 3 Fast, 5 Normal, 7 Maximum, 9 Ultra. `extract` honors `--subfolder` to unpack into a directory named after the archive.
 
+> [!NOTE]
 > **ZIP store-if-larger**: when deflate would not shrink a given file (already-compressed payloads such as JPEG, MP4, or zip), `compress` stores that ZIP entry uncompressed instead of inflating it. This is a per-entry decision inside the ZIP container and does not change the framing of the tar.gz / tar.xz / tar.bz2 formats.
 
 ### batch - Execute Script
@@ -1862,6 +1872,7 @@ aeroftp-cli import s3cmd ~/.s3cfg --json       # explicit path + JSON
 | `restic` | env script (`RESTIC_REPOSITORY` + AWS env) | S3, SFTP, WebDAV | Full |
 | `duplicacy` | `preferences` (JSON) | S3, SFTP, WebDAV | Limited |
 
+> [!NOTE]
 > **Credentials:** *Full* = the secret is recovered from the config during the scan (never printed by the CLI and stored in the vault only by finishing the import in the GUI); *Limited* = only part of the secret material is recoverable (host-bound or optional); *Metadata only* = connection metadata is listed but the secret stays in the OS keychain / SSH agent / an interactive prompt.
 
 #### import rclone-filter

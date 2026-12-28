@@ -1,6 +1,6 @@
 # Universal Credential Vault - Technical Documentation
 
-> AeroFTP v4.3.0 - reviewed 28 December 2026
+AeroFTP v4.3.0 - reviewed 28 December 2026
 
 ---
 
@@ -175,6 +175,7 @@ The credential database is a JSON object encrypted per-entry with AES-256-GCM:
 | WebDAV password | `server_{id}` | Same as server |
 | S3 secret key | `server_{id}` | Same as server |
 
+> [!NOTE]
 > **v1.9.0 expansion**: `profile_*`, `ai_settings_*`, and `config_*` entries are new in v1.9.0 and correspond to data previously stored in browser localStorage.
 
 ---

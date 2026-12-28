@@ -593,8 +593,11 @@ export const PROVIDER_GRID: readonly ProviderGridTile[] = [
     { logoId: 'cloudinary', icon: 'cloudinary.png', docsPath: 'providers/cloudinary' },
 ];
 
-/** Tiles per row in the generated README grid. */
-const GRID_COLUMNS = 9;
+/**
+ * Tiles per row in the generated README grid. GitHub strips CSS from the README,
+ * so the 144x48 canvas of every logo sets the column width, not the label.
+ */
+const GRID_COLUMNS = 6;
 
 /**
  * Render the README logo grid from [`PROVIDER_GRID`] + the catalog, so the
@@ -612,12 +615,12 @@ export function buildProviderGridHtml(): string {
         const title = label === company.company ? '' : ` title="${company.company}"`;
         // Escape is unnecessary: catalog labels are plain company names without quotes.
         const dir = 'public/icons/providers/grid/';
-        const img = `<img src="${dir}${tile.iconLight ?? tile.icon}" width="36" alt="${label}" />`;
+        const img = `<img src="${dir}${tile.iconLight ?? tile.icon}" width="108" height="36" alt="${label}" />`;
         // GitHub picks the <source> by the reader's theme; other renderers show the <img>.
         const logo = tile.iconLight || tile.iconDark
             ? `<picture><source media="(prefers-color-scheme: dark)" srcset="${dir}${tile.iconDark ?? tile.icon}">${img}</picture>`
             : img;
-        return `    <td align="center" width="80"><a href="https://docs.aeroftp.app/${tile.docsPath}"${title}>`
+        return `    <td align="center"><a href="https://docs.aeroftp.app/${tile.docsPath}"${title}>`
             + `${logo}</a>`
             + `<br><sub>${label}</sub></td>`;
     });

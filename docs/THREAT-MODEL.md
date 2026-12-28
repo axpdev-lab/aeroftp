@@ -1,11 +1,11 @@
 # AeroFTP Threat Model
 
-> _Last updated: 2026-12-28_
->
-> Documentation reference: AeroFTP v4.3.0
-> Reviewed: 2026-12-17 (source inspection of the v4.2.9 changes, including the OS link and Git repository configuration boundaries; not a new penetration test); 2026-12-25 and 2026-12-28 (source inspection of the v4.3.0 changes to T-07, I-01, I-02, I-03 and E-05, not of the whole release)
-> Methodology: STRIDE (Spoofing, Tampering, Repudiation, Information Disclosure, Denial of Service, Elevation of Privilege)
-> Scope: Desktop application (Tauri 2), CLI binary, MCP server, AeroAgent AI system
+_Last updated: 2026-12-28_
+
+Documentation reference: AeroFTP v4.3.0
+Reviewed: 2026-12-17 (source inspection of the v4.2.9 changes, including the OS link and Git repository configuration boundaries; not a new penetration test); 2026-12-25 and 2026-12-28 (source inspection of the v4.3.0 changes to T-07, I-01, I-02, I-03 and E-05, not of the whole release)
+Methodology: STRIDE (Spoofing, Tampering, Repudiation, Information Disclosure, Denial of Service, Elevation of Privilege)
+Scope: Desktop application (Tauri 2), CLI binary, MCP server, AeroAgent AI system
 
 ---
 
@@ -54,6 +54,7 @@
 | OS link handler <-> App (v4.2.9) | Low | A link from a browser or another app is untrusted input; it connects only after a confirmation dialog and fails closed |
 | Git repository configuration <-> AeroAgent Git tools and GitHub Push First (v4.2.9) | Low | A repository's own and included config is untrusted; no code from it runs |
 
+> [!NOTE]
 > **AeroShare (v4.1.0 preview, Beta).** AeroShare introduces a peer-to-peer
 > user-to-user transfer path: it is end-to-end-encrypted and built on iroh.
 > Default discovery combines Mainline DHT, n0 discovery and LAN mDNS; Settings

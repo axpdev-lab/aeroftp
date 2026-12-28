@@ -1,8 +1,8 @@
 # Credential Isolation for AI Agents
 
-> _Last updated: 2026-12-28_
+_Last updated: 2026-12-28_
 
-> How AeroFTP enables AI coding agents to operate on remote servers and cloud providers without exposing credentials.
+How AeroFTP enables AI coding agents to operate on remote servers and cloud providers without exposing credentials.
 
 ---
 

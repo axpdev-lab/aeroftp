@@ -1,8 +1,8 @@
 # AeroFTP Internationalization (i18n) Guide
 
-> Last Updated: 2026-12-28
-> Version: v4.3.0
-> Languages: 47 | Coverage: 100%
+_Last updated: 2026-12-28_
+Version: v4.3.0
+Languages: 47 | Coverage: 100%
 
 All 47 locale files have the English reference key set and no
 `[NEEDS TRANSLATION]` placeholders on the reviewed snapshot. Structural coverage
