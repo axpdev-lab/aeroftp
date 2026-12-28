@@ -967,7 +967,7 @@ jobs:
       # Every shipped Windows bin must embed windows/app.manifest: tauri-build
       # links one resource file into all bins, and the Store certification kit
       # (WACK test 92) flags an executable without a DPI awareness declaration.
-      # aeroftp-dispatch.exe is the source of aftp.exe in the MSIX.
+      # aeroftp-dispatch.exe is the source of aftp.exe in the NSIS installer.
       - name: Check embedded manifest of the Windows executables
         if: matrix.target == 'windows'
         shell: pwsh

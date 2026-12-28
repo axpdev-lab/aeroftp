@@ -4,7 +4,7 @@
 // Checks the application manifest embedded in shipped Windows executables.
 // tauri-build links one resource file (manifest, icon, version) into every
 // bin, so AeroFTP.exe, aeroftp-cli.exe and aeroftp-dispatch.exe (packed as
-// aftp.exe in the MSIX) must all carry windows/app.manifest. The Microsoft
+// aftp.exe in the NSIS installer) must all carry windows/app.manifest. The Microsoft
 // Store certification kit (WACK test 92) flags an executable that does not
 // declare DPI awareness, and the CLI bins never open a window that would set
 // it at run time. Each file must embed exactly one manifest with:
