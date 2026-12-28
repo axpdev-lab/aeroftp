@@ -195,7 +195,7 @@ md-5 = "0.10"
 md4 = "0.10"
 zip = { version = "9", default-features = false, features = ["deflate", "deflate64", "bzip2", "lzma", "zstd", "xz", "aes-crypto"] }
 walkdir = "2"
-quick-xml = "0.42"
+quick-xml = "0.43"
 
 # OAuth2 Cloud Providers (Sprint 2)
 oauth2 = { version = "5", default-features = false }
@@ -266,7 +266,7 @@ russh-sftp = "4.0"
 ssh2 = { version = "0.9.5", features = ["vendored-openssl", "openssl-on-win32"] }
 
 # Archive Support with Encryption (v1.3.0+)
-sevenz-rust2 = { version = "0.28", features = ["aes256", "compress", "util"] }  # 7z with AES-256 + encrypted header (-mhe)
+sevenz-rust2 = { version = "0.30", features = ["aes256", "compress", "util"] }  # 7z with AES-256 + encrypted header (-mhe)
 unrar = "0.5"                                                          # RAR extraction
 trash = "5"                                                            # Cross-platform trash/recycle bin
 tar = "0.4.46"                                                        # TAR archives (CVE symlink chmod + PAX size fix)
@@ -311,7 +311,7 @@ rusqlite = { version = "0.32", features = ["backup", "bundled"] }      # SQLite 
 clap = { version = "4", features = ["derive", "env"] }                  # CLI argument parser
 clap_complete = "4"                                                    # Shell completion generation
 indicatif = "0.18"                                                     # Progress bars for CLI
-rpassword = "7"                                                        # Secure password input (no echo)
+rpassword = "8"                                                        # Secure password input (no echo)
 ctrlc = "3"                                                            # Graceful Ctrl+C with cleanup
 globset = "0.4"                                                        # Glob patterns for batch transfers
 tempfile = "3.27"                                                     # Temporary files for stdin upload/resume workflows

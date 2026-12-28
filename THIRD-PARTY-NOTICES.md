@@ -30,9 +30,9 @@ source version and its SHA-256.
 
 ## Summary of Components
 
-- **Rust (Cargo) Production Crates:** 1158
+- **Rust (Cargo) Production Crates:** 1160
 - **Node.js / Web (npm) Production Packages:** 130
-- **Total Listed Components:** 1288
+- **Total Listed Components:** 1290
 
 ---
 
@@ -529,6 +529,7 @@ source version and its SHA-256.
 | lru | 0.7.8 | MIT | [Link](https://github.com/jeromefroe/lru-rs.git) |
 | lru-slab | 0.1.3 | MIT OR Apache-2.0 OR Zlib | [Link](https://github.com/Ralith/lru-slab) |
 | lzma-rust2 | 0.26.0 | Apache-2.0 | [Link](https://github.com/hasenbanck/lzma-rust2/) |
+| lzma-rust2 | 0.27.0 | Apache-2.0 | [Link](https://github.com/hasenbanck/lzma-rust2/) |
 | lzma-sys | 0.1.20 | MIT/Apache-2.0 | [Link](https://github.com/alexcrichton/xz2-rs) |
 | mac-addr | 0.3.0 | MIT | [Link](https://github.com/shellrow/mac-addr) |
 | mac-notification-sys | 0.6.15 | MIT/Apache-2.0 | [Link](https://github.com/h4llow3En/mac-notification-sys) |
@@ -734,6 +735,7 @@ source version and its SHA-256.
 | qrcodegen-image | 1.5.2 | MIT | [Link](https://github.com/constantoine/qrcodegen-image) |
 | quick-error | 2.0.1 | MIT/Apache-2.0 | [Link](http://github.com/tailhook/quick-error) |
 | quick-xml | 0.42.0 | MIT | [Link](https://github.com/tafia/quick-xml) |
+| quick-xml | 0.43.0 | MIT | [Link](https://github.com/tafia/quick-xml) |
 | quote | 1.0.47 | MIT OR Apache-2.0 | [Link](https://github.com/dtolnay/quote) |
 | r-efi | 5.3.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | [Link](https://github.com/r-efi/r-efi) |
 | r-efi | 7.2.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | [Link](https://github.com/r-efi/r-efi) |
@@ -776,7 +778,7 @@ source version and its SHA-256.
 | rfd | 0.16.1 | MIT | [Link](https://github.com/PolyMeilex/rfd) |
 | ring | 0.17.14 | Apache-2.0 AND ISC | [Link](https://github.com/briansmith/ring) |
 | ripemd | 0.1.3 | MIT OR Apache-2.0 | [Link](https://github.com/RustCrypto/hashes) |
-| rpassword | 7.5.5 | Apache-2.0 | [Link](https://github.com/conradkleinespel/rpassword) |
+| rpassword | 8.0.0 | Apache-2.0 | [Link](https://github.com/conradkleinespel/rpassword) |
 | rsa | 0.10.0 | MIT OR Apache-2.0 | [Link](https://github.com/RustCrypto/RSA) |
 | rsa | 0.9.10 | MIT OR Apache-2.0 | [Link](https://github.com/RustCrypto/RSA) |
 | rtoolbox | 0.0.6 | Apache-2.0 | [Link](https://github.com/conradkleinespel/rtoolbox) |
@@ -849,7 +851,7 @@ source version and its SHA-256.
 | serialize-to-javascript | 0.1.2 | MIT OR Apache-2.0 | [Link](https://github.com/chippers/serialize-to-javascript) |
 | serialize-to-javascript-impl | 0.1.2 | MIT OR Apache-2.0 | [Link](https://github.com/chippers/serialize-to-javascript) |
 | servo_arc | 0.4.3 | MIT OR Apache-2.0 | [Link](https://github.com/servo/stylo) |
-| sevenz-rust2 | 0.28.0 | Apache-2.0 | [Link](https://github.com/hasenbanck/sevenz-rust) |
+| sevenz-rust2 | 0.30.0 | Apache-2.0 | [Link](https://github.com/hasenbanck/sevenz-rust) |
 | sha1 | 0.10.7 | MIT OR Apache-2.0 | [Link](https://github.com/RustCrypto/hashes) |
 | sha1 | 0.11.0 | MIT OR Apache-2.0 | [Link](https://github.com/RustCrypto/hashes) |
 | sha1-checked | 0.10.0 | MIT OR Apache-2.0 | [Link](https://github.com/RustCrypto/hashes) |
@@ -1480,7 +1482,7 @@ SOFTWARE.
 - `portable-atomic-util@0.2.8` (cargo, file: `LICENSE-APACHE`)
   - No copyright notice is shipped in the package
 - `raw-window-handle@0.6.2` (cargo, file: `LICENSE-APACHE.md`)
-- `rpassword@7.5.5` (cargo, file: `LICENSE-APACHE`)
+- `rpassword@8.0.0` (cargo, file: `LICENSE-APACHE`)
   - No copyright notice is shipped in the package
 - `rtoolbox@0.0.6` (cargo, file: `LICENSE-APACHE`)
   - Copyright (c) 2015-2019 Doug Tangren (src/atty.rs)
@@ -12516,6 +12518,8 @@ DEALINGS IN THE SOFTWARE.
 - `lru-slab@0.1.3` (cargo, file: `LICENSE-APACHE`)
 - `lzma-rust2@0.26.0` (cargo, file: `LICENSE`)
   - No copyright notice is shipped in the package
+- `lzma-rust2@0.27.0` (cargo, file: `LICENSE`)
+  - No copyright notice is shipped in the package
 - `multiversion_no_op@1.0.0` (cargo, file: `LICENSE-APACHE`)
 - `olpc-cjson@0.1.4` (cargo, file: `LICENSE-APACHE`)
 - `range-collections@0.4.6` (cargo, file: `LICENSE-APACHE2.md`)
@@ -12535,7 +12539,7 @@ DEALINGS IN THE SOFTWARE.
 - `serdect@0.4.3` (cargo, file: `LICENSE-APACHE`)
 - `serialize-to-javascript@0.1.2` (cargo, file: `LICENSE-APACHE`)
 - `serialize-to-javascript-impl@0.1.2` (cargo, file: `LICENSE-APACHE`)
-- `sevenz-rust2@0.28.0` (cargo, file: `LICENSE`)
+- `sevenz-rust2@0.30.0` (cargo, file: `LICENSE`)
   - No copyright notice is shipped in the package
 - `sigstore@0.16.0` (cargo, file: `LICENSE`)
   - Copyright 2021 The Sigstore Authors. (examples/cosign/sign/main.rs)
@@ -35519,6 +35523,7 @@ SOFTWARE.
 
 **Used by component(s):**
 - `quick-xml@0.42.0` (cargo, file: `LICENSE-MIT.md`)
+- `quick-xml@0.43.0` (cargo, file: `LICENSE-MIT.md`)
 
 ```text
 The MIT License (MIT)
