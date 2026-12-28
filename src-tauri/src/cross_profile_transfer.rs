@@ -517,6 +517,9 @@ pub async fn plan_transfer(
 ) -> Result<CrossProfileTransferPlan, ProviderError> {
     let source_path = resolved_source_path(source, &request.source_path).await?;
     let shared_albums = shared_album_titles(source).await?;
+    if is_virtual_root_path(&source_path) {
+        refuse_a_shared_album(&shared_albums, shared_albums.iter().map(String::as_str))?;
+    }
     refuse_a_shared_album(&shared_albums, [source_path.as_str()])?;
     let root_stat = effective_root_stat(source, &source_path).await?;
 
@@ -524,9 +527,6 @@ pub async fn plan_transfer(
     let collected = collect_source_tree(source, &source_path, request.recursive).await?;
     let (mut directories, mut entries): (Vec<_>, Vec<_>) =
         collected.into_iter().partition(|entry| entry.is_dir);
-
-    let collected = entries.iter().chain(directories.iter());
-    refuse_a_shared_album(&shared_albums, collected.map(|e| e.source_path.as_str()))?;
 
     // 2. Compute destination paths
     if !root_stat.is_dir {
@@ -993,7 +993,12 @@ mod tests {
                 {"id": order[1], "albumName": "Trip", "assetCount": 1},
             ])
             .to_string();
+            let searches = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let searched = searches.clone();
             let app = axum::Router::new().fallback(move |uri: axum::http::Uri| {
+                if uri.path() == "/api/search/metadata" {
+                    searched.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
                 let albums = albums.clone();
                 async move {
                     match uri.path() {
@@ -1040,6 +1045,8 @@ mod tests {
                     "{source}: {error}"
                 );
             }
+            // Refused on the titles, before any album is walked.
+            assert_eq!(searches.load(std::sync::atomic::Ordering::SeqCst), 0);
             plan_transfer(&mut photos, &mut files, &request("/Home", "/out"))
                 .await
                 .unwrap();

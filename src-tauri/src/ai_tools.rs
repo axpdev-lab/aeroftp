@@ -2040,7 +2040,7 @@ pub(crate) fn load_saved_servers() -> Result<Vec<SavedServerInfo>, String> {
 }
 
 /// One saved profile as the AI tools see it, without credentials.
-fn saved_server_info(p: &serde_json::Value) -> Option<SavedServerInfo> {
+pub(crate) fn saved_server_info(p: &serde_json::Value) -> Option<SavedServerInfo> {
     Some(SavedServerInfo {
         id: p.get("id")?.as_str()?.to_string(),
         name: p.get("name")?.as_str()?.to_string(),

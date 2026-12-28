@@ -67,6 +67,15 @@ impl PlannedServer {
     }
 }
 
+/// See [`CrossProfilePlanResponse::target_digest`]. A digest, because an
+/// identity names the host and the user of a profile.
+fn target_digest(source: &PlannedServer, dest: &PlannedServer) -> String {
+    use sha2::{Digest, Sha256};
+    let side = |side: &PlannedServer| (side.server.identity.clone(), side.container.clone());
+    let opened = serde_json::json!([side(source), side(dest)]);
+    hex::encode(Sha256::digest(opened.to_string()))
+}
+
 #[derive(Debug, Clone)]
 struct StoredCrossProfilePlan {
     source: PlannedServer,
@@ -145,6 +154,9 @@ pub struct CrossProfilePlanResponse {
     pub directories: Vec<CrossProfileTransferEntry>,
     pub total_files: u64,
     pub total_bytes: u64,
+    /// Digest of what both sides opened. A copy of several entries makes one
+    /// plan for each, and stops when this differs from the first one's.
+    pub target_digest: String,
 }
 
 /// Request to execute a previously planned transfer.
@@ -667,21 +679,24 @@ pub async fn cross_profile_plan(
         );
     }
     let plan_id = uuid::Uuid::new_v4().to_string();
+    let source = PlannedServer {
+        server: source_server,
+        container: source_container,
+        role: "source",
+    };
+    let dest = PlannedServer {
+        server: dest_server,
+        container: dest_container,
+        role: "destination",
+    };
+    let target_digest = target_digest(&source, &dest);
 
     store_plan(
         &state,
         plan_id.clone(),
         StoredCrossProfilePlan {
-            source: PlannedServer {
-                server: source_server,
-                container: source_container,
-                role: "source",
-            },
-            dest: PlannedServer {
-                server: dest_server,
-                container: dest_container,
-                role: "destination",
-            },
+            source,
+            dest,
             request: core_request,
             plan: plan.clone(),
             source_mtime_precision,
@@ -700,6 +715,7 @@ pub async fn cross_profile_plan(
         directories: plan.directories,
         total_files: plan.total_files,
         total_bytes: plan.total_bytes,
+        target_digest,
     })
 }
 
@@ -918,6 +934,24 @@ pub async fn cross_profile_cancel(
 mod tests {
     use super::*;
     use crate::providers::{applied_unconfirmed, ProviderError};
+
+    /// The plans of one copy are compared by what they opened, not by name.
+    #[test]
+    fn a_plan_for_another_server_or_container_has_another_digest() {
+        let side = |name: &str, host: &str, container: &str| PlannedServer {
+            server: crate::ai_tools::saved_server_info(&serde_json::json!({
+                "id": "p", "name": name, "protocol": "swift", "host": host}))
+            .unwrap(),
+            container: Some(container.to_string()),
+            role: "source",
+        };
+        let digest = |s: &PlannedServer| target_digest(s, &side("D", "d.test", "c"));
+        let first = digest(&side("S", "a.test", "work"));
+        assert_eq!(first, digest(&side("renamed", "a.test", "work")));
+        assert_ne!(first, digest(&side("S", "b.test", "work")));
+        assert_ne!(first, digest(&side("S", "a.test", "archive")));
+        assert!(!first.contains("a.test"));
+    }
 
     /// A copy the destination may already have made was sent again, up to
     /// three times. Any other failure keeps its attempts.

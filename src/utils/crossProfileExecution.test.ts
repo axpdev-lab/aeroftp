@@ -113,7 +113,8 @@ describe('buildCrossProfileEntries', () => {
     });
 });
 
-const buildPlanResponse = (planId: string) => ({
+const buildPlanResponse = (planId: string, targetDigest = 'servers') => ({
+    target_digest: targetDigest,
     plan_id: planId,
     source_profile_id: 'src-id',
     dest_profile_id: 'dst-id',
@@ -199,6 +200,23 @@ describe('runCrossProfileTransfer', () => {
         expect(summary).toMatchObject({ succeeded: 0, failed: 1, transferredFiles: 2 });
         expect(summary.failures[0].error).toBe('1 of 3 file(s) failed');
         expect(onEntryDone).not.toHaveBeenCalled();
+    });
+
+    it('does not follow a profile edited between two entries to another server', async () => {
+        mockInvoke
+            .mockResolvedValueOnce(buildPlanResponse('plan-1'))
+            .mockResolvedValueOnce(buildExecuteResponse())
+            .mockResolvedValueOnce(buildPlanResponse('plan-2', 'other servers'));
+        const entry = { recursive: false, skipExisting: false };
+        const summary = await runCrossProfileTransfer('src-id', 'dst-id', [
+            { ...entry, sourcePath: '/src/a', destPath: '/dst/a' },
+            { ...entry, sourcePath: '/src/b', destPath: '/dst/b' },
+        ]);
+        expect(summary).toMatchObject({ succeeded: 1, failed: 1 });
+        expect(summary.failures[0].error).toContain('changed after this copy started');
+        expect(mockInvoke.mock.calls.map(([command]) => command)).toEqual([
+            'cross_profile_plan', 'cross_profile_execute', 'cross_profile_plan',
+        ]);
     });
 
     it('aborts remaining entries when shouldCancel returns true', async () => {
