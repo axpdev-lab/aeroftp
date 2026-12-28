@@ -14,50 +14,11 @@
   <a href="https://aeroftp.app">Website</a> · <a href="https://docs.aeroftp.app">Documentation</a> · <a href="https://github.com/axpdev-lab/aeroftp/releases">Download</a>
 </p>
 
-<!-- Row 1: Project & Quality -->
 <p align="center">
   <a href="https://github.com/axpdev-lab/aeroftp/releases"><img src="https://img.shields.io/github/v/release/axpdev-lab/aeroftp" alt="Release" /></a>
   <img src="https://img.shields.io/github/license/axpdev-lab/aeroftp" alt="License" />
   <a href="https://www.bestpractices.dev/projects/11994"><img src="https://www.bestpractices.dev/projects/11994/badge" alt="OpenSSF Best Practices" /></a>
   <a href="https://rust-reportcard.xuri.me/report/github.com/axpdev-lab/aeroftp"><img src="https://rust-reportcard.xuri.me/badge/github.com/axpdev-lab/aeroftp" alt="Rust Report Card" /></a>
-</p>
-
-<!-- Row 2: App Features -->
-<p align="center">
-  <img src="https://img.shields.io/badge/support-multi--protocol-green" alt="Multi-Protocol Support" />
-  <img src="https://img.shields.io/badge/AI%20providers-26-ff6600?logo=openai&logoColor=white" alt="AI Providers" />
-  <img src="https://img.shields.io/badge/AI%20tools-86-ff6600" alt="AI Tools" />
-  <img src="https://img.shields.io/badge/languages-47-orange" alt="Languages" />
-  <img src="https://img.shields.io/badge/encryption-AES--256-purple?logo=letsencrypt&logoColor=white" alt="AES-256 Encryption" />
-  <img src="https://img.shields.io/badge/CLI-ready-blue?logo=gnubash&logoColor=white" alt="CLI Ready" />
-  <img src="https://img.shields.io/badge/agent--ready-AI%20native-blueviolet" alt="Agent Ready" />
-</p>
-
-<!-- Row 3: Tech Stack & OS -->
-<p align="center">
-  <img src="https://img.shields.io/badge/tauri-2-blue?logo=tauri&logoColor=white" alt="Tauri 2" />
-  <img src="https://img.shields.io/badge/rust-backend-B7410E?logo=rust&logoColor=white" alt="Rust" />
-  <img src="https://img.shields.io/badge/react-18-61DAFB?logo=react&logoColor=white" alt="React 18" />
-  <img src="https://img.shields.io/badge/typescript-strict-3178C6?logo=typescript&logoColor=white" alt="TypeScript" />
-  <img src="https://img.shields.io/badge/Linux-stable-brightgreen?logo=linux&logoColor=black" alt="Linux - Stable" />
-  <img src="https://img.shields.io/badge/Windows-stable-brightgreen?logoColor=white" alt="Windows - Stable" />
-  <img src="https://img.shields.io/badge/macOS-stable-brightgreen?logo=apple&logoColor=white" alt="macOS - Stable" />
-</p>
-
-<!-- Row 3: Package Managers -->
-<p align="center">
-  <a href="https://snapcraft.io/aeroftp"><img src="https://img.shields.io/badge/snap-aeroftp-blue?logo=snapcraft" alt="Snap Store" /></a>
-  <a href="https://aur.archlinux.org/packages/aeroftp-bin"><img src="https://img.shields.io/badge/AUR-aeroftp--bin-1793D1?logo=archlinux&logoColor=white" alt="AUR" /></a>
-  <a href="https://launchpad.net/aeroftp"><img src="https://img.shields.io/badge/Launchpad-aeroftp-F8C300?logo=launchpad&logoColor=black" alt="Launchpad" /></a>
-  <a href="https://winstall.app/apps/axpnet.AeroFTP"><img src="https://img.shields.io/badge/winget-axpnet.AeroFTP-0078D4?logo=windows&logoColor=white" alt="Winget" /></a>
-  <a href="https://sourceforge.net/projects/aeroftp/"><img src="https://img.shields.io/badge/SourceForge-AeroFTP-FF6600?logo=sourceforge&logoColor=white" alt="SourceForge" /></a>
-</p>
-
-<!-- Row 3: Community & Listings -->
-<p align="center">
-  <a href="https://openinventionnetwork.com/"><img src="https://img.shields.io/badge/OIN-Community%20Member-E87722" alt="OIN Community Member" /></a>
-  <a href="https://alternativeto.net/software/aeroftp/"><img src="https://img.shields.io/badge/AlternativeTo-AeroFTP-orange" alt="AlternativeTo" /></a>
-  <a href="https://buymeacoffee.com/axpnet"><img src="https://img.shields.io/badge/buy%20me%20a%20coffee-FFDD00?logo=buymeacoffee&logoColor=black" alt="Buy Me a Coffee" /></a>
   <a href="https://github.com/sponsors/axpnet"><img src="https://img.shields.io/badge/sponsor-EA4AAA?logo=githubsponsors&logoColor=white" alt="GitHub Sponsors" /></a>
 </p>
 
@@ -65,11 +26,11 @@
 
 ## Platform Status
 
-| Platform | Status | Packages | Notes |
+| Platform | &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;Status&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; | Packages | Notes |
 |----------|--------|----------|-------|
-| **Linux** | Stable | `.deb`, `.rpm`, `.snap`, `.AppImage`, AUR, Flatpak (FlatPark) | GNOME, KDE Plasma, XFCE, Hyprland, Sway, i3 (X11 & Wayland) |
-| **Windows** | Stable | `.msi`, `.exe`, `.zip` portable, winget | Fully tested, not Microsoft Store signed |
-| **macOS (Intel & Apple Silicon)** | Stable | `.dmg` (aarch64), `.dmg` (x64) | Not Apple code-signed, requires `xattr` workaround |
+| **Linux** | <img src="https://img.shields.io/badge/Linux-stable-brightgreen?logo=linux&logoColor=black" alt="Linux: stable" /> | `.deb`, `.rpm`, `.snap`, `.AppImage`, AUR, Flatpak (FlatPark) | GNOME, KDE Plasma, XFCE, Hyprland, Sway, i3 (X11 & Wayland) |
+| **Windows** | <img src="https://img.shields.io/badge/Windows-stable-brightgreen?logoColor=white" alt="Windows: stable" /> | `.msi`, `.exe`, `.zip` portable, winget | Fully tested, not Microsoft Store signed |
+| **macOS (Intel & Apple Silicon)** | <img src="https://img.shields.io/badge/macOS-stable-brightgreen?logo=apple&logoColor=white" alt="macOS: stable" /> | `.dmg` (aarch64), `.dmg` (x64) | Not Apple code-signed, requires `xattr` workaround |
 
 > [!WARNING]
 > **macOS note:** The `.dmg` is not yet signed with an Apple Developer ID certificate. macOS Gatekeeper will block it. After installing, run: `sudo xattr -rd com.apple.quarantine /Applications/AeroFTP.app`
@@ -85,6 +46,10 @@ AeroFTP is an FTP client first. Full encryption support with configurable TLS mo
 ## Integrations
 
 <h3 align="center">78 storage backends, 89 connection methods</h3>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/support-multi--protocol-green" alt="Multi-protocol support" />
+</p>
 
 AeroFTP organizes integrations on three tiers. The figures below are generated into [`docs/PROVIDER-INVENTORY.json`](docs/PROVIDER-INVENTORY.json) from the catalog and the registry, and CI fails when they drift from the code:
 
@@ -506,6 +471,7 @@ The GUI, CLI, and MCP adapters therefore share engine primitives where their cal
 
 [Full documentation →](https://docs.aeroftp.app/features/aerovault.html)
 
+![AES-256 encryption](https://img.shields.io/badge/encryption-AES--256-purple?logo=letsencrypt&logoColor=white)
 [![Crates.io](https://img.shields.io/crates/v/aerovault)](https://crates.io/crates/aerovault)
 [![docs.rs](https://docs.rs/aerovault/badge.svg)](https://docs.rs/aerovault)
 
@@ -575,6 +541,8 @@ Four independent launchers open **Security Tools** (Hash Forge, CryptoLab and Pa
 
 #### AeroAgent - AI-Powered Assistant
 
+<img src="https://img.shields.io/badge/AI%20providers-26-ff6600?logo=openai&logoColor=white" alt="26 AI providers" /> <img src="https://img.shields.io/badge/AI%20tools-86-ff6600" alt="86 AI tools" />
+
 An AI assistant with **86 built-in tools** that work across local files and remote providers. Supports **26 AI providers** (OpenAI, Anthropic, Gemini, xAI, Ollama, DeepSeek, Mistral, Cerebras, SambaNova, Fireworks, Nvidia, and 15 more). Vision/multimodal, RAG indexing, plugin ecosystem, streaming responses, multi-step autonomous execution, native MCP server mode (78 MCP tool names), and Command Palette (Ctrl+Shift+P).
 
 ---
@@ -582,6 +550,8 @@ An AI assistant with **86 built-in tools** that work across local files and remo
 ### Agent-Ready by Design
 
 [Full documentation →](https://docs.aeroftp.app/features/agent-ready.html)
+
+<img src="https://img.shields.io/badge/agent--ready-AI%20native-blueviolet" alt="Agent-ready, AI native" />
 
 AeroFTP is built for both humans and AI agents. As agentic AI, computer use, and autonomous coding assistants become the standard way to interact with computers, AeroFTP provides native interfaces for both use cases.
 
@@ -594,6 +564,8 @@ AeroFTP is built for both humans and AI agents. As agentic AI, computer use, and
 ### AeroFTP CLI - Command-Line Client
 
 [Full documentation →](https://docs.aeroftp.app/cli/installation.html)
+
+<img src="https://img.shields.io/badge/CLI-ready-blue?logo=gnubash&logoColor=white" alt="CLI ready" />
 
 Production CLI sharing the same Rust backend as the GUI. 99 top-level commands (several grouping their own subcommands: `daemon`, `jobs`, `vault`, `archive`, `crypt`, `import`/`export`, `serve`, `users`, `groups`) across 8 transport protocols and 27 native provider integrations, encrypted vault profiles, JSON output, batch scripting, daemon mode with job queue, FUSE filesystem mounting, ncdu TUI explorer, zero-knowledge crypt overlay, single-file AeroVault containers (`vault`, all formats v1/v2/v3), plaintext `.aerozip` archives (`archive create/list/extract`), recursive used-storage scan (`df --scan`) with a manual total-cap override, and native MCP server mode for AI integration.
 
@@ -697,6 +669,8 @@ Hash Forge (MD5, SHA-1, SHA-256, SHA-512, BLAKE3), CryptoLab (AES-256-GCM, ChaCh
 
 ### 47 Languages at 100% Coverage
 
+<img src="https://img.shields.io/badge/languages-47-orange" alt="47 languages" />
+
 Quality-audited translations with native script integrity. Automatic browser language detection.
 
 <table align="center">
@@ -782,6 +756,14 @@ Quality-audited translations with native script integrity. Automatic browser lan
 
 ## Installation
 
+<p align="center">
+  <a href="https://snapcraft.io/aeroftp"><img src="https://img.shields.io/badge/snap-aeroftp-blue?logo=snapcraft" alt="Snap Store" /></a>
+  <a href="https://aur.archlinux.org/packages/aeroftp-bin"><img src="https://img.shields.io/badge/AUR-aeroftp--bin-1793D1?logo=archlinux&logoColor=white" alt="AUR" /></a>
+  <a href="https://launchpad.net/aeroftp"><img src="https://img.shields.io/badge/Launchpad-aeroftp-F8C300?logo=launchpad&logoColor=black" alt="Launchpad" /></a>
+  <a href="https://winstall.app/apps/axpnet.AeroFTP"><img src="https://img.shields.io/badge/winget-axpnet.AeroFTP-0078D4?logo=windows&logoColor=white" alt="Winget" /></a>
+  <a href="https://sourceforge.net/projects/aeroftp/"><img src="https://img.shields.io/badge/SourceForge-AeroFTP-FF6600?logo=sourceforge&logoColor=white" alt="SourceForge" /></a>
+</p>
+
 ### Linux
 
 #### Snap Store
@@ -855,12 +837,6 @@ Updates installed from inside the app import the key shipped in the package on t
 winget install axpnet.AeroFTP
 ```
 
-<p align="center">
-  <a href="https://winstall.app/apps/axpnet.AeroFTP">
-    <img src="https://img.shields.io/badge/winget-axpnet.AeroFTP-0078D4?logo=windows11&logoColor=white&style=for-the-badge" alt="Get it from Winget">
-  </a>
-</p>
-
 > [!NOTE]
 > Available on Windows 10 (1709+) and Windows 11. Requires [App Installer](https://apps.microsoft.com/detail/9NBLGGH4NNS1) from Microsoft Store.
 
@@ -902,6 +878,12 @@ This proves the artifact was built by our CI pipeline from the tagged commit. Re
 ## Support the Project
 
 AeroFTP is free and open source software. If you find it useful, please consider supporting its development:
+
+<p align="center">
+  <a href="https://github.com/sponsors/axpnet"><img src="https://img.shields.io/badge/sponsor-EA4AAA?logo=githubsponsors&logoColor=white" alt="GitHub Sponsors" /></a>
+  <a href="https://buymeacoffee.com/axpnet"><img src="https://img.shields.io/badge/buy%20me%20a%20coffee-FFDD00?logo=buymeacoffee&logoColor=black" alt="Buy Me a Coffee" /></a>
+  <a href="https://alternativeto.net/software/aeroftp/"><img src="https://img.shields.io/badge/AlternativeTo-AeroFTP-orange" alt="AlternativeTo" /></a>
+</p>
 
 ### Sponsors
 
@@ -1006,19 +988,14 @@ RAR extraction uses the UnRAR source code by Alexander Roshal (through the `unra
 </p>
 
 <p align="center">
-  <em>Built with Rust (Tauri 2) + React 18 + TypeScript</em>
+  <em>Built with</em><br>
+  <img src="https://img.shields.io/badge/tauri-2-blue?logo=tauri&logoColor=white" alt="Tauri 2" />
+  <img src="https://img.shields.io/badge/rust-backend-B7410E?logo=rust&logoColor=white" alt="Rust" />
+  <img src="https://img.shields.io/badge/react-18-61DAFB?logo=react&logoColor=white" alt="React 18" />
+  <img src="https://img.shields.io/badge/typescript-strict-3178C6?logo=typescript&logoColor=white" alt="TypeScript" />
 </p>
 
 ---
-
-<!-- Platform Status Badges -->
-<p align="center">
-  <img src="https://img.shields.io/badge/Linux-stable-brightgreen?logo=linux&logoColor=black" alt="Linux - Stable" />
-  <img src="https://img.shields.io/badge/Windows-stable-brightgreen?logoColor=white" alt="Windows - Stable" />
-  <img src="https://img.shields.io/badge/macOS-stable-brightgreen?logo=apple&logoColor=white" alt="macOS - Stable" />
-  <img src="https://img.shields.io/badge/macOS_signing-pending-lightgrey?logo=apple&logoColor=white" alt="macOS Signing - Pending" />
-  <img src="https://img.shields.io/badge/MS_Store-not_signed-lightgrey?logoColor=white" alt="MS Store - Not Signed" />
-</p>
 
 <p align="center">
   <sub>
