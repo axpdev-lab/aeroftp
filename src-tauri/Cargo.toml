@@ -311,7 +311,7 @@ rusqlite = { version = "0.32", features = ["backup", "bundled"] }      # SQLite 
 clap = { version = "4", features = ["derive", "env"] }                  # CLI argument parser
 clap_complete = "4"                                                    # Shell completion generation
 indicatif = "0.18"                                                     # Progress bars for CLI
-rpassword = "7"                                                        # Secure password input (no echo)
+rpassword = "8"                                                        # Secure password input (no echo)
 ctrlc = "3"                                                            # Graceful Ctrl+C with cleanup
 globset = "0.4"                                                        # Glob patterns for batch transfers
 tempfile = "3.27"                                                     # Temporary files for stdin upload/resume workflows
