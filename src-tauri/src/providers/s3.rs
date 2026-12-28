@@ -10716,15 +10716,21 @@ impl StorageProvider for S3Provider {
             .get_after_own_markerless_upload(remote_path.trim_start_matches('/'))
             .await?;
         let headers = response.headers();
-        // Some S3 gateways expose the tag only on HEAD. Preserve that check.
-        let expected = if response.status() != StatusCode::OK {
-            None
-        } else if let Some(tag) = headers.get("etag").and_then(|v| v.to_str().ok()) {
-            etag_to_md5(tag, response_declares_opaque_etag(headers))
-                .and_then(|md5| ContentDigest::strongest(&HashMap::from([("md5".into(), md5)])))
-        } else {
-            self.content_digest(remote_path, size_hint).await
-        };
+        // Some gateways send the tag, or a strong one, only with HEAD. The body is
+        // let go before that request, so it holds no connection HEAD may need.
+        let tag = headers.get("etag").and_then(|v| v.to_str().ok());
+        let tag = tag.filter(|tag| !tag.trim_matches([' ', '"']).is_empty());
+        let tag = tag.filter(|tag| !tag.trim_start().starts_with("W/"));
+        if response.status() == StatusCode::OK && tag.is_none() {
+            drop(response);
+            return self
+                .download_checked_preflight(remote_path, local_path, size_hint, on_progress)
+                .await;
+        }
+        let expected = tag
+            .filter(|_| response.status() == StatusCode::OK)
+            .and_then(|tag| etag_to_md5(tag, response_declares_opaque_etag(headers)))
+            .and_then(|md5| ContentDigest::strongest(&HashMap::from([("md5".into(), md5)])));
         let Some(expected) = expected else {
             return self
                 .write_download_response(remote_path, local_path, response, on_progress)
@@ -11351,6 +11357,7 @@ impl StorageProvider for S3Provider {
             let mut in_contents = false;
             let mut in_next_tok = false;
             let mut find_tag = String::new();
+            let mut opens_page = continuation_token.is_some();
             let mut find_key: Option<String> = None;
             let mut find_size: Option<String> = None;
             let mut find_modified: Option<String> = None;
@@ -11422,6 +11429,7 @@ impl StorageProvider for S3Provider {
                         let tn = e.name().as_ref().to_string();
                         match tn.as_str() {
                             "Contents" => {
+                                let opens_page = std::mem::take(&mut opens_page);
                                 if let Some(ref raw_key) = find_key {
                                     let key =
                                         &filen_decode_listed_key(raw_key.clone(), page_encoded);
@@ -11432,7 +11440,9 @@ impl StorageProvider for S3Provider {
                                         let name = key.rsplit('/').next().unwrap_or(key);
                                         let path = format!("/{key}");
                                         // See `drop_repeated_rows`.
-                                        if all_entries.last().is_some_and(|e| e.path == path) {
+                                        if opens_page
+                                            && all_entries.last().is_some_and(|e| e.path == path)
+                                        {
                                             all_entries.pop();
                                         }
                                         if super::matches_find_pattern(name, pattern) {
@@ -13465,8 +13475,9 @@ impl S3Provider {
 /// time (measured on 2026-12-28). The later row stays: it is what the server
 /// said last, and a folder rename decides on it whether an original may go.
 /// Files and folders are compared apart, because a page lists them in two
-/// groups and either can hold its last key. Only the previous page, which
-/// starts at `last_page`, can hold that key.
+/// groups and either can hold its last key. Only the last row of the previous
+/// page, which starts at `last_page`, and the first of the new one can be that
+/// key: FileLu keeps two files of one name, and both are listed.
 fn drop_repeated_rows(listed: &mut Vec<RemoteEntry>, last_page: usize, page: &[RemoteEntry]) {
     for is_dir in [false, true] {
         let last = listed[last_page..]
@@ -13474,7 +13485,8 @@ fn drop_repeated_rows(listed: &mut Vec<RemoteEntry>, last_page: usize, page: &[R
             .rposition(|entry| entry.is_dir == is_dir);
         if let Some(last) = last.map(|at| at + last_page) {
             let path = &listed[last].path;
-            if page.iter().any(|e| e.is_dir == is_dir && e.path == *path) {
+            let first = page.iter().find(|entry| entry.is_dir == is_dir);
+            if first.is_some_and(|entry| entry.path == *path) {
                 listed.remove(last);
             }
         }
@@ -21326,6 +21338,23 @@ mod tests {
             assert_eq!(last.etag, Some(newest.to_string()), "inclusive {inclusive}");
             once("keys", keys.into_iter().map(|(key, _)| key).collect(), 2410);
         }
+    }
+
+    /// FileLu keeps two files of one name: both rows of a page stay listed.
+    #[tokio::test]
+    async fn two_files_of_one_name_in_a_page_are_both_listed() {
+        let row = "<Contents><Key>d/same</Key><Size>1</Size></Contents>";
+        let page = format!("<ListBucketResult>{row}{row}</ListBucketResult>");
+        let app = axum::Router::new().fallback(move || async move { page });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let mut provider = make_provider(Some(&format!("http://{addr}")));
+        provider.connected = true;
+        assert_eq!(provider.list("/d").await.unwrap().len(), 2);
+        assert_eq!(provider.find("/d", "same").await.unwrap().len(), 2);
+        let (rows, _) = provider.list_recursive_capped("/d", 10).await.unwrap();
+        assert_eq!(rows.len(), 2);
     }
 
     /// Status, headers and body of an answer of a [`scripted_s3`].
@@ -31665,6 +31694,12 @@ mod tests {
                                 .body(axum::body::Body::empty())
                                 .unwrap();
                         }
+                        if ["/weak", "/empty"].iter().any(|key| path.ends_with(key)) {
+                            return reply
+                                .header("etag", format!("\"{HELLO_MD5}\""))
+                                .body(axum::body::Body::empty())
+                                .unwrap();
+                        }
                         return reply.status(403).body(axum::body::Body::empty()).unwrap();
                     }
                     if path.ends_with("/kms") {
@@ -31684,8 +31719,13 @@ mod tests {
                     } else {
                         "hullo"
                     };
+                    let tag = match path.rsplit('/').next() {
+                        Some("weak") => format!("W/\"{HELLO_MD5}\""),
+                        Some("empty") => "\"\"".to_string(),
+                        _ => format!("\"{tag}\""),
+                    };
                     reply
-                        .header("etag", format!("\"{tag}\""))
+                        .header("etag", tag)
                         .body(axum::body::Body::from(bytes))
                         .unwrap()
                 }
@@ -31706,6 +31746,14 @@ mod tests {
         assert!(err.to_string().contains(HELLO_MD5));
         assert_eq!(std::fs::read(&out).unwrap(), b"old");
         assert_eq!(*methods.lock().unwrap(), ["GET", "HEAD"]);
+        // A weak or empty tag says nothing about the bytes: HEAD is asked.
+        for key in ["/weak", "/empty"] {
+            methods.lock().unwrap().clear();
+            let refused = provider.download_checked(key, local, Some(5), None).await;
+            assert!(refused.unwrap_err().to_string().contains(HELLO_MD5));
+            assert_eq!(std::fs::read(&out).unwrap(), b"old");
+            assert_eq!(*methods.lock().unwrap(), ["GET", "HEAD", "GET", "HEAD"]);
+        }
         methods.lock().unwrap().clear();
         provider
             .download_checked("/changed", local, Some(5), None)
