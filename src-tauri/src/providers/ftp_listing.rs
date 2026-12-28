@@ -511,8 +511,8 @@ impl AccountRows {
         crate::sync_core::walk_path_key(&format!("{}/{name}", self.key(parent)))
     }
 
-    /// The folder `from` is `to` now: what is recorded in it goes along, the
-    /// links it holds and the ones that lead there too.
+    /// The folder `from` is `to` now: what is recorded in it goes along, with
+    /// the links it holds. A link elsewhere still leads to the old name.
     fn move_folder(&mut self, from: &str, to: &str) {
         let moved = |path: &str| match within(path, from) {
             Some(rest) => crate::sync_core::walk_path_key(&format!("{to}/{rest}")),
@@ -520,7 +520,10 @@ impl AccountRows {
         };
         self.aliases = std::mem::take(&mut self.aliases)
             .into_iter()
-            .map(|(asked, named)| (moved(&asked), moved(&named)))
+            .map(|(asked, named)| match within(&asked, from) {
+                Some(_) => (moved(&asked), moved(&named)),
+                None => (asked, named),
+            })
             .collect();
         self.rekey(moved);
     }
@@ -1359,6 +1362,9 @@ mod tests {
         assert!(!held("/old/lost.txt") && !held("/old/sub/deep.txt"));
         assert!(!held("/new/before.txt"), "the folder there before is gone");
         assert!(!held("/newer/lost.txt"));
+        // The link still leads to `/old`, where another folder may be made.
+        note("/old", &["broken fresh.txt"]);
+        assert!(held("/link/fresh.txt") && !held("/link/lost.txt"));
 
         // Renaming a link moves the link, not the folder it leads to.
         note_folder_name(ACCOUNT, "/shortcut", "/new");
