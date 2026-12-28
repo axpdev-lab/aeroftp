@@ -4287,6 +4287,17 @@ impl S3Provider {
             None => self.get_after_own_markerless_upload(key).await?,
         };
 
+        self.write_download_response(remote_path, local_path, response, on_progress)
+            .await
+    }
+
+    async fn write_download_response(
+        &mut self,
+        remote_path: &str,
+        local_path: &str,
+        response: reqwest::Response,
+        on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+    ) -> Result<(), ProviderError> {
         match response.status() {
             StatusCode::OK => {
                 let total_size = response.content_length().unwrap_or(0);
@@ -10676,6 +10687,57 @@ impl StorageProvider for S3Provider {
         on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
     ) -> Result<(), ProviderError> {
         self.download_with_size_hint(remote_path, local_path, None, on_progress)
+            .await
+    }
+
+    async fn download_checked(
+        &mut self,
+        remote_path: &str,
+        local_path: &str,
+        size_hint: Option<u64>,
+        on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+    ) -> Result<(), ProviderError> {
+        use super::content_check::{self, ContentCheck, ContentDigest};
+        if !content_check::enabled()
+            || !super::multi_thread::size_hint_rules_out_ranges(size_hint, self.multi_thread_cutoff)
+        {
+            return self
+                .download_checked_preflight(remote_path, local_path, size_hint, on_progress)
+                .await;
+        }
+        super::seen_local::ensure_not_refused(local_path)?;
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+        self.download_time.begin();
+        let response = self
+            .get_after_own_markerless_upload(remote_path.trim_start_matches('/'))
+            .await?;
+        let headers = response.headers();
+        // Some S3 gateways expose the tag only on HEAD. Preserve that check.
+        let expected = if response.status() != StatusCode::OK {
+            None
+        } else if let Some(tag) = headers.get("etag").and_then(|v| v.to_str().ok()) {
+            etag_to_md5(tag, response_declares_opaque_etag(headers))
+                .and_then(|md5| ContentDigest::strongest(&HashMap::from([("md5".into(), md5)])))
+        } else {
+            self.content_digest(remote_path, size_hint).await
+        };
+        let Some(expected) = expected else {
+            return self
+                .write_download_response(remote_path, local_path, response, on_progress)
+                .await;
+        };
+        let (first, rest) = super::multi_thread::share_progress(on_progress);
+        let check = ContentCheck::expecting(Some(expected.clone()), local_path);
+        let result = check
+            .scope(self.write_download_response(remote_path, local_path, response, first))
+            .await;
+        let result = check.settle(result).await;
+        if !check.differs() {
+            return result;
+        }
+        self.retry_changed_download(remote_path, local_path, size_hint, rest, expected, result)
             .await
     }
 
@@ -31524,6 +31586,119 @@ mod tests {
     const SERVED_TIME: &str = "Wed, 21 Oct 2026 07:28:00 GMT";
     const HELLO_MD5: &str = "5d41402abc4b2a76b9719d911017c592";
     const HULLO_MD5: &str = "54bf43965e2bbaa20c22c22ca7b4e9c7";
+
+    #[tokio::test]
+    async fn small_s3_get_without_tag_preserves_head_checks_and_replacement_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("x");
+        let local = out.to_str().unwrap();
+        let mut provider = provider_serving_content(b"hullo", &[HELLO_MD5]).await;
+        assert!(provider
+            .download_checked("/x", local, Some(5), None)
+            .await
+            .is_err());
+        assert!(!out.exists());
+        for tags in [
+            &[HELLO_MD5, HULLO_MD5][..],
+            &[
+                HELLO_MD5,
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            ][..],
+        ] {
+            let mut provider = provider_serving_content(b"hullo", tags).await;
+            provider
+                .download_checked("/x", local, Some(5), None)
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read(&out).unwrap(), b"hullo");
+            assert_eq!(
+                provider.take_download_time(false).as_deref(),
+                Some(SERVED_TIME)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn small_s3_get_checks_before_publish_without_a_preflight() {
+        use std::sync::{Arc, Mutex};
+        let methods = Arc::new(Mutex::new(Vec::new()));
+        let log = methods.clone();
+        let app =
+            axum::Router::new().fallback(axum::routing::any(move |req: axum::extract::Request| {
+                let log = log.clone();
+                async move {
+                    log.lock().unwrap().push(req.method().to_string());
+                    let mut reply = axum::response::Response::builder();
+                    let path = req.uri().path();
+                    if req.method() == axum::http::Method::HEAD {
+                        if path.ends_with("/changed") {
+                            return reply
+                                .header("etag", format!("\"{HULLO_MD5}\""))
+                                .body(axum::body::Body::empty())
+                                .unwrap();
+                        }
+                        return reply.status(403).body(axum::body::Body::empty()).unwrap();
+                    }
+                    if path.ends_with("/kms") {
+                        reply = reply.header("x-amz-server-side-encryption", "aws:kms");
+                    }
+                    if path.ends_with("/ssec") {
+                        reply = reply
+                            .header("x-amz-server-side-encryption-customer-algorithm", "AES256");
+                    }
+                    let tag = if path.ends_with("/multi") {
+                        format!("{HELLO_MD5}-2")
+                    } else {
+                        HELLO_MD5.to_string()
+                    };
+                    let bytes = if path.ends_with("/good") {
+                        "hello"
+                    } else {
+                        "hullo"
+                    };
+                    reply
+                        .header("etag", format!("\"{tag}\""))
+                        .body(axum::body::Body::from(bytes))
+                        .unwrap()
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let mut provider = make_provider(Some(&format!("http://{addr}")));
+        provider.connected = true;
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("x");
+        let local = out.to_str().unwrap();
+        std::fs::write(&out, b"old").unwrap();
+        let err = provider
+            .download_checked("/bad", local, Some(5), None)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(HELLO_MD5));
+        assert_eq!(std::fs::read(&out).unwrap(), b"old");
+        assert_eq!(*methods.lock().unwrap(), ["GET", "HEAD"]);
+        methods.lock().unwrap().clear();
+        provider
+            .download_checked("/changed", local, Some(5), None)
+            .await
+            .unwrap();
+        assert_eq!(*methods.lock().unwrap(), ["GET", "HEAD", "GET"]);
+        assert_eq!(std::fs::read(&out).unwrap(), b"hullo");
+        for key in ["/good", "/multi", "/kms", "/ssec"] {
+            methods.lock().unwrap().clear();
+            provider
+                .download_checked(key, local, Some(5), None)
+                .await
+                .unwrap();
+            assert_eq!(*methods.lock().unwrap(), ["GET"]);
+            assert_eq!(
+                std::fs::read(&out).unwrap(),
+                if key == "/good" { b"hello" } else { b"hullo" }
+            );
+        }
+    }
 
     #[tokio::test]
     async fn a_download_that_differs_from_the_published_hash_is_not_kept() {
