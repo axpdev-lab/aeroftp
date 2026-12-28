@@ -10007,8 +10007,8 @@ impl S3Provider {
 
             // See `drop_repeated_rows`.
             if page_start > 0 && all_keys.get(page_start) == all_keys.get(page_start - 1) {
-                all_keys.remove(page_start);
-                states.remove(page_start);
+                all_keys.remove(page_start - 1);
+                states.remove(page_start - 1);
             }
 
             match next_token {
@@ -10385,6 +10385,7 @@ impl StorageProvider for S3Provider {
         };
 
         let mut all_entries = Vec::new();
+        let mut last_page = 0;
         let mut continuation_token: Option<String> = None;
         let filen_dialect = self.is_filen_s3_endpoint();
 
@@ -10435,8 +10436,9 @@ impl StorageProvider for S3Provider {
                         return Err(error);
                     }
 
-                    let (mut entries, next_token) = self.parse_listing_of(&xml, false, &prefix)?;
-                    drop_repeated_rows(&all_entries, &mut entries);
+                    let (entries, next_token) = self.parse_listing_of(&xml, false, &prefix)?;
+                    drop_repeated_rows(&mut all_entries, last_page, &entries);
+                    last_page = all_entries.len();
                     info!("S3 LIST parsed {} entries from response", entries.len());
                     all_entries.extend(entries);
 
@@ -11430,9 +11432,10 @@ impl StorageProvider for S3Provider {
                                         let name = key.rsplit('/').next().unwrap_or(key);
                                         let path = format!("/{key}");
                                         // See `drop_repeated_rows`.
-                                        let repeated =
-                                            all_entries.last().is_some_and(|e| e.path == path);
-                                        if !repeated && super::matches_find_pattern(name, pattern) {
+                                        if all_entries.last().is_some_and(|e| e.path == path) {
+                                            all_entries.pop();
+                                        }
+                                        if super::matches_find_pattern(name, pattern) {
                                             let size: u64 = find_size
                                                 .as_ref()
                                                 .and_then(|s| s.trim().parse().ok())
@@ -13368,6 +13371,7 @@ impl S3Provider {
         };
 
         let mut all_entries = Vec::new();
+        let mut last_page = 0;
         let mut truncated = false;
         let mut continuation_token: Option<String> = None;
 
@@ -13400,8 +13404,9 @@ impl S3Provider {
                         return Err(error);
                     }
 
-                    let (mut entries, next_token) = self.parse_listing_of(&xml, true, &prefix)?;
-                    drop_repeated_rows(&all_entries, &mut entries);
+                    let (entries, next_token) = self.parse_listing_of(&xml, true, &prefix)?;
+                    drop_repeated_rows(&mut all_entries, last_page, &entries);
+                    last_page = all_entries.len();
 
                     // Bound memory on a huge or hostile bucket: keep at most the
                     // cap and stop paginating once it is reached. A page can
@@ -13454,15 +13459,24 @@ impl S3Provider {
     }
 }
 
-/// Drop from a new listing page the rows that already closed the one before.
+/// Drop from the rows already listed the ones a new page starts with again.
 /// S3 starts a page after the last key of the previous one. The Storj gateway
 /// starts it at that key, so the last row of every page came back a second
-/// time (measured on 2026-12-28). Files and folders are compared apart: a page
-/// lists them in two groups, and either can hold its last key.
-fn drop_repeated_rows(listed: &[RemoteEntry], page: &mut Vec<RemoteEntry>) {
+/// time (measured on 2026-12-28). The later row stays: it is what the server
+/// said last, and a folder rename decides on it whether an original may go.
+/// Files and folders are compared apart, because a page lists them in two
+/// groups and either can hold its last key. Only the previous page, which
+/// starts at `last_page`, can hold that key.
+fn drop_repeated_rows(listed: &mut Vec<RemoteEntry>, last_page: usize, page: &[RemoteEntry]) {
     for is_dir in [false, true] {
-        if let Some(last) = listed.iter().rfind(|entry| entry.is_dir == is_dir) {
-            page.retain(|entry| entry.is_dir != is_dir || entry.path != last.path);
+        let last = listed[last_page..]
+            .iter()
+            .rposition(|entry| entry.is_dir == is_dir);
+        if let Some(last) = last.map(|at| at + last_page) {
+            let path = &listed[last].path;
+            if page.iter().any(|e| e.is_dir == is_dir && e.path == *path) {
+                listed.remove(last);
+            }
         }
     }
 }
@@ -21228,8 +21242,13 @@ mod tests {
             let rows: std::collections::BTreeMap<String, String> = (0..1205)
                 .flat_map(|n| {
                     let (file, inner) = (format!("d/f{n:04}"), format!("d/g{n:04}/x"));
-                    let content =
-                        |key: &str| format!("<Contents><Key>{key}</Key><Size>1</Size></Contents>");
+                    // The pages after the first one show every object replaced.
+                    let size = 1 + usize::from(query.contains_key("continuation-token"));
+                    let content = |key: &str| {
+                        format!(
+                            "<Contents><Key>{key}</Key><Size>{size}</Size><ETag>{size}</ETag></Contents>"
+                        )
+                    };
                     let inner = match query.contains_key("delimiter") {
                         true => {
                             let folder = format!("d/g{n:04}/");
@@ -21281,7 +21300,14 @@ mod tests {
                 paths.dedup();
                 assert_eq!(paths.len(), expected, "{what} twice, inclusive {inclusive}");
             };
-            let paths = |rows: Vec<RemoteEntry>| rows.into_iter().map(|e| e.path).collect();
+            // The first page ends at this key. Listed again, the later answer
+            // counts: a rename must not delete an object replaced meanwhile.
+            let newest = 1 + u64::from(inclusive);
+            let paths = |rows: Vec<RemoteEntry>| -> Vec<String> {
+                let last = rows.iter().find(|e| e.path == "/d/f0999").unwrap();
+                assert_eq!(last.size, newest, "inclusive {inclusive}");
+                rows.into_iter().map(|e| e.path).collect()
+            };
             once("list", paths(provider.list("/d").await.unwrap()), 2410);
             let (rows, cut) = provider.list_recursive_capped("/d", 5000).await.unwrap();
             assert!(!cut);
@@ -21295,9 +21321,10 @@ mod tests {
                 paths(provider.find("/d", "f*").await.unwrap()),
                 1205,
             );
-            let keys = provider.list_keys_for_prefix("d/", None, false).await;
-            let keys = keys.unwrap().into_iter().collect();
-            once("keys", keys, 2410);
+            let keys = provider.list_tagged_keys_with_prefix("d/").await.unwrap();
+            let (_, last) = keys.iter().find(|(key, _)| key == "d/f0999").unwrap();
+            assert_eq!(last.etag, Some(newest.to_string()), "inclusive {inclusive}");
+            once("keys", keys.into_iter().map(|(key, _)| key).collect(), 2410);
         }
     }
 
