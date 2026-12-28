@@ -854,7 +854,11 @@ Download from [GitHub Releases](https://github.com/axpdev-lab/aeroftp/releases/l
 - **.dmg** - Apple Silicon (aarch64) and Intel (x64) disk images (separate per-architecture builds)
 
 > [!WARNING]
-> The macOS build is not notarized (no Apple Developer certificate). macOS Gatekeeper will block the app on first launch - right-click the app and select "Open" to bypass. See [#47](https://github.com/axpdev-lab/aeroftp/issues/47) for known issues on Apple Silicon.
+> The macOS build is not notarized (no Apple Developer certificate), so macOS Gatekeeper blocks it on first launch. After you move AeroFTP to Applications, run this command once in Terminal, then open the app:
+>
+> ```bash
+> sudo xattr -rd com.apple.quarantine /Applications/AeroFTP.app
+> ```
 
 ### Verifying Release Integrity
 
