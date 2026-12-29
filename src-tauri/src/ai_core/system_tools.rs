@@ -27,11 +27,11 @@ pub async fn clipboard_read(_ctx: &dyn ToolCtx, _args: &Value) -> Result<Value, 
 
 pub async fn clipboard_write(_ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolError> {
     let content = get_str(args, "content")?;
-    let mut clipboard = arboard::Clipboard::new()
-        .map_err(|e| ToolError::Exec(format!("Failed to access clipboard: {}", e)))?;
-    clipboard
-        .set_text(&content)
-        .map_err(|e| ToolError::Exec(format!("Failed to write clipboard: {}", e)))?;
+    let text = content.clone();
+    tokio::task::spawn_blocking(move || crate::system_clipboard::write_text(text))
+        .await
+        .unwrap_or_else(|e| Err(format!("clipboard task failed: {e}")))
+        .map_err(ToolError::Exec)?;
 
     Ok(json!({
         "success": true,
