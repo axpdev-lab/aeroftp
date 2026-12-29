@@ -2617,7 +2617,7 @@ export const PROVIDERS: ProviderConfig[] = [
         icon: 'Cloud',
         color: '#16A34A',
         // Native API, SFTP, S3 and WebDAV verified live on 2026-12-21/22.
-        stable: false,
+        stable: true,
         fields: [
             {
                 key: 'password',
