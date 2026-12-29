@@ -100,7 +100,12 @@ describe('clipboard writes', () => {
         expect(whole).not.toMatch(/thread::|\btokio::spawn\(|\.wait\(/);
         // On Linux the running app copies through GTK: a Wayland browser asks
         // for a text format that arboard announces and then refuses.
-        expect(whole).toMatch(/if gtk::is_initialized\(\) \{\s*return write_with_gtk\(text\);/);
+        expect(whole).toMatch(/if goes_through_gtk\(&text\) && gtk::is_initialized\(\) \{\s*match write_with_gtk\(text\)\?/);
+        // Only for the active window: Wayland drops a write from the background
+        // without an error, and a copied password would never be cleared.
+        expect(whole).toMatch(/let not_written = if active \{\s*gtk::Clipboard::get\([^)]*\)\.set_text\(&text\);\s*None\s*\} else \{\s*Some\(text\)/);
+        // A write given up on after the wait is taken back, never done later.
+        expect(whole).toMatch(/recv_timeout\([\s\S]*let given_up = pending[\s\S]*\.take\(\)\s*\.is_some\(\);/);
         const split = whole.indexOf('fn write_with_arboard(');
         expect(whole.slice(0, split).match(/\bset_text\(/g)).toHaveLength(1);
         const code = whole.slice(split);
