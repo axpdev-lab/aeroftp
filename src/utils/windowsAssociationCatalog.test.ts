@@ -98,33 +98,22 @@ describe('Windows installer / Settings registration contract', () => {
     const tdoc = parseXml(template.replace('{{VERSION}}', '0.0.0.0').replace('{{ASSOCIATIONS}}', frag));
     const apps = Array.from(tdoc.getElementsByTagNameNS('*', 'Application'));
     const extsOf = (app: Element) => Array.from(app.getElementsByTagNameNS('*', 'Extension'));
-    // makeappx rejects a second windows.appExecutionAlias in the same
-    // Application (0x80080204), so each alias gets its own hidden Application
-    // and the alias must equal that Application's own Executable
-    for (const app of apps) {
-      const aliasExts = extsOf(app).filter(e => e.getAttribute('Category') === 'windows.appExecutionAlias');
-      expect(aliasExts.length).toBeLessThanOrEqual(1);
+    // Partner Center rejects a second Application hidden with
+    // AppListEntry="none" as a headless app; makeappx and WACK accept it, so
+    // only this test and build-msix.ps1 stop it before the upload
+    expect(apps.map(a => a.getAttribute('Id'))).toEqual(['AeroFTP']);
+    for (const ve of Array.from(tdoc.getElementsByTagNameNS('*', 'VisualElements'))) {
+      expect(ve.getAttribute('AppListEntry')).toBeNull();
     }
-    const aliasExts = apps.flatMap(app => extsOf(app)
-      .filter(e => e.getAttribute('Category') === 'windows.appExecutionAlias')
-      .map(ext => ({ app, ext })));
-    expect(aliasExts.map(({ ext }) => {
-      const aliases = Array.from(ext.getElementsByTagNameNS('*', 'ExecutionAlias')).map(a => a.getAttribute('Alias'));
-      expect(aliases).toHaveLength(1);
-      return aliases[0];
-    }).sort()).toEqual(['aeroftp-cli.exe', 'aftp.exe'].sort());
-    for (const { app, ext } of aliasExts) {
-      const aliases = Array.from(ext.getElementsByTagNameNS('*', 'ExecutionAlias')).map(a => a.getAttribute('Alias'));
-      expect(aliases).toEqual([app.getAttribute('Executable')]);
-      expect(app.getAttribute('EntryPoint')).toBe('Windows.FullTrustApplication');
-      // hidden from Start and search: the CLI entries never join the app list
-      const ve = app.getElementsByTagNameNS('*', 'VisualElements')[0];
-      expect(ve.getAttribute('AppListEntry')).toBe('none');
-      // associations and the startup task belong to the GUI app only
-      const cats = extsOf(app).map(e => e.getAttribute('Category'));
-      expect(cats).not.toContain('windows.fileTypeAssociation');
-      expect(cats).not.toContain('windows.startupTask');
-    }
+    // makeappx rejects a second windows.appExecutionAlias extension in one
+    // Application (0x80080204): one extension carries both names, and its own
+    // Executable starts the CLI instead of the GUI
+    const aliasExts = extsOf(apps[0]).filter(e => e.getAttribute('Category') === 'windows.appExecutionAlias');
+    expect(aliasExts).toHaveLength(1);
+    expect(aliasExts[0].getAttribute('Executable')).toBe('aeroftp-cli.exe');
+    expect(aliasExts[0].getAttribute('EntryPoint')).toBe('Windows.FullTrustApplication');
+    expect(Array.from(aliasExts[0].getElementsByTagNameNS('*', 'ExecutionAlias')).map(a => a.getAttribute('Alias')))
+      .toEqual(['aeroftp-cli.exe', 'aftp.exe']);
     // the GUI app keeps the executable, every association and the startup task
     const gui = apps.find(a => a.getAttribute('Id') === 'AeroFTP')!;
     expect(gui).toBeTruthy();
@@ -132,7 +121,6 @@ describe('Windows installer / Settings registration contract', () => {
     expect(gui.getAttribute('EntryPoint')).toBe('Windows.FullTrustApplication');
     const guiCats = extsOf(gui).map(e => e.getAttribute('Category'));
     expect(guiCats.filter(c => c === 'windows.fileTypeAssociation')).toHaveLength(assocs.length);
-    expect(guiCats).not.toContain('windows.appExecutionAlias');
     // startup task in the documented desktop form, no Arguments before uap11
     const task = gui.getElementsByTagNameNS('http://schemas.microsoft.com/appx/manifest/desktop/windows10', 'StartupTask')[0];
     expect(task.getAttribute('TaskId')).toBe('AeroFTPStartup');
@@ -206,14 +194,6 @@ describe('Windows installer / Settings registration contract', () => {
     expect(cloudFiles).toHaveLength(1);
     expect(cloudFiles[0].getAttribute('IconResource')).toBe('Assets\\Square44x44Logo.png');
     expect(fsExists('src-tauri/msix/Assets/Square44x44Logo.png'), 'cloud files icon asset exists').toBe(true);
-    // the hidden CLI applications never declare a cloud files sync root
-    for (const id of ['AeroFTPCli', 'AeroFTPShort']) {
-      const app = apps.find(a => a.getAttribute('Id') === id)!;
-      expect(app, `application ${id}`).toBeTruthy();
-      const categories = Array.from(app.getElementsByTagNameNS('*', 'Extension'))
-        .map(e => e.getAttribute('Category'));
-      expect(categories).not.toContain('windows.cloudFiles');
-    }
   });
 
   it('ships every MSIX asset the build script requires, at its declared pixel size', () => {

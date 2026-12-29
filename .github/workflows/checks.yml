@@ -256,6 +256,13 @@ jobs:
       - name: URL scheme catalog parity
         run: node scripts/check-url-schemes.mjs
 
+      # Partner Center rejects a package with a hidden application only at
+      # upload, after the release. This runs the guards of build-msix.ps1 on
+      # the manifest template and on defective copies of it (pwsh is part of
+      # the runner image).
+      - name: MSIX packaging guards
+        run: npm run -s check:msix-packaging
+
       # `cargo install cargo-audit --locked` compiled the tool from source on
       # every run: measured at 2m58s, for an audit that then takes about five
       # seconds, on the workflow that runs more often than any other here (42

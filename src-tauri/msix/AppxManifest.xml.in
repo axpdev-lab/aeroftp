@@ -95,35 +95,17 @@
         <desktop3:Extension Category="windows.cloudFiles">
           <desktop3:CloudFiles IconResource="Assets\Square44x44Logo.png" />
         </desktop3:Extension>
-      </Extensions>
-    </Application>
-    <!-- One Application per CLI alias: the schema allows a single
-         windows.appExecutionAlias extension per Application and makeappx
-         rejects a second one in the same Application (0x80080204), so each
-         alias lives in its own hidden Application whose Executable is the
-         alias target. AppListEntry="none" keeps the CLI entries out of Start
-         and search; the alias lands in %LOCALAPPDATA%\Microsoft\WindowsApps\
-         and is stable across Store updates. Phase 4 proves the version output
-         of aeroftp-cli and aftp from a new terminal. -->
-    <Application Id="AeroFTPCli" Executable="aeroftp-cli.exe" EntryPoint="Windows.FullTrustApplication">
-      <uap:VisualElements DisplayName="AeroFTP CLI" Description="AeroFTP command line interface"
-        BackgroundColor="transparent" Square150x150Logo="Assets\Square150x150Logo.png"
-        Square44x44Logo="Assets\Square44x44Logo.png" AppListEntry="none" />
-      <Extensions>
-        <uap3:Extension Category="windows.appExecutionAlias">
+        <!-- Both CLI aliases belong to this Application. Partner Center rejects
+             a second one hidden with AppListEntry="none" as a headless app
+             (it needs the HeadlessAppBypass waiver), and makeappx rejects a
+             second windows.appExecutionAlias extension in one Application
+             (0x80080204), so a single extension declares the two names. Its
+             Executable starts the CLI, not the GUI. The aliases land in
+             %LOCALAPPDATA%\Microsoft\WindowsApps\ and are stable across Store
+             updates: the mount login task depends on aeroftp-cli.exe there. -->
+        <uap3:Extension Category="windows.appExecutionAlias" Executable="aeroftp-cli.exe" EntryPoint="Windows.FullTrustApplication">
           <uap3:AppExecutionAlias>
             <desktop:ExecutionAlias Alias="aeroftp-cli.exe" />
-          </uap3:AppExecutionAlias>
-        </uap3:Extension>
-      </Extensions>
-    </Application>
-    <Application Id="AeroFTPShort" Executable="aftp.exe" EntryPoint="Windows.FullTrustApplication">
-      <uap:VisualElements DisplayName="AeroFTP CLI (short)" Description="AeroFTP command line interface, short alias"
-        BackgroundColor="transparent" Square150x150Logo="Assets\Square150x150Logo.png"
-        Square44x44Logo="Assets\Square44x44Logo.png" AppListEntry="none" />
-      <Extensions>
-        <uap3:Extension Category="windows.appExecutionAlias">
-          <uap3:AppExecutionAlias>
             <desktop:ExecutionAlias Alias="aftp.exe" />
           </uap3:AppExecutionAlias>
         </uap3:Extension>

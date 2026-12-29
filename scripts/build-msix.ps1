@@ -83,6 +83,18 @@ function Invoke-Magick([string]$Magick, [string[]]$MagickArgs) {
   if ($LASTEXITCODE -ne 0) { throw "magick failed ($LASTEXITCODE): $($MagickArgs -join ' ')" }
 }
 
+function Assert-ManifestApplications([xml]$Manifest, [string]$Stage) {
+  # Partner Center rejects an app hidden from the app list as headless, and
+  # neither makeappx nor WACK reports it: stop here, not at the upload.
+  if (@($Manifest.SelectNodes('//@AppListEntry[.="none"]')).Count -gt 0) {
+    throw 'AppListEntry="none" makes a headless app, which Partner Center rejects'
+  }
+  # an alias may start another executable than its Application: it must ship
+  foreach ($node in @($Manifest.SelectNodes('//@Executable'))) {
+    if (-not (Test-Path (Join-Path $Stage $node.Value))) { throw "Manifest references missing executable: $($node.Value)" }
+  }
+}
+
 function Invoke-TestSign([string]$MsixPath, [string]$OutDir) {
   $signtool = Find-SdkTool 'signtool.exe'
   $cerPath = $null
@@ -171,17 +183,11 @@ try {
     if (-not (Test-Path $src)) { throw "Missing $bin in $BundleDir (run tauri build first)" }
     Copy-Item $src (Join-Path $stage $bin)
   }
-  # `aftp` short-name launcher: a copy of the dispatcher, exactly as NSIS does
-  # (installer/hooks.nsh); the dispatcher routes by argv[0]. The dispatcher
-  # itself is NOT staged: no Application points at aeroftp-dispatch.exe (its
-  # GUI route expects aeroftp-gui.exe, absent from the package); it only serves
-  # as the copy source for aftp.exe.
-  $dispatch = Join-Path $BundleDir 'aeroftp-dispatch.exe'
-  if (-not (Test-Path $dispatch)) { throw "Missing aeroftp-dispatch.exe in $BundleDir (run tauri build first)" }
-  Copy-Item $dispatch (Join-Path $stage 'aftp.exe')
-  # Never staged: portable.marker, the portable README.txt, aeroftp-app.exe,
-  # seed_test_profiles, aeroftp-dispatch.exe itself (in-place updater /
-  # portable-only payloads; the dispatcher only feeds the aftp.exe copy).
+  # The `aftp` short name is an execution alias of aeroftp-cli.exe in the
+  # manifest, so neither aftp.exe nor the dispatcher it is copied from (NSIS,
+  # installer/hooks.nsh) is staged. Never staged either: portable.marker, the
+  # portable README.txt, aeroftp-app.exe, seed_test_profiles (in-place updater
+  # / portable-only payloads).
 
   Copy-Item (Join-Path $RepoRoot 'LICENSE') (Join-Path $stage 'LICENSE')
   Copy-Item (Join-Path $RepoRoot 'THIRD-PARTY-NOTICES.md') (Join-Path $stage 'THIRD-PARTY-NOTICES.md')
@@ -266,11 +272,9 @@ try {
   Set-Content -Path $manifestPath -Value $manifest -Encoding UTF8
   [xml]$doc = Get-Content $manifestPath -Raw   # fails on malformed XML
 
-  # every manifest-referenced asset must exist in the stage. Iterate the
-  # Applications explicitly: with one GUI app plus one hidden app per CLI
-  # alias, member enumeration over all Application elements would hit the
-  # optional elements that only the GUI app declares (DefaultTile,
-  # SplashScreen) and throw on the null values.
+  Assert-ManifestApplications $doc $stage
+
+  # every manifest-referenced asset must exist in the stage
   $logoRefs = @()
   if ($doc.Package.Properties.Logo) { $logoRefs += $doc.Package.Properties.Logo }
   foreach ($app in @($doc.Package.Applications.Application)) {
@@ -381,7 +385,7 @@ try {
     if ($c[1] -ne $c[2]) { throw "Manifest read-back mismatch on $($c[0]): got '$($c[1])', expected '$($c[2])'" }
     Write-Host "  $($c[0]) = $($c[1])"
   }
-  foreach ($f in @('AeroFTP.exe','aeroftp-cli.exe','aftp.exe','AppxManifest.xml','LICENSE','THIRD-PARTY-NOTICES.md')) {
+  foreach ($f in @('AeroFTP.exe','aeroftp-cli.exe','AppxManifest.xml','LICENSE','THIRD-PARTY-NOTICES.md')) {
     if (-not (Test-Path (Join-Path $unpack $f))) { throw "Packaged msix is missing $f" }
   }
   $unpackPri = Join-Path $unpack 'resources.pri'
