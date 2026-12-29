@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import noticeSource from './UnstableProviderNotice.tsx?raw';
 import en from '../i18n/locales/en.json';
 import it_ from '../i18n/locales/it.json';
+import { getProviderById, PROVIDERS } from '../providers/registry';
 import { withoutComments } from '../utils/jsxTag';
 
 // `stable: false` means only that AeroFTP has not fully tested a provider yet.
@@ -29,5 +30,13 @@ describe('the notice for a provider not fully tested yet', () => {
         }
         const body = en.translations.connection.unstableBody;
         expect(body).not.toMatch(/unavailable|no fault|not stable/i);
+    });
+
+    it('shows only for the providers never tried on a live account', () => {
+        // No account was available for GMX and mail.com. Native Dosya left
+        // the beta after its live tests (docs/TESTING.md).
+        const beta = PROVIDERS.filter((provider) => provider.stable === false).map(({ id }) => id);
+        expect(beta.sort()).toEqual(['gmx-webdav', 'mailcom-webdav']);
+        expect(getProviderById('dosya')?.stable).toBe(true);
     });
 });

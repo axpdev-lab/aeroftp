@@ -70,7 +70,7 @@ Legend:
 | Internxt | yes | - | pending | E2E encrypted |
 | 4shared | yes | - | pending | |
 | Drime | yes | - | pending | |
-| Dosya | yes | - | v4.3.0 development build, 2026-12-22 (native API, multipart 60 MB) | Copy, trash, restore and purge also tried live on the native API; S3, SFTP and WebDAV access tried live 2026-12-21/22. Unit tests run against a local server double |
+| Dosya | yes | - | v4.3.0 development build, 2026-12-22 (native API, multipart 60 MB) | Copy, trash, restore and purge also tried live on the native API; S3, SFTP and WebDAV access tried live 2026-12-21/22. On v4.3.0, 2026-12-29: a share link with an expiry opened in the browser, and a second upload listed as a new version. Not tried live: a share link with a password and the restore of an older version. Unit tests run against a local server double |
 | GitHub | yes | - | pending | |
 | GitLab | yes | - | pending | |
 | Immich | yes | - | pending | |
