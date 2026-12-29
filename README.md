@@ -22,6 +22,10 @@ _Last updated: 2026-12-28_
   <a href="https://github.com/sponsors/axpnet"><img src="https://img.shields.io/badge/sponsor-EA4AAA?logo=githubsponsors&logoColor=white" alt="GitHub Sponsors" /></a>
 </p>
 
+<p align="center">
+  <a href="https://aeroftp.app"><img src="docs/images/aeroftp-overview.webp" alt="AeroFTP demo: connecting to an FTP server, copying a site from FTP to S3, then comparing and syncing two folders with AeroSync" width="100%"></a>
+</p>
+
 ---
 
 ## Platform Status
