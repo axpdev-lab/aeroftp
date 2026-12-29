@@ -6156,6 +6156,23 @@ fn local_mtime_unix_secs(modified: Option<std::time::SystemTime>) -> Option<i64>
         .filter(|secs| *secs > 24 * 60 * 60)
 }
 
+/// The id of a chunked session: a random UUID, then `-m` and the file's date
+/// when there is one to send. AeroFTP picks the id and the server only repeats
+/// it, so the date survives a resume while the saved handle keeps the form that
+/// earlier versions read.
+fn nextcloud_transfer_id(mtime: Option<i64>) -> String {
+    let id = uuid::Uuid::new_v4();
+    match mtime {
+        Some(mtime) => format!("{id}-m{mtime}"),
+        None => id.to_string(),
+    }
+}
+
+/// The date [`nextcloud_transfer_id`] put in a session id, if any.
+fn nextcloud_transfer_mtime(transfer_id: &str) -> Option<i64> {
+    transfer_id.rsplit_once("-m")?.1.parse().ok()
+}
+
 /// `MultipartHandle.upload_id` payload for a Nextcloud chunked session.
 ///
 /// The trait keeps `upload_id` as an opaque string, so we pack the four
@@ -6166,9 +6183,7 @@ fn local_mtime_unix_secs(modified: Option<std::time::SystemTime>) -> Option<i64>
 /// size (the server validates `OC-Total-Length` on every PUT and on the
 /// final MOVE), and the SHA-256 of the destination URL the final MOVE is
 /// sent to (so a profile whose root changed between begin and complete
-/// cannot assemble the file in another folder), and optionally the local
-/// mtime as Unix seconds (sixth field; handles saved before it carry five
-/// fields and decode with `mtime: None`). `|` is safe as a separator
+/// cannot assemble the file in another folder). `|` is safe as a separator
 /// because the transfer id is a UUID, the Nextcloud user id charset never
 /// includes it, and the digest is hex.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6177,7 +6192,6 @@ struct NextcloudMultipartHandle {
     user_id: String,
     total_size: u64,
     destination: String,
-    mtime: Option<i64>,
 }
 
 impl NextcloudMultipartHandle {
@@ -6206,25 +6220,14 @@ impl NextcloudMultipartHandle {
     }
 
     fn encode(&self) -> String {
-        match self.mtime {
-            Some(mtime) => format!(
-                "{}|{}|{}|{}|{}|{}",
-                NEXTCLOUD_HANDLE_PREFIX,
-                self.transfer_id,
-                self.user_id,
-                self.total_size,
-                self.destination,
-                mtime
-            ),
-            None => format!(
-                "{}|{}|{}|{}|{}",
-                NEXTCLOUD_HANDLE_PREFIX,
-                self.transfer_id,
-                self.user_id,
-                self.total_size,
-                self.destination
-            ),
-        }
+        format!(
+            "{}|{}|{}|{}|{}",
+            NEXTCLOUD_HANDLE_PREFIX,
+            self.transfer_id,
+            self.user_id,
+            self.total_size,
+            self.destination
+        )
     }
 
     fn decode(raw: &str) -> Result<Self, ProviderError> {
@@ -6256,14 +6259,6 @@ impl NextcloudMultipartHandle {
                     .to_string(),
             ));
         }
-        let mtime = match parts.next() {
-            Some(raw_mtime) => Some(
-                raw_mtime
-                    .parse::<i64>()
-                    .map_err(|e| ProviderError::Other(format!("Invalid handle mtime: {e}")))?,
-            ),
-            None => None,
-        };
         if parts.next().is_some() {
             return Err(ProviderError::Other(
                 "Invalid Nextcloud multipart handle: trailing data".to_string(),
@@ -6274,7 +6269,6 @@ impl NextcloudMultipartHandle {
             user_id,
             total_size,
             destination,
-            mtime,
         })
     }
 }
@@ -8451,7 +8445,16 @@ impl StorageProvider for WebDavProvider {
                 "Cannot resolve Nextcloud user id from server_root / config".to_string(),
             )
         })?;
-        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let mtime = match local_source_path {
+            Some(path) => local_mtime_unix_secs(
+                tokio::fs::metadata(path)
+                    .await
+                    .ok()
+                    .and_then(|m| m.modified().ok()),
+            ),
+            None => None,
+        };
+        let transfer_id = nextcloud_transfer_id(mtime);
 
         // Resolve the final path eagerly so the handle carries the exact
         // destination the runner will MOVE to at finalize time. This makes
@@ -8534,21 +8537,11 @@ impl StorageProvider for WebDavProvider {
                     "Failed to build Nextcloud destination URL for the upload".to_string(),
                 )
             })?;
-        let mtime = match local_source_path {
-            Some(path) => local_mtime_unix_secs(
-                tokio::fs::metadata(path)
-                    .await
-                    .ok()
-                    .and_then(|m| m.modified().ok()),
-            ),
-            None => None,
-        };
         let handle_payload = NextcloudMultipartHandle {
             transfer_id,
             user_id,
             total_size,
             destination,
-            mtime,
         };
         Ok(MultipartHandle {
             upload_id: handle_payload.encode(),
@@ -8694,7 +8687,7 @@ impl StorageProvider for WebDavProvider {
                     // file at the destination is the expected behavior (otherwise
                     // a retry of the same upload after a network drop fails).
                     .header("Overwrite", "T");
-                match payload.mtime {
+                match nextcloud_transfer_mtime(&payload.transfer_id) {
                     Some(mtime) => builder.header("X-OC-Mtime", mtime.to_string()),
                     None => builder,
                 }
@@ -17111,7 +17104,6 @@ exit 1
                 user_id: user.to_string(),
                 total_size: 3,
                 destination: destination.clone(),
-                mtime: None,
             }
             .encode(),
             remote_path: "/f.bin".to_string(),
@@ -17483,7 +17475,6 @@ exit 1
             user_id: "alice".to_string(),
             total_size: 209_715_200,
             destination: "ab12".to_string(),
-            mtime: None,
         };
         let encoded = original.encode();
         assert!(encoded.starts_with("webdav-chunked-v3|"));
@@ -17709,17 +17700,13 @@ exit 1
             "chunked assemble MOVE must carry local mtime from begin"
         );
 
-        // A legacy 5-field handle from before mtime was recorded still decodes and omits the header.
+        // A handle saved by an earlier version has no date in its id: no header.
         let legacy_dest = NextcloudMultipartHandle::destination_digest(
             &p.nextcloud_chunked_destination_url("/legacy.bin").unwrap(),
         );
         let legacy_raw = format!("webdav-chunked-v3|txlegacy01|alice|3|{legacy_dest}");
         let legacy_decoded = NextcloudMultipartHandle::decode(&legacy_raw).expect("legacy decode");
         assert_eq!(legacy_decoded.encode(), legacy_raw);
-        assert!(NextcloudMultipartHandle::decode(&format!(
-            "webdav-chunked-v3|txlegacy01|alice|3|{legacy_dest}|1706933106|extra"
-        ))
-        .is_err());
         p.complete_multipart_upload(
             MultipartHandle {
                 upload_id: legacy_raw,
@@ -17739,8 +17726,9 @@ exit 1
         );
 
         let segs: Vec<&str> = handle.upload_id.split('|').collect();
-        assert_eq!(segs.len(), 6);
-        assert_eq!(segs[5], expected);
+        assert_eq!(segs.len(), 5, "4.3.1 refuses a sixth field: {segs:?}");
+        assert!(segs[1].ends_with(&format!("-m{expected}")), "{segs:?}");
+        assert_eq!(nextcloud_transfer_mtime(&nextcloud_transfer_id(None)), None);
     }
 
     /// Provider methods fail fast on the connection check before any
@@ -17769,7 +17757,6 @@ exit 1
                 user_id: "alice".to_string(),
                 total_size: 1,
                 destination: "ab12".to_string(),
-                mtime: None,
             }
             .encode(),
             remote_path: "/x.bin".to_string(),
