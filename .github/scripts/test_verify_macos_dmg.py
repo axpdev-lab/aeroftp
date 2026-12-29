@@ -223,15 +223,18 @@ class DmgVerificationTests(unittest.TestCase):
         # v4.3.0 went out without its Mac packages, and every Mac build after
         # it failed looking for them there.
         releases = self.root / 'published.json'
-        releases.write_text(json.dumps([
+        # Two pages, as --paginate writes them: the one that fits is on the second.
+        pages = [[
             release('v9.9.14', 'AeroFTP_9.9.14_aarch64.dmg'),
             release('v9.9.13', 'AeroFTP_9.9.13_aarch64.dmg', draft=True),
             release('v9.9.12', 'AeroFTP_9.9.12_aarch64.dmg', prerelease=True),
             release('v9.9.11', 'AeroFTP_9.9.11_amd64.deb'),
             release('v9.9.10', 'AeroFTP_9.9.10_x64.dmg'),
+        ], [
             release('v9.9.9', 'AeroFTP_9.9.9_aarch64.dmg', 'AeroFTP_9.9.9_x64.dmg'),
             release('v9.9.8', 'AeroFTP_9.9.8_aarch64.dmg'),
-        ]))
+        ]]
+        releases.write_text(''.join(json.dumps(page) for page in pages))
         python = commands / 'python3'
         python.write_text('#!/bin/sh\nprintf "%s\n" "$@" > "$VERIFY_LOG"\n'
                           'while [ "$#" -gt 0 ]; do\n'
@@ -251,6 +254,7 @@ class DmgVerificationTests(unittest.TestCase):
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.assertEqual(result.returncode, 0, result.stdout)
         calls = (self.root / 'gh.log').read_text()
+        self.assertIn('api --paginate ', calls)
         self.assertNotIn('releases/latest', calls)
         self.assertIn('release download v9.9.9', calls)
         self.assertIn('AeroFTP_9.9.9_aarch64.dmg', (self.root / 'verify.log').read_text())

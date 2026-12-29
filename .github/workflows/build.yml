@@ -571,9 +571,9 @@ jobs:
           mkdir -p "$baseline_dir"
           # The newest published release that has a DMG for this architecture:
           # a release can go out without its Mac packages (v4.3.0 did).
-          gh api "repos/$GITHUB_REPOSITORY/releases?per_page=50" > "$baseline_dir/releases.json"
-          baseline_tag=$(jq -r --arg suffix "_${PACKAGE_ARCH}.dmg" --arg current "${GITHUB_REF_NAME:-}" '
-            [.[] | select((.draft or .prerelease) | not)
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$baseline_dir/releases.json"
+          baseline_tag=$(jq -rs --arg suffix "_${PACKAGE_ARCH}.dmg" --arg current "${GITHUB_REF_NAME:-}" '
+            [.[][] | select((.draft or .prerelease) | not)
                  | select(.tag_name != $current)
                  | select(any(.assets[]; .name | endswith($suffix)))
                  | .tag_name][0] // empty' "$baseline_dir/releases.json")
