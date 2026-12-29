@@ -1259,6 +1259,7 @@ mod sync_run_lease;
 mod sync_scheduler;
 pub mod sync_script;
 pub mod sync_versioning;
+mod system_clipboard;
 mod totp;
 mod transfer_bulk;
 pub mod transfer_dag;
@@ -4409,36 +4410,9 @@ fn own_pending_notices() -> Option<String> {
 
 #[tauri::command]
 async fn copy_to_clipboard(text: String) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || copy_to_clipboard_blocking(text))
+    tokio::task::spawn_blocking(move || system_clipboard::write_text(text))
         .await
         .unwrap_or_else(|err| Err(format!("copy_to_clipboard task failed: {err}")))
-}
-
-/// The body of `copy_to_clipboard`, kept synchronous and run on the blocking pool.
-///
-/// One write, finished when the command answers: a second one from a thread of
-/// its own could put a copied secret back after the user had replaced it.
-fn copy_to_clipboard_blocking(text: String) -> Result<(), String> {
-    // Kept for the life of the app: on X11 the text is served by the process
-    // that copied it and is lost with its last `Clipboard`.
-    static CLIPBOARD: std::sync::Mutex<Option<arboard::Clipboard>> = std::sync::Mutex::new(None);
-    let mut kept = CLIPBOARD
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let clipboard = match kept.as_mut() {
-        Some(clipboard) => clipboard,
-        None => kept.insert(
-            arboard::Clipboard::new().map_err(|e| format!("Clipboard init failed: {}", e))?,
-        ),
-    };
-    let written = clipboard
-        .set_text(text)
-        .map_err(|e| format!("Clipboard write failed: {}", e));
-    if written.is_err() {
-        // The next copy starts from a new connection.
-        *kept = None;
-    }
-    written
 }
 
 #[tauri::command]
