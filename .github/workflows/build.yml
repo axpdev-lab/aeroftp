@@ -569,8 +569,19 @@ jobs:
           set -euo pipefail
           baseline_dir="${RUNNER_TEMP}/aeroftp-dmg-baseline"
           mkdir -p "$baseline_dir"
-          baseline_tag=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
-          echo "Comparing against latest published release: $baseline_tag"
+          # The newest published release that has a DMG for this architecture:
+          # a release can go out without its Mac packages (v4.3.0 did).
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" > "$baseline_dir/releases.json"
+          baseline_tag=$(jq -rs --arg suffix "_${PACKAGE_ARCH}.dmg" --arg current "${GITHUB_REF_NAME:-}" '
+            [.[][] | select((.draft or .prerelease) | not)
+                 | select(.tag_name != $current)
+                 | select(any(.assets[]; .name | endswith($suffix)))
+                 | .tag_name][0] // empty' "$baseline_dir/releases.json")
+          if [[ -z "$baseline_tag" ]]; then
+            echo "::error::No published release has a ${PACKAGE_ARCH} DMG to compare with"
+            exit 1
+          fi
+          echo "Comparing against the latest published release with a DMG: $baseline_tag"
           gh release download "$baseline_tag" --repo "$GITHUB_REPOSITORY" \
             --pattern "*_${PACKAGE_ARCH}.dmg" --dir "$baseline_dir"
           expected_arch=arm64

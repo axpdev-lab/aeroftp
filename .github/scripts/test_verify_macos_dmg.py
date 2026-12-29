@@ -206,7 +206,7 @@ class DmgVerificationTests(unittest.TestCase):
             dmg.verify(self.root / 'new.dmg', self.root / 'old.dmg', self.root / 'Cargo.toml', 'arm64')
         self.assertIn('::warning::Baseline-only executable removed: seed_test_profiles', output.getvalue())
 
-    def test_workflow_resolves_latest_release_and_actual_reference_path(self):
+    def test_workflow_compares_with_the_newest_release_that_has_the_dmg(self):
         workflow = (Path(__file__).parent.parent / 'workflows/build.yml').read_text()
         step = workflow.split('- name: Verify macOS DMG payload and minimum system version', 1)[1]
         step = step.split('\n      - name:', 1)[0]
@@ -215,8 +215,26 @@ class DmgVerificationTests(unittest.TestCase):
         commands.mkdir()
         gh = commands / 'gh'
         gh.write_text('#!/bin/sh\nprintf "%s\n" "$*" >> "$GH_LOG"\n'
-                      'if [ "$1" = api ]; then echo v9.9.9; else\n'
+                      'if [ "$1" = api ]; then cat "$RELEASES"; else\n'
                       'touch "$RUNNER_TEMP/aeroftp-dmg-baseline/AeroFTP_9.9.9_aarch64.dmg"\nfi\n')
+        def release(tag, *assets, draft=False, prerelease=False):
+            return {'tag_name': tag, 'draft': draft, 'prerelease': prerelease,
+                    'assets': [{'name': name} for name in assets]}
+        # v4.3.0 went out without its Mac packages, and every Mac build after
+        # it failed looking for them there.
+        releases = self.root / 'published.json'
+        # Two pages, as --paginate writes them: the one that fits is on the second.
+        pages = [[
+            release('v9.9.14', 'AeroFTP_9.9.14_aarch64.dmg'),
+            release('v9.9.13', 'AeroFTP_9.9.13_aarch64.dmg', draft=True),
+            release('v9.9.12', 'AeroFTP_9.9.12_aarch64.dmg', prerelease=True),
+            release('v9.9.11', 'AeroFTP_9.9.11_amd64.deb'),
+            release('v9.9.10', 'AeroFTP_9.9.10_x64.dmg'),
+        ], [
+            release('v9.9.9', 'AeroFTP_9.9.9_aarch64.dmg', 'AeroFTP_9.9.9_x64.dmg'),
+            release('v9.9.8', 'AeroFTP_9.9.8_aarch64.dmg'),
+        ]]
+        releases.write_text(''.join(json.dumps(page) for page in pages))
         python = commands / 'python3'
         python.write_text('#!/bin/sh\nprintf "%s\n" "$@" > "$VERIFY_LOG"\n'
                           'while [ "$#" -gt 0 ]; do\n'
@@ -230,12 +248,14 @@ class DmgVerificationTests(unittest.TestCase):
         env = dict(os.environ, PATH=str(commands) + os.pathsep + os.environ['PATH'],
                    RUNNER_TEMP=str(self.root), PACKAGE_ARCH='aarch64',
                    GITHUB_REPOSITORY='axpdev-lab/aeroftp', GH_LOG=str(self.root / 'gh.log'),
+                   GITHUB_REF_NAME='v9.9.14', RELEASES=str(releases),
                    VERIFY_LOG=str(self.root / 'verify.log'))
         result = subprocess.run(['bash', '-c', script], cwd=self.root, env=env,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         self.assertEqual(result.returncode, 0, result.stdout)
         calls = (self.root / 'gh.log').read_text()
-        self.assertIn('releases/latest', calls)
+        self.assertIn('api --paginate ', calls)
+        self.assertNotIn('releases/latest', calls)
         self.assertIn('release download v9.9.9', calls)
         self.assertIn('AeroFTP_9.9.9_aarch64.dmg', (self.root / 'verify.log').read_text())
 
