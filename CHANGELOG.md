@@ -16,6 +16,7 @@ What is new since 4.2.9 is in the [notes of 4.3.0](https://github.com/axpdev-lab
 #### Before you update
 
 - **On Windows 10, and most likely on macOS, install 4.3.1 by hand if you have 4.2.8 or 4.2.9. Skip 4.3.0.** The updater of those two versions cannot verify a new version there. From 4.3.0 the app can update itself again.
+- **On macOS, the first launch is blocked,** because the build is not notarized. After you move AeroFTP to Applications, run `sudo xattr -rd com.apple.quarantine /Applications/AeroFTP.app` once in Terminal, then open the app.
 - **On Windows, unmount AeroFTP drives and close running `aeroftp-cli` commands first,** also a drive that mounts at sign-in. If you move from the setup `.exe` to the MSI, uninstall the setup version first and answer **No** when the uninstaller asks about saved data: the 4.2.9 uninstaller has Yes selected.
 - **Coming from 4.2.9 or earlier:** interrupted uploads start again from zero, once. Queued transfers of a quick connection must be started again. With several accounts, AeroCloud may be paused: sign in to the account that set it up and press **Resume**. For scripts, see the last point of the same list in the notes of 4.3.0.
 
