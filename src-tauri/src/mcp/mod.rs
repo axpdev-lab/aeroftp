@@ -137,11 +137,27 @@ impl McpServer {
     }
 }
 
+fn vault_unavailable() -> String {
+    let present = |name| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    let missing_session = cfg!(target_os = "linux")
+        && !present("DBUS_SESSION_BUS_ADDRESS")
+        && !present("XDG_RUNTIME_DIR");
+    vault_hint(CredentialStore::is_master_mode(), missing_session).to_owned()
+}
+
+fn vault_hint(master_mode: bool, missing_linux_session: bool) -> &'static str {
+    if master_mode {
+        "This MCP process cannot access the vault. Check AEROFTP_MASTER_PASSWORD and restart the MCP server."
+    } else if missing_linux_session {
+        "This MCP process cannot access the vault. For Linux keyring access, pass DBUS_SESSION_BUS_ADDRESS or XDG_RUNTIME_DIR from the desktop session to the MCP server and restart it."
+    } else {
+        "This MCP process cannot access the vault. Check the system keyring and vault unlock settings, then restart the MCP server."
+    }
+}
+
 /// Load safe (no-password) profiles from the cached vault.
 pub(crate) fn load_safe_profiles() -> Result<Vec<serde_json::Value>, String> {
-    let store = CredentialStore::from_cache().ok_or_else(|| {
-        "Vault not open. Set AEROFTP_MASTER_PASSWORD or open vault first.".to_string()
-    })?;
+    let store = CredentialStore::from_cache().ok_or_else(vault_unavailable)?;
     // MUV-5: list the active user's profiles (env-passphrase unlock supported),
     // keeping the MCP `list_servers` surface consistent with the connect pool;
     // falls back to the legacy blob during the rollout.
@@ -186,6 +202,21 @@ fn safe_profile_record(p: &serde_json::Value) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use serde_json::json;
+
+    #[test]
+    fn vault_hint_matches_unlock_mode_and_session() {
+        let missing = super::vault_hint(false, true);
+        assert!(missing.contains("DBUS_SESSION_BUS_ADDRESS or XDG_RUNTIME_DIR"));
+        assert!(!missing.contains("MASTER_PASSWORD"));
+        let normal = super::vault_hint(false, false);
+        assert!(!normal.contains("DBUS_SESSION_BUS_ADDRESS"));
+        assert!(!normal.contains("MASTER_PASSWORD"));
+        for missing_session in [true, false] {
+            let master = super::vault_hint(true, missing_session);
+            assert!(master.contains("AEROFTP_MASTER_PASSWORD"));
+            assert!(!master.contains("DBUS_SESSION_BUS_ADDRESS"));
+        }
+    }
 
     /// The safe record drops the options, so every answer derived from them
     /// must travel in it: an MCP client reads `auth_state` from a profile

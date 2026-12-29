@@ -214,6 +214,14 @@ fn main() {
     #[cfg(target_os = "windows")]
     println!("cargo:rustc-link-arg-bin=aeroftp-cli=/STACK:8388608");
 
+    // The desktop app needs the same reserve. Tauri builds the future of every
+    // async command on the main thread and moves it by value into the spawn, so
+    // in a release build the largest commands need several hundred KB each, more
+    // than once. v4.3.0 shipped with the 1 MB default and closed with
+    // 0xC00000FD as soon as AeroAgent called `execute_ai_tool`.
+    #[cfg(target_os = "windows")]
+    println!("cargo:rustc-link-arg-bin=aeroftp=/STACK:8388608");
+
     // The lib test executable links cleanly under MSVC and then fails to start
     // with 0xC0000139 (STATUS_ENTRYPOINT_NOT_FOUND) before `main`, so
     // `cargo test` reports the target as failed with no test output at all: a

@@ -1,7 +1,7 @@
 # AeroFTP CLI - User Guide
 
 **Binary**: `aeroftp-cli` (ships alongside the GUI)  
-**Version reference**: v4.3.0 - reviewed against the release snapshot on 28 December 2026  
+**Version reference**: v4.3.1 - commands reviewed on 28 December 2026, unchanged since v4.3.0  
 **License**: GPL-3.0
 
 ---

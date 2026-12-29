@@ -747,8 +747,7 @@ fn overlay_secrets_under(
     server_query: &str,
     captured: Option<i64>,
 ) -> Result<Option<OverlaySecrets>, String> {
-    let store = CredentialStore::from_cache()
-        .ok_or_else(|| "Vault not open. Cannot resolve crypt overlay.".to_string())?;
+    let store = CredentialStore::from_cache().ok_or_else(super::vault_unavailable)?;
     resolve_overlay_secrets_in(&store, captured, server_query, None)
 }
 
@@ -763,16 +762,14 @@ fn overlay_secrets_admitted(
     captured: Option<i64>,
     admitted: &serde_json::Value,
 ) -> Result<Option<OverlaySecrets>, String> {
-    let store = CredentialStore::from_cache()
-        .ok_or_else(|| "Vault not open. Cannot resolve crypt overlay.".to_string())?;
+    let store = CredentialStore::from_cache().ok_or_else(super::vault_unavailable)?;
     resolve_overlay_secrets_in(&store, captured, server_query, Some(admitted))
 }
 
 /// [`resolve_overlay_secrets_in`] under the account active now, captured
 /// once before any read.
 pub fn resolve_overlay_secrets(server_query: &str) -> Result<Option<OverlaySecrets>, String> {
-    let store = CredentialStore::from_cache()
-        .ok_or_else(|| "Vault not open. Cannot resolve crypt overlay.".to_string())?;
+    let store = CredentialStore::from_cache().ok_or_else(super::vault_unavailable)?;
     let account = crate::user_partitions::cli_get_active_user(&store)?.map(|user| user.id);
     resolve_overlay_secrets_in(&store, account, server_query, None)
 }
@@ -950,8 +947,7 @@ fn resolve_overlay_secrets_in(
 /// The profile `server_query` names, as its id, connection identity and the
 /// start folder it names now (before any connect settles it).
 fn resolve_profile_target(server_query: &str) -> Result<(String, Option<String>, String), String> {
-    let store = CredentialStore::from_cache()
-        .ok_or_else(|| "Vault not open. Cannot connect to server.".to_string())?;
+    let store = CredentialStore::from_cache().ok_or_else(super::vault_unavailable)?;
     // MUV-5: the active user's profiles (env-passphrase unlock supported).
     let profiles = crate::user_partitions::mcp_list_active_server_profiles(&store)?;
     let matched = find_unique_profile(&profiles, server_query)?;
@@ -1173,8 +1169,7 @@ async fn create_provider_from_vault_with_reader(
     ),
     String,
 > {
-    let store = CredentialStore::from_cache()
-        .ok_or_else(|| "Vault not open. Cannot connect to server.".to_string())?;
+    let store = CredentialStore::from_cache().ok_or_else(super::vault_unavailable)?;
     // MUV-5: capture the active user id ONCE before reading anything, so the
     // profile list, the password and the session token all come from the same
     // user partition even if the active account switches while this connect

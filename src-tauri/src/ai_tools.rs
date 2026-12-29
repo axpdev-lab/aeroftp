@@ -2871,7 +2871,10 @@ pub async fn execute_ai_tool(
         Some(turn) => Some(enter_turn_tool(turn).await),
         None => None,
     };
-    let result = execute_ai_tool_of_turn(
+    // Boxed: the future of the tool dispatcher is hundreds of KB, and Tauri moves
+    // a command's future by value on the main thread, whose stack is small on
+    // Windows. Here it is built on the async worker and kept on the heap.
+    let result = Box::pin(execute_ai_tool_of_turn(
         app,
         state,
         app_state,
@@ -2883,7 +2886,7 @@ pub async fn execute_ai_tool(
         cancel,
         expected_gui_target,
         expected_account,
-    )
+    ))
     .await;
     if let Some(turn) = turn_id.as_deref() {
         leave_turn_tool(turn).await;
@@ -3002,6 +3005,73 @@ async fn execute_ai_tool_of_turn(
             res = dispatch => res,
         },
         None => dispatch.await,
+    }
+}
+
+#[cfg(test)]
+mod command_future_size_tests {
+    use super::*;
+
+    /// The size of the future a call returns. The call itself never runs.
+    fn size_of_future<F, Fut>(_call: F) -> usize
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future,
+    {
+        std::mem::size_of::<Fut>()
+    }
+
+    fn argument<T>() -> T {
+        unreachable!("only the type of the future is measured")
+    }
+
+    /// Tauri's release build moves the future of a command by value on the
+    /// main thread. In 4.3.0 this one held the whole dispatcher and overflowed
+    /// the 1 MB stack of Windows as soon as AeroAgent was opened.
+    #[test]
+    fn the_command_future_does_not_hold_the_dispatcher() {
+        const LIMIT: usize = 8 * 1024;
+        let command = size_of_future(|| {
+            execute_ai_tool(
+                argument(),
+                argument(),
+                argument(),
+                argument(),
+                argument(),
+                argument(),
+                argument(),
+                argument(),
+                argument(),
+                argument(),
+                argument(),
+            )
+        });
+        let dispatcher = size_of_future(|| {
+            execute_ai_tool_of_turn(
+                argument(),
+                argument(),
+                argument(),
+                argument(),
+                argument(),
+                argument(),
+                argument(),
+                argument(),
+                argument(),
+                argument(),
+                argument(),
+            )
+        });
+        println!("command {command} bytes, dispatcher {dispatcher} bytes");
+        assert!(
+            command < LIMIT,
+            "execute_ai_tool returns a future of {command} bytes: keep execute_ai_tool_of_turn boxed"
+        );
+        // Without this the limit would prove nothing: an unboxed dispatcher
+        // must be over it.
+        assert!(
+            dispatcher > LIMIT,
+            "the dispatcher is {dispatcher} bytes, the limit no longer tells it apart"
+        );
     }
 }
 

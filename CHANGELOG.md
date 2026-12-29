@@ -5,6 +5,31 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [4.3.1] - 2026-12-29
+
+### Windows: AeroAgent Opens Again
+
+AeroFTP 4.3.1 fixes a crash of version 4.3.0 on Windows: the app closed by itself about a second after AeroAgent was opened, with or without an AI provider configured. If you use Windows, install this version instead of 4.3.0. On Linux, text copied in AeroFTP can now be pasted into Chrome, Brave and Firefox.
+
+What is new since 4.2.9 is in the [notes of 4.3.0](https://github.com/axpdev-lab/aeroftp/releases/tag/v4.3.0). To update, follow the steps below, not the ones on that page.
+
+#### Before you update
+
+- **On Windows 10, and most likely on macOS, install 4.3.1 by hand if you have 4.2.8 or 4.2.9. Skip 4.3.0.** The updater of those two versions cannot verify a new version there. From 4.3.0 the app can update itself again.
+- **On macOS, the first launch is blocked,** because the build is not notarized. After you move AeroFTP to Applications, run `sudo xattr -rd com.apple.quarantine /Applications/AeroFTP.app` once in Terminal, then open the app.
+- **On Windows, unmount AeroFTP drives and close running `aeroftp-cli` commands first,** also a drive that mounts at sign-in. If you move from the setup `.exe` to the MSI, uninstall the setup version first and answer **No** when the uninstaller asks about saved data: the 4.2.9 uninstaller has Yes selected.
+- **Coming from 4.2.9 or earlier:** interrupted uploads start again from zero, once. Queued transfers of a quick connection must be started again. With several accounts, AeroCloud may be paused: sign in to the account that set it up and press **Resume**. For scripts, see the last point of the same list in the notes of 4.3.0.
+
+#### Fixed
+
+- **AeroAgent no longer closes the app on Windows.** When it opens, AeroAgent indexes the current folder. In 4.3.0 starting that command needed more stack than the 1 MB Windows gives the main thread. The app now reserves 8 MB, as the CLI already did, and the command keeps its working data on the heap. The release build now refuses a Windows executable with a smaller stack (#1821).
+- **Copy buttons work with browsers on Linux.** On Wayland, a button said "copied" and a text editor pasted the text, but Chrome, Brave and Firefox pasted nothing. The app now copies through GTK (#1825).
+- **Clearer error when the MCP server cannot open the vault.** It suggested a master password also when the vault has none. On Linux it now names the desktop session variables to pass to the server (#1821).
+
+#### Changed
+
+- **Native Dosya is no longer marked as beta.** Its transfers, trash, versions and share links were tried on a live account (#1823).
+
 ## [4.3.0] - 2026-12-28
 
 ### Safer Sync and Uploads, Ten New Storage Presets, Native Dosya, Live AI Models and Separate Accounts

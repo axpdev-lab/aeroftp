@@ -5,7 +5,7 @@ A comprehensive technical reference for implementing cloud storage providers in 
 > [!NOTE]
 > **For storage providers and integrators**: this is the only public reference of its kind in the file-client space: a complete blueprint that lets a new cloud or self-hosted storage service ship a first-class native integration in AeroFTP without reverse-engineering the codebase. If you run a storage service and want a dedicated provider entry (instead of a generic preset), this guide is the contract. We're already collaborating with one provider on a native integration using exactly this document; we welcome more. Reach out via [GitHub Issues](https://github.com/axpdev-lab/aeroftp/issues) and we'll review the API together.
 
-**Version**: 4.3.0
+**Version**: 4.3.1
 **Last Updated**: 2026-12-28
 **Codebase**: `src-tauri/src/providers/`
 
@@ -1826,6 +1826,6 @@ This guide documents patterns developed across 35+ releases and refined through 
 
 ---
 
-**Document Version**: 4.3.0
+**Document Version**: 4.3.1
 **Maintainer**: axpnet
 **Project**: [github.com/axpdev-lab/aeroftp](https://github.com/axpdev-lab/aeroftp)

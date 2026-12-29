@@ -146,6 +146,11 @@
   </languages>
 
   <releases>
+    <release version="4.3.1" date="2026-12-29">
+      <description>
+        <p>AeroFTP 4.3.1 fixes a crash of version 4.3.0 on Windows: the app closed about a second after AeroAgent was opened. On Linux, text copied in AeroFTP can now be pasted into browsers that run on Wayland.</p>
+      </description>
+    </release>
     <release version="4.3.0" date="2026-12-28">
       <description>
         <p>AeroFTP 4.3.0 keeps your files safe when an upload breaks off or a file is saved during a sync, adds ten storage presets and a native Dosya provider, and keeps the accounts of a shared computer apart.</p>
