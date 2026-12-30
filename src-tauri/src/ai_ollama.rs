@@ -66,7 +66,10 @@ async fn window_of(client: &Client, request: &AIRequest) -> Window {
     let base = request.base_url.trim_end_matches('/');
     let ask = |call: reqwest::RequestBuilder| async {
         let call = with_key(call, request).timeout(std::time::Duration::from_secs(5));
-        call.send().await.ok()?.json::<Value>().await.ok()
+        let response = call.send().await.ok()?;
+        crate::ai::read_response_json_bounded::<Value>(response, crate::ai::MAX_JSON_BODY_BYTES)
+            .await
+            .ok()
     };
     let show = client
         .post(format!("{base}/api/show"))
@@ -150,7 +153,10 @@ pub(crate) async fn send(
         if status.is_success() {
             return Ok((response, refused));
         }
-        let error = response.text().await.unwrap_or_default();
+        let error =
+            crate::ai::read_response_text_bounded(response, crate::ai::MAX_ERROR_BODY_BYTES)
+                .await
+                .unwrap_or_else(|e| e.to_string());
         // A model without tools can still chat: ask once more without them.
         if status == StatusCode::BAD_REQUEST
             && error.contains("does not support tools")
@@ -172,7 +178,9 @@ pub(crate) async fn send(
 
 /// The whole reply at once.
 pub(crate) async fn call(client: &Client, request: &AIRequest) -> Result<AIResponse, AIError> {
-    let reply: Value = send(client, request, false).await?.0.json().await?;
+    let response = send(client, request, false).await?.0;
+    let reply: Value =
+        crate::ai::read_response_json_bounded(response, crate::ai::MAX_JSON_BODY_BYTES).await?;
     let message = reply
         .get("message")
         .ok_or_else(|| AIError::InvalidResponse("Ollama reply without a message".into()))?;

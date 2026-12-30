@@ -1267,7 +1267,12 @@ pub(crate) async fn call(
     let status = response.status();
     // Read the status before the body is parsed: an HTML error page is a
     // provider error with its own text, not a JSON decoding failure.
-    let text = response.text().await?;
+    let limit = if status.is_success() {
+        crate::ai::MAX_JSON_BODY_BYTES
+    } else {
+        crate::ai::MAX_ERROR_BODY_BYTES
+    };
+    let text = crate::ai::read_response_text_bounded(response, limit).await?;
     if !status.is_success() {
         return Err(AIError::Api(format!(
             "[{status}] {}",
@@ -1607,8 +1612,9 @@ pub(crate) async fn stream(
         let text = tokio::select! {
             biased;
             _ = crate::ai_stream::wait_for_cancel(cancel) => return Ok(()),
-            text = response.text() => text.unwrap_or_default(),
+            text = crate::ai::read_response_text_bounded(response, crate::ai::MAX_ERROR_BODY_BYTES) => text,
         };
+        let text = text.map_err(|error| format!("Provider HTTP {status}: {error}"))?;
         return Err(format!(
             "Provider HTTP {status}: {}",
             error_detail(&text, request.api_key.as_deref())
@@ -1617,6 +1623,7 @@ pub(crate) async fn stream(
     }
     let mut bytes = response.bytes_stream();
     let mut buffer = Vec::new();
+    let mut budget = crate::ai::StreamReplyBudget::new(crate::ai::MAX_STREAM_BODY_BYTES);
     let mut state = StreamState::default();
     loop {
         let next = tokio::select! {
@@ -1627,7 +1634,9 @@ pub(crate) async fn stream(
         let ended = next.is_none();
         match next {
             Some(next) => {
-                buffer.extend_from_slice(&next?);
+                let next = next?;
+                budget.add(next.len())?;
+                buffer.extend_from_slice(&next);
                 if buffer.len() > 16 * 1024 * 1024 {
                     return Err("Native SSE frame exceeds 16 MiB".into());
                 }

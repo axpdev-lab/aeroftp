@@ -43,6 +43,24 @@ pub static AI_STREAM_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .unwrap_or_default()
 });
 
+/// Most bytes read from an AI endpoint's error body (4 MiB). Provider error
+/// JSON is short; a larger body is refused while it arrives.
+pub(crate) const MAX_ERROR_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Most bytes read from a whole AI JSON reply or model catalog (32 MiB).
+/// OpenRouter's `/models` catalog is a few MiB and a whole chat reply is a
+/// few hundred KiB, so legitimate answers stay well under it.
+pub(crate) const MAX_JSON_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+/// Most wire bytes read from a streaming AI reply (32 MiB). Bounds the state
+/// accumulated across many short SSE or NDJSON lines, which a per-line buffer
+/// limit alone does not bound.
+pub(crate) const MAX_STREAM_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+/// Most bytes of one line of Ollama pull progress before its newline (1 MiB).
+/// A pull stream can run for hours, so only its line buffer is capped.
+const MAX_PULL_LINE_BYTES: usize = 1024 * 1024;
+
 /// Safely truncate a string at a UTF-8 character boundary
 pub(crate) fn truncate_safe(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
@@ -676,6 +694,82 @@ impl Serialize for AIError {
     }
 }
 
+fn ai_reply_too_large_error(limit: usize) -> AIError {
+    AIError::InvalidResponse(format!(
+        "AI server reply exceeded the maximum allowed size of {limit} bytes"
+    ))
+}
+
+/// Read an AI HTTP response body in chunks, refusing as soon as more than
+/// `limit` bytes would be kept. An over-cap `Content-Length` is refused before
+/// any body byte is read; dropping `response` on refusal aborts the transfer.
+pub(crate) async fn read_response_bytes_bounded(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, AIError> {
+    if let Some(length) = response.content_length() {
+        if length > limit as u64 {
+            return Err(ai_reply_too_large_error(limit));
+        }
+    }
+    let initial = response
+        .content_length()
+        .unwrap_or(0)
+        .min(limit as u64)
+        .min(64 * 1024) as usize;
+    let mut body = Vec::with_capacity(initial);
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| AIError::Request(error.without_url()))?
+    {
+        if body.len().saturating_add(chunk.len()) > limit {
+            return Err(ai_reply_too_large_error(limit));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+pub(crate) async fn read_response_text_bounded(
+    response: reqwest::Response,
+    limit: usize,
+) -> Result<String, AIError> {
+    let bytes = read_response_bytes_bounded(response, limit).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+pub(crate) async fn read_response_json_bounded<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+    limit: usize,
+) -> Result<T, AIError> {
+    let bytes = read_response_bytes_bounded(response, limit).await?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| AIError::InvalidResponse(format!("JSON parse error: {e}")))
+}
+
+/// Total wire bytes of one streamed reply, refused once `limit` is passed.
+/// Bytes already drained from the line buffer still count, so an endless run
+/// of small events or keepalives cannot fill RAM or run on unnoticed.
+pub(crate) struct StreamReplyBudget {
+    limit: usize,
+    used: usize,
+}
+
+impl StreamReplyBudget {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self { limit, used: 0 }
+    }
+
+    pub(crate) fn add(&mut self, chunk_bytes: usize) -> Result<(), AIError> {
+        self.used = self.used.saturating_add(chunk_bytes);
+        if self.used > self.limit {
+            return Err(ai_reply_too_large_error(self.limit));
+        }
+        Ok(())
+    }
+}
+
 // Google Gemini
 mod gemini {
     use super::*;
@@ -840,7 +934,8 @@ mod gemini {
             .send()
             .await?;
 
-        let mut body: serde_json::Value = response.json().await?;
+        let mut body: serde_json::Value =
+            read_response_json_bounded(response, MAX_JSON_BODY_BYTES).await?;
         let gemini_response = GeminiResponse::deserialize(&body)
             .map_err(|e| AIError::InvalidResponse(e.to_string()))?;
 
@@ -1152,7 +1247,10 @@ mod openai_compat {
         }
 
         let (status, body) = match post_openai_chat(client, &url, headers, body).await? {
-            Ok(response) => (response.status(), response.text().await?),
+            Ok(response) => (
+                response.status(),
+                read_response_text_bounded(response, MAX_JSON_BODY_BYTES).await?,
+            ),
             Err(refusal) => refusal,
         };
 
@@ -1391,7 +1489,8 @@ mod anthropic {
             .send()
             .await?;
 
-        let mut whole: serde_json::Value = response.json().await?;
+        let mut whole: serde_json::Value =
+            read_response_json_bounded(response, MAX_JSON_BODY_BYTES).await?;
         let blocks = whole["content"].as_array_mut().into_iter().flatten();
         for block in blocks.filter(|block| block["type"] == "tool_use") {
             crate::ai_native::claude_input(block, "").map_err(AIError::InvalidResponse)?;
@@ -1607,7 +1706,10 @@ pub(crate) async fn post_openai_chat(
         if status.is_success() {
             return Ok(Ok(response));
         }
-        let error = response.text().await.unwrap_or_default();
+        let error = match read_response_text_bounded(response, MAX_ERROR_BODY_BYTES).await {
+            Ok(error) => error,
+            Err(error) => return Ok(Err((status, error.to_string()))),
+        };
         if !drop_refused_sampling(status, &error, &mut body) {
             return Ok(Err((status, error)));
         }
@@ -1793,14 +1895,19 @@ pub(crate) async fn list_model_entries(
         if *provider_type == AIProviderType::Ollama {
             return Err(AIError::Api("Ollama not reachable".to_string()));
         }
-        let body = response.text().await.unwrap_or_default();
+        let body = read_response_text_bounded(response, MAX_ERROR_BODY_BYTES)
+            .await
+            .map_err(|e| AIError::Api(format!("HTTP {status}: {e}")))?;
         return Err(AIError::Api(format!(
             "HTTP {}: {}",
             status,
             provider_error_text(&body, api_key.as_deref(), 200)
         )));
     }
-    Ok(model_entries(provider_type, response.json().await?))
+    Ok(model_entries(
+        provider_type,
+        read_response_json_bounded(response, MAX_JSON_BODY_BYTES).await?,
+    ))
 }
 
 fn model_entries(
@@ -1873,7 +1980,9 @@ pub async fn ollama_pull_model(
 
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = read_response_text_bounded(response, MAX_ERROR_BODY_BYTES)
+            .await
+            .map_err(|e| format!("HTTP {}: {}", status, e))?;
         return Err(format!(
             "HTTP {}: {}",
             status,
@@ -1896,6 +2005,11 @@ pub async fn ollama_pull_model(
                 buffer.push_str(std::str::from_utf8(&bytes[..valid_up_to]).unwrap_or_default());
                 raw_buffer = bytes[valid_up_to..].to_vec();
             }
+        }
+        if buffer.len() > MAX_PULL_LINE_BYTES {
+            return Err(format!(
+                "AI server reply exceeded the maximum allowed size of {MAX_PULL_LINE_BYTES} bytes per line"
+            ));
         }
 
         while let Some(line_end) = buffer.find('\n') {
@@ -1973,7 +2087,9 @@ pub async fn ollama_list_running(base_url: String) -> Result<Vec<OllamaRunningMo
 
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = read_response_text_bounded(response, MAX_ERROR_BODY_BYTES)
+            .await
+            .map_err(|e| format!("HTTP {}: {}", status, e))?;
         return Err(format!(
             "HTTP {}: {}",
             status,
@@ -1981,10 +2097,11 @@ pub async fn ollama_list_running(base_url: String) -> Result<Vec<OllamaRunningMo
         ));
     }
 
-    let body: serde_json::Value = response
-        .json()
+    let bytes = read_response_bytes_bounded(response, MAX_JSON_BODY_BYTES)
         .await
-        .map_err(|e| format!("Failed to parse response: {}", e))?;
+        .map_err(|e| format!("Failed to read response: {}", e))?;
+    let body: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|e| format!("Failed to parse response: {}", e))?;
 
     let models = body["models"]
         .as_array()
@@ -2503,5 +2620,242 @@ mod api_key_tests {
         .unwrap();
         assert!(ok);
         peer.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod bounded_reply_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    const OVER_LIMIT: &str = "exceeded the maximum allowed size";
+
+    async fn read_request_head(socket: &mut TcpStream) {
+        let mut head = Vec::new();
+        let mut part = [0u8; 4096];
+        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+            let read = socket.read(&mut part).await.unwrap_or(0);
+            assert!(read > 0, "client closed before sending request headers");
+            head.extend_from_slice(&part[..read]);
+        }
+    }
+
+    /// Answers the next connection with `head` and `body`, then either closes
+    /// or holds the socket open until the client closes it.
+    async fn one_response(
+        head: String,
+        body: Vec<u8>,
+        wait_for_client_close: bool,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request_head(&mut socket).await;
+            let _ = socket.write_all(head.as_bytes()).await;
+            if !body.is_empty() {
+                let _ = socket.write_all(&body).await;
+            }
+            if wait_for_client_close {
+                let close = async {
+                    let mut buf = [0u8; 256];
+                    while matches!(socket.read(&mut buf).await, Ok(n) if n > 0) {}
+                };
+                let _ = tokio::time::timeout(Duration::from_secs(5), close).await;
+            } else {
+                let _ = socket.shutdown().await;
+            }
+        });
+        (format!("http://{address}"), server)
+    }
+
+    fn content_length_head(status: &str, length: usize, content_type: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+        )
+    }
+
+    fn chunked_frame(data: &[u8]) -> Vec<u8> {
+        let mut frame = format!("{:x}\r\n", data.len()).into_bytes();
+        frame.extend_from_slice(data);
+        frame.extend_from_slice(b"\r\n");
+        frame
+    }
+
+    #[tokio::test]
+    async fn a_body_under_or_at_the_limit_is_read_whole_with_and_without_content_length() {
+        let json_body = br#"{"data":[{"id":"model-a"}]}"#;
+        let head = content_length_head("200 OK", json_body.len(), "application/json");
+        let (base, server) = one_response(head, json_body.to_vec(), false).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client.get(&base).send().await.unwrap();
+        let parsed: serde_json::Value = read_response_json_bounded(response, json_body.len())
+            .await
+            .unwrap();
+        server.await.unwrap();
+        let expected: serde_json::Value = serde_json::from_slice(json_body).unwrap();
+        assert_eq!(parsed, expected);
+
+        let full = "half one, half two";
+        let mut framed = chunked_frame(&full.as_bytes()[..9]);
+        framed.extend_from_slice(&chunked_frame(&full.as_bytes()[9..]));
+        framed.extend_from_slice(b"0\r\n\r\n");
+        let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            .to_string();
+        for limit in [full.len(), full.len() + 100] {
+            let (base, server) = one_response(head.clone(), framed.clone(), false).await;
+            let response = client.get(&base).send().await.unwrap();
+            let text = read_response_text_bounded(response, limit).await.unwrap();
+            server.await.unwrap();
+            assert_eq!(text, full);
+        }
+    }
+
+    #[tokio::test]
+    async fn content_length_over_the_limit_is_refused_before_any_body_byte_arrives() {
+        let limit = 4096;
+        let head = content_length_head("200 OK", limit + 1, "application/json");
+        // The server never writes a body byte and waits for the client to close.
+        let (base, server) = one_response(head, Vec::new(), true).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client.get(&base).send().await.unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(3),
+            read_response_text_bounded(response, limit),
+        )
+        .await
+        .expect("refusal must not wait for body bytes")
+        .expect_err("over-limit Content-Length must be refused");
+        assert!(error.to_string().contains(OVER_LIMIT), "{error}");
+        assert!(error.to_string().contains("4096"), "{error}");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("client closed the socket instead of reading")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn chunked_body_over_the_limit_is_refused_as_it_arrives_without_waiting_for_eof() {
+        let limit = 4096;
+        let mut framed = chunked_frame(&vec![b'a'; 2048]);
+        framed.extend_from_slice(&chunked_frame(&vec![b'b'; 2048]));
+        framed.extend_from_slice(&chunked_frame(&vec![b'c'; 2048]));
+        // No terminating zero chunk and the connection stays open.
+        let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            .to_string();
+        let (base, server) = one_response(head, framed, true).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client.get(&base).send().await.unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(3),
+            read_response_bytes_bounded(response, limit),
+        )
+        .await
+        .expect("refusal must not wait for end of stream")
+        .expect_err("body past the limit must be refused");
+        assert!(error.to_string().contains(OVER_LIMIT), "{error}");
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .expect("client aborted the transfer on exceeding the limit")
+            .unwrap();
+    }
+
+    #[test]
+    fn stream_reply_budget_stops_past_the_limit_and_keeps_refusing() {
+        let mut budget = StreamReplyBudget::new(1024);
+        budget.add(600).unwrap();
+        budget.add(424).unwrap();
+        let error = budget.add(1).unwrap_err().to_string();
+        assert!(
+            error.contains(OVER_LIMIT) && error.contains("1024"),
+            "{error}"
+        );
+        assert!(budget.add(0).is_err());
+        let mut overflow = StreamReplyBudget::new(8);
+        assert!(overflow.add(usize::MAX).is_err());
+        assert!(overflow.add(usize::MAX).is_err());
+    }
+
+    fn custom_request(base_url: String) -> AIRequest {
+        serde_json::from_value(serde_json::json!({
+            "provider_type": "custom", "model": "m", "base_url": base_url,
+            "api_key": "fixture-key",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn whole_chat_model_list_and_error_bodies_enforce_the_production_caps() {
+        // Non-streaming OpenAI-compatible chat completion JSON body.
+        let (base, server) = one_response(
+            content_length_head("200 OK", MAX_JSON_BODY_BYTES + 1, "application/json"),
+            Vec::new(),
+            true,
+        )
+        .await;
+        let error = tokio::time::timeout(Duration::from_secs(5), call_ai(custom_request(base)))
+            .await
+            .expect("whole chat reply must be refused from its header")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(OVER_LIMIT), "{error}");
+        server.await.unwrap();
+
+        // Model catalog JSON body through list_models.
+        let (base, server) = one_response(
+            content_length_head("200 OK", MAX_JSON_BODY_BYTES + 1, "application/json"),
+            Vec::new(),
+            true,
+        )
+        .await;
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            list_models(AIProviderType::OpenAI, base, Some("fixture-key".into())),
+        )
+        .await
+        .expect("model catalog must be refused from its header")
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(OVER_LIMIT), "{error}");
+        server.await.unwrap();
+
+        // Non-success error body of post_openai_chat: keeps status and the size reason.
+        let (base, server) = one_response(
+            content_length_head(
+                "500 Internal Server Error",
+                MAX_ERROR_BODY_BYTES + 1,
+                "text/html",
+            ),
+            Vec::new(),
+            true,
+        )
+        .await;
+        let error = tokio::time::timeout(Duration::from_secs(5), call_ai(custom_request(base)))
+            .await
+            .expect("error body must be refused from its header")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("500") && error.contains(OVER_LIMIT),
+            "{error}"
+        );
+        server.await.unwrap();
+
+        // A normal whole chat reply well under the cap still succeeds end to end.
+        let reply = serde_json::json!({
+            "choices": [{"message": {"role": "assistant", "content": "fine"}, "finish_reason": "stop"}]
+        })
+        .to_string();
+        let (base, server) = one_response(
+            content_length_head("200 OK", reply.len(), "application/json"),
+            reply.into_bytes(),
+            false,
+        )
+        .await;
+        let answer = call_ai(custom_request(base)).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(answer.content, "fine");
     }
 }

@@ -196,7 +196,9 @@ pub(crate) async fn list(
                 response.status()
             )));
         }
-        public_catalog_entries(response.json().await?)?
+        let catalog =
+            crate::ai::read_response_json_bounded(response, crate::ai::MAX_JSON_BODY_BYTES).await?;
+        public_catalog_entries(catalog)?
     } else {
         crate::ai::list_model_entries(&provider, &base_url, api_key).await?
     };
