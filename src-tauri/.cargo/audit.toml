@@ -637,10 +637,12 @@ ignore = [
     # `cargo tree -i zbus@4.4.0 --target all` prints nothing, and so does
     # `cargo tree -i zvariant@4.2.0 --target all`.
     #
-    # An ignore covers every version of the crate: never move zbus below 5.19.2
-    # or zvariant below 5.15.2 while these lines are here.
+    # An ignore covers every version of the crate, so CI also runs
+    # .github/scripts/check-dbus-floor.sh: it fails when a compiled zbus is
+    # below 5.19.2 or a compiled zvariant is below 5.15.2.
     #
-    # Exit path: remove the three ignores when keyring no longer locks zbus 4.
+    # Exit path: remove the three ignores and that script when keyring no longer
+    # locks zbus 4.
     "RUSTSEC-2026-0724",  # zbus 4.4.0 (lock only, not compiled)
     "RUSTSEC-2026-0740",  # zbus 4.4.0 (lock only, not compiled)
     "RUSTSEC-2026-0741",  # zvariant 4.2.0 (lock only, not compiled)
