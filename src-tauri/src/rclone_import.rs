@@ -6427,6 +6427,11 @@ pub fn export_rclone(
                 // rclone must recognize them, including the purge root's own
                 // marker, instead of constructing a DELETE for `<key>//`.
                 body.push_str("directory_markers = true\n");
+                notes.push_str(
+                    "# Keep directory_markers enabled so rclone can find and delete empty AeroFTP folders.\n\
+                     # It can slow uploads of many small files. For benchmarks without empty folders,\n\
+                     # set directory_markers = false only in a temporary copy of this file.\n",
+                );
                 // A stored alias (`fastly-object-storage`, `backblaze-b2`) exports
                 // as its preset, with the preset's region and addressing.
                 let provider_id = crate::connection_manifest::canonical_preset_id(
@@ -16207,7 +16212,19 @@ token = {\"access_token\":\"acc\",\"token_type\":\"Zoho-oauthtoken\",\"refresh_t
             let config = std::fs::read_to_string(path).unwrap();
             assert!(config.contains("provider = Other\n"));
             assert!(!config.contains("provider = Backblaze"));
-            assert!(config.contains("directory_markers = true\n"));
+            let (notes, body) = notes_and_body(&config, "b2-s3");
+            assert!(body.contains(&"directory_markers = true"));
+            let note = notes.join("\n");
+            assert!(note.contains("Keep directory_markers enabled"));
+            assert!(note.contains("slow uploads of many small files"));
+            assert!(note.contains("temporary copy"));
+            let sections = parse_rclone_conf(&config);
+            assert_eq!(
+                sections["b2-s3"]
+                    .get("directory_markers")
+                    .map(String::as_str),
+                Some("true")
+            );
             assert!(config.contains("s3.eu-central-003.backblazeb2.com"));
         }
     }
