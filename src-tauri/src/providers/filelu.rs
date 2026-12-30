@@ -1203,13 +1203,15 @@ impl FileLuProvider {
             }
             parent_fld_id = folder.fld_id;
         }
-        let result = match first {
-            // Only a different ID warrants a new read. Preserve uncertainty
-            // for the original ID, including a failed summary check.
-            Ok(_) if previous_id != parent_fld_id => {
-                self.list_folder_v2_with_status(parent_path, parent_fld_id)
-                    .await?
-            }
+        // A changed ID warrants one fresh read. Either v2 failure falls
+        // back to the resolved ID. A partial success stays partial.
+        let listing = if first.is_ok() && previous_id != parent_fld_id {
+            self.list_folder_v2_with_status(parent_path, parent_fld_id)
+                .await
+        } else {
+            first
+        };
+        let result = match listing {
             Ok(result) => result,
             Err(error) => {
                 filelu_log(&format!(
@@ -4173,15 +4175,27 @@ mod tests {
     /// A v1 ID can survive a remote rename. It cannot prove the path.
     #[tokio::test]
     async fn review_filelu_failed_path_never_lists_a_stale_folder_id() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
         for display in [false, true] {
-            for replacement in [None, Some(8)] {
+            for (replacement, fail_on) in [(None, 1), (Some(8), 1), (Some(8), 2)] {
+                let reads = Arc::new(AtomicUsize::new(0));
+                let calls = reads.clone();
                 let ids = Arc::new(Mutex::new(Vec::new()));
                 let seen = ids.clone();
                 let (mut p, writes) = provider_against(move |_, path, q| {
                     let result = if path == "/apiv2/folder/list" {
                         if q["folder_path"] == "/work" {
-                            return r#"{"status":400,"msg":"unavailable"}"#.into();
+                            if calls.fetch_add(1, Ordering::Relaxed) + 1 == fail_on {
+                                return r#"{"status":400,"msg":"unavailable"}"#.into();
+                            }
+                            // The first reply belongs to the replacement, forcing
+                            // a fresh lookup before the second v2 read fails.
+                            return serde_json::json!({"status":200,"result":{
+                                "files":[{"name":"report","file_code":"NEW","fld_id":8}],
+                                "folders":[]
+                            }})
+                            .to_string();
                         }
                         let mut folders = vec![serde_json::json!({"name":"moved","fld_id":7})];
                         if let Some(id) = replacement {
@@ -4216,6 +4230,7 @@ mod tests {
                 } else {
                     p.list("/work").await
                 };
+                assert_eq!(reads.load(Ordering::Relaxed), fail_on);
                 if let Some(id) = replacement {
                     assert_eq!(result.unwrap().len(), 1);
                     let entry = &p.path_cache["/work/report"];
