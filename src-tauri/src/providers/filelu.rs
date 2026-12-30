@@ -1045,15 +1045,41 @@ impl FileLuProvider {
             folder_path
         };
         let url = self.api_v2_url("folder/list", &[("folder_path", path)]);
-        let mut listing =
-            Self::parse_api::<FolderListResult>(self.get_with_retry(&url).await?).await?;
-        let verify = listing.files.len() >= PAGE_SIZE || listing.folders.len() >= PAGE_SIZE;
-        listing.validate(fld_id);
-        if verify && !listing.truncated {
-            listing.truncated = match self.folder_summary(fld_id).await {
-                Ok(summary) => !listing.matches_summary(&summary),
-                Err(_) => true,
+        let read = async || {
+            let mut listing =
+                Self::parse_api::<FolderListResult>(self.get_with_retry(&url).await?).await?;
+            listing.validate(fld_id);
+            Ok::<_, ProviderError>(listing)
+        };
+        let mut listing = read().await?;
+        if listing.truncated
+            || (listing.files.len() < PAGE_SIZE && listing.folders.len() < PAGE_SIZE)
+        {
+            return Ok(listing);
+        }
+
+        // A parallel upload can land between the two reads. Only retry
+        // a disagreement between successful replies, once, and compare
+        // both sides again even if the directory has since shrunk.
+        for attempt in 0..2 {
+            if listing.truncated {
+                break;
+            }
+            listing.truncated = true;
+            let Ok(summary) = self.folder_summary(fld_id).await else {
+                break;
             };
+            if listing.matches_summary(&summary) {
+                listing.truncated = false;
+                break;
+            }
+            if attempt == 1 || summary.total_files.is_none() {
+                break;
+            }
+            let Ok(fresh) = read().await else {
+                break;
+            };
+            listing = fresh;
         }
         Ok(listing)
     }
@@ -1069,7 +1095,12 @@ impl FileLuProvider {
                 ("page", "1"),
             ],
         );
-        Self::parse_api(self.get_with_retry(&url).await?).await
+        // A failed summary, including a rate limit, ends verification.
+        let policy = HttpRetryConfig {
+            max_retries: 0,
+            ..Default::default()
+        };
+        Self::parse_api(self.get_with_policy(&url, policy).await?).await
     }
 
     /// Fall back by ID only when the preferred request failed. Check every
@@ -1654,11 +1685,7 @@ impl FileLuProvider {
         replaced_code: Option<String>,
     ) -> Result<(), ProviderError> {
         let target = format!("{}/{}", dest_dir.trim_end_matches('/'), filename);
-        let listing = match self
-            .list_folder_v2_with_status(dest_dir, fld_id)
-            .await
-            .and_then(FolderListResult::require_complete)
-        {
+        let listing = match self.list_folder_v2_with_status(dest_dir, fld_id).await {
             Ok(listing) => listing,
             Err(e) => {
                 warn_user(format!(
@@ -1679,6 +1706,19 @@ impl FileLuProvider {
                 .iter()
                 .find(|f| f.file_code.as_deref() == Some(code))
         };
+        // An incomplete listing can still identify both copies. Never
+        // infer that a missing code is gone or remove an unverified copy.
+        if listing.truncated
+            && (listed(uploaded_code).is_none()
+                || replaced_code
+                    .as_deref()
+                    .is_some_and(|old| listed(old).is_none()))
+        {
+            warn_user(format!(
+                "FileLu: {target} was uploaded, but the incomplete folder listing could not confirm the file codes. No file was removed."
+            ));
+            return Ok(());
+        }
         if let Some(stored) = listed(uploaded_code).and_then(|f| f.name.clone()) {
             if stored != filename {
                 let url = self.api_url_with(
@@ -1708,7 +1748,13 @@ impl FileLuProvider {
                     "FileLu: {target} was uploaded, but the new file is not in the folder \
                      listing; the file it replaces was not removed"
                 ));
-            } else if listed(&old).is_some() {
+            } else if let Some(previous) = listed(&old) {
+                if previous.name.as_deref() != Some(filename) {
+                    warn_user(format!(
+                        "FileLu: {target} was uploaded, but the file it replaces has another name now. It was not removed."
+                    ));
+                    return Ok(());
+                }
                 let url = self.api_url_with("file/remove", &[("file_code", &old), ("remove", "1")]);
                 let removed = match self.get_with_retry(&url).await {
                     Ok(resp) => Self::ensure_api_ok(resp).await,
@@ -3940,6 +3986,100 @@ mod tests {
         assert_eq!(result.deleted, 0);
         assert!(!result.errors.is_empty());
         assert!(writes.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn concurrent_filelu_settlement_uses_known_codes_only() {
+        for (new, old, stored, previous) in [
+            (true, true, "a.dat", "a.dat"),
+            (false, true, "a.dat", "a.dat"),
+            (true, false, "a.dat", "a.dat"),
+            (true, false, "changed.dat", "a.dat"),
+            (true, true, "changed.dat", "a.dat"),
+            (true, true, "a.dat", "renamed.dat"),
+        ] {
+            let (mut p, writes) = provider_against(move |_, path, _| {
+                if path == "/api/file/remove" {
+                    return r#"{"status":200}"#.into();
+                }
+                let mut files = listing_rows(0, 100);
+                if old {
+                    files[0] = serde_json::json!({"name":previous,"file_code":"OLD"});
+                }
+                if new {
+                    files[1] = serde_json::json!({"name":stored,"file_code":"NEW"});
+                }
+                let mut result = serde_json::json!({"files":files,"folders":[]});
+                if path == "/api/folder/list" {
+                    result["total_files"] = serde_json::json!(101);
+                }
+                serde_json::json!({"status":200,"result":result}).to_string()
+            })
+            .await;
+            let warnings = crate::providers::CallWarnings::default();
+            let result = warnings
+                .scope(p.settle_upload("/", 0, "a.dat", "NEW", Some("OLD".into())))
+                .await;
+            let calls = writes.lock().unwrap();
+            if new && old && previous == "a.dat" {
+                assert_eq!(calls.len(), 1);
+                let changed = stored != "a.dat";
+                assert!(calls[0].contains(if changed {
+                    "file_code=NEW"
+                } else {
+                    "file_code=OLD"
+                }));
+                assert_eq!(result.is_err(), changed);
+            } else {
+                result.unwrap();
+                assert!(calls.is_empty());
+                assert!(!warnings.take().is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_filelu_rechecks_only_a_disagreement_once() {
+        use std::sync::{Arc, Mutex};
+        for scenario in ["converges", "disagrees", "failed", "rate", "matches"] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let seen = calls.clone();
+            let (mut p, _) = provider_against(move |_, path, _| {
+                let mut log = seen.lock().unwrap();
+                log.push(path.to_owned());
+                let mut files = listing_rows(0, 100);
+                if log.len() > 2 && scenario == "converges" {
+                    files[0] = serde_json::json!({"name":"fresh","file_code":"fresh"});
+                }
+                let mut result = serde_json::json!({"files":files,"folders":[]});
+                if path == "/api/folder/list" {
+                    if scenario == "rate" {
+                        return r#"!429 {"status":429}"#.into();
+                    }
+                    if scenario == "failed" {
+                        return r#"!403 {"status":403}"#.into();
+                    }
+                    let matches =
+                        scenario == "matches" || (scenario == "converges" && log.len() == 4);
+                    result["total_files"] = serde_json::json!(if matches { 100 } else { 101 });
+                }
+                serde_json::json!({"status":200,"result":result}).to_string()
+            })
+            .await;
+            let result = p.list("/").await;
+            let pair = ["/apiv2/folder/list", "/api/folder/list"];
+            let count = if matches!(scenario, "failed" | "rate" | "matches") {
+                1
+            } else {
+                2
+            };
+            assert_eq!(*calls.lock().unwrap(), pair.repeat(count), "{scenario}");
+            match scenario {
+                "converges" => assert_eq!(result.unwrap()[0].name, "fresh"),
+                "matches" => assert_eq!(result.unwrap().len(), 100),
+                _ => assert!(matches!(result, Err(ProviderError::ParseError(_)))),
+            }
+        }
     }
 
     async fn cap_fixture(force_v1: bool) -> CapFixture {
