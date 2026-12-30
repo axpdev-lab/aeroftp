@@ -4514,6 +4514,10 @@ pub(crate) mod tests {
         pub(crate) saved_meanwhile: Vec<(std::path::PathBuf, Vec<u8>)>,
         /// A download takes its name through `AtomicFile`, as the real ones do.
         pub(crate) publishes: bool,
+        /// The local path of every `download`.
+        pub(crate) staged: Arc<std::sync::Mutex<Vec<String>>>,
+        /// The Stop a user presses while a file is being downloaded.
+        pub(crate) stop: Option<tokio_util::sync::CancellationToken>,
     }
 
     impl WalkTreeProvider {
@@ -4537,6 +4541,8 @@ pub(crate) mod tests {
                 record_checksums: false,
                 saved_meanwhile: Vec::new(),
                 publishes: false,
+                staged: Arc::default(),
+                stop: None,
             }
         }
 
@@ -4613,6 +4619,8 @@ pub(crate) mod tests {
                 record_checksums: self.record_checksums,
                 saved_meanwhile: self.saved_meanwhile.clone(),
                 publishes: self.publishes,
+                staged: self.staged.clone(),
+                stop: self.stop.clone(),
             }))
         }
         async fn connect(&mut self) -> Result<(), ProviderError> {
@@ -4670,6 +4678,10 @@ pub(crate) mod tests {
                 .unwrap()
                 .push(("download".into(), remote_path.into()));
             let data = self.read(remote_path)?;
+            self.staged.lock().unwrap().push(local_path.into());
+            if let Some(stop) = &self.stop {
+                stop.cancel();
+            }
             for (path, bytes) in std::mem::take(&mut self.saved_meanwhile) {
                 std::fs::write(path, bytes).expect("setup: the user's save");
             }
