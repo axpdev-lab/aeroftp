@@ -159,6 +159,10 @@ jobs:
       - name: Third-party license notices match the lockfiles
         run: npm run check:licenses
 
+      # cargo audit cannot tell a compiled crate from one that is only locked.
+      - name: No unpatched D-Bus library is compiled
+        run: .github/scripts/check-dbus-floor.sh src-tauri
+
       - name: TypeScript type check
         run: npx tsc --noEmit
 

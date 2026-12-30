@@ -1175,8 +1175,8 @@ source version and its SHA-256.
 | yasna | 0.6.0 | MIT OR Apache-2.0 | [Link](https://github.com/qnighy/yasna.rs) |
 | yoke | 0.8.4 | Unicode-3.0 | [Link](https://github.com/unicode-org/icu4x) |
 | yoke-derive | 0.8.4 | Unicode-3.0 | [Link](https://github.com/unicode-org/icu4x) |
-| zbus | 5.19.0 | MIT | [Link](https://github.com/z-galaxy/zbus/) |
-| zbus_macros | 5.19.0 | MIT | [Link](https://github.com/z-galaxy/zbus/) |
+| zbus | 5.19.2 | MIT | [Link](https://github.com/z-galaxy/zbus/) |
+| zbus_macros | 5.19.2 | MIT | [Link](https://github.com/z-galaxy/zbus/) |
 | zbus_names | 4.3.4 | MIT | [Link](https://github.com/z-galaxy/zbus/) |
 | zcheapstr | 1.4.0 | MIT | [Link](https://github.com/z-galaxy/zcheapstr/) |
 | zerocopy | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | [Link](https://github.com/google/zerocopy) |
@@ -1197,9 +1197,9 @@ source version and its SHA-256.
 | zstd-sys | 2.2.1+zstd.1.6.0 | BSD-3-Clause AND BSD-2-Clause | [Link](https://github.com/gyscos/zstd-rs) |
 | zune-core | 0.5.4 | MIT OR Apache-2.0 OR Zlib | [Link](https://github.com/etemesi254/zune-image) |
 | zune-jpeg | 0.5.15 | MIT OR Apache-2.0 OR Zlib | [Link](https://github.com/etemesi254/zune-image/tree/dev/crates/zune-jpeg) |
-| zvariant | 5.15.1 | MIT | [Link](https://github.com/z-galaxy/zbus/) |
+| zvariant | 5.15.2 | MIT | [Link](https://github.com/z-galaxy/zbus/) |
 | zvariant_derive | 5.15.1 | MIT | [Link](https://github.com/z-galaxy/zbus/) |
-| zvariant_utils | 4.2.0 | MIT | [Link](https://github.com/z-galaxy/zbus/) |
+| zvariant_utils | 4.2.1 | MIT | [Link](https://github.com/z-galaxy/zbus/) |
 
 ---
 
@@ -3190,7 +3190,7 @@ limitations under the License.
   - No copyright notice is shipped in the package
 - `zmij@1.0.23` (cargo, file: `LICENSE-MIT`)
   - No copyright notice is shipped in the package
-- `zvariant_utils@4.2.0` (cargo, file: `LICENSE`)
+- `zvariant_utils@4.2.1` (cargo, file: `LICENSE`)
   - No copyright notice is shipped in the package
 
 ```text
@@ -44287,10 +44287,10 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 ### Notice Entry 647
 
 **Used by component(s):**
-- `zbus@5.19.0` (cargo, file: `LICENSE`)
-- `zbus_macros@5.19.0` (cargo, file: `LICENSE`)
+- `zbus@5.19.2` (cargo, file: `LICENSE`)
+- `zbus_macros@5.19.2` (cargo, file: `LICENSE`)
 - `zbus_names@4.3.4` (cargo, file: `LICENSE`)
-- `zvariant@5.15.1` (cargo, file: `LICENSE`)
+- `zvariant@5.15.2` (cargo, file: `LICENSE`)
 - `zvariant_derive@5.15.1` (cargo, file: `LICENSE`)
 
 ```text

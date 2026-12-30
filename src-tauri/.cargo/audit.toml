@@ -107,6 +107,9 @@
 #           RUSTSEC-2026-0715 needed no ignore, serde_bencode bumped to 0.2.5)
 # Reviewed: 2026-12-27 (added RUSTSEC-2026-0724, zbus 4.4.0 and 5.19.0: fixed only in
 #           6.9.0, while the Tauri plugins require zbus ^5; local denial of service.)
+# Reviewed: 2026-12-30 (zbus 5.19.0 -> 5.19.2 and zvariant 5.15.1 -> 5.15.2 close
+#           RUSTSEC-2026-0724, -0740 and -0741 in what is compiled; the ignores now
+#           cover only zbus 4.4.0 and zvariant 4.2.0, which are in the lock only.)
 
 [advisories]
 ignore = [
@@ -374,9 +377,9 @@ ignore = [
     # No release of the three is marked patched, so every zbus 4.x and 5.x
     # graph carries them. Two instances of each sit in Cargo.lock:
     #
-    #   zbus 5 line (zvariant 5.15.0, zvariant_derive 5.15.0, zbus_names 4.3.4):
-    #     zbus 5.19.0 <- tauri-plugin-single-instance 2.4.5 <- aeroftp
-    #     zbus 5.19.0 <- notify-rust 4.18.0 <- tauri-plugin-notification 2.4.0 <- aeroftp
+    #   zbus 5 line (zvariant 5.15.2, zvariant_derive 5.15.1, zbus_names 4.3.4):
+    #     zbus 5.19.2 <- tauri-plugin-single-instance 2.4.5 <- aeroftp
+    #     zbus 5.19.2 <- notify-rust 4.18.0 <- tauri-plugin-notification 2.4.0 <- aeroftp
     #   Compiled into the Linux binary only (both edges are cfg(linux) /
     #   cfg(unix, not macOS)). The D-Bus client the single-instance handoff and
     #   desktop notifications use, talking to the user's own session bus. It
@@ -618,36 +621,32 @@ ignore = [
     # the connection, so the slot use per dialog outlives this advisory.
     "RUSTSEC-2026-0717",  # tao 0.35.3 X11 null dereference (reached by save/message dialogs on X11, local crash only; fix needs tauri 2.12)
 
-    # RUSTSEC-2026-0724 - zbus stops reading after an unknown header field
+    # RUSTSEC-2026-0724, -0740, -0741 - zbus 4.4.0 and zvariant 4.2.0, lock only
+    # ----------------------------------------------------------------
+    # Published 2026-12-26 and 2026-12-29, denial of service, medium. A D-Bus
+    # message from another program on the same computer can cut the receiving
+    # program off from the bus, use up its memory or cause a panic. zbus 5 is
+    # patched in 5.19.2 and zvariant 5 in 5.15.2; version 4 has no patched
+    # release.
     #
-    # Published 2026-12-26, denial of service, medium, patched only in
-    # zbus >= 6.9.0. A D-Bus message whose header has a field with an unknown
-    # code ends the connection of the program that receives it. The lock has
-    # two affected versions.
+    # The copies that Linux builds are patched: zbus 5.19.2 and zvariant 5.15.2,
+    # used by tauri-plugin-single-instance, notify-rust and filesystem.rs.
     #
     # zbus 4.4.0 <- secret-service <- keyring is in Cargo.lock only. keyring is
     # built with `sync-secret-service`, which uses dbus-secret-service, so
-    # `cargo tree -i zbus@4.4.0 --target all` prints nothing.
+    # `cargo tree -i zbus@4.4.0 --target all` prints nothing, and so does
+    # `cargo tree -i zvariant@4.2.0 --target all`.
     #
-    # zbus 5.19.0 is built on Linux. tauri-plugin-single-instance and
-    # notify-rust (through tauri-plugin-notification) use it on the session
-    # bus, and filesystem.rs on the system bus, with a new connection for each
-    # list, mount and unmount.
+    # An ignore covers every version of the crate, so CI also runs
+    # .github/scripts/check-dbus-floor.sh: it fails when a compiled zbus is
+    # below 5.19.2 or a compiled zvariant is below 5.15.2.
     #
-    # Why no bump: zbus 5 has no patched release, and the newest releases of
-    # both plugins (single-instance 2.5.5, notification 2.8.1) still require
-    # zbus ^5, as well as tauri ^2.12, which the tauri pin excludes.
-    #
-    # Impact: a program already running on the same computer, on a bus that
-    # passes such fields on (dbus-broker, or dbus-daemon before 1.13), can cut
-    # AeroFTP off from D-Bus. Notifications, the hand-over from a second launch
-    # or one mount operation can then fail. The advisory rates confidentiality
-    # and integrity as not affected, and no remote server or file reaches this
-    # code.
-    #
-    # Exit path: remove this ignore when both plugins accept zbus >= 6.9.0 and
-    # keyring no longer locks zbus 4.
-    "RUSTSEC-2026-0724",  # zbus 4.4.0 (lock only) and 5.19.0 (Linux D-Bus, local denial of service; the Tauri plugins require zbus ^5)
+    # Exit path, when keyring no longer locks zbus 4: remove the three ignores,
+    # that script, and the step "No unpatched D-Bus library is compiled" that
+    # runs it in the linux-validate job of .github/workflows/build.yml.
+    "RUSTSEC-2026-0724",  # zbus 4.4.0 (lock only, not compiled)
+    "RUSTSEC-2026-0740",  # zbus 4.4.0 (lock only, not compiled)
+    "RUSTSEC-2026-0741",  # zvariant 4.2.0 (lock only, not compiled)
 ]
 
 # We do NOT ignore "informational" advisories blanket-style. Each ignore is
