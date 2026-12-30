@@ -399,6 +399,20 @@ A full-featured local file manager built into AeroFTP. Toggle between remote and
 
 Enterprise-grade file synchronization built for real-world reliability. Three sync profiles (Mirror, Two-way, Backup), conflict resolution center with per-file strategies, SHA-256 checksum verification, transfer journal with checkpoint/resume, configurable retry with exponential backoff, bandwidth control, post-transfer verification (4 policies), and structured error taxonomy with 11 kinds (10 specific kinds plus Unknown). Integrates with AeroCloud for background tray sync.
 
+<p align="center">
+  <img src="docs/images/aerosync-demo.webp" alt="AeroSync demo: comparing an FTP folder with a local folder, then uploading the four missing files" width="800">
+</p>
+
+---
+
+### Cross-Profile Transfer
+
+Copy files and whole folders from one saved profile to another, for example from an FTP server to S3 storage. Choose the source and the destination, preview the plan, then start the copy. Each file passes through a temporary file on your computer, which is removed afterwards. The same copy is available in the CLI with `aeroftp-cli transfer`.
+
+<p align="center">
+  <img src="docs/images/cross-profile-demo.webp" alt="Cross-Profile Transfer demo: copying a website folder with 17 files from an FTP server to S3 storage" width="800">
+</p>
+
 ---
 
 ### AeroShare - Peer-to-Peer Transfer (Beta)
