@@ -14,7 +14,7 @@ import { useGuardedClose } from '../hooks/useGuardedClose';
 import { GuardedCloseConfirm } from './GuardedCloseConfirm';
 import { useHumanizedLog } from '../hooks/useHumanizedLog';
 import { getUiLocale } from '../utils/formatters';
-import { copyText } from '../utils/clipboard';
+import { copySecret, copyText } from '../utils/clipboard';
 import { expirationChoicesWithin, loadShareLinkCapabilities, NO_SHARE_LINK_CAPABILITIES, type ShareLinkCapabilities } from '../utils/shareLinkCapabilities';
 
 /** Backend response from provider_create_share_link */
@@ -256,7 +256,10 @@ export function ShareLinkModal({ path, isDir, fileName, providerName, providerIc
 
   const copyToClipboard = async (text: string, type: 'link' | 'password' | 'all') => {
     try {
-      await copyText(text);
+      // Only the bare link stays on the clipboard; a copied password or a
+      // combined link + password block auto-clears after 30s.
+      if (type === 'link') await copyText(text);
+      else await copySecret(text);
       if (type === 'link') {
         setLinkCopied(true);
         setTimeout(() => setLinkCopied(false), 2000);

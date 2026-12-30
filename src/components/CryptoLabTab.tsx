@@ -127,7 +127,7 @@ export const CryptoLabTab: React.FC = () => {
                         <code className="flex-1 px-3 py-2 text-xs font-mono rounded bg-gray-50 dark:bg-gray-900 text-gray-800 dark:text-gray-200 break-all border border-gray-200 dark:border-gray-700 select-all max-h-40 overflow-y-auto">
                             {output}
                         </code>
-                        <CopyButton text={output} label={t('cyberTools.cryptoCopy')} />
+                        <CopyButton text={output} label={t('cyberTools.cryptoCopy')} secret={mode === 'decrypt'} />
                     </div>
                 </div>
             )}

@@ -3,19 +3,20 @@
 
 import { useState, useCallback } from 'react';
 import { Copy, Check } from 'lucide-react';
-import { copyText } from '../utils/clipboard';
+import { copySecret, copyText } from '../utils/clipboard';
 import { useTranslation } from '../i18n';
 
-export const CopyButton: React.FC<{ text: string; label?: string }> = ({ text, label }) => {
+export const CopyButton: React.FC<{ text: string; label?: string; secret?: boolean }> = ({ text, label, secret = false }) => {
     const t = useTranslation();
     const [copied, setCopied] = useState(false);
     const handleCopy = useCallback(async () => {
         try {
-            await copyText(text);
+            if (secret) await copySecret(text);
+            else await copyText(text);
             setCopied(true);
             setTimeout(() => setCopied(false), 2000);
         } catch { /* clipboard may fail in some environments */ }
-    }, [text]);
+    }, [text, secret]);
 
     return (
         <button

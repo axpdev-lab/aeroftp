@@ -51,7 +51,7 @@ describe('copying QuickConnect fields', () => {
         expect(copyButton()!.outerHTML).not.toContain('long-access-key');
     });
 
-    it('only offers a password after reveal and removes the button as soon as it is hidden again', async () => {
+    it('only offers a password after reveal and copies it as a secret with auto-clear', async () => {
         const input = await render('password', 'secret-fixture');
         await hover(input);
         expect(copyButton()).toBeNull();
@@ -59,9 +59,26 @@ describe('copying QuickConnect fields', () => {
         await hover(input);
         expect(copyButton()).not.toBeNull();
         await act(async () => copyButton()!.click());
-        expect(mocks.invoke).toHaveBeenCalledWith('copy_to_clipboard', { text: 'secret-fixture' });
+        expect(mocks.invoke).toHaveBeenCalledWith('copy_secret_to_clipboard', { text: 'secret-fixture', clearAfterSecs: 30 });
         await render('password', 'secret-fixture');
         expect(copyButton()).toBeNull();
+    });
+
+    it('routes copying a sibling password input revealed by an eye button to secret copy', async () => {
+        const renderWithEye = (type: string) => act(async () => root.render(React.createElement(CopyableFormFields, {
+            enabled: true, className: 'relative',
+            children: React.createElement('div', null,
+                React.createElement('input', { type, value: 'sibling-secret', readOnly: true }),
+                React.createElement('button', { type: 'button', className: 'eye' }, 'eye'),
+            ),
+        })));
+        await renderWithEye('password');
+        const eye = container.querySelector('button.eye')!;
+        await act(async () => eye.dispatchEvent(new MouseEvent('pointerover', { bubbles: true })));
+        await renderWithEye('text');
+        await hover(container.querySelector('input')!);
+        await act(async () => copyButton()!.click());
+        expect(mocks.invoke).toHaveBeenCalledWith('copy_secret_to_clipboard', { text: 'sibling-secret', clearAfterSecs: 30 });
     });
 
     it.each(['password', 'number', 'checkbox', 'file'])('does not offer copying for %s inputs', async type => {

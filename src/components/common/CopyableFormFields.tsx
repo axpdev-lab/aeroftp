@@ -28,6 +28,9 @@ export function CopyableFormFields({ enabled, children, className }: {
     const [field, setField] = useState<TextField | null>(null);
     const [position, setPosition] = useState({ left: 0, top: 0 });
     const [copiedField, setCopiedField] = useState<TextField | null>(null);
+    // Inputs seen as password fields, even after an eye toggle changes their
+    // DOM type to "text": copying them routes to the 30s secret auto-clear.
+    const [passwordFields] = useState(() => new WeakSet<Element>());
     const { copy, copied } = useClipboardCopy();
     const visible = enabled && canCopy(field);
 
@@ -73,7 +76,10 @@ export function CopyableFormFields({ enabled, children, className }: {
     }, [visible, field, children]);
 
     const enter = (target: EventTarget) => {
-        if (!enabled || !(target instanceof Element) || button.current?.contains(target)) return;
+        if (!enabled || !(target instanceof Element)) return;
+        if (target instanceof HTMLInputElement && target.type === 'password') passwordFields.add(target);
+        target.parentElement?.querySelectorAll('input[type="password"]').forEach(el => passwordFields.add(el));
+        if (button.current?.contains(target)) return;
         // Existing explicit copy controls (e.g. revealed Crypt secrets) already
         // cover their input, so do not place a second button over those fields.
         const existingCopy = target.parentElement?.querySelector('button[aria-label]');
@@ -107,7 +113,10 @@ export function CopyableFormFields({ enabled, children, className }: {
                     onClick={async event => {
                         event.preventDefault();
                         event.stopPropagation();
-                        if (enabled && canCopy(field) && await copy(field.value)) setCopiedField(field);
+                        if (enabled && canCopy(field)
+                            && await copy(field.value, { secret: passwordFields.has(field) || field.type === 'password' })) {
+                            setCopiedField(field);
+                        }
                     }}
                 >
                     {copied && copiedField === field ? <Check size={14} className="text-green-500" /> : <Copy size={14} />}

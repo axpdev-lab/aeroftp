@@ -4416,6 +4416,18 @@ async fn copy_to_clipboard(text: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn copy_secret_to_clipboard(
+    text: String,
+    clear_after_secs: Option<u64>,
+) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        system_clipboard::write_secret_with_clear(text, clear_after_secs)
+    })
+    .await
+    .unwrap_or_else(|err| Err(format!("copy_secret_to_clipboard task failed: {err}")))
+}
+
+#[tauri::command]
 async fn resolve_hostname(hostname: String, port: u16) -> Result<String, String> {
     let addr = format!("{}:{}", hostname, port);
     let mut addrs = tokio::net::lookup_host(&addr)
@@ -44456,6 +44468,7 @@ pub fn run() {
             is_autostart_launch,
             portable_info,
             copy_to_clipboard,
+            copy_secret_to_clipboard,
             local_panel_watcher::local_panel_watch,
             local_panel_watcher::local_panel_watch_stop,
             resolve_hostname,

@@ -38,7 +38,7 @@ vi.mock('../hooks/useActivityLog', () => {
     const value = { log: () => undefined };
     return { useActivityLog: () => value };
 });
-vi.mock('../utils/clipboard', () => ({ copyText: vi.fn(async () => undefined) }));
+vi.mock('../utils/clipboard', () => ({ copyText: vi.fn(async () => undefined), copySecret: vi.fn(async () => undefined) }));
 vi.mock('../utils/pickPath', () => ({ pickFile: vi.fn(async () => '/sync/local-dir'), pickSave: vi.fn(async () => null) }));
 vi.mock('../utils/serverProfileStore', () => ({ loadSavedServerProfiles: vi.fn(async () => mocks.profiles) }));
 vi.mock('../utils/speedTest', async (original) => ({

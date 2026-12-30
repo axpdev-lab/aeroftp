@@ -26,3 +26,28 @@ export async function copyText(text: string): Promise<void> {
         throw nativeError;
     }
 }
+
+/**
+ * Copy a secret (password, token, TOTP secret/code, recovery code) to the
+ * system clipboard with a Rust-owned 30-second auto-clear timer.
+ *
+ * The Rust timer outlives the window, modal, or tab that copied it, cancels
+ * any earlier pending secret timer, and clears only if the clipboard still
+ * holds that secret (falling back to clearing anyway when a background window
+ * cannot read the clipboard on Wayland).
+ *
+ * Non-secret copies (links, paths, filenames, logs, hashes) must keep using
+ * `copyText`. `navigator.clipboard` is only the fallback when the native
+ * command itself fails; the web fallback cannot schedule the native timer.
+ */
+export async function copySecret(text: string, clearAfterSecs = 30): Promise<void> {
+    try {
+        await invoke('copy_secret_to_clipboard', { text, clearAfterSecs });
+    } catch (nativeError) {
+        if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(text);
+            return;
+        }
+        throw nativeError;
+    }
+}

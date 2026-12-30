@@ -1,7 +1,11 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { withoutComments } from './jsxTag';
+import { copySecret, copyText } from './clipboard';
+
+const invokeMock = vi.hoisted(() => vi.fn());
+vi.mock('@tauri-apps/api/core', () => ({ invoke: invokeMock }));
 
 // Every source file under src, as text. Tests are left out: they may name the
 // web API on purpose.
@@ -82,7 +86,7 @@ describe('clipboard writes', () => {
                 text
                     .split('\n')
                     .map((line, i) => ({ line, n: i + 1 }))
-                    .filter(({ line }) => /\binvoke\s*(<[^>]*>)?\s*\(\s*['"]copy_to_clipboard['"]/.test(line))
+                    .filter(({ line }) => /\binvoke\s*(<[^>]*>)?\s*\(\s*['"](?:copy_to_clipboard|copy_secret_to_clipboard)['"]/.test(line))
                     .map(({ n }) => `${path}:${n}`),
             );
         expect(offenders).toEqual([]);
@@ -124,5 +128,56 @@ describe('clipboard writes', () => {
         const code = withoutComments(tools.slice(start, tools.indexOf('pub async fn', start + 10)));
         expect(code).toContain('crate::system_clipboard::write_text(');
         expect(code).not.toContain('arboard::');
+    });
+});
+
+describe('copySecret and copyText commands', () => {
+    beforeEach(() => {
+        invokeMock.mockReset().mockResolvedValue(undefined);
+        vi.stubGlobal('navigator', { clipboard: { writeText: vi.fn().mockResolvedValue(undefined) } });
+    });
+
+    afterEach(() => {
+        vi.unstubAllGlobals();
+    });
+
+    it('copySecret invokes copy_secret_to_clipboard with a 30s default', async () => {
+        await copySecret('top-secret');
+        expect(invokeMock).toHaveBeenCalledTimes(1);
+        expect(invokeMock).toHaveBeenCalledWith('copy_secret_to_clipboard', { text: 'top-secret', clearAfterSecs: 30 });
+    });
+
+    it('copySecret forwards a custom clearAfterSecs', async () => {
+        await copySecret('otp-code', 45);
+        expect(invokeMock).toHaveBeenCalledWith('copy_secret_to_clipboard', { text: 'otp-code', clearAfterSecs: 45 });
+    });
+
+    it('copyText still invokes copy_to_clipboard without a timer argument', async () => {
+        await copyText('https://example.org/share');
+        expect(invokeMock).toHaveBeenCalledTimes(1);
+        expect(invokeMock).toHaveBeenCalledWith('copy_to_clipboard', { text: 'https://example.org/share' });
+    });
+
+    it('copySecret falls back to the web clipboard only when native invoke fails', async () => {
+        invokeMock.mockRejectedValueOnce(new Error('native unavailable'));
+        const webWrite = vi.fn().mockResolvedValue(undefined);
+        vi.stubGlobal('navigator', { clipboard: { writeText: webWrite } });
+        await copySecret('fallback-secret');
+        expect(invokeMock).toHaveBeenCalledWith('copy_secret_to_clipboard', { text: 'fallback-secret', clearAfterSecs: 30 });
+        expect(webWrite).toHaveBeenCalledWith('fallback-secret');
+        expect(invokeMock).toHaveBeenCalledTimes(1);
+    });
+
+    it('copySecret rejects when both native and web paths fail', async () => {
+        invokeMock.mockRejectedValueOnce(new Error('native unavailable'));
+        vi.stubGlobal('navigator', {});
+        await expect(copySecret('secret')).rejects.toThrow('native unavailable');
+    });
+
+    it('registers the native command and schedules the Rust secret writer', () => {
+        const lib = readFileSync(resolve(process.cwd(), 'src-tauri/src/lib.rs'), 'utf8');
+        expect(lib).toMatch(/async fn copy_secret_to_clipboard\(/);
+        expect(lib).toContain('system_clipboard::write_secret_with_clear(text, clear_after_secs)');
+        expect(lib).toMatch(/\n\s*copy_secret_to_clipboard,/);
     });
 });
