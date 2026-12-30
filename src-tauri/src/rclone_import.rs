@@ -6774,8 +6774,20 @@ pub fn export_rclone(
                 // certain WebDAV presets. In that case we MUST NOT prepend
                 // another scheme or the URL becomes `https://https://...`
                 // and rclone refuses to dial.
-                let url = if http_scheme_of(host).is_some() {
-                    let host = with_http_scheme(host);
+                let url = if let Some((written_scheme, rest)) = http_scheme_of(host) {
+                    // Same port rule as `WebDavConfig::opened_url`: a port in
+                    // the URL's authority wins, else the port field when it
+                    // is not the scheme default (or 443 on `http`).
+                    let scheme = if written_scheme.eq_ignore_ascii_case("https://") {
+                        "https"
+                    } else {
+                        "http"
+                    };
+                    let host = crate::util::endpoint::webdav_scheme_url(
+                        scheme,
+                        rest,
+                        u16::try_from(server.port).ok(),
+                    );
                     if effective_base.is_empty() && raw_host.ends_with('/') {
                         format!("{}/", host)
                     } else {

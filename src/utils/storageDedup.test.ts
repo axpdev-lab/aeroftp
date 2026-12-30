@@ -414,11 +414,12 @@ describe('storageDedup', () => {
         { "host": "webdavs://nas.example", "port": 0, "key": "webdav:nextcloud:nas.example:alice" },
         { "host": "nas.example", "port": 0, "key": "webdav:nextcloud:nas.example:alice" },
         { "host": "https://nas.example:80", "port": 0, "key": "webdav:nextcloud:nas.example:80:alice" },
-        { "host": "https://nas.example", "port": 8443, "key": "webdav:nextcloud:nas.example:alice" },
-        { "host": "http://nas.example", "port": 8443, "key": "webdav:nextcloud:nas.example:80:alice" },
+        { "host": "https://nas.example", "port": 8443, "key": "webdav:nextcloud:nas.example:8443:alice" },
+        { "host": "http://nas.example", "port": 8443, "key": "webdav:nextcloud:nas.example:8443:alice" },
+        { "host": "http://nas.example", "port": 443, "key": "webdav:nextcloud:nas.example:80:alice" },
         { "host": "nas.example", "port": 8443, "key": "webdav:nextcloud:nas.example:8443:alice" },
         { "host": "dav://nas.example", "port": 0, "key": "webdav:nextcloud:nas.example:80:alice" },
-        { "host": "davs://nas.example", "port": 8443, "key": "webdav:nextcloud:nas.example:alice" }
+        { "host": "davs://nas.example", "port": 8443, "key": "webdav:nextcloud:nas.example:8443:alice" }
     ];
     /* dedup-port-cases:end */
 
@@ -535,7 +536,7 @@ describe('storageDedup', () => {
         { "host": "nas.home:443", "port": 443, "key": "webdav-host:nas.home:alice" },
         { "host": "nas.home:8443", "port": 443, "key": "webdav-host:nas.home:8443:alice" },
         { "host": "http://nas.home", "port": 0, "key": "webdav-host:nas.home:80:alice" },
-        { "host": "https://nas.home", "port": 8443, "key": "webdav-host:nas.home:alice" },
+        { "host": "https://nas.home", "port": 8443, "key": "webdav-host:nas.home:8443:alice" },
         { "host": "nas.home/dav:5006", "port": 443, "key": "webdav-host:nas.home:5006:alice" },
         { "host": "https://nas.home:8443", "port": 443, "key": "webdav-host:nas.home:8443:alice" },
         { "host": "https://nas.home:8443/dav", "port": 443, "key": "webdav-host:nas.home:8443:alice" },
@@ -551,29 +552,29 @@ describe('storageDedup', () => {
         { "host": "nas.home/dav?next=https://other.example", "port": 443, "key": "webdav-host:nas.home:alice" },
         { "host": "192.168.1.5/dav?next=https://other.example", "port": 8443, "key": "webdav-host:192.168.1.5:alice" },
         { "host": "nas.local/dav?next=https://other.example", "port": 8443, "key": "webdav-host:nas.local:alice" },
-        { "host": "localhost/dav?next=https://other.example", "port": 80, "key": "webdav-host:localhost:443~80~80~80:alice" },
+        { "host": "localhost/dav?next=https://other.example", "port": 80, "key": "webdav-host:localhost:80:alice" },
         { "host": "foo://192.168.1.5:2121", "port": 8443, "key": "webdav-host:foo:80:alice" },
         { "host": "foo://[::1]:2121", "port": 8443, "key": "webdav-host:foo:80:alice" },
-        { "host": "foo://local.webdav.filen.io", "port": 1900, "key": "webdav-host:foo:443~80~80~80:alice" },
+        { "host": "foo://local.webdav.filen.io", "port": 1900, "key": "webdav-host:foo:80:alice" },
         { "host": "foo://10.example.com", "port": 8443, "key": "webdav-host:foo:alice" },
         { "host": "https://nas.home:8443", "port": 65536, "key": "webdav-host:nas.home:8443:alice" },
         { "host": "nas.home", "port": 74979, "key": "webdav-host:nas.home:9443:alice" },
-        { "host": "foo://10.1.2.3", "port": 8443, "key": "webdav-host:foo:443~80~80~80:alice" },
-        { "host": "foo://172.16.0.1", "port": 8443, "key": "webdav-host:foo:443~80~80~80:alice" },
-        { "host": "foo://172.31.255.1", "port": 8443, "key": "webdav-host:foo:443~80~80~80:alice" },
+        { "host": "foo://10.1.2.3", "port": 8443, "key": "webdav-host:foo:80:alice" },
+        { "host": "foo://172.16.0.1", "port": 8443, "key": "webdav-host:foo:80:alice" },
+        { "host": "foo://172.31.255.1", "port": 8443, "key": "webdav-host:foo:80:alice" },
         { "host": "foo://172.32.0.1", "port": 8443, "key": "webdav-host:foo:alice" },
         { "host": "foo://172.15.0.1", "port": 8443, "key": "webdav-host:foo:alice" },
-        { "host": "foo://169.254.1.1", "port": 8443, "key": "webdav-host:foo:443~80~80~80:alice" },
-        { "host": "foo://127.0.0.1", "port": 8443, "key": "webdav-host:foo:443~80~80~80:alice" },
-        { "host": "foo://x.localhost", "port": 8443, "key": "webdav-host:foo:443~80~80~80:alice" },
-        { "host": "foo://local.s3.filen.io", "port": 8443, "key": "webdav-host:foo:443~80~80~80:alice" },
-        { "host": "foo://NAS.LOCAL", "port": 8443, "key": "webdav-host:foo:443~80~80~80:alice" },
+        { "host": "foo://169.254.1.1", "port": 8443, "key": "webdav-host:foo:80:alice" },
+        { "host": "foo://127.0.0.1", "port": 8443, "key": "webdav-host:foo:80:alice" },
+        { "host": "foo://x.localhost", "port": 8443, "key": "webdav-host:foo:80:alice" },
+        { "host": "foo://local.s3.filen.io", "port": 8443, "key": "webdav-host:foo:80:alice" },
+        { "host": "foo://NAS.LOCAL", "port": 8443, "key": "webdav-host:foo:80:alice" },
         { "host": "foo://010.0.0.1", "port": 8443, "key": "webdav-host:foo:alice" },
         { "host": "foo://256.1.1.1", "port": 8443, "key": "webdav-host:foo:alice" },
         { "host": "foo://[::2]", "port": 8443, "key": "webdav-host:foo:alice" },
         { "host": "foo://192.169.0.1", "port": 8443, "key": "webdav-host:foo:alice" },
         { "host": "foo://10.1.1.256", "port": 8443, "key": "webdav-host:foo:alice" },
-        { "host": "foo://localhost", "port": 8443, "key": "webdav-host:foo:443~80~80~80:alice" }
+        { "host": "foo://localhost", "port": 8443, "key": "webdav-host:foo:80:alice" }
     ];
     /* dedup-generic-webdav-cases:end */
 
@@ -589,7 +590,7 @@ describe('storageDedup', () => {
     }> = [
         {"host":"nas.home/dav?next=https://other.example","port":8443,"options":{"webdavScheme":"http"},"key":"webdav-host:nas.home:80:alice"},
         {"host":"nas.home/dav?next=https://other.example","port":443,"options":{},"key":"webdav-host:nas.home:alice"},
-        {"host":"nas.home/dav?next=https://other.example","port":80,"options":{},"key":"webdav-host:nas.home:443~80~80~80:alice"},
+        {"host":"nas.home/dav?next=https://other.example","port":80,"options":{},"key":"webdav-host:nas.home:80:alice"},
         {"host":"nas.home/dav?next=https://other.example","port":80,"options":{"webdavScheme":"https"},"key":"webdav-host:nas.home:alice"},
         {"host":"nas.home/dav?next=https://other.example","port":8443,"options":{"webdavScheme":"HTTP"},"key":"webdav-host:nas.home:80:alice"},
         {"host":"nas.home/dav?next=https://other.example","port":8443,"options":{"tls_mode":"http"},"key":"webdav-host:nas.home:80:alice"},
@@ -608,8 +609,8 @@ describe('storageDedup', () => {
         {"host":"foo://127.0.0.1","port":443,"providerId":"megacmd-webdav","options":{},"key":"webdav-host:foo:80~443~443~80:alice"},
         {"host":"foo://127.0.0.1\u0085","port":443,"providerId":"megacmd-webdav","options":{},"key":"webdav-host:foo:80~443~443~80:alice"},
         {"host":"foo://remote.example","port":443,"providerId":"megacmd-webdav","options":{},"key":"webdav-host:foo:alice"},
-        {"host":"foo://127.0.0.1","port":443,"providerId":"megacmd-webdav","options":{"endpoint":"https://remote.example"},"key":"webdav-host:foo:80~443~443~443:alice"},
-        {"host":"foo://127.0.0.1","port":443,"providerId":"megacmd-webdav","options":{"webdavScheme":"auto"},"key":"webdav-host:foo:80~443~443~443:alice"},
+        {"host":"foo://127.0.0.1","port":443,"providerId":"megacmd-webdav","options":{"endpoint":"https://remote.example"},"key":"webdav-host:foo:alice"},
+        {"host":"foo://127.0.0.1","port":443,"providerId":"megacmd-webdav","options":{"webdavScheme":"auto"},"key":"webdav-host:foo:alice"},
         {"host":"foo://local.webdav.filen.io","port":443,"providerId":"filen-desktop-webdav","options":{},"key":"webdav-host:foo:80~443~443~80:alice"},
         {"host":"foo://127.0.0.1","port":443,"options":{},"key":"webdav-host:foo:alice"},
         {"host":"127.0.0.1","port":0,"providerId":"megacmd-webdav","options":{},"key":"webdav-host:127.0.0.1:4443:alice"},
@@ -620,7 +621,7 @@ describe('storageDedup', () => {
         {"host":"","port":0,"providerId":"tabdigital-webdav","options":{},"key":"webdav:tabdigital::alice"},
         {"host":"","port":0,"providerId":"koofr","options":{},"key":"family:koofr:alice"},
         {"host":"nas.home","port":0,"options":{},"key":"webdav-host:nas.home:alice"},
-        {"host":"","port":8443,"providerId":"filen-desktop-webdav","options":{},"key":"webdav-host::1900~-~-~8443:alice"},
+        {"host":"","port":8443,"providerId":"filen-desktop-webdav","options":{},"key":"webdav-host::8443:alice"},
         {"host":":4443","port":0,"providerId":"megacmd-webdav","options":{},"key":"webdav-host::4443:4443:alice"},
         {"host":"h.test/dav:123 ","port":443,"providerId":"filen-desktop-s3","options":{},"key":"webdav-host:h.test:123:alice"},
         {"host":"foo://localhost","port":443,"providerId":"megacmd-webdav","options":{},"key":"webdav-host:foo:80~443~443~80:alice"},
@@ -763,9 +764,7 @@ describe('storageDedup', () => {
         }));
         // `http` on 8443 opens 80, `auto` on 443 opens 443: two servers.
         expect(key(8443, { webdavScheme: 'http' })).not.toBe(key(443, {}));
-        // On `http` the URL opens 80 whatever the port field: one server.
-        // (`auto` on 80 is not it: AeroCloud reads the field's `:` as a port
-        // of its own and leaves the port field out, so it opens 443.)
+        // On `http` these hosts open 80 whatever the port field: one server.
         expect(key(8443, { webdavScheme: 'http' })).toBe(key(443, { webdavScheme: 'http' }));
     });
 

@@ -489,6 +489,9 @@ fn aerocloud_webdav_port(
         &host,
     )
     .unwrap_or(host);
+    // A scheme URL is kept whole by the split: `direct_provider_config`
+    // falls back to the profile's port field (`port`), then `WebDavConfig`.
+    let port = port.or_else(|| u16::try_from(field_port).ok());
     webdav_url_port(&host, port, username, extra)
 }
 
@@ -660,23 +663,21 @@ fn webdav_key_account(user_norm: Option<&str>, id: &str) -> String {
 /// the surfaces open for it on main, each read through that surface's own
 /// code: AeroCloud (`aerocloud_webdav_port`), the GUI from My Servers
 /// (`gui_saved_webdav_port`), the GUI form (`gui_form_webdav_port`), MCP and
-/// the CLI (`cli_webdav_port`). They read the server field apart:
-/// `h.test/dav:123` is 123 for AeroCloud and the port field for the others,
-/// `https://nas.home:8443` is 8443 for MCP and the CLI and 443 for the others,
-/// `nas.home:8443` on the port field 443 is 443 from My Servers and 8443 for
-/// the others. One port when every surface that builds a URL opens the same;
-/// else every surface's port in that fixed order, `None` for a surface that
-/// builds none, so two profiles share a key only when each surface opens them
-/// on the same port (the same set in another order is two servers). A scheme
+/// the CLI (`cli_webdav_port`). One port when every surface that builds a
+/// URL opens the same; else every surface's port in that fixed order, `None`
+/// for a surface that builds none, so two profiles share a key only when
+/// each surface opens them on the same port (the same set in another order
+/// is two servers). A scheme
 /// the connect does not know, or a `://` in a path or a query, is read as the
 /// builders read it: the whole field after their own scheme and the port
 /// after it all, where the URL reads no port. With no URL from any surface
 /// the port is the one written after the host, else the scheme's, else the
 /// port field. A `{username}` in the host keys as the host it names
 /// (`key_host_source`). The port is kept out of the host so `:8443` in the
-/// host and in the port field key alike. #1712 moves every reader to
-/// `util::endpoint::read_server_field`, and the ports become one. Mirrors the
-/// TS `effectiveWebDavEndpoint`.
+/// host and in the port field key alike. Every surface reads the field by
+/// the same port rule (`util::endpoint::read_server_field` and
+/// `util::endpoint::webdav_scheme_url`), so the ports become one except for
+/// a GUI form inline split. Mirrors the TS `effectiveWebDavEndpoint`.
 fn effective_webdav_endpoint(profile: &ProfileView<'_>) -> (String, Vec<Option<u64>>) {
     // A WebDAV key keeps `www.` (`host_authority`, not `normalize_host`).
     let normalized = host_authority(&key_host_source(profile.host, profile.username));
@@ -755,7 +756,10 @@ fn hosted_preset_has_regional_servers(provider_id: &str) -> bool {
 /// host it names (for the hosted Nextcloud presets too) and reads a `://` in
 /// a path or a query as the builders do, with the `extra` each surface hands
 /// the connect; and a WebDAV key keeps a leading `www.` of the host (#1718).
-pub const DEDUP_KEY_REVISION: &str = "3";
+/// Revision 4: a WebDAV host written with a scheme and no port in its
+/// authority connects to the port field (#1826 Requested #304), so its key
+/// names that port.
+pub const DEDUP_KEY_REVISION: &str = "4";
 
 pub fn dedup_key(profile: &ProfileView<'_>) -> String {
     // A stored alias (`fastly-object-storage`) keys like its preset, or one
@@ -2678,7 +2682,8 @@ mod tests {
 
         // AeroCloud (`direct_provider_config`): the port field written into
         // the field, the field split as every reader splits it; with no job
-        // port the split port is the one opened (`options.port` is not read).
+        // port the split port or the profile's port field is the one opened
+        // (`options.port` is not read).
         let server = crate::cloud_provider_factory::server_field_with_port(
             host,
             (field_port != 0).then_some(field_port),
@@ -2687,7 +2692,8 @@ mod tests {
             crate::cloud_provider_factory::parse_server_field_for(webdav, &server);
         let (aerocloud_extra, aerocloud_host) =
             crate::profile_loader::profile_connection_extra(&profile, webdav, &split_host);
-        let aerocloud = reached(&config(aerocloud_host, split_port, aerocloud_extra));
+        let aero_port = split_port.or_else(|| u16::try_from(field_port).ok());
+        let aerocloud = reached(&config(aerocloud_host, aero_port, aerocloud_extra));
         let gui_tls = options
             .as_object()
             .and_then(crate::profile_security::gui_webdav_scheme);

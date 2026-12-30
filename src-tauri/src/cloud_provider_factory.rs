@@ -1488,7 +1488,19 @@ fn direct_provider_config(
                 crate::util::endpoint::with_job_port(&host, port),
                 Some(port),
             ),
-            None => (host, embedded_port),
+            None => {
+                // A server URL with a scheme is kept whole by
+                // `server_field_with_port` and `parse_server_field_for`, so
+                // the port field did not travel in `embedded_port`: pass it
+                // to `WebDavConfig` as `opened_url` expects it. A port written
+                // in the URL or embedded in the server field still wins.
+                let profile_port = profile
+                    .as_ref()
+                    .and_then(|p| p.get("port"))
+                    .and_then(|v| v.as_u64())
+                    .and_then(|n| u16::try_from(n).ok());
+                (host, embedded_port.or(profile_port))
+            }
         }
     } else {
         let port = extra
@@ -2523,6 +2535,22 @@ mod tests {
         assert_eq!(now(&renamed), now(&moved));
         assert_ne!(now(&webdav("dav.example.test:8080/team", 443)), now(&moved));
 
+        // #1826 Requested #304: a scheme URL whose port field now moves the
+        // port it opens also moves to a fresh target key, and one that still
+        // opens the same endpoint (https on 443, http on the form default 443)
+        // keeps its history.
+        let moved_url = webdav("https://dav.example.test/team", 8443);
+        assert_eq!(
+            crate::providers::types::WebDavConfig::opened_url_before_written_port(&moved_url)
+                .unwrap(),
+            "https://dav.example.test/team"
+        );
+        assert_eq!(
+            crate::providers::types::WebDavConfig::opened_url(&moved_url).unwrap(),
+            "https://dav.example.test:8443/team"
+        );
+        assert_ne!(now(&moved_url), earlier(&moved_url));
+
         // Control: the same collection in both builds keeps the earlier key,
         // and so keeps its history. No written port; a written port equal to
         // the separate one (`https://h:443/team` is `https://h/team`).
@@ -2530,6 +2558,9 @@ mod tests {
             webdav("dav.example.test/team", 443),
             webdav("dav.example.test:443/team", 443),
             webdav("dav.example.test", 443),
+            webdav("https://dav.example.test/team", 443),
+            webdav("http://dav.example.test/team", 443),
+            webdav("http://dav.example.test/team", 80),
         ] {
             assert_eq!(now(&same), earlier(&same), "{}", same.host);
         }
@@ -3829,10 +3860,10 @@ mod tests {
         CredentialStore::clear_cache();
     }
 
-    /// A full URL keeps its port inside its authority: the WebDAV builder
-    /// ignores a separate port for a host that carries its own scheme, so a
-    /// split here would connect `https://host:8443` to port 443 (review on
-    /// #1712).
+    /// A full URL is not split here: its authority keeps its port inside the
+    /// URL, and the WebDAV builder reads that port or the separate port
+    /// field (`WebDavConfig::opened_url`). Cutting the authority port off
+    /// would connect `https://host:8443` to port 443 (review on #1712).
     #[test]
     fn test_parse_server_field_full_url_keeps_its_port() {
         for server in [

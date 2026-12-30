@@ -15705,12 +15705,21 @@ mod tests {
         assert!(
             !endpoint("https://dav.jianguoyun.com/DAV", "user@example.test").describes(&profile)
         );
-        // A URL with a scheme names its own port: the port field does not
-        // move the endpoint (the connection ignores it).
-        assert!(super::SettleEndpoint {
+        // A URL with a scheme names its scheme, and the port field names its
+        // port when the authority writes none: another port is another
+        // endpoint, the default 443 (and http 80) is the same one.
+        assert!(!super::SettleEndpoint {
             anonymous: false,
             host: Some("https://dav.jianguoyun.com/dav".to_string()),
             port: Some(8443),
+            scheme: Some("http".to_string()),
+            username: Some("user@example.test".to_string()),
+        }
+        .describes(&profile));
+        assert!(super::SettleEndpoint {
+            anonymous: false,
+            host: Some("https://dav.jianguoyun.com/dav".to_string()),
+            port: Some(443),
             scheme: Some("http".to_string()),
             username: Some("user@example.test".to_string()),
         }

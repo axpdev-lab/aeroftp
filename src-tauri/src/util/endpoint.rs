@@ -187,6 +187,44 @@ pub(crate) fn server_field_with_port(server: &str, port: Option<u64>) -> String 
     format!("{authority}:{port}{rest}")
 }
 
+/// Whether a URL authority (`[userinfo@]host[:port]`) carries its own port
+/// or port separator: after the last `@`, a bracketed IPv6 literal has one
+/// after its `]` and any other name has one at a `:`. An unclosed bracket or
+/// an unbracketed multi-colon host is left as written rather than split.
+fn authority_has_port(authority: &str) -> bool {
+    let name = &authority[authority.rfind('@').map_or(0, |at| at + 1)..];
+    if name.starts_with('[') {
+        return name
+            .find(']')
+            .is_none_or(|close| name[close + 1..].starts_with(':'));
+    }
+    name.contains(':')
+}
+
+/// The URL for a WebDAV server field that carries an HTTP or WebDAV scheme,
+/// where `scheme` is the URL scheme it resolves to (`http` or `https`) and
+/// `rest` is the text after the written `://`: `scheme://rest` with the port
+/// field honored. A port in the URL's own authority wins. Otherwise a port
+/// field other than `0` is written into the authority unless it is the
+/// scheme's default port, or `443` on an `http` URL (the WebDAV port field's
+/// default, which the GUI form leaves on 443 unless the user edits it, so
+/// `http://nas/dav` on the untouched field still opens port 80). `None`,
+/// `Some(0)` and a default port write no suffix; paths, queries, fragments,
+/// user info and `{username}` placeholders in `rest` stay byte for byte.
+/// `webDavSchemeUrl` in `src/utils/legacyStartFolder.ts` is its TS twin.
+pub(crate) fn webdav_scheme_url(scheme: &str, rest: &str, field_port: Option<u16>) -> String {
+    let default_port: u16 = if scheme == "http" { 80 } else { 443 };
+    let field_port = field_port.filter(|port| *port != 0 && !(scheme == "http" && *port == 443));
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(end);
+    if let Some(port) = field_port.filter(|port| *port != default_port) {
+        if !authority.is_empty() && !authority_has_port(authority) {
+            return format!("{scheme}://{authority}:{port}{tail}");
+        }
+    }
+    format!("{scheme}://{rest}")
+}
+
 /// Replace a WebDAV port retained by [`split_server_field`]. Both
 /// `h:80/dav:123` and CloudPanel's `h/dav:123:80` name the path `/dav:123`.
 /// Read the original port once, then put the job port in the authority so
@@ -262,6 +300,67 @@ mod tests {
             let (again, again_port) = read_server_field(host);
             assert_eq!(again, read_server_field(server).0, "{server}");
             assert_eq!(again_port.or(port), port, "{server}");
+        }
+    }
+
+    #[test]
+    fn webdav_scheme_url_honors_the_port_field_in_the_authority() {
+        for (scheme, rest, port, expected) in [
+            ("https", "host/dav", Some(8443), "https://host:8443/dav"),
+            ("http", "host/dav", Some(5005), "http://host:5005/dav"),
+            ("http", "host/dav", Some(443), "http://host/dav"),
+            ("http", "host/dav", Some(80), "http://host/dav"),
+            ("http", "host/dav", None, "http://host/dav"),
+            ("http", "host/dav", Some(0), "http://host/dav"),
+            ("https", "host/dav", Some(443), "https://host/dav"),
+            ("https", "host/dav", None, "https://host/dav"),
+            ("https", "host/dav", Some(0), "https://host/dav"),
+            ("https", "host/dav", Some(80), "https://host:80/dav"),
+            (
+                "https",
+                "host:9443/dav",
+                Some(8443),
+                "https://host:9443/dav",
+            ),
+            ("https", "host:443/dav", None, "https://host:443/dav"),
+            ("https", "[::1]/dav", Some(8443), "https://[::1]:8443/dav"),
+            (
+                "http",
+                "[::1]:8080/dav",
+                Some(8443),
+                "http://[::1]:8080/dav",
+            ),
+            (
+                "https",
+                "user@host/dav",
+                Some(8443),
+                "https://user@host:8443/dav",
+            ),
+            (
+                "https",
+                "user:pw@host:9443/dav",
+                Some(8443),
+                "https://user:pw@host:9443/dav",
+            ),
+            (
+                "https",
+                "host/dav?x=1#frag",
+                Some(8443),
+                "https://host:8443/dav?x=1#frag",
+            ),
+            ("https", "host?x=1", Some(8443), "https://host:8443?x=1"),
+            (
+                "https",
+                "host/remote.php/dav/files/{username}/",
+                Some(8443),
+                "https://host:8443/remote.php/dav/files/{username}/",
+            ),
+        ] {
+            assert_eq!(
+                webdav_scheme_url(scheme, rest, port),
+                expected,
+                "{scheme}://{rest} on {port:?}"
+            );
         }
     }
 

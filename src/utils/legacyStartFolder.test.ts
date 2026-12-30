@@ -248,8 +248,12 @@ describe('resolveSavedKeepWritten', () => {
         const bareAt = (port: number) => connectEndpoint({ server: 'files.example.test/one/dav', port, username: 'a@b.c' });
         await expect(resolve('srv_dav', { settle: async () => null, loadProfiles: async () => [bare] }, bareAt(443))).resolves.toBe(true);
         await expect(resolve('srv_dav', { settle: async () => null, loadProfiles: async () => [bare] }, bareAt(8443))).resolves.toBe(false);
-        // With a scheme the URL names its own port: the field does not move it.
-        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles: async () => [{ ...stored, port: 8443 } as ServerProfile] }, same)).resolves.toBe(true);
+        // With a scheme and no port in the URL authority, the port field moves
+        // the port: another field is another endpoint, the same field (or its
+        // default 443) is the same one.
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles: async () => [{ ...stored, port: 8443 } as ServerProfile] }, same)).resolves.toBe(false);
+        const sameField = { host: 'https://files.example.test/one/dav', port: 8443, scheme: null, username: 'a@b.c' };
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles: async () => [{ ...stored, port: 8443 } as ServerProfile] }, sameField)).resolves.toBe(true);
         // The WebDAV scheme of a bare host chooses the service too: a form
         // that connects over http does not read the answer saved for the
         // https default, and an explicit https on 443 is that default.

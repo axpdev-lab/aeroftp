@@ -136,6 +136,51 @@
       "server": "h.test:0/dav",
       "port": 8443,
       "url": "https://h.test/dav"
+    },
+    {
+      "server": "https://files.example/dav",
+      "port": 8443,
+      "url": "https://files.example:8443/dav"
+    },
+    {
+      "server": "http://files.example/dav",
+      "port": 5005,
+      "url": "http://files.example:5005/dav"
+    },
+    {
+      "server": "webdav://files.example/dav",
+      "port": 5005,
+      "url": "http://files.example:5005/dav"
+    },
+    {
+      "server": "davs://files.example/dav",
+      "port": 8443,
+      "url": "https://files.example:8443/dav"
+    },
+    {
+      "server": "http://files.example/dav",
+      "port": 443,
+      "url": "http://files.example/dav"
+    },
+    {
+      "server": "http://files.example/dav",
+      "port": 0,
+      "url": "http://files.example/dav"
+    },
+    {
+      "server": "https://files.example/dav",
+      "port": 0,
+      "url": "https://files.example/dav"
+    },
+    {
+      "server": "https://user@files.example/dav?x=1",
+      "port": 8443,
+      "url": "https://user@files.example:8443/dav?x=1"
+    },
+    {
+      "server": "https://[::1]/dav",
+      "port": 8443,
+      "url": "https://[::1]:8443/dav"
     }
   ]
 }
