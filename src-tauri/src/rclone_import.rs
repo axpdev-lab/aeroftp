@@ -3093,6 +3093,20 @@ fn profile_url(raw: &str, port: u32, fallback_scheme: &str) -> String {
     format!("{scheme}://{rest}")
 }
 
+fn s3_export_cleartext_allowed(options: Option<&serde_json::Value>) -> bool {
+    let mut extra = HashMap::new();
+    if let Some(fields) = options.and_then(serde_json::Value::as_object) {
+        for (key, value) in fields {
+            if crate::profile_loader::canonicalize_profile_option_key(key)
+                == "allow_cleartext_endpoint"
+            {
+                crate::profile_loader::insert_profile_option(&mut extra, key, value);
+            }
+        }
+    }
+    crate::providers::types::s3_cleartext_allowed(&extra)
+}
+
 fn s3_profile_url(raw: &str, port: u32) -> String {
     let configured = u16::try_from(port).ok().filter(|p| *p != 0);
     let scheme = endpoint_address(raw).map_or("https", |(host, inline)| {
@@ -5326,7 +5340,8 @@ fn swift_auth_url(server: &RcloneExportServer) -> Option<String> {
     if raw.is_empty() {
         return None;
     }
-    Some(profile_url(raw, server.port, "https"))
+    // SwiftConfig dials the auth URL as written, even with a stale port field.
+    Some(with_http_scheme(raw))
 }
 
 /// Whether a Swift profile is Blomp: its preset id, or an auth host under
@@ -6202,6 +6217,8 @@ pub fn export_rclone(
             };
         // INI value safety: clean every free-text field before it is written so
         // a crafted host/username/option can never forge a new [section].
+        // Removing line breaks from a stored option must never turn it into consent.
+        let original_options = server.options.as_ref();
         let server = sanitize_export_server(server);
         let server = &server;
         let proto = server.protocol.as_deref().unwrap_or("ftp");
@@ -6626,6 +6643,15 @@ pub fn export_rclone(
                 let exported_endpoint = resolved_endpoint.clone();
                 if let Some(endpoint) = resolved_endpoint {
                     let endpoint = s3_profile_url(&endpoint, server.port);
+                    if crate::profile_export::endpoint_needs_cleartext_consent(Some(&endpoint))
+                        && !s3_export_cleartext_allowed(original_options)
+                    {
+                        let reason = "S3 over HTTP outside this machine requires explicit cleartext consent in the profile or an HTTPS endpoint";
+                        output.push_str(&format!("# skipped profile '{sanitized}': {reason}\n\n"));
+                        outcome.skip(&server.name, reason);
+                        names.release(&remote_name);
+                        continue;
+                    }
                     body.push_str(&format!("endpoint = {}\n", endpoint));
 
                     // Local self-signed bridges (Filen Desktop S3 at
@@ -6819,21 +6845,24 @@ pub fn export_rclone(
                 // another scheme or the URL becomes `https://https://...`
                 // and rclone refuses to dial.
                 let url = if http_scheme_of(host).is_some() {
-                    let host = profile_url(host, server.port, "https");
+                    // WebDavConfig::opened_url ignores the separate field on a full URL.
+                    let host = with_http_scheme(host);
                     if effective_base.is_empty() && raw_host.ends_with('/') {
                         format!("{}/", host)
                     } else {
                         format!("{}{}", host, effective_base)
                     }
                 } else {
-                    let scheme = webdav_export_scheme(host, server.port, options);
-                    if webdav_is_local_bridge(host, server.port) {
+                    let (bare, written) = crate::util::endpoint::read_server_field(host);
+                    let port = written.map(u32::from).unwrap_or(server.port);
+                    let scheme = webdav_export_scheme(&bare, port, options);
+                    if webdav_is_local_bridge(&bare, port) {
                         notes.push_str(&format!(
                             "# '{}': local bridge on plain HTTP, its default; if TLS is on in the bridge app, make the url https:// (self-signed: add override.no_check_certificate = true)\n",
                             remote_name
                         ));
                     }
-                    let host = profile_url(host, server.port, scheme);
+                    let host = profile_url(&bare, port, scheme);
                     format!("{host}{effective_base}")
                 };
                 // Resolve {username} template that Nextcloud-derived
@@ -16254,10 +16283,10 @@ token = {\"access_token\":\"acc\",\"token_type\":\"Zoho-oauthtoken\",\"refresh_t
                 443,
             ),
             (
-                "http://s.example",
+                "http://localhost",
                 80,
                 serde_json::json!({}),
-                "http://s.example",
+                "http://localhost",
                 80,
             ),
             (
@@ -16339,17 +16368,78 @@ token = {\"access_token\":\"acc\",\"token_type\":\"Zoho-oauthtoken\",\"refresh_t
 
     #[test]
     fn profile_port_round_trip_swift() {
-        let profile = server_with(
-            "identity",
-            "swift",
-            "https://id.example/v3",
-            8443,
-            None,
-            serde_json::json!({}),
-        );
-        let (_, conf) = export_to_string(&[profile], "port-swift");
-        assert!(section_of(&conf, "identity").contains("auth = https://id.example:8443/v3\n"));
-        assert_eq!(import_section(&conf, "identity").port, 8443);
+        for (host, port) in [
+            ("http://id.example/v3", 443),
+            ("https://id.example/v3", 8443),
+            ("id.example/v3", 8443),
+            ("https://id.example:8443/v3", 443),
+        ] {
+            let profile = server_with("identity", "swift", host, port, None, serde_json::json!({}));
+            let config = crate::providers::ProviderConfig {
+                name: profile.name.clone(),
+                provider_type: crate::providers::ProviderType::Swift,
+                host: profile.host.clone(),
+                port: Some(port as u16),
+                username: None,
+                password: None,
+                initial_path: None,
+                extra: HashMap::new(),
+            };
+            let native = crate::providers::swift::SwiftConfig::from_provider_config(&config)
+                .unwrap()
+                .auth_url;
+            let (_, conf) = export_to_string(&[profile], "port-swift");
+            assert!(section_of(&conf, "identity")
+                .lines()
+                .any(|line| line.strip_prefix("auth = ") == Some(&native)));
+            assert_eq!(
+                import_section(&conf, "identity").port,
+                u32::from(
+                    url::Url::parse(&native)
+                        .unwrap()
+                        .port_or_known_default()
+                        .unwrap()
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn s3_export_requires_cleartext_consent() {
+        for (host, port) in [
+            ("store.example", 9000),
+            ("store.example:3900", 443),
+            ("http://store.example", 80),
+            ("127.example", 9001),
+        ] {
+            for options in [
+                serde_json::json!({}),
+                serde_json::json!({"allowCleartextEndpoint":false}),
+                serde_json::json!({"allow_cleartext_endpoint":"yes"}),
+                serde_json::json!({"allowCleartextEndpoint":"tr\nue"}),
+            ] {
+                let profile = server_with("store", "s3", host, port, Some("custom-s3"), options);
+                let (outcome, conf) = export_to_string(&[profile], "no-consent");
+                assert_eq!(outcome.profiles, 0);
+                assert!(conf.is_empty());
+                assert!(outcome.skipped[0].reason.contains("cleartext"));
+            }
+        }
+        for options in [
+            serde_json::json!({"allowCleartextEndpoint":true}),
+            serde_json::json!({"allow_cleartext_endpoint":" TRUE "}),
+        ] {
+            let profile = server_with(
+                "store",
+                "s3",
+                "store.example",
+                9000,
+                Some("custom-s3"),
+                options,
+            );
+            let (_, conf) = export_to_string(&[profile], "consented");
+            assert!(section_of(&conf, "store").contains("endpoint = http://store.example:9000\n"));
+        }
     }
 
     #[test]
@@ -16368,11 +16458,33 @@ token = {\"access_token\":\"acc\",\"token_type\":\"Zoho-oauthtoken\",\"refresh_t
 
     #[test]
     fn profile_port_round_trip_webdav() {
-        for host in ["https://dav.example/team", "dav.example:8443/team"] {
-            let profile = server_with("dav", "webdav", host, 8443, None, serde_json::json!({}));
+        for (host, port) in [
+            ("http://dav.example/team", 443),
+            ("https://dav.example/team", 8443),
+            ("https://dav.example:8443/team", 443),
+            ("dav.example:8443/team", 443),
+            ("dav.example/team", 8443),
+            ("dav.example:80/team", 443),
+        ] {
+            let profile = server_with("dav", "webdav", host, port, None, serde_json::json!({}));
+            let native =
+                webdav_connect_url("custom-webdav", host, port, &profile.username).unwrap();
             let (_, conf) = export_to_string(&[profile], "port-dav");
-            assert!(section_of(&conf, "dav").contains("url = https://dav.example:8443/team\n"));
-            assert_eq!(import_section(&conf, "dav").port, 8443);
+            assert!(
+                section_of(&conf, "dav")
+                    .lines()
+                    .any(|line| line.strip_prefix("url = ") == Some(&native)),
+                "{host}"
+            );
+            assert_eq!(
+                import_section(&conf, "dav").port,
+                u32::from(
+                    url::Url::parse(&native)
+                        .unwrap()
+                        .port_or_known_default()
+                        .unwrap()
+                )
+            );
         }
     }
 
