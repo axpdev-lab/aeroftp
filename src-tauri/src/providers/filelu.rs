@@ -1158,6 +1158,9 @@ impl FileLuProvider {
             total_files: summary.total_files,
             truncated,
         };
+        // v1 total_files excludes folders. Without v2 to cross-check a full
+        // folder array, keep positive matches but never infer absence.
+        listing.truncated |= listing.folders.len() >= PAGE_SIZE;
         listing.validate(fld_id);
         listing.truncated |= !listing.contains_first_page(&summary.files);
         Ok(listing)
@@ -1175,7 +1178,7 @@ impl FileLuProvider {
     async fn populate_cache_for_mode(
         &mut self,
         parent_path: &str,
-        parent_fld_id: u64,
+        mut parent_fld_id: u64,
         for_display: bool,
         cache_only: Option<&str>,
         require_complete: bool,
@@ -1190,6 +1193,21 @@ impl FileLuProvider {
                 filelu_log(&format!(
                     "v2 folder/list failed, falling back to v1 by ID: {error}"
                 ));
+                // A cached ID survives a remote move. Resolve the path from
+                // root before using v1 or caching children under that path.
+                // Segment walks (cache_only) already have a fresh parent ID
+                // and never re-enter this branch.
+                if cache_only.is_none() && Self::normalize_path(parent_path) != "/" {
+                    self.invalidate_cache_under(parent_path);
+                    let folder =
+                        Box::pin(self.resolve_path_entry_with(parent_path, false, false)).await?;
+                    if !folder.is_dir {
+                        return Err(ProviderError::InvalidPath(format!(
+                            "Not a directory: {parent_path}"
+                        )));
+                    }
+                    parent_fld_id = folder.fld_id;
+                }
                 self.list_folder_by_id(parent_fld_id).await?
             }
         };
@@ -3932,7 +3950,7 @@ mod tests {
                     let total = if page == 2 && case == "changed" { 200 } else { 250 };
                     serde_json::json!({"files":rows,"results":rows.len(),"results_total":total})
                 } else {
-                    let dirs: Vec<_> = (1..=120)
+                    let dirs: Vec<_> = (1..=99)
                         .map(|i| serde_json::json!({"fld_id":i,"name":format!("d{i}")}))
                         .collect();
                     serde_json::json!({"folders":dirs,"total_files":250,"files":listing_rows(0,100)})
@@ -3945,7 +3963,7 @@ mod tests {
                 .and_then(FolderListResult::require_complete);
             if case == "complete" {
                 let listing = result.unwrap();
-                assert_eq!((listing.files.len(), listing.folders.len()), (250, 120));
+                assert_eq!((listing.files.len(), listing.folders.len()), (250, 99));
             } else {
                 assert!(result.is_err(), "{case}");
             }
@@ -4079,6 +4097,165 @@ mod tests {
                 "matches" => assert_eq!(result.unwrap().len(), 100),
                 _ => assert!(matches!(result, Err(ProviderError::ParseError(_)))),
             }
+        }
+    }
+
+    /// A v1 ID can survive a remote rename. It cannot prove the path.
+    #[tokio::test]
+    async fn review_filelu_failed_path_never_lists_a_stale_folder_id() {
+        use std::sync::{Arc, Mutex};
+        for display in [false, true] {
+            for replacement in [None, Some(8)] {
+                let ids = Arc::new(Mutex::new(Vec::new()));
+                let seen = ids.clone();
+                let (mut p, writes) = provider_against(move |_, path, q| {
+                    let result = if path == "/apiv2/folder/list" {
+                        if q["folder_path"] == "/work" {
+                            return r#"{"status":400,"msg":"unavailable"}"#.into();
+                        }
+                        let mut folders = vec![serde_json::json!({"name":"moved","fld_id":7})];
+                        if let Some(id) = replacement {
+                            folders.push(serde_json::json!({"name":"work","fld_id":id}));
+                        }
+                        serde_json::json!({"files":[],"folders":folders})
+                    } else if path.ends_with("/list") {
+                        let id = q["fld_id"].parse::<u64>().unwrap();
+                        seen.lock().unwrap().push(id);
+                        let code = if id == 7 { "OLD" } else { "NEW" };
+                        let files =
+                            serde_json::json!([{"name":"report","file_code":code,"fld_id":id}]);
+                        if path == "/api/file/list" {
+                            serde_json::json!({"files":files,"results":1,"results_total":1})
+                        } else {
+                            serde_json::json!({"files":files,"folders":[],"total_files":1})
+                        }
+                    } else {
+                        return r#"{"status":200}"#.into();
+                    };
+                    serde_json::json!({"status":200,"result":result}).to_string()
+                })
+                .await;
+                let mut cached = p.resolve_path_entry("/").await.unwrap();
+                cached.fld_id = 7;
+                p.path_cache.insert("/work".into(), cached.clone());
+                cached.is_dir = false;
+                cached.file_code = "OLD".into();
+                p.path_cache.insert("/work/stale".into(), cached);
+                let result = if display {
+                    p.list_for_display("/work").await
+                } else {
+                    p.list("/work").await
+                };
+                if let Some(id) = replacement {
+                    assert_eq!(result.unwrap().len(), 1);
+                    let entry = &p.path_cache["/work/report"];
+                    assert_eq!(entry.file_code, "NEW");
+                    assert_eq!(entry.fld_id, id);
+                    assert_eq!(*ids.lock().unwrap(), [id, id]);
+                } else {
+                    assert!(matches!(result, Err(ProviderError::NotFound(_))));
+                    assert!(!p.path_cache.contains_key("/work/report"));
+                    assert!(p.delete("/work/report").await.is_err());
+                    assert!(ids.lock().unwrap().is_empty());
+                }
+                assert!(!p.path_cache.contains_key("/work/stale"));
+                assert!(writes.lock().unwrap().is_empty());
+            }
+        }
+    }
+
+    /// The v1 count covers files only. A full subfolder array on its own
+    /// cannot authorize absence, even if all file pages were verified.
+    #[tokio::test]
+    async fn review_filelu_v1_folder_boundary_blocks_orphan_deletion() {
+        use crate::sync::{sync_tree_core, NoopProgressSink, SyncDirection, SyncOptions};
+        for count in [99, 100, 120] {
+            let (mut p, writes) = provider_against(move |_, path, q| {
+                let result = match path {
+                    "/apiv2/folder/list" if q["folder_path"] == "/" => {
+                        return r#"!400 {"status":400}"#.into()
+                    }
+                    "/api/folder/list" => {
+                        let folders: Vec<_> = (1..=count)
+                            .map(|i| serde_json::json!({"fld_id":i,"name":format!("d{i}")}))
+                            .collect();
+                        serde_json::json!({"files":[],"folders":folders,"total_files":0})
+                    }
+                    "/api/file/list" => {
+                        serde_json::json!({"files":[],"results":0,"results_total":0})
+                    }
+                    _ => serde_json::json!({"files":[],"folders":[]}),
+                };
+                serde_json::json!({"status":200,"result":result}).to_string()
+            })
+            .await;
+            let warnings = crate::providers::CallWarnings::default();
+            let entries = warnings.scope(p.list_for_display("/")).await.unwrap();
+            assert_eq!(entries.len(), count);
+            if count < PAGE_SIZE {
+                assert!(warnings.take().is_empty());
+                assert_eq!(p.list("/").await.unwrap().len(), count);
+                continue;
+            }
+            assert!(warnings.take().iter().any(|w| w.contains("truncat")));
+            assert!(matches!(
+                p.list("/").await,
+                Err(ProviderError::ParseError(_))
+            ));
+            assert!(p.exists("/absent").await.is_err());
+            assert!(p.path_is_taken("/absent").await.is_err());
+            assert!(p.delete("/absent").await.is_err());
+            let mut provider: Box<dyn StorageProvider> = Box::new(p);
+            let local = tempfile::tempdir().unwrap();
+            let hidden = local.path().join("unseen");
+            std::fs::write(&hidden, b"keep").unwrap();
+            let options = SyncOptions {
+                direction: SyncDirection::Download,
+                delete_orphans: true,
+                dry_run: false,
+                ..Default::default()
+            };
+            let report = sync_tree_core(
+                &mut provider,
+                local.path().to_str().unwrap(),
+                "/",
+                &options,
+                &mut NoopProgressSink,
+            )
+            .await;
+            assert!(hidden.exists());
+            assert_eq!(report.deleted, 0);
+            assert!(!report.errors.is_empty());
+            assert!(writes.lock().unwrap().is_empty());
+        }
+    }
+
+    /// Equal counts do not establish that the same entries were read.
+    #[tokio::test]
+    async fn review_filelu_equal_totals_require_same_members_and_names() {
+        for case in ["code", "file name", "id", "folder name"] {
+            let (mut p, _) = provider_against(move |_, path, _| {
+                let mut files = listing_rows(0, 100);
+                let mut folders = serde_json::json!([{"name":"d","fld_id":7}]);
+                let mut result = serde_json::json!({});
+                if path == "/api/folder/list" {
+                    result["total_files"] = serde_json::json!(100);
+                    match case {
+                        "code" => files[0]["file_code"] = serde_json::json!("different"),
+                        "file name" => files[0]["name"] = serde_json::json!("different"),
+                        "id" => folders[0]["fld_id"] = serde_json::json!(8),
+                        _ => folders[0]["name"] = serde_json::json!("different"),
+                    }
+                }
+                result["files"] = serde_json::json!(files);
+                result["folders"] = folders;
+                serde_json::json!({"status":200,"result":result}).to_string()
+            })
+            .await;
+            assert!(
+                matches!(p.list("/").await, Err(ProviderError::ParseError(_))),
+                "{case}"
+            );
         }
     }
 
