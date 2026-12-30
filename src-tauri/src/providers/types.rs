@@ -2177,7 +2177,7 @@ fn normalize_s3_endpoint(endpoint: &str, configured_port: Option<u16>) -> String
     }
 }
 
-fn infer_s3_endpoint_scheme(host: &str, port: Option<u16>) -> &'static str {
+pub(crate) fn infer_s3_endpoint_scheme(host: &str, port: Option<u16>) -> &'static str {
     match port {
         Some(80) | Some(3900) | Some(9000) | Some(9001) | Some(9002) => "http",
         Some(443) => "https",

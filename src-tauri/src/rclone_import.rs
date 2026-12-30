@@ -1579,12 +1579,20 @@ fn map_remote(
                 _ => "us-east-1".to_string(),
             };
 
-            // Build S3 endpoint host
+            // Keep the full URL in options, but give the profile separate
+            // host and port fields, including for a bare host:port.
+            let mut port = 443;
             let host = if !endpoint.is_empty() {
-                http_scheme_of(&endpoint)
-                    .map_or(endpoint.as_str(), |(_, rest)| rest)
-                    .trim_end_matches('/')
-                    .to_string()
+                let (host, inline) = endpoint_address(&endpoint)
+                    .ok_or_else(|| "s3 host is not a valid endpoint".to_string())?;
+                port = inline.map(u32::from).unwrap_or_else(|| {
+                    if http_scheme_of(&endpoint).is_some_and(|(scheme, _)| scheme == "http://") {
+                        80
+                    } else {
+                        443
+                    }
+                });
+                host
             } else if provider_id == "amazon-s3" {
                 format!("s3.{}.amazonaws.com", region)
             } else if provider_id == "fastly" {
@@ -1628,7 +1636,7 @@ fn map_remote(
                 protocol: "s3".to_string(),
                 provider_id: Some(provider_id.to_string()),
                 host,
-                port: 443,
+                port,
                 username: get_str("access_key_id").unwrap_or("").to_string(),
                 password: get_aeroftp_plain_secret(
                     "secret_access_key",
@@ -3060,6 +3068,37 @@ fn with_http_scheme(raw: &str) -> String {
         Some((scheme, rest)) => format!("{scheme}{rest}"),
         None => format!("https://{raw}"),
     }
+}
+
+fn endpoint_address(raw: &str) -> Option<(String, Option<u16>)> {
+    let parts = crate::bridge_shared::split_endpoint(raw)?;
+    crate::bridge_shared::split_host_port(parts.host_port)
+}
+
+/// Insert a separate profile port before the path without reserializing
+/// escaped paths, query strings or templates. An explicit port always wins,
+/// even an explicit default (which a URL parser would erase).
+fn profile_url(raw: &str, port: u32, fallback_scheme: &str) -> String {
+    let (scheme, rest) = http_scheme_of(raw).map_or((fallback_scheme, raw), |(scheme, rest)| {
+        (scheme.trim_end_matches("://"), rest)
+    });
+    let default = if scheme == "http" { 80 } else { 443 };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, suffix) = rest.split_at(end);
+    if port != 0 && port != default {
+        if let Some((host, None)) = crate::bridge_shared::split_host_port(authority) {
+            return format!("{scheme}://{host}:{port}{suffix}");
+        }
+    }
+    format!("{scheme}://{rest}")
+}
+
+fn s3_profile_url(raw: &str, port: u32) -> String {
+    let configured = u16::try_from(port).ok().filter(|p| *p != 0);
+    let scheme = endpoint_address(raw).map_or("https", |(host, inline)| {
+        crate::providers::types::infer_s3_endpoint_scheme(&host, inline.or(configured))
+    });
+    profile_url(raw.trim_end_matches('/'), port, scheme)
 }
 
 fn split_authority_prefix(trimmed: &str) -> AuthorityPrefix<'_> {
@@ -5287,7 +5326,7 @@ fn swift_auth_url(server: &RcloneExportServer) -> Option<String> {
     if raw.is_empty() {
         return None;
     }
-    Some(with_http_scheme(raw))
+    Some(profile_url(raw, server.port, "https"))
 }
 
 /// Whether a Swift profile is Blomp: its preset id, or an auth host under
@@ -6581,7 +6620,7 @@ pub fn export_rclone(
 
                 let exported_endpoint = resolved_endpoint.clone();
                 if let Some(endpoint) = resolved_endpoint {
-                    let endpoint = with_http_scheme(endpoint.trim_end_matches('/'));
+                    let endpoint = s3_profile_url(&endpoint, server.port);
                     body.push_str(&format!("endpoint = {}\n", endpoint));
 
                     // Local self-signed bridges (Filen Desktop S3 at
@@ -6775,7 +6814,7 @@ pub fn export_rclone(
                 // another scheme or the URL becomes `https://https://...`
                 // and rclone refuses to dial.
                 let url = if http_scheme_of(host).is_some() {
-                    let host = with_http_scheme(host);
+                    let host = profile_url(host, server.port, "https");
                     if effective_base.is_empty() && raw_host.ends_with('/') {
                         format!("{}/", host)
                     } else {
@@ -6789,15 +6828,8 @@ pub fn export_rclone(
                             remote_name
                         ));
                     }
-                    // Only the scheme's own default port goes without saying:
-                    // HTTP on 443 written as `http://host` dialled 80.
-                    let default_port = if scheme == "https" { 443 } else { 80 };
-                    let port_str = if server.port == default_port || server.port == 0 {
-                        String::new()
-                    } else {
-                        format!(":{}", server.port)
-                    };
-                    format!("{}://{}{}{}", scheme, host, port_str, effective_base)
+                    let host = profile_url(host, server.port, scheme);
+                    format!("{host}{effective_base}")
                 };
                 // Resolve {username} template that Nextcloud-derived
                 // presets store verbatim in the URL or initial path
@@ -10668,7 +10700,7 @@ region = custom-stored
                 "{name}"
             );
             assert!(
-                back.host.to_ascii_lowercase().contains(":7337"),
+                back.port == 7337 && !back.host.contains(':'),
                 "{name}: {}",
                 back.host
             );
@@ -16180,6 +16212,153 @@ token = {\"access_token\":\"acc\",\"token_type\":\"Zoho-oauthtoken\",\"refresh_t
         }
     }
 
+    #[test]
+    fn profile_port_round_trip_s3() {
+        for (host, port, options, expected, effective) in [
+            (
+                "https://s.example",
+                7337,
+                serde_json::json!({}),
+                "https://s.example:7337",
+                7337,
+            ),
+            (
+                "s.example:7337",
+                9000,
+                serde_json::json!({}),
+                "https://s.example:7337",
+                7337,
+            ),
+            (
+                "s.example",
+                443,
+                serde_json::json!({}),
+                "https://s.example",
+                443,
+            ),
+            (
+                "http://s.example",
+                80,
+                serde_json::json!({}),
+                "http://s.example",
+                80,
+            ),
+            (
+                "127.0.0.1",
+                9000,
+                serde_json::json!({}),
+                "http://127.0.0.1:9000",
+                9000,
+            ),
+            (
+                "s.example",
+                8443,
+                serde_json::json!({"endpoint":"https://other.example/base"}),
+                "https://other.example:8443/base",
+                8443,
+            ),
+            (
+                "https://s.example:443",
+                7337,
+                serde_json::json!({}),
+                "https://s.example:443",
+                443,
+            ),
+            (
+                "[::1]",
+                3900,
+                serde_json::json!({}),
+                "http://[::1]:3900",
+                3900,
+            ),
+        ] {
+            let mut profile = server_with("store", "s3", host, port, Some("custom-s3"), options);
+            for _ in 0..2 {
+                let (_, conf) = export_to_string(std::slice::from_ref(&profile), "port-s3");
+                assert_eq!(
+                    section_of(&conf, "store")
+                        .lines()
+                        .find_map(|line| line.strip_prefix("endpoint = ")),
+                    Some(expected)
+                );
+                let back = import_section(&conf, "store");
+                assert_eq!(back.port, effective);
+                assert_eq!(
+                    back.host,
+                    url::Url::parse(expected).unwrap().host_str().unwrap()
+                );
+                profile.host = back.host;
+                profile.port = back.port;
+                profile.options = back.options;
+                profile.provider_id = back.provider_id;
+            }
+        }
+    }
+
+    #[test]
+    fn profile_port_preset_endpoints() {
+        for (preset, expected) in [
+            ("coritan", "https://s3.fra.coritan.com:7337"),
+            ("quotaless-s3", "https://io.quotaless.cloud:8000"),
+            ("filen-desktop-s3", "https://local.s3.filen.io:1800"),
+        ] {
+            let profile = server_with(
+                "store",
+                "s3",
+                "",
+                443,
+                Some(preset),
+                serde_json::json!({"region":"fra"}),
+            );
+            let (_, conf) = export_to_string(&[profile], "preset-port");
+            assert!(
+                section_of(&conf, "store")
+                    .lines()
+                    .any(|line| line.strip_prefix("endpoint = ") == Some(expected)),
+                "{preset}"
+            );
+        }
+    }
+
+    #[test]
+    fn profile_port_round_trip_swift() {
+        let profile = server_with(
+            "identity",
+            "swift",
+            "https://id.example/v3",
+            8443,
+            None,
+            serde_json::json!({}),
+        );
+        let (_, conf) = export_to_string(&[profile], "port-swift");
+        assert!(section_of(&conf, "identity").contains("auth = https://id.example:8443/v3\n"));
+        assert_eq!(import_section(&conf, "identity").port, 8443);
+    }
+
+    #[test]
+    fn profile_port_import_s3() {
+        for (endpoint, port) in [
+            ("http://store.example", 80),
+            ("store.example:3900", 3900),
+            ("https://store.example:7337", 7337),
+        ] {
+            let conf = format!("[store]\ntype = s3\nprovider = Other\nendpoint = {endpoint}\n");
+            let profile = import_section(&conf, "store");
+            assert_eq!(profile.port, port);
+            assert_eq!(profile.host, "store.example");
+        }
+    }
+
+    #[test]
+    fn profile_port_round_trip_webdav() {
+        for host in ["https://dav.example/team", "dav.example:8443/team"] {
+            let profile = server_with("dav", "webdav", host, 8443, None, serde_json::json!({}));
+            let (_, conf) = export_to_string(&[profile], "port-dav");
+            assert!(section_of(&conf, "dav").contains("url = https://dav.example:8443/team\n"));
+            assert_eq!(import_section(&conf, "dav").port, 8443);
+        }
+    }
+
     /// rclone's `Minio` provider defaults to path-style, as `Other` does: a
     /// MinIO profile stored as virtual-host keeps that choice through export
     /// and import (Requested 176), and one stored as path-style needs no line.
@@ -20177,7 +20356,8 @@ password = PlainCryptNotObscured
                 .find(|server| server.name == name)
                 .unwrap()
         };
-        assert_eq!(server("s3-query").host, "objects.example.test:9000");
+        assert_eq!(server("s3-query").host, "objects.example.test");
+        assert_eq!(server("s3-query").port, 9000);
         assert_eq!(
             server("s3-query")
                 .options
