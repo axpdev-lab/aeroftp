@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use reqwest::multipart;
 use secrecy::ExposeSecret;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use tracing::info;
 
@@ -35,30 +35,11 @@ const PATH_CACHE_MAX: usize = 10_000;
 /// Maximum pages to retrieve per listing (100 items/page → 10 000 items max)
 const MAX_LIST_PAGES: u32 = 100;
 
-/// A full final page needs one lookahead to distinguish exactly the cap
-/// from truncation. Display may warn and retain the capped prefix; probes may not.
-fn incomplete_listing_error() -> ProviderError {
-    ProviderError::ParseError("FileLu listing page limit reached before completion".into())
-}
+const PAGE_SIZE: usize = 100;
+const MAX_LIST_ENTRIES: usize = MAX_LIST_PAGES as usize * PAGE_SIZE;
 
-fn listing_is_truncated(
-    page: u32,
-    has_entries: bool,
-    for_display: bool,
-) -> Result<bool, ProviderError> {
-    if page <= MAX_LIST_PAGES || !has_entries {
-        return Ok(false);
-    }
-    if !for_display {
-        return Err(ProviderError::ParseError(
-            "FileLu listing page limit reached before completion".into(),
-        ));
-    }
-    super::report_warning(
-        "FileLu listing truncated at the page limit; unlisted names are not confirmed absent"
-            .into(),
-    );
-    Ok(true)
+fn incomplete_listing_error() -> ProviderError {
+    ProviderError::ParseError("FileLu listing is incomplete or inconsistent".into())
 }
 
 fn filelu_log(msg: &str) {
@@ -205,26 +186,77 @@ struct FileEntry {
     password_protected: Option<bool>,
 }
 
-/// File listing response from file/list endpoint (includes size, hash)
+/// Only file/list in v1 pages this collection.
 #[derive(Debug, Deserialize)]
 struct FileListResult {
-    #[serde(default)]
     files: Vec<FileEntry>,
+    results: Option<usize>,
+    results_total: Option<usize>,
 }
 
-/// Folder listing response from folder/list (subfolders only)
 #[derive(Debug, Deserialize)]
 struct FolderListResult {
-    #[serde(default)]
     files: Vec<FileEntry>,
-    #[serde(default)]
     folders: Vec<FolderEntry>,
+    #[serde(alias = "results_total")]
+    total_files: Option<usize>,
     /// Derived locally, never accepted from the API response.
     #[serde(skip)]
     truncated: bool,
 }
 
 impl FolderListResult {
+    /// Keep a bounded, unique prefix for display. A duplicate, wrong parent,
+    /// or inconsistent count invalidates the entire proof of absence.
+    fn validate(&mut self, fld_id: u64) {
+        let mut codes = HashSet::new();
+        let mut ids = HashSet::new();
+        let before = (self.files.len(), self.folders.len());
+        self.files.truncate(MAX_LIST_ENTRIES);
+        self.folders.truncate(MAX_LIST_ENTRIES);
+        self.files.retain(|f| {
+            f.name.as_deref().is_some_and(|name| !name.is_empty())
+                && f.fld_id.is_none_or(|id| id == fld_id)
+                && f.file_code
+                    .as_ref()
+                    .is_none_or(|code| code.is_empty() || codes.insert(code.clone()))
+        });
+        self.folders.retain(|d| {
+            d.name.as_deref().is_some_and(|name| !name.is_empty()) && ids.insert(d.fld_id)
+        });
+        self.truncated |= before != (self.files.len(), self.folders.len())
+            || self
+                .total_files
+                .is_some_and(|total| total != self.files.len())
+            || (self.files.len() >= PAGE_SIZE && codes.len() != self.files.len());
+    }
+
+    fn contains_first_page(&self, page: &[FileEntry]) -> bool {
+        if page.len() != self.files.len().min(PAGE_SIZE) {
+            return false;
+        }
+        let mut files: HashSet<_> = self
+            .files
+            .iter()
+            .filter_map(|f| Some((f.file_code.as_deref()?, f.name.as_deref()?)))
+            .collect();
+        page.iter().all(|f| match (&f.file_code, &f.name) {
+            (Some(code), Some(name)) => files.remove(&(code.as_str(), name.as_str())),
+            _ => false,
+        })
+    }
+
+    fn matches_summary(&self, summary: &Self) -> bool {
+        let mut folders: HashSet<_> = self.folders.iter().map(|d| (d.fld_id, &d.name)).collect();
+        summary.total_files == Some(self.files.len())
+            && self.contains_first_page(&summary.files)
+            && summary.folders.len() == folders.len()
+            && summary
+                .folders
+                .iter()
+                .all(|d| folders.remove(&(d.fld_id, &d.name)))
+    }
+
     fn require_complete(self) -> Result<Self, ProviderError> {
         if self.truncated {
             Err(incomplete_listing_error())
@@ -998,220 +1030,106 @@ impl FileLuProvider {
         }
     }
 
-    /// Preferred listing path: FileLu v2 `folder/list` by `folder_path`.
-    /// Support confirmed on 2026-03-28: the response includes both files and folders,
-    /// plus file `hash` and `direct_link` metadata.
-    async fn list_folder_v2(&self, folder_path: &str) -> Result<FolderListResult, ProviderError> {
-        self.list_folder_v2_with_status(folder_path)
-            .await?
-            .require_complete()
-    }
-
+    /// FileLu v2 returns both collections in one response. Even explicit
+    /// page=2 repeats all 250 files or 120 folders in the measured directories.
+    /// At a possible page boundary check the independent v1 count and folder
+    /// identities before trusting absence. A failed check is not a new listing.
     async fn list_folder_v2_with_status(
         &self,
         folder_path: &str,
+        fld_id: u64,
     ) -> Result<FolderListResult, ProviderError> {
-        let path = if folder_path.is_empty() || folder_path == "/" {
-            "/".to_string()
+        let path = if folder_path.is_empty() {
+            "/"
         } else {
-            folder_path.to_string()
+            folder_path
         };
-        let per_page = "100";
-        let mut all_files: Vec<FileEntry> = Vec::new();
-        let mut all_folders: Vec<FolderEntry> = Vec::new();
-        let mut truncated = false;
-
-        for page in 1..=MAX_LIST_PAGES + 1 {
-            let page_str = page.to_string();
-            let url = self.api_v2_url(
-                "folder/list",
-                &[
-                    ("folder_path", &path),
-                    ("per_page", per_page),
-                    ("page", &page_str),
-                ],
-            );
-            let resp = self.get_with_retry(&url).await?;
-            let result = Self::parse_api::<FolderListResult>(resp).await?;
-            let file_count = result.files.len();
-            let folder_count = result.folders.len();
-            if page > MAX_LIST_PAGES && (file_count > 0 || folder_count > 0) {
-                truncated = true;
-                break;
-            }
-            all_files.extend(result.files);
-            all_folders.extend(result.folders);
-            if file_count < 100 && folder_count < 100 {
-                break;
-            }
+        let url = self.api_v2_url("folder/list", &[("folder_path", path)]);
+        let mut listing =
+            Self::parse_api::<FolderListResult>(self.get_with_retry(&url).await?).await?;
+        let verify = listing.files.len() >= PAGE_SIZE || listing.folders.len() >= PAGE_SIZE;
+        listing.validate(fld_id);
+        if verify && !listing.truncated {
+            listing.truncated = match self.folder_summary(fld_id).await {
+                Ok(summary) => !listing.matches_summary(&summary),
+                Err(_) => true,
+            };
         }
-
-        Ok(FolderListResult {
-            files: all_files,
-            folders: all_folders,
-            truncated,
-        })
+        Ok(listing)
     }
 
-    /// Legacy fallback path kept as a defensive compatibility path.
-    /// Uses v1 `file/list` by `fld_id` for files and v2 `folder/list` by `folder_path` for folders.
-    async fn list_folder_legacy_hybrid(
-        &self,
-        folder_path: &str,
-        fld_id: u64,
-    ) -> Result<FolderListResult, ProviderError> {
-        self.list_folder_legacy_hybrid_with_status(folder_path, fld_id)
-            .await?
-            .require_complete()
+    /// v1 folder/list pages the files only. Every page includes the same
+    /// folders. total_files excludes folders, even when total_pages is zero.
+    async fn folder_summary(&self, fld_id: u64) -> Result<FolderListResult, ProviderError> {
+        let url = self.api_url_with(
+            "folder/list",
+            &[
+                ("fld_id", &fld_id.to_string()),
+                ("per_page", &PAGE_SIZE.to_string()),
+                ("page", "1"),
+            ],
+        );
+        Self::parse_api(self.get_with_retry(&url).await?).await
     }
 
-    async fn list_folder_legacy_hybrid_with_status(
-        &self,
-        folder_path: &str,
-        fld_id: u64,
-    ) -> Result<FolderListResult, ProviderError> {
-        let fld_id_str = fld_id.to_string();
-        let path = if folder_path.is_empty() || folder_path == "/" {
-            "/".to_string()
-        } else {
-            folder_path.to_string()
-        };
-        let per_page = "100";
-
-        let files_fut = async {
-            let mut all_files: Vec<FileEntry> = Vec::new();
-            let mut truncated = false;
-            for page in 1..=MAX_LIST_PAGES + 1 {
-                let page_str = page.to_string();
-                let url = self.api_url_with(
-                    "file/list",
-                    &[
-                        ("fld_id", &fld_id_str),
-                        ("per_page", per_page),
-                        ("page", &page_str),
-                    ],
-                );
-                let resp = self.get_with_retry(&url).await?;
-                let result = Self::parse_api::<FileListResult>(resp).await?;
-                let count = result.files.len();
-                if page > MAX_LIST_PAGES && count > 0 {
-                    truncated = true;
-                    break;
-                }
-                all_files.extend(
-                    result
-                        .files
-                        .into_iter()
-                        .filter(|f| f.fld_id.is_none_or(|id| id == fld_id)),
-                );
-                if count < 100 {
-                    break;
-                }
-            }
-            Ok::<_, ProviderError>((all_files, truncated))
-        };
-
-        let folders_fut = async {
-            let mut all_folders: Vec<FolderEntry> = Vec::new();
-            let mut truncated = false;
-            for page in 1..=MAX_LIST_PAGES + 1 {
-                let page_str = page.to_string();
-                let url = self.api_v2_url(
-                    "folder/list",
-                    &[
-                        ("folder_path", &path),
-                        ("per_page", per_page),
-                        ("page", &page_str),
-                    ],
-                );
-                let resp = self.get_with_retry(&url).await?;
-                let result = Self::parse_api::<FolderListResult>(resp).await?;
-                let count = result.folders.len();
-                if page > MAX_LIST_PAGES && count > 0 {
-                    truncated = true;
-                    break;
-                }
-                all_folders.extend(result.folders);
-                if count < 100 {
-                    break;
-                }
-            }
-            Ok::<_, ProviderError>((all_folders, truncated))
-        };
-
-        let (files_result, folders_result) = tokio::join!(files_fut, folders_fut);
-
-        let (files, files_truncated) = files_result?;
-        let (folders, folders_truncated) = folders_result?;
-        Ok(FolderListResult {
-            files,
-            folders,
-            truncated: files_truncated || folders_truncated,
-        })
-    }
-
-    /// Legacy v1 list: kept for operations that still need fld_id (upload, mkdir)
-    #[allow(dead_code)]
+    /// Fall back by ID only when the preferred request failed. Check every
+    /// file page against the same total, including the last full page.
     async fn list_folder_by_id(&self, fld_id: u64) -> Result<FolderListResult, ProviderError> {
-        let fld_id_str = fld_id.to_string();
-        let per_page = "100";
-        let mut all_files: Vec<FileEntry> = Vec::new();
-        let mut all_folders: Vec<FolderEntry> = Vec::new();
-
-        for page in 1..=MAX_LIST_PAGES + 1 {
-            let page_str = page.to_string();
+        let summary = self.folder_summary(fld_id).await?;
+        let mut files = Vec::new();
+        let mut codes = HashSet::new();
+        let mut truncated = false;
+        for page in 1..=MAX_LIST_PAGES {
             let url = self.api_url_with(
                 "file/list",
                 &[
-                    ("fld_id", &fld_id_str),
-                    ("per_page", per_page),
-                    ("page", &page_str),
+                    ("fld_id", &fld_id.to_string()),
+                    ("per_page", &PAGE_SIZE.to_string()),
+                    ("page", &page.to_string()),
                 ],
             );
-            let resp = self.get_with_retry(&url).await?;
-            let result = Self::parse_api::<FileListResult>(resp).await?;
+            let result =
+                Self::parse_api::<FileListResult>(self.get_with_retry(&url).await?).await?;
             let count = result.files.len();
-            if listing_is_truncated(page, count > 0, false)? {
+            if result.results_total != summary.total_files
+                || result.results_total.is_none()
+                || result.results.is_some_and(|n| n != count)
+                || count > PAGE_SIZE
+            {
+                truncated = true;
                 break;
             }
-            all_files.extend(
-                result
-                    .files
-                    .into_iter()
-                    .filter(|f| f.fld_id.is_none_or(|id| id == fld_id)),
-            );
-            if count < 100 {
-                break;
+            for file in result.files {
+                if file.fld_id.is_some_and(|id| id != fld_id)
+                    || !file
+                        .file_code
+                        .as_ref()
+                        .is_some_and(|c| !c.is_empty() && codes.insert(c.clone()))
+                {
+                    truncated = true;
+                    break;
+                }
+                files.push(file);
             }
-        }
-
-        for page in 1..=MAX_LIST_PAGES + 1 {
-            let page_str = page.to_string();
-            let url = self.api_url_with(
-                "folder/list",
-                &[
-                    ("fld_id", &fld_id_str),
-                    ("per_page", per_page),
-                    ("page", &page_str),
-                ],
-            );
-            let resp = self.get_with_retry(&url).await?;
-            let result = Self::parse_api::<FolderListResult>(resp).await?;
-            let count = result.folders.len();
-            if listing_is_truncated(page, count > 0, false)? {
-                break;
-            }
-            all_folders.extend(result.folders);
-            if count < 100 {
+            if truncated
+                || Some(files.len()) == result.results_total
+                || count < PAGE_SIZE
+                || result
+                    .results_total
+                    .is_some_and(|total| files.len() > total)
+            {
                 break;
             }
         }
-
-        Ok(FolderListResult {
-            files: all_files,
-            folders: all_folders,
-            truncated: false,
-        })
+        let mut listing = FolderListResult {
+            files,
+            folders: summary.folders,
+            total_files: summary.total_files,
+            truncated,
+        };
+        listing.validate(fld_id);
+        listing.truncated |= !listing.contains_first_page(&summary.files);
+        Ok(listing)
     }
 
     async fn populate_cache_for(
@@ -1232,29 +1150,27 @@ impl FileLuProvider {
         require_complete: bool,
     ) -> Result<Vec<RemoteEntry>, ProviderError> {
         let allow_partial = for_display || (!require_complete && cache_only.is_some());
-        let result = match if allow_partial {
-            self.list_folder_v2_with_status(parent_path).await
-        } else {
-            self.list_folder_v2(parent_path).await
-        } {
+        let result = match self
+            .list_folder_v2_with_status(parent_path, parent_fld_id)
+            .await
+        {
             Ok(result) => result,
             Err(error) => {
                 filelu_log(&format!(
-                    "v2 folder/list failed for '{}', falling back to legacy hybrid listing: {}",
-                    parent_path, error
+                    "v2 folder/list failed, falling back to v1 by ID: {error}"
                 ));
-                if allow_partial {
-                    self.list_folder_legacy_hybrid_with_status(parent_path, parent_fld_id)
-                        .await?
-                } else {
-                    self.list_folder_legacy_hybrid(parent_path, parent_fld_id)
-                        .await?
-                }
+                self.list_folder_by_id(parent_fld_id).await?
             }
+        };
+        let result = if allow_partial {
+            result
+        } else {
+            result.require_complete()?
         };
         let truncated = result.truncated;
         if for_display && truncated {
-            let warning = "FileLu listing truncated at the page limit; unlisted names are not confirmed absent";
+            let warning =
+                "FileLu listing truncated or inconsistent; unlisted names are not confirmed absent";
             tracing::warn!("{warning}");
             super::report_warning(warning.into());
         }
@@ -1732,12 +1648,17 @@ impl FileLuProvider {
     async fn settle_upload(
         &mut self,
         dest_dir: &str,
+        fld_id: u64,
         filename: &str,
         uploaded_code: &str,
         replaced_code: Option<String>,
     ) -> Result<(), ProviderError> {
         let target = format!("{}/{}", dest_dir.trim_end_matches('/'), filename);
-        let listing = match self.list_folder_v2(dest_dir).await {
+        let listing = match self
+            .list_folder_v2_with_status(dest_dir, fld_id)
+            .await
+            .and_then(FolderListResult::require_complete)
+        {
             Ok(listing) => listing,
             Err(e) => {
                 warn_user(format!(
@@ -2842,6 +2763,7 @@ impl StorageProvider for FileLuProvider {
         // The file is stored: a Stop does not keep it from its name.
         super::copy_stop::finish_anyway(self.settle_upload(
             &dest_dir,
+            fld_id,
             &filename,
             &uploaded_file_code,
             replaced_code,
@@ -3837,19 +3759,196 @@ mod tests {
     struct CapFixture {
         provider: FileLuProvider,
         server: tokio::task::JoinHandle<()>,
-        lookaheads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        cap_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         mutations: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
         fallbacks: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
-    async fn cap_fixture(force_hybrid: bool) -> CapFixture {
+    fn listing_rows(start: usize, count: usize) -> Vec<serde_json::Value> {
+        (start..start+count).map(|i| serde_json::json!({"name":format!("f{i}"),"file_code":format!("c{i}"),"fld_id":0})).collect()
+    }
+
+    #[tokio::test]
+    async fn measured_filelu_unpaged_listing_matches_the_directory_once() {
+        use std::sync::{Arc, Mutex};
+        for (files, folders) in [
+            (100, 0),
+            (0, 0),
+            (99, 0),
+            (101, 0),
+            (250, 0),
+            (0, 120),
+            (250, 120),
+        ] {
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let seen = requests.clone();
+            let (mut p, _) = provider_against(move |_, path, q| {
+                seen.lock().unwrap().push((
+                    path.to_owned(),
+                    q.contains_key("page") || q.contains_key("per_page"),
+                ));
+                let dirs: Vec<_> = (1..=folders)
+                    .map(|i| serde_json::json!({"fld_id":i,"name":format!("d{i}")}))
+                    .collect();
+                let mut result = serde_json::json!({"folders":dirs,"files":listing_rows(0,files)});
+                if path == "/api/folder/list" {
+                    result["files"] = serde_json::json!(listing_rows(0, files.min(100)));
+                    result["total_files"] = serde_json::json!(files);
+                }
+                serde_json::json!({"status":200,"result":result}).to_string()
+            })
+            .await;
+            let warnings = super::super::CallWarnings::default();
+            let entries = warnings.scope(p.list_for_display("/")).await.unwrap();
+            assert_eq!(entries.len(), files + folders);
+            assert_eq!(
+                entries
+                    .iter()
+                    .map(|e| &e.name)
+                    .collect::<std::collections::HashSet<_>>()
+                    .len(),
+                entries.len()
+            );
+            assert!(warnings.take().is_empty());
+            let calls = requests.lock().unwrap();
+            assert_eq!(calls[0], ("/apiv2/folder/list".into(), false));
+            assert_eq!(calls.len(), 1 + usize::from(files >= 100 || folders >= 100));
+            if calls.len() == 2 {
+                assert_eq!(calls[1].0, "/api/folder/list");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn measured_filelu_uncertain_listing_warns_and_blocks_decisions() {
+        for case in ["short", "missing", "folders", "duplicate", "unavailable"] {
+            let (mut p, writes) = provider_against(move |_, path, _| {
+                let v2 = path == "/apiv2/folder/list";
+                if !v2 && case == "unavailable" {
+                    return r#"!400 {"status":400}"#.into();
+                }
+                let mut rows = listing_rows(0, 100);
+                if v2 && case == "duplicate" {
+                    rows[99] = rows[0].clone();
+                }
+                let mut result = serde_json::json!({"files":rows,"folders":[]});
+                if !v2 {
+                    if case != "missing" {
+                        result["total_files"] =
+                            serde_json::json!(if case == "short" { 250 } else { 100 });
+                    }
+                    if case == "folders" {
+                        result["folders"] = serde_json::json!([{"fld_id":1,"name":"lost"}]);
+                    }
+                }
+                serde_json::json!({"status":200,"result":result}).to_string()
+            })
+            .await;
+            let warnings = super::super::CallWarnings::default();
+            let entries = warnings.scope(p.list_for_display("/")).await.unwrap();
+            assert_eq!(
+                entries.len(),
+                if case == "duplicate" { 99 } else { 100 },
+                "{case}"
+            );
+            assert!(warnings.take().iter().any(|w| w.contains("truncat")));
+            assert!(matches!(
+                p.list("/").await,
+                Err(ProviderError::ParseError(_))
+            ));
+            assert!(p.exists("/absent").await.is_err());
+            assert!(p.delete("/absent").await.is_err());
+            assert!(writes.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn measured_filelu_v1_pages_only_files_and_rejects_overlap_or_wrong_totals() {
+        for case in [
+            "complete", "repeat", "overlap", "short", "changed", "foreign",
+        ] {
+            let (p, _) = provider_against(move |_, path, q| {
+                let page: usize = q.get("page").map_or(1, |s| s.parse().unwrap());
+                let result = if path == "/api/file/list" {
+                    let start = (page - 1) * PAGE_SIZE;
+                    let count = 250_usize.saturating_sub(start).min(PAGE_SIZE);
+                    let mut rows = listing_rows(start, count);
+                    if page == 2 {
+                        match case {
+                            "repeat" => rows = listing_rows(0, 100),
+                            "overlap" => rows[0] = listing_rows(99, 1).remove(0),
+                            "short" => rows.clear(),
+                            "foreign" => rows[0]["fld_id"] = serde_json::json!(9),
+                            _ => (),
+                        }
+                    }
+                    let total = if page == 2 && case == "changed" { 200 } else { 250 };
+                    serde_json::json!({"files":rows,"results":rows.len(),"results_total":total})
+                } else {
+                    let dirs: Vec<_> = (1..=120)
+                        .map(|i| serde_json::json!({"fld_id":i,"name":format!("d{i}")}))
+                        .collect();
+                    serde_json::json!({"folders":dirs,"total_files":250,"files":listing_rows(0,100)})
+                };
+                serde_json::json!({"status":200,"result":result}).to_string()
+            }).await;
+            let result = p
+                .list_folder_by_id(0)
+                .await
+                .and_then(FolderListResult::require_complete);
+            if case == "complete" {
+                let listing = result.unwrap();
+                assert_eq!((listing.files.len(), listing.folders.len()), (250, 120));
+            } else {
+                assert!(result.is_err(), "{case}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn measured_filelu_incomplete_sync_keeps_local_orphan() {
+        use crate::sync::{sync_tree_core, NoopProgressSink, SyncDirection, SyncOptions};
+        let (p, writes) = provider_against(|_, _, _| {
+            serde_json::json!({"status":200,"result":{
+                "files":[{"name":"visible","file_code":"ok","size":1}],
+                "folders":[],"total_files":2
+            }})
+            .to_string()
+        })
+        .await;
+        let mut provider: Box<dyn StorageProvider> = Box::new(p);
+        let local = tempfile::tempdir().unwrap();
+        let hidden = local.path().join("hidden");
+        std::fs::write(&hidden, b"x").unwrap();
+        std::fs::write(local.path().join("visible"), b"x").unwrap();
+        let options = SyncOptions {
+            direction: SyncDirection::Download,
+            delete_orphans: true,
+            dry_run: false,
+            ..Default::default()
+        };
+        let result = sync_tree_core(
+            &mut provider,
+            local.path().to_str().unwrap(),
+            "/",
+            &options,
+            &mut NoopProgressSink,
+        )
+        .await;
+        assert!(hidden.exists());
+        assert_eq!(result.deleted, 0);
+        assert!(!result.errors.is_empty());
+        assert!(writes.lock().unwrap().is_empty());
+    }
+
+    async fn cap_fixture(force_v1: bool) -> CapFixture {
         use std::sync::{
             atomic::{AtomicUsize, Ordering},
             Arc,
         };
-        let lookaheads = Arc::new(AtomicUsize::new(0));
-        let seen = lookaheads.clone();
+        let cap_reads = Arc::new(AtomicUsize::new(0));
+        let seen = cap_reads.clone();
         let writes = Arc::new(AtomicUsize::new(0));
         let changed = writes.clone();
         let mutations = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -3858,32 +3957,80 @@ mod tests {
         let fallbacks = Arc::new(AtomicUsize::new(0));
         let fallback_seen = fallbacks.clone();
         let app = axum::Router::new().fallback(axum::routing::get(move |uri: axum::http::Uri| {
-            let seen=seen.clone(); let changed=changed.clone(); let first_big=first_big.clone(); let fallback_seen=fallback_seen.clone(); let mutation_seen=mutation_seen.clone();
+            let seen = seen.clone();
+            let changed = changed.clone();
+            let first_big = first_big.clone();
+            let fallback_seen = fallback_seen.clone();
+            let mutation_seen = mutation_seen.clone();
             async move {
                 let url = reqwest::Url::parse(&format!("http://fixture{uri}")).unwrap();
-                let q: HashMap<String,String> = url.query_pairs().into_owned().collect();
-                let page: u32 = q.get("page").map(String::as_str).unwrap_or("1").parse().unwrap();
+                let q: HashMap<String, String> = url.query_pairs().into_owned().collect();
+                let page: u32 = q
+                    .get("page")
+                    .map(String::as_str)
+                    .unwrap_or("1")
+                    .parse()
+                    .unwrap();
                 let path = q.get("folder_path").map(String::as_str).unwrap_or("/");
                 let is_files = uri.path() == "/api/file/list";
                 let is_folder = uri.path() == "/apiv2/folder/list";
-                if !is_files && !is_folder {
-                    changed.fetch_add(1,Ordering::SeqCst);
+                let summary = uri.path() == "/api/folder/list";
+                if !is_files && !is_folder && !summary {
+                    changed.fetch_add(1, Ordering::SeqCst);
                     mutation_seen.lock().unwrap().push(uri.path().to_string());
-                    return (axum::http::StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({"status":400,"msg":"unexpected mutation"})));
+                    return (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        axum::Json(serde_json::json!({"status":400,"msg":"unexpected mutation"})),
+                    );
                 }
-                let big = path == "/big" || (is_files && q.get("fld_id").is_some_and(|id| id == "1"));
-                if big && page == 101 { seen.fetch_add(1,Ordering::SeqCst); }
-                if force_hybrid && is_folder && path == "/big" && first_big.fetch_add(1,Ordering::SeqCst) == 0 {
-                    fallback_seen.fetch_add(1,Ordering::SeqCst);
-                    return (axum::http::StatusCode::BAD_REQUEST, axum::Json(serde_json::json!({"status":400,"msg":"use legacy listing"})));
+                let big =
+                    path == "/big" || (!is_folder && q.get("fld_id").is_some_and(|id| id == "1"));
+                if big && (is_folder || (is_files && page == MAX_LIST_PAGES)) {
+                    seen.fetch_add(1, Ordering::SeqCst);
                 }
-                let files: Vec<_> = if big {
-                    (0..100).map(|i| serde_json::json!({"name":format!("file-{page}-{i}"),"file_code":format!("code-{page}-{i}"),"fld_id":1})).collect()
-                } else {vec![]};
-                let folders = if is_folder && path == "/" { serde_json::json!([{"fld_id":1,"name":"big"}]) }
-                    else if is_folder && path == "/big" && page == 1 { serde_json::json!([{"fld_id":2,"name":"child"}]) }
-                    else {serde_json::json!([])};
-                (axum::http::StatusCode::OK, axum::Json(serde_json::json!({"status":200,"msg":"OK","result":{"files":files,"folders":folders}})))
+                if force_v1
+                    && is_folder
+                    && path == "/big"
+                    && first_big.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    fallback_seen.fetch_add(1, Ordering::SeqCst);
+                    return (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        axum::Json(serde_json::json!({"status":400,"msg":"use legacy listing"})),
+                    );
+                }
+                let files = if big {
+                    cap_rows(
+                        page,
+                        if is_folder {
+                            MAX_LIST_ENTRIES + 1
+                        } else {
+                            PAGE_SIZE
+                        },
+                        1,
+                    )
+                } else {
+                    vec![]
+                };
+                let folders = if is_folder && path == "/" {
+                    serde_json::json!([{"fld_id":1,"name":"big"}])
+                } else if big && !is_files {
+                    serde_json::json!([{"fld_id":2,"name":"child"}])
+                } else {
+                    serde_json::json!([])
+                };
+                let mut result = serde_json::json!({"files":files,"folders":folders});
+                if big && !is_folder {
+                    result[if summary {
+                        "total_files"
+                    } else {
+                        "results_total"
+                    }] = serde_json::json!(MAX_LIST_ENTRIES + 1);
+                }
+                (
+                    axum::http::StatusCode::OK,
+                    axum::Json(serde_json::json!({"status":200,"msg":"OK","result":result})),
+                )
             }
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3898,7 +4045,7 @@ mod tests {
         CapFixture {
             provider,
             server,
-            lookaheads,
+            cap_reads,
             writes,
             mutations,
             fallbacks,
@@ -3928,14 +4075,14 @@ mod tests {
         for display in [true, false] {
             let mut f = cap_fixture(false).await;
             let target = cache_a_capped_child(&mut f, display).await;
-            let before = f.lookaheads.load(Ordering::SeqCst);
+            let before = f.cap_reads.load(Ordering::SeqCst);
             let outcome = f.provider.path_is_taken(&target).await;
             assert!(
                 matches!(outcome, Err(ProviderError::ParseError(_))),
                 "cached prefix must not settle a strict destination: {outcome:?}"
             );
             assert!(
-                f.lookaheads.load(Ordering::SeqCst) > before,
+                f.cap_reads.load(Ordering::SeqCst) > before,
                 "strict lookup must refresh the listing"
             );
             // Ordinary positive lookup retains its cache and browsing behavior.
@@ -4019,15 +4166,15 @@ mod tests {
         server.abort();
     }
 
-    async fn positive_cap_navigation(force_hybrid: bool) {
+    async fn positive_cap_navigation(force_v1: bool) {
         use std::sync::atomic::Ordering;
-        let mut f = cap_fixture(force_hybrid).await;
+        let mut f = cap_fixture(force_v1).await;
         let outcome = f.provider.cd("/big/child").await;
         assert!(
-            f.lookaheads.load(Ordering::SeqCst) > 0,
-            "must reach the nonempty lookahead"
+            f.cap_reads.load(Ordering::SeqCst) > 0,
+            "must reach the oversized listing"
         );
-        if force_hybrid {
+        if force_v1 {
             assert!(
                 f.fallbacks.load(Ordering::SeqCst) > 0,
                 "must exercise legacy fallback"
@@ -4052,15 +4199,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn r47_cap_hybrid_positive_navigation_uses_the_capped_prefix() {
+    async fn r47_cap_v1_positive_navigation_uses_the_capped_prefix() {
         positive_cap_navigation(true).await;
     }
 
     #[tokio::test]
     async fn r47_cap_missing_names_and_occupant_guards_stay_uncertain() {
         use std::sync::atomic::Ordering;
-        for force_hybrid in [false, true] {
-            let mut f = cap_fixture(force_hybrid).await;
+        for force_v1 in [false, true] {
+            let mut f = cap_fixture(force_v1).await;
             assert!(matches!(
                 f.provider.exists("/big/not-in-prefix").await,
                 Err(ProviderError::ParseError(_))
@@ -4097,15 +4244,41 @@ mod tests {
         }
     }
 
+    fn cap_rows(page: u32, count: usize, fld_id: u64) -> Vec<serde_json::Value> {
+        (0..count).map(|offset|{
+            let p=page as usize+offset/PAGE_SIZE;
+            let i=offset%PAGE_SIZE;
+            serde_json::json!({"name":format!("file-{p}-{i}"),"file_code":format!("code-{p}-{i}"),"fld_id":fld_id})
+        }).collect()
+    }
+
     async fn r47_review_filelu_paged(
-        empty_after_cap: bool,
+        exact_cap: bool,
     ) -> (FileLuProvider, tokio::task::JoinHandle<()>) {
-        let app = axum::Router::new().fallback(axum::routing::get(move |uri: axum::http::Uri| async move {
-            let page: u32 = uri.query().unwrap_or("").split('&').find_map(|q| q.strip_prefix("page=")).unwrap_or("1").parse().unwrap();
-            let empty = empty_after_cap && page > MAX_LIST_PAGES;
-            let files: Vec<_> = (0..if empty {0} else {100}).map(|i| serde_json::json!({"name":format!("file-{page}-{i}"),"file_code":format!("code-{page}-{i}"),"fld_id":0})).collect();
-            axum::Json(serde_json::json!({"status":200,"msg":"OK","result":{"files":files,"folders":[]}}))
-        }));
+        let app = axum::Router::new().fallback(axum::routing::get(
+            move |uri: axum::http::Uri| async move {
+                let page: u32 = uri
+                    .query()
+                    .unwrap_or("")
+                    .split('&')
+                    .find_map(|q| q.strip_prefix("page="))
+                    .unwrap_or("1")
+                    .parse()
+                    .unwrap();
+                let total = MAX_LIST_ENTRIES + usize::from(!exact_cap);
+                let v2 = uri.path() == "/apiv2/folder/list";
+                let files = cap_rows(page, if v2 { total } else { PAGE_SIZE }, 0);
+                let mut result = serde_json::json!({"files":files,"folders":[]});
+                if !v2 {
+                    result[if uri.path() == "/api/file/list" {
+                        "results_total"
+                    } else {
+                        "total_files"
+                    }] = serde_json::json!(total);
+                }
+                axum::Json(serde_json::json!({"status":200,"msg":"OK","result":result}))
+            },
+        ));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -4142,18 +4315,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn r47_review_filelu_exact_cap_completes_with_an_empty_lookahead() {
+    async fn r47_review_filelu_exact_cap_completes_with_confirmed_total() {
         let (p, server) = r47_review_filelu_paged(true).await;
-        assert_eq!(p.list_folder_v2("/").await.unwrap().files.len(), 10_000);
         assert_eq!(
-            p.list_folder_legacy_hybrid("/", 0)
+            p.list_folder_v2_with_status("/", 0)
                 .await
+                .unwrap()
+                .require_complete()
                 .unwrap()
                 .files
                 .len(),
             10_000
         );
-        assert_eq!(p.list_folder_by_id(0).await.unwrap().files.len(), 10_000);
+        assert_eq!(
+            p.list_folder_by_id(0)
+                .await
+                .unwrap()
+                .require_complete()
+                .unwrap()
+                .files
+                .len(),
+            10_000
+        );
         server.abort();
     }
 
@@ -4195,7 +4378,10 @@ mod tests {
         provider.connected = true;
         provider.api_origin_override = Some(format!("http://{addr}"));
         assert!(matches!(
-            provider.list_folder_v2("/").await,
+            provider
+                .list_folder_v2_with_status("/", 0)
+                .await
+                .and_then(FolderListResult::require_complete),
             Err(ProviderError::ParseError(_))
         ));
         // The fallback must not turn the same capped listing into absence.
@@ -6436,8 +6622,8 @@ mod tests {
     #[tokio::test]
     async fn copy_preflight_rejects_capped_destination_without_mutation() {
         use std::sync::atomic::Ordering;
-        for hybrid in [false, true] {
-            let mut f = cap_fixture(hybrid).await;
+        for force_v1 in [false, true] {
+            let mut f = cap_fixture(force_v1).await;
             f.provider.path_cache.insert(
                 "/source.txt".into(),
                 CacheEntry {
@@ -6456,7 +6642,7 @@ mod tests {
                 .await;
             f.server.abort();
             assert!(
-                f.lookaheads.load(Ordering::SeqCst) > 0,
+                f.cap_reads.load(Ordering::SeqCst) > 0,
                 "destination lookup must reach the cap"
             );
             assert!(
@@ -7463,7 +7649,7 @@ mod tests {
                     r#"{"status":200,"result":{"files":[],"folders":[]}}"#.to_string()
                 }
                 "/apiv2/folder/list" => {
-                    // Every page full: the listing never ends.
+                    // A full prefix without a matching v1 summary.
                     let page = query.get("page").cloned().unwrap_or_default();
                     let mut files: Vec<_> = (0..100)
                         .map(|i| serde_json::json!({"name": format!("p{page}-{i}"), "file_code": format!("C{page}-{i}")}))
