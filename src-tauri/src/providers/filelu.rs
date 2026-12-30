@@ -1184,30 +1184,37 @@ impl FileLuProvider {
         require_complete: bool,
     ) -> Result<Vec<RemoteEntry>, ProviderError> {
         let allow_partial = for_display || (!require_complete && cache_only.is_some());
-        let result = match self
+        let first = self
             .list_folder_v2_with_status(parent_path, parent_fld_id)
-            .await
+            .await;
+        // A moved or replaced directory can leave a stale ID even when v2
+        // succeeds by path. Segment walks already have a fresh parent ID.
+        let previous_id = parent_fld_id;
+        if cache_only.is_none()
+            && Self::normalize_path(parent_path) != "/"
+            && !matches!(&first, Ok(listing) if !listing.truncated)
         {
+            self.invalidate_cache_under(parent_path);
+            let folder = Box::pin(self.resolve_path_entry_with(parent_path, false, false)).await?;
+            if !folder.is_dir {
+                return Err(ProviderError::InvalidPath(format!(
+                    "Not a directory: {parent_path}"
+                )));
+            }
+            parent_fld_id = folder.fld_id;
+        }
+        let result = match first {
+            // Only a different ID warrants a new read. Preserve uncertainty
+            // for the original ID, including a failed summary check.
+            Ok(_) if previous_id != parent_fld_id => {
+                self.list_folder_v2_with_status(parent_path, parent_fld_id)
+                    .await?
+            }
             Ok(result) => result,
             Err(error) => {
                 filelu_log(&format!(
                     "v2 folder/list failed, falling back to v1 by ID: {error}"
                 ));
-                // A cached ID survives a remote move. Resolve the path from
-                // root before using v1 or caching children under that path.
-                // Segment walks (cache_only) already have a fresh parent ID
-                // and never re-enter this branch.
-                if cache_only.is_none() && Self::normalize_path(parent_path) != "/" {
-                    self.invalidate_cache_under(parent_path);
-                    let folder =
-                        Box::pin(self.resolve_path_entry_with(parent_path, false, false)).await?;
-                    if !folder.is_dir {
-                        return Err(ProviderError::InvalidPath(format!(
-                            "Not a directory: {parent_path}"
-                        )));
-                    }
-                    parent_fld_id = folder.fld_id;
-                }
                 self.list_folder_by_id(parent_fld_id).await?
             }
         };
@@ -4096,6 +4103,69 @@ mod tests {
                 "converges" => assert_eq!(result.unwrap()[0].name, "fresh"),
                 "matches" => assert_eq!(result.unwrap().len(), 100),
                 _ => assert!(matches!(result, Err(ProviderError::ParseError(_)))),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn review_filelu_replaced_folder_rechecks_only_a_changed_id() {
+        use std::sync::{Arc, Mutex};
+        for display in [false, true] {
+            for (current, count) in [(8, 100), (8, 1), (7, 100)] {
+                let paths = Arc::new(Mutex::new(Vec::new()));
+                let seen = paths.clone();
+                let (mut p, writes) = provider_against(move |_, path, q| {
+                    let mut files = listing_rows(0, count);
+                    for file in &mut files {
+                        if count == 1 {
+                            file["fld_id"] = serde_json::json!(current);
+                        } else {
+                            file.as_object_mut().unwrap().remove("fld_id");
+                        }
+                    }
+                    let result = if path == "/apiv2/folder/list" {
+                        seen.lock().unwrap().push(q["folder_path"].clone());
+                        if q["folder_path"] == "/" {
+                            serde_json::json!({"folders":[{"name":"work","fld_id":current}],"files":[]})
+                        } else {
+                            serde_json::json!({"folders":[],"files":files})
+                        }
+                    } else if q["fld_id"] == "8" {
+                        serde_json::json!({"folders":[],"files":files,"total_files":count})
+                    } else {
+                        serde_json::json!({"folders":[],"files":[],"total_files":0})
+                    };
+                    serde_json::json!({"status":200,"result":result}).to_string()
+                }).await;
+                let mut old = p.resolve_path_entry("/").await.unwrap();
+                old.fld_id = 7;
+                p.path_cache.insert("/work".into(), old.clone());
+                p.path_cache.insert("/work/stale".into(), old);
+                let warnings = crate::providers::CallWarnings::default();
+                let result = if display {
+                    warnings.scope(p.list_for_display("/work")).await
+                } else {
+                    p.list("/work").await
+                };
+                if current == 8 {
+                    assert_eq!(result.unwrap().len(), count);
+                    assert!(warnings.take().is_empty());
+                    assert_eq!(p.path_cache["/work"].fld_id, 8);
+                    assert_eq!(p.path_cache["/work/f0"].fld_id, 8);
+                    assert!(!p.path_cache.contains_key("/work/stale"));
+                    let paths = paths.lock().unwrap();
+                    assert_eq!(paths.last().unwrap(), "/work");
+                    assert_eq!(paths.iter().filter(|path| *path == "/").count(), 1);
+                } else {
+                    if display {
+                        assert_eq!(result.unwrap().len(), count);
+                        assert!(!warnings.take().is_empty());
+                    } else {
+                        assert!(matches!(result, Err(ProviderError::ParseError(_))));
+                    }
+                    assert_eq!(paths.lock().unwrap().last().unwrap(), "/");
+                }
+                assert!(writes.lock().unwrap().is_empty());
             }
         }
     }
