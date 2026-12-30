@@ -80894,15 +80894,25 @@ async fn execute_cross_profile_plan(
                 }
                 Ok(false) => {}
                 Err(e) => {
+                    failed += 1;
+                    failures.push(serde_json::json!({
+                        "source_path": entry.source_path,
+                        "dest_path": entry.dest_path,
+                        "error": ftp_client_gui_lib::cross_profile_transfer::skip_existing_probe_message(
+                            &entry.dest_path,
+                            &e,
+                        ),
+                    }));
                     if !quiet {
                         eprintln!(
-                            "  [{}/{}] {} skip-existing check failed: {}, transferring anyway",
+                            "  [{}/{}] {} ... FAILED (skip-existing check: {})",
                             idx + 1,
                             total,
                             entry.display_name,
                             e
                         );
                     }
+                    continue;
                 }
             }
         }
@@ -81012,6 +81022,257 @@ async fn execute_cross_profile_plan(
         duration_ms: start.elapsed().as_millis() as u64,
         dry_run: false,
     })
+}
+
+#[cfg(test)]
+mod cross_profile_skip_tests {
+    use super::*;
+    use ftp_client_gui_lib::cross_profile_transfer::{
+        CrossProfileTransferEntry, CrossProfileTransferPlan,
+    };
+
+    struct MockPeer {
+        stat_error: Option<ProviderError>,
+        existing_match: bool,
+        stat_calls: usize,
+        uploads: usize,
+    }
+
+    impl MockPeer {
+        fn source() -> Self {
+            Self {
+                stat_error: None,
+                existing_match: false,
+                stat_calls: 0,
+                uploads: 0,
+            }
+        }
+        fn dest(stat_error: Option<ProviderError>, existing_match: bool) -> Self {
+            Self {
+                stat_error,
+                existing_match,
+                stat_calls: 0,
+                uploads: 0,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl StorageProvider for MockPeer {
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+        fn provider_type(&self) -> ProviderType {
+            ProviderType::Sftp
+        }
+        fn display_name(&self) -> String {
+            "mock-peer".to_string()
+        }
+        async fn connect(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn disconnect(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        fn is_connected(&self) -> bool {
+            true
+        }
+        async fn list(&mut self, _path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
+            Ok(Vec::new())
+        }
+        async fn pwd(&mut self) -> Result<String, ProviderError> {
+            Ok("/".to_string())
+        }
+        async fn cd(&mut self, _path: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn cd_up(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn download(
+            &mut self,
+            _remote_path: &str,
+            local_path: &str,
+            _progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+        ) -> Result<(), ProviderError> {
+            std::fs::write(local_path, b"hello").map_err(ProviderError::IoError)
+        }
+        async fn download_checked(
+            &mut self,
+            remote_path: &str,
+            local_path: &str,
+            _size_hint: Option<u64>,
+            on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+        ) -> Result<(), ProviderError> {
+            self.download(remote_path, local_path, on_progress).await
+        }
+        async fn download_to_bytes(
+            &mut self,
+            _remote_path: &str,
+        ) -> Result<Vec<u8>, ProviderError> {
+            Ok(b"hello".to_vec())
+        }
+        async fn upload(
+            &mut self,
+            _local_path: &str,
+            _remote_path: &str,
+            _progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+        ) -> Result<(), ProviderError> {
+            self.uploads += 1;
+            Ok(())
+        }
+        async fn mkdir(&mut self, _path: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn delete(&mut self, _path: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn rmdir(&mut self, _path: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn rmdir_recursive(&mut self, _path: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn rename(&mut self, _from: &str, _to: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn stat(&mut self, path: &str) -> Result<RemoteEntry, ProviderError> {
+            self.stat_calls += 1;
+            if let Some(err) = self.stat_error.take() {
+                return Err(err);
+            }
+            if self.existing_match || self.uploads > 0 {
+                return Ok(RemoteEntry::file("f.bin".into(), path.into(), 5));
+            }
+            Err(ProviderError::NotFound(path.into()))
+        }
+        async fn size(&mut self, path: &str) -> Result<u64, ProviderError> {
+            Ok(self.stat(path).await?.size)
+        }
+        async fn exists(&mut self, _path: &str) -> Result<bool, ProviderError> {
+            Ok(true)
+        }
+        async fn keep_alive(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn server_info(&mut self) -> Result<String, ProviderError> {
+            Ok("mock-peer".into())
+        }
+    }
+
+    fn plan() -> CrossProfileTransferPlan {
+        CrossProfileTransferPlan {
+            source_profile: "src".into(),
+            dest_profile: "dst".into(),
+            entries: vec![CrossProfileTransferEntry {
+                source_path: "/src/f.bin".into(),
+                dest_path: "/dst/f.bin".into(),
+                display_name: "f.bin".into(),
+                size: 5,
+                modified: None,
+                is_dir: false,
+            }],
+            directories: Vec::new(),
+            total_files: 1,
+            total_bytes: 5,
+        }
+    }
+
+    fn run_with_cli_stack<F: std::future::Future<Output = ()> + Send + 'static>(fut: F) {
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("tokio runtime")
+                    .block_on(fut);
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("test thread panicked");
+    }
+
+    #[test]
+    fn cli_skip_existing_probe_error_fails_without_upload_or_retry() {
+        run_with_cli_stack(async {
+            let cli = Cli::try_parse_from(["aeroftp", "profiles"]).expect("cli args");
+            let errors = vec![
+                ProviderError::PermissionDenied("acl denied by destination".into()),
+                ProviderError::NetworkError("socket reset while stat".into()),
+                ProviderError::ServerError("503 storage unavailable".into()),
+            ];
+            for probe_err in errors {
+                let exact_reason = probe_err.to_string();
+                let mut source = MockPeer::source();
+                let mut dest = MockPeer::dest(Some(probe_err), false);
+                let summary = execute_cross_profile_plan(
+                    &mut source,
+                    &mut dest,
+                    &plan(),
+                    true,
+                    &cli,
+                    true,
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .await
+                .expect("per-file probe failure is reported in summary");
+                assert_eq!(summary.failed_files, 1);
+                assert_eq!(summary.transferred_files, 0);
+                assert_eq!(summary.skipped_files, 0);
+                assert_eq!(summary.failures.len(), 1);
+                let recorded = summary.failures[0]["error"].as_str().unwrap_or_default();
+                assert!(recorded.contains(&exact_reason), "{recorded}");
+                assert!(recorded.contains("/dst/f.bin"), "{recorded}");
+                assert_eq!(dest.uploads, 0, "failed probe must never upload");
+                assert_eq!(dest.stat_calls, 1, "failed probe must not be retried");
+            }
+        });
+    }
+
+    #[test]
+    fn cli_skip_existing_not_found_copies_and_matching_file_skips() {
+        run_with_cli_stack(async {
+            let cli = Cli::try_parse_from(["aeroftp", "profiles"]).expect("cli args");
+            let mut source = MockPeer::source();
+            let mut missing =
+                MockPeer::dest(Some(ProviderError::NotFound("/dst/f.bin".into())), false);
+            let summary = execute_cross_profile_plan(
+                &mut source,
+                &mut missing,
+                &plan(),
+                true,
+                &cli,
+                true,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .expect("missing destination copies");
+            assert_eq!(summary.transferred_files, 1);
+            assert_eq!(summary.failed_files, 0);
+            assert_eq!(summary.skipped_files, 0);
+            assert!(summary.failures.is_empty());
+            assert_eq!(missing.uploads, 1);
+
+            let mut source2 = MockPeer::source();
+            let mut present = MockPeer::dest(None, true);
+            let summary = execute_cross_profile_plan(
+                &mut source2,
+                &mut present,
+                &plan(),
+                true,
+                &cli,
+                true,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .expect("existing match skips");
+            assert_eq!(summary.skipped_files, 1);
+            assert_eq!(summary.transferred_files, 0);
+            assert_eq!(summary.failed_files, 0);
+            assert_eq!(present.uploads, 0);
+        });
+    }
 }
 
 /// Open a saved profile the way `ls` and `put` do: OAuth tokens from the

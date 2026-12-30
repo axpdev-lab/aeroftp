@@ -2980,7 +2980,11 @@ async fn transfer_one(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolErro
             }
             Ok(false) => {}
             Err(e) => {
-                tracing::debug!("skip_existing probe failed (continuing): {e}");
+                let message =
+                    crate::cross_profile_transfer::skip_existing_probe_message(&dst_path, &e);
+                let _ = src_provider.disconnect().await;
+                let _ = dst_provider.disconnect().await;
+                return Err(ToolError::Exec(message));
             }
         }
     }
@@ -3204,7 +3208,25 @@ async fn transfer_tree(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolErr
                 }
                 Ok(false) => {}
                 Err(e) => {
-                    tracing::debug!("skip_existing probe failed (continuing): {e}");
+                    failed_files += 1;
+                    errors.push(json!({
+                        "source_path": entry.source_path,
+                        "error": crate::cross_profile_transfer::skip_existing_probe_message(
+                            &entry.dest_path,
+                            &e,
+                        ),
+                    }));
+                    let done = transferred_files + skipped_files + failed_files;
+                    if cadence.admit(files_pct(done), done >= total_planned) {
+                        ctx.event_sink()
+                            .emit_tool_progress(&crate::ai_core::ToolProgress {
+                                tool: "aeroftp_transfer_tree".to_string(),
+                                current: done as u32,
+                                total: total_planned as u32,
+                                item: entry.source_path.clone(),
+                            });
+                    }
+                    continue;
                 }
             }
         }

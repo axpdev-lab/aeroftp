@@ -440,7 +440,8 @@ async fn collect_tree(
 /// Missing or incomparable times fall back to size, as in one-way sync.
 ///
 /// Returns `Ok(true)` to skip, `Ok(false)` to transfer, or propagates errors
-/// (except NotFound, which means "not present → transfer").
+/// (except NotFound, which means "not present → transfer"). Callers must fail
+/// the file on `Err` instead of copying over a destination they could not check.
 pub async fn should_skip_existing(
     source_precision: Option<std::time::Duration>,
     dest: &mut dyn StorageProvider,
@@ -469,6 +470,13 @@ pub async fn should_skip_existing(
         Err(ProviderError::NotFound(_)) => Ok(false),
         Err(err) => Err(err),
     }
+}
+
+/// User-facing reason for a failed skip-existing destination probe. Every
+/// cross-profile caller reports this failure verbatim rather than copying
+/// over a destination file whose existence it could not verify.
+pub fn skip_existing_probe_message(dest_path: &str, err: &ProviderError) -> String {
+    format!("skip-existing check failed for {dest_path}: {err}")
 }
 
 /// The titles of this Immich account that a path does not name exactly: one

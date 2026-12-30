@@ -564,11 +564,33 @@ pub async fn dispatch_gui_tool(
             }
             for entry in &plan.entries {
                 if skip_existing {
-                    if let Ok(true) =
-                        should_skip_existing(source_provider.mtime_precision(), dest_provider.as_mut(), &entry.dest_path, entry).await
+                    match should_skip_existing(
+                        source_provider.mtime_precision(),
+                        dest_provider.as_mut(),
+                        &entry.dest_path,
+                        entry,
+                    )
+                    .await
                     {
-                        skipped += 1;
-                        continue;
+                        Ok(true) => {
+                            skipped += 1;
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            failed += 1;
+                            if errors.len() < 5 {
+                                errors.push(format!(
+                                    "{}: {}",
+                                    entry.display_name,
+                                    crate::cross_profile_transfer::skip_existing_probe_message(
+                                        &entry.dest_path,
+                                        &e,
+                                    )
+                                ));
+                            }
+                            continue;
+                        }
                     }
                 }
                 match copy_one_file(
