@@ -1636,8 +1636,9 @@ mod tests {
         assert!(err.contains("overlay not applied"), "{err}");
     }
 
-    /// The README says that the temporary file of a copy is removed when the
-    /// copy ends, also after an error or a stop.
+    /// The README says that AeroFTP tries to remove the temporary file of a
+    /// copy when the copy ends, also after an error or a stop. Where the
+    /// removal can succeed, as here, no file is left.
     #[tokio::test]
     async fn the_temporary_file_is_gone_after_a_copy_an_error_and_a_stop() {
         use crate::providers::RemoteEntry;
