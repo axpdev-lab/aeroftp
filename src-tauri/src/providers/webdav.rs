@@ -5433,6 +5433,12 @@ impl WebDavProvider {
                                 .to_string();
                             let name = if displayname.is_empty() {
                                 leaf
+                            } else if displayname.trim() == leaf.trim() {
+                                // A displayname that already names the href leaf is
+                                // literal: never percent-decode it a second time, or
+                                // `pct%25.txt` collides with a real `pct%.txt` and
+                                // literal `%20` or `%2F` turn into space or slash.
+                                leaf
                             } else {
                                 let shown = urlencoding::decode(&displayname)
                                     .unwrap_or_else(|_| displayname.as_str().into())
@@ -6136,6 +6142,35 @@ fn extract_nextcloud_userid(path: &str) -> Option<String> {
     } else {
         Some(user.to_string())
     }
+}
+
+/// Unix seconds of a local file's modification time, for `X-OC-Mtime`.
+///
+/// `None` when the time is unreadable or not later than one day after the
+/// epoch: Nextcloud answers such a value with an error, and a file dated 1970
+/// (a reproducible build, an unpacked archive) must still upload.
+fn local_mtime_unix_secs(modified: Option<std::time::SystemTime>) -> Option<i64> {
+    modified
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .filter(|secs| *secs > 24 * 60 * 60)
+}
+
+/// The id of a chunked session: a random UUID, then `-m` and the file's date
+/// when there is one to send. AeroFTP picks the id and the server only repeats
+/// it, so the date survives a resume while the saved handle keeps the form that
+/// earlier versions read.
+fn nextcloud_transfer_id(mtime: Option<i64>) -> String {
+    let id = uuid::Uuid::new_v4();
+    match mtime {
+        Some(mtime) => format!("{id}-m{mtime}"),
+        None => id.to_string(),
+    }
+}
+
+/// The date [`nextcloud_transfer_id`] put in a session id, if any.
+fn nextcloud_transfer_mtime(transfer_id: &str) -> Option<i64> {
+    transfer_id.rsplit_once("-m")?.1.parse().ok()
 }
 
 /// `MultipartHandle.upload_id` payload for a Nextcloud chunked session.
@@ -7511,7 +7546,9 @@ impl StorageProvider for WebDavProvider {
         let file = tokio::fs::File::open(local_path)
             .await
             .map_err(ProviderError::IoError)?;
-        let total_size = file.metadata().await.map_err(ProviderError::IoError)?.len();
+        let file_meta = file.metadata().await.map_err(ProviderError::IoError)?;
+        let total_size = file_meta.len();
+        let mtime = local_mtime_unix_secs(file_meta.modified().ok());
         if let Some(max) = webdav_request_body_ceiling(&self.config.url) {
             if total_size > max {
                 return Err(ProviderError::FileTooLarge(format!(
@@ -7534,10 +7571,14 @@ impl StorageProvider for WebDavProvider {
                         .attempt_body(&progress, total_size)
                         .await
                         .map_err(ProviderError::IoError)?;
-                    Ok(provider
+                    let builder = provider
                         .request(Method::PUT, remote_path)
-                        .header("Content-Length", total_size)
-                        .body(body))
+                        .header("Content-Length", total_size);
+                    let builder = match mtime {
+                        Some(mtime) => builder.header("X-OC-Mtime", mtime.to_string()),
+                        None => builder,
+                    };
+                    Ok(builder.body(body))
                 },
                 &retry,
                 send_error,
@@ -8388,7 +8429,7 @@ impl StorageProvider for WebDavProvider {
         remote_path: &str,
         total_size: u64,
         _content_type: Option<&str>,
-        _local_source_path: Option<&str>,
+        local_source_path: Option<&str>,
     ) -> Result<MultipartHandle, ProviderError> {
         if !self.connected {
             return Err(ProviderError::NotConnected);
@@ -8404,7 +8445,16 @@ impl StorageProvider for WebDavProvider {
                 "Cannot resolve Nextcloud user id from server_root / config".to_string(),
             )
         })?;
-        let transfer_id = uuid::Uuid::new_v4().to_string();
+        let mtime = match local_source_path {
+            Some(path) => local_mtime_unix_secs(
+                tokio::fs::metadata(path)
+                    .await
+                    .ok()
+                    .and_then(|m| m.modified().ok()),
+            ),
+            None => None,
+        };
+        let transfer_id = nextcloud_transfer_id(mtime);
 
         // Resolve the final path eagerly so the handle carries the exact
         // destination the runner will MOVE to at finalize time. This makes
@@ -8628,16 +8678,21 @@ impl StorageProvider for WebDavProvider {
         );
 
         let response = self
-            .request_url(webdav_methods::move_method(), &assemble_url)
-            .header("Destination", destination_url)
-            .header("OC-Total-Length", payload.total_size)
-            // Chunked v2 is the upload primitive: overwrite of an existing
-            // file at the destination is the expected behavior (otherwise
-            // a retry of the same upload after a network drop fails).
-            .header("Overwrite", "T")
-            .send()
-            .await
-            .map_err(send_error)?;
+            .send_replaying_digest(|| {
+                let builder = self
+                    .request_url(webdav_methods::move_method(), &assemble_url)
+                    .header("Destination", &destination_url)
+                    .header("OC-Total-Length", payload.total_size)
+                    // Chunked v2 is the upload primitive: overwrite of an existing
+                    // file at the destination is the expected behavior (otherwise
+                    // a retry of the same upload after a network drop fails).
+                    .header("Overwrite", "T");
+                match nextcloud_transfer_mtime(&payload.transfer_id) {
+                    Some(mtime) => builder.header("X-OC-Mtime", mtime.to_string()),
+                    None => builder,
+                }
+            })
+            .await?;
 
         match response.status() {
             StatusCode::CREATED | StatusCode::OK | StatusCode::NO_CONTENT => Ok(()),
@@ -17446,6 +17501,234 @@ exit 1
             matches!(&old, Err(ProviderError::Other(m)) if m.contains("start the upload again")),
             "{old:?}"
         );
+    }
+
+    #[test]
+    fn local_mtime_nextcloud_refuses_is_left_out() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let at = |secs| local_mtime_unix_secs(Some(UNIX_EPOCH + Duration::from_secs(secs)));
+        assert_eq!(at(0), None);
+        assert_eq!(at(1), None);
+        assert_eq!(at(86_400), None);
+        assert_eq!(at(86_401), Some(86_401));
+        assert_eq!(
+            local_mtime_unix_secs(Some(UNIX_EPOCH - Duration::from_secs(1))),
+            None
+        );
+        assert_eq!(local_mtime_unix_secs(None), None);
+    }
+
+    #[test]
+    fn parse_propfind_literal_percent_names_are_not_decoded_again() {
+        let provider = WebDavProvider::new(test_config("https://example.com/dav"))
+            .expect("Failed to create WebDavProvider");
+        let xml = r#"<?xml version="1.0"?>
+        <d:multistatus xmlns:d="DAV:">
+            <d:response>
+                <d:href>/dav/pct%2525.txt</d:href>
+                <d:propstat><d:prop><d:displayname>pct%25.txt</d:displayname><d:getcontentlength>3</d:getcontentlength></d:prop></d:propstat>
+            </d:response>
+            <d:response>
+                <d:href>/dav/a%2520b.txt</d:href>
+                <d:propstat><d:prop><d:displayname>a%20b.txt</d:displayname><d:getcontentlength>4</d:getcontentlength></d:prop></d:propstat>
+            </d:response>
+            <d:response>
+                <d:href>/dav/x%252Fy</d:href>
+                <d:propstat><d:prop><d:displayname>x%2Fy</d:displayname><d:getcontentlength>5</d:getcontentlength></d:prop></d:propstat>
+            </d:response>
+        </d:multistatus>"#;
+        let entries = provider.parse_propfind_response(xml, "/dav").unwrap();
+        let got: Vec<(&str, &str)> = entries
+            .iter()
+            .map(|e| (e.name.as_str(), e.path.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("pct%25.txt", "/dav/pct%25.txt"),
+                ("a%20b.txt", "/dav/a%20b.txt"),
+                ("x%2Fy", "/dav/x%2Fy"),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_propfind_pct25_and_bare_pct_stay_two_distinct_entries() {
+        let provider = WebDavProvider::new(test_config("https://example.com/dav"))
+            .expect("Failed to create WebDavProvider");
+        let xml = r#"<?xml version="1.0"?>
+        <d:multistatus xmlns:d="DAV:">
+            <d:response>
+                <d:href>/dav/pct%2525.txt</d:href>
+                <d:propstat><d:prop><d:displayname>pct%25.txt</d:displayname><d:getcontentlength>5</d:getcontentlength></d:prop></d:propstat>
+            </d:response>
+            <d:response>
+                <d:href>/dav/pct%25.txt</d:href>
+                <d:propstat><d:prop><d:displayname>pct%.txt</d:displayname><d:getcontentlength>7</d:getcontentlength></d:prop></d:propstat>
+            </d:response>
+        </d:multistatus>"#;
+        let entries = provider.parse_propfind_response(xml, "/dav").unwrap();
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert_eq!(entries[0].name, "pct%25.txt");
+        assert_eq!(entries[0].path, "/dav/pct%25.txt");
+        assert_eq!(entries[1].name, "pct%.txt");
+        assert_eq!(entries[1].path, "/dav/pct%.txt");
+        assert_ne!(entries[0].path, entries[1].path);
+    }
+
+    #[tokio::test]
+    async fn upload_put_sends_local_mtime_and_digest_401_replay_keeps_it() {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let attempts = std::sync::Arc::new(AtomicUsize::new(0));
+        let headers_seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let attempts_srv = attempts.clone();
+        let seen_srv = headers_seen.clone();
+        let app =
+            axum::Router::new().fallback(axum::routing::any(move |req: axum::extract::Request| {
+                let attempts_srv = attempts_srv.clone();
+                let seen_srv = seen_srv.clone();
+                async move {
+                    let method = req.method().clone();
+                    let mtime = req
+                        .headers()
+                        .get("x-oc-mtime")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    let _ = axum::body::to_bytes(req.into_body(), usize::MAX).await;
+                    if method == axum::http::Method::PUT {
+                        seen_srv.lock().unwrap().push(mtime);
+                        let n = attempts_srv.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            return axum::response::Response::builder()
+                                .status(axum::http::StatusCode::UNAUTHORIZED)
+                                .header(
+                                    "WWW-Authenticate",
+                                    r#"Digest realm="r", nonce="rotated", qop="auth", stale=true"#,
+                                )
+                                .body(axum::body::Body::empty())
+                                .unwrap();
+                        }
+                        return axum::http::StatusCode::CREATED.into_response();
+                    }
+                    axum::http::StatusCode::CREATED.into_response()
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dated.bin");
+        std::fs::write(&path, b"dated").unwrap();
+        let epoch_s: i64 = 1_706_933_106;
+        filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(epoch_s, 0)).unwrap();
+        let expected = epoch_s.to_string();
+
+        let mut p = WebDavProvider::new(test_config(&base)).unwrap();
+        p.digest_auth = Some(
+            DigestState::parse(r#"Digest realm="r", nonce="dead", qop="auth""#)
+                .expect("digest state"),
+        );
+        p.connected = true;
+        p.upload(path.to_str().unwrap(), "/dated.bin", None)
+            .await
+            .expect("upload succeeds after digest 401 replay");
+        server.abort();
+
+        let seen = headers_seen.lock().unwrap().clone();
+        assert_eq!(
+            seen.len(),
+            2,
+            "expected initial PUT plus 401 replay PUT: {seen:?}"
+        );
+        assert_eq!(
+            seen,
+            vec![Some(expected.clone()), Some(expected)],
+            "both initial and replayed PUT must carry X-OC-Mtime: {seen:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn nextcloud_chunked_finalize_move_sends_local_mtime_from_source_and_handle() {
+        use axum::response::IntoResponse;
+        let moves_seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_srv = moves_seen.clone();
+        let app =
+            axum::Router::new().fallback(axum::routing::any(move |req: axum::extract::Request| {
+                let seen_srv = seen_srv.clone();
+                async move {
+                    let is_move = req.method().as_str() == "MOVE";
+                    let mtime = req
+                        .headers()
+                        .get("x-oc-mtime")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_string);
+                    let _ = axum::body::to_bytes(req.into_body(), usize::MAX).await;
+                    if is_move {
+                        seen_srv.lock().unwrap().push(mtime);
+                    }
+                    axum::http::StatusCode::CREATED.into_response()
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big-local.bin");
+        std::fs::write(&path, b"abc").unwrap();
+        let epoch_s: i64 = 1_706_933_106;
+        filetime::set_file_mtime(&path, filetime::FileTime::from_unix_time(epoch_s, 0)).unwrap();
+        let expected = epoch_s.to_string();
+
+        let mut p = nextcloud_provider(&base).await;
+        let handle = p
+            .begin_multipart_upload("/f.bin", 3, None, Some(path.to_str().unwrap()))
+            .await
+            .expect("begin with source path");
+        p.complete_multipart_upload(handle.clone(), Vec::new())
+            .await
+            .expect("complete");
+        assert_eq!(
+            moves_seen.lock().unwrap().clone(),
+            vec![Some(expected.clone())],
+            "chunked assemble MOVE must carry local mtime from begin"
+        );
+
+        // A handle saved by an earlier version has no date in its id: no header.
+        let legacy_dest = NextcloudMultipartHandle::destination_digest(
+            &p.nextcloud_chunked_destination_url("/legacy.bin").unwrap(),
+        );
+        let legacy_raw = format!("webdav-chunked-v3|txlegacy01|alice|3|{legacy_dest}");
+        let legacy_decoded = NextcloudMultipartHandle::decode(&legacy_raw).expect("legacy decode");
+        assert_eq!(legacy_decoded.encode(), legacy_raw);
+        p.complete_multipart_upload(
+            MultipartHandle {
+                upload_id: legacy_raw,
+                remote_path: "/legacy.bin".to_string(),
+            },
+            Vec::new(),
+        )
+        .await
+        .expect("legacy complete");
+        server.abort();
+
+        let moves = moves_seen.lock().unwrap().clone();
+        assert_eq!(
+            moves,
+            vec![Some(expected.clone()), None],
+            "first MOVE carries mtime, legacy handle MOVE omits it: {moves:?}"
+        );
+
+        let segs: Vec<&str> = handle.upload_id.split('|').collect();
+        assert_eq!(segs.len(), 5, "4.3.1 refuses a sixth field: {segs:?}");
+        assert!(segs[1].ends_with(&format!("-m{expected}")), "{segs:?}");
+        assert_eq!(nextcloud_transfer_mtime(&nextcloud_transfer_id(None)), None);
     }
 
     /// Provider methods fail fast on the connection check before any
