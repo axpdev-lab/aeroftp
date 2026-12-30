@@ -407,7 +407,7 @@ Enterprise-grade file synchronization built for real-world reliability. Three sy
 
 ### Cross-Profile Transfer
 
-Copy files and whole folders from one saved profile to another, for example from an FTP server to S3 storage. Choose the source and the destination, preview the plan, then start the copy. Each file passes through a temporary file on your computer, which is removed afterwards. The same copy is available in the CLI with `aeroftp-cli transfer`.
+Copy files and whole folders from one saved profile to another, for example from an FTP server to S3 storage. Choose the source and the destination, preview the plan, then start the copy. Each file passes through a temporary file on your computer, which is removed when its copy ends, also after an error or a stop; if AeroFTP is killed during a copy, that file can stay in the system's temporary folder. The same copy is available in the CLI with `aeroftp-cli transfer`.
 
 <p align="center">
   <img src="docs/images/cross-profile-demo.webp" alt="Cross-Profile Transfer demo: copying a website folder with 17 files from an FTP server to S3 storage" width="800">
