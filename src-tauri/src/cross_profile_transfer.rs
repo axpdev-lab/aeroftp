@@ -1635,4 +1635,62 @@ mod tests {
             .to_string();
         assert!(err.contains("overlay not applied"), "{err}");
     }
+
+    /// The README says that the temporary file of a copy is removed when the
+    /// copy ends, also after an error or a stop.
+    #[tokio::test]
+    async fn the_temporary_file_is_gone_after_a_copy_an_error_and_a_stop() {
+        use crate::providers::RemoteEntry;
+        use crate::sync_core::scan::tests::WalkTreeProvider;
+        use std::collections::HashMap;
+
+        for (case, wanted) in [
+            ("copy", None),
+            ("error", Some("is not on the destination")),
+            ("stop", Some("cancelled by user")),
+        ] {
+            let mut source = WalkTreeProvider::new(
+                HashMap::from([(
+                    "/src".into(),
+                    vec![RemoteEntry::file("a".into(), "/src/a".into(), 4)],
+                )]),
+                false,
+            );
+            let mut dest = WalkTreeProvider::new(HashMap::new(), false);
+            let options = CrossProfileCopyOptions::default();
+            match case {
+                // `stat` finds the file after the upload.
+                "copy" => {
+                    dest.unlistable.insert("/out/a".into());
+                }
+                "stop" => source.stop = Some(options.cancel_token.clone()),
+                _ => {}
+            }
+
+            let result = copy_one_file_with_options(
+                &mut source,
+                &mut dest,
+                "/src/a",
+                "/out/a",
+                None,
+                options,
+            )
+            .await;
+
+            match wanted {
+                None => result.expect("the copy succeeds"),
+                Some(text) => {
+                    let err = result.expect_err(case).to_string();
+                    assert!(err.contains(text), "{case}: {err}");
+                }
+            }
+            let staged = source.staged.lock().unwrap().clone();
+            assert_eq!(staged.len(), 1, "{case}: one temporary file was written");
+            assert!(
+                !std::path::Path::new(&staged[0]).exists(),
+                "{case}: {} was left behind",
+                staged[0]
+            );
+        }
+    }
 }
