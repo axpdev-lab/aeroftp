@@ -1051,6 +1051,7 @@ impl RusshRawStream {
                         if self.early.len() < EARLY_MESSAGES {
                             self.early.push_back(message);
                         } else {
+                            let _ = channel.close().await;
                             break AerorsyncError::transport(format!(
                                 "russh channel.data: peer sent more than {EARLY_MESSAGES} unread messages while blocking writes"
                             ));
@@ -2889,8 +2890,11 @@ mod tests {
         no_room: bool,
         /// How many lines a command that runs writes to stderr.
         complaints: usize,
-        /// How many small chunks a command that runs writes to stdout before closing.
+        /// How many small chunks a command that runs writes to stdout.
         stdout_burst: usize,
+        /// When true with `stdout_burst > 0`, leave the channel open after the
+        /// burst so the test can verify the client itself sends CHANNEL_CLOSE.
+        keep_open_after_burst: bool,
         /// A command that runs writes to stderr all the time, and never ends.
         mutters: bool,
         execs: Arc<AtomicU32>,
@@ -2949,8 +2953,15 @@ mod tests {
                 session.extended_data(channel, 1, b"no space left\n".to_vec())?;
             }
             if self.stdout_burst > 0 {
+                // Interleave 1-byte stderr between stdout chunks so russh 0.67's
+                // channel queue cannot coalesce consecutive Data packets into one
+                // stretch; each iteration delivers a distinct ChannelMsg::Data.
                 for _ in 0..self.stdout_burst {
                     session.data(channel, b"x".to_vec())?;
+                    session.extended_data(channel, 1, b"e".to_vec())?;
+                }
+                if self.keep_open_after_burst {
+                    return Ok(());
                 }
             } else {
                 session.data(channel, b"ok".to_vec())?;
@@ -3545,26 +3556,49 @@ mod tests {
 
     #[tokio::test]
     async fn write_does_not_hang_when_stdout_fills_early_buffer_then_closes() {
-        // Exactly EARLY_MESSAGES stdout chunks plus Eof/Close must surface an
-        // explicit error promptly rather than hanging with incoming.wait() disabled.
-        for burst in [EARLY_MESSAGES, EARLY_MESSAGES + 5] {
-            let server = RunsNoCommand {
-                recovers: true,
-                no_room: true,
-                stdout_burst: burst,
-                ..Default::default()
-            };
-            let mut stream = server
-                .connect()
-                .await
-                .open_raw_channel(dummy_config().probe_request)
-                .await
-                .unwrap();
-            let err = tokio::time::timeout(REFUSAL_LIMIT, stream.write_bytes(&[7; 1000]))
-                .await
-                .expect("write must not hang when early buffer is full")
-                .expect_err("write must fail on overflow or closed channel");
-            assert_eq!(err.kind, AerorsyncErrorKind::TransportFailure, "{err}");
-        }
+        // EARLY_MESSAGES - 1 distinct stdout chunks plus Eof fills `self.early`
+        // to exact capacity (EARLY_MESSAGES) right before `Close` arrives.
+        // Keeping `incoming.wait()` active must observe `Close` promptly.
+        let server_close = RunsNoCommand {
+            recovers: true,
+            no_room: true,
+            stdout_burst: EARLY_MESSAGES - 1,
+            ..Default::default()
+        };
+        let transport_close = server_close.connect().await;
+        let mut stream_close = transport_close
+            .open_raw_channel(dummy_config().probe_request)
+            .await
+            .unwrap();
+        let err = tokio::time::timeout(REFUSAL_LIMIT, stream_close.write_bytes(&[7; 1000]))
+            .await
+            .expect("write must not hang when early buffer is full")
+            .expect_err("write must fail on closed channel");
+        assert_eq!(err.kind, AerorsyncErrorKind::TransportFailure, "{err}");
+        assert!(err.detail.contains("the command ended"), "{err}");
+
+        // EARLY_MESSAGES + 1 distinct stdout chunks while the server keeps the
+        // channel open must return a bounded-buffer error AND close the channel
+        // on the wire while the shared transport stays alive.
+        let server_overflow = RunsNoCommand {
+            recovers: true,
+            no_room: true,
+            stdout_burst: EARLY_MESSAGES + 1,
+            keep_open_after_burst: true,
+            ..Default::default()
+        };
+        let transport_overflow = server_overflow.connect().await;
+        let mut stream_overflow = transport_overflow
+            .open_raw_channel(dummy_config().probe_request)
+            .await
+            .unwrap();
+        let err = tokio::time::timeout(REFUSAL_LIMIT, stream_overflow.write_bytes(&[7; 1000]))
+            .await
+            .expect("write must not hang on early buffer overflow")
+            .expect_err("write must fail on overflow");
+        assert_eq!(err.kind, AerorsyncErrorKind::TransportFailure, "{err}");
+        assert!(err.detail.contains("unread messages"), "{err}");
+        server_overflow.assert_closed(1).await;
+        drop(transport_overflow);
     }
 }

@@ -2632,5 +2632,36 @@ mod tests {
             & 0o777;
         assert_eq!(excl_mode, 0o600, "exclusive temp must be 0600");
         drop(w3);
+
+        // Bulk write_atomic_chunked path: with preserve_mode = None the
+        // published file inherits the temporary's creation mode (0600), and
+        // with preserve_mode = Some(0640) the final file gets 0640.
+        let bulk_no_mode = dir.path().join("bulk_private.bin");
+        write_atomic_chunked(&bulk_no_mode, b"private", 4096, None, None, None)
+            .await
+            .unwrap();
+        let bulk_temp_mode = std::fs::metadata(&bulk_no_mode)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            bulk_temp_mode, 0o600,
+            "bulk write temp must be created with 0600"
+        );
+
+        let bulk_with_mode = dir.path().join("bulk_0640.bin");
+        write_atomic_chunked(&bulk_with_mode, b"shared", 4096, None, Some(0o640), None)
+            .await
+            .unwrap();
+        let bulk_final_mode = std::fs::metadata(&bulk_with_mode)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            bulk_final_mode, 0o640,
+            "bulk write must apply requested final mode 0640"
+        );
     }
 }

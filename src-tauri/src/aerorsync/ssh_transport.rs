@@ -1794,6 +1794,7 @@ mod host_key_decision_tests {
             raw_tcps: transport.raw_tcps.clone(),
         };
 
+        let started = std::time::Instant::now();
         let reader_thread = thread::spawn(move || {
             let mut buf = [0u8; 16];
             reader.read(&mut buf)
@@ -1802,11 +1803,20 @@ mod host_key_decision_tests {
         cancel_handle.cancel();
 
         let res = reader_thread.join().expect("reader thread must not panic");
-        // Shutdown unblocks read immediately with 0 bytes (EOF) or error, never 5s timeout.
+        let elapsed = started.elapsed();
         assert!(
-            matches!(res, Ok(0) | Err(_)),
-            "expected EOF or error after shutdown, got {res:?}"
+            elapsed < Duration::from_secs(2),
+            "shutdown must unblock read well before the 5s socket timeout, elapsed={elapsed:?}"
         );
+        match res {
+            Ok(0) => {}
+            Err(e)
+                if !matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) => {}
+            other => panic!("expected EOF or non-timeout shutdown error, got {other:?}"),
+        }
         drop(guard);
         assert!(
             transport.raw_tcps.lock().unwrap().is_empty(),

@@ -513,4 +513,33 @@ mod tests {
             "expected Soft fallback for oversized baseline, got {err:?}"
         );
     }
+
+    #[tokio::test]
+    async fn read_bounded_enforces_exact_cap_for_source_and_baseline() {
+        let dir = tmp_dir();
+        let exact = dir.path().join("exact.bin");
+        let over = dir.path().join("over.bin");
+        tokio::fs::write(&exact, vec![0x11u8; 16]).await.unwrap();
+        tokio::fs::write(&over, vec![0x22u8; 17]).await.unwrap();
+
+        for label in ["source", "baseline"] {
+            let bytes = read_bounded(&exact, 16, label)
+                .await
+                .expect("exact max_bytes must succeed");
+            assert_eq!(bytes.len(), 16);
+
+            let err = read_bounded(&over, 16, label)
+                .await
+                .expect_err("max_bytes + 1 must fail with Soft");
+            match err {
+                TransferError::Soft { detail } => {
+                    assert!(
+                        detail.contains(label),
+                        "detail should name {label}: {detail}"
+                    );
+                }
+                other => panic!("expected Soft for {label}, got {other:?}"),
+            }
+        }
+    }
 }
