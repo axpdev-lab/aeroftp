@@ -37728,7 +37728,8 @@ mod restored_transfer_owner_tests {
     // Review R11 on #1712 (F1): the liveness probe rebuilds the tab's target
     // from the server field as the connect does, so a tab of
     // `dav.example.test:8443` with the port field 443 is not the slot of
-    // `dav.example.test` on 443, and is the slot on 8443.
+    // `dav.example.test` on 443, and is the slot on 8443 (a scheme URL slot
+    // with the port field 8443 included, since #1826 Requested #304).
     #[test]
     fn a_webdav_tab_written_with_its_port_is_the_slot_of_that_port_only() {
         for profile in [None, Some("srv_dav")] {
@@ -37738,9 +37739,10 @@ mod restored_transfer_owner_tests {
                     ("dav.example.test:8443", port, true),
                     ("dav.example.test", Some(8443), true),
                     ("https://dav.example.test:8443", None, true),
+                    ("https://dav.example.test", Some(8443), true),
                     ("dav.example.test", Some(443), false),
                     ("dav.example.test", None, false),
-                    ("https://dav.example.test", Some(8443), false),
+                    ("https://dav.example.test", Some(9443), false),
                 ] {
                     let slot = webdav_connect_config(server, slot_port).unwrap();
                     assert_eq!(

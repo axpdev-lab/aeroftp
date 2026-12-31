@@ -1353,9 +1353,7 @@ fn profile_dedup_key(
     let provider_id = value_str(profile, &["providerId", "provider_id"]);
     // Host and user name as saved, untrimmed: `dedup_key` folds them itself,
     // and the WebDAV key reads the server field the way each connect does,
-    // where a leading space hides the scheme from AeroCloud's URL
-    // (` https://h.test:8443` is not `https://h.test:8443`). A trimmed copy would tag
-    // another identity than the key the storage summary groups by, the TS
+    // so the tag is the tag of the key the storage summary groups by, the TS
     // `getStorageDedupKey` on the raw profile (review on #1718, round 5).
     let host = value_raw_str(profile, &["host", "hostname", "endpoint"]).unwrap_or("");
     let username = value_raw_str(profile, &["username", "user", "email", "account"]).unwrap_or("");
@@ -26134,12 +26132,12 @@ mod tests {
     }
 
     /// The cross-user tag is the identity the storage summary groups by: the
-    /// key of the profile as saved, its server field untrimmed. A generic
-    /// WebDAV server field ` https://h.test:8443` keys with AeroCloud's 443
-    /// beside the 8443 of the other surfaces (the leading space hides the
-    /// scheme from AeroCloud's URL), so another account's profile with the
-    /// same field is found, and `https://h.test:8443` without the space, 8443
-    /// everywhere, is not (control). The other
+    /// `dedup_key` of the profile as saved. A generic WebDAV profile with a
+    /// scheme URL and no port in its authority keys with the port the field
+    /// opens on every surface (` https://h.test:8443` and `https://h.test:8443`
+    /// on the port field 443 both open 8443), so another account's profile
+    /// with the same field or the trimmed spelling finds it, and one opening
+    /// another endpoint (`https://h.test` on 443) does not. The other
     /// protocols fold host and user name in `dedup_key` already, so a padded
     /// SFTP host still finds the unpadded one (control).
     #[test]
@@ -26160,6 +26158,7 @@ mod tests {
         let padded = webdav("padded", " https://h.test:8443");
         let same = webdav("same", " https://h.test:8443");
         let plain = webdav("plain", "https://h.test:8443");
+        let other_endpoint = webdav("other-endpoint", "https://h.test");
         let key_of = |profile: &Value| {
             dedup_key(&ProfileView {
                 id: profile["id"].as_str().unwrap(),
@@ -26173,20 +26172,42 @@ mod tests {
                 options: None,
             })
         };
-        // The fact the test stands on, read from the key itself.
-        assert_ne!(key_of(&padded), key_of(&plain));
+        // Every surface opens 8443 for both spellings now, while 443 is a
+        // different endpoint.
+        assert_eq!(key_of(&padded), key_of(&plain));
+        assert_ne!(key_of(&padded), key_of(&other_endpoint));
 
         replace_active_server_profiles(&mut conn, &root, std::slice::from_ref(&padded))
             .expect("save on default");
+        // The stored tag is the tag of `dedup_key` of the profile as saved.
+        let stored_tag: Option<String> = conn
+            .query_row(
+                "SELECT dedup_key FROM server_profiles WHERE user_id = ?1",
+                params![default.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            stored_tag.as_deref(),
+            Some(
+                user_crypto::metadata_tag(
+                    &user_crypto::secret_key_from_bytes(&root),
+                    b"dedup-key",
+                    &key_of(&padded),
+                )
+                .unwrap()
+                .as_str()
+            )
+        );
         set_active_user(&conn, other.id).expect("switch");
         let found = cross_user_dedup_matches(&conn, &root, other.id, &same).expect("query");
         assert_eq!(found.len(), 1, "the field as saved finds its twin");
         assert_eq!(found[0].user_id, default.id);
         let found = cross_user_dedup_matches(&conn, &root, other.id, &plain).expect("query");
-        assert!(
-            found.is_empty(),
-            "AeroCloud opens 443 for the padded field, 8443 for the plain one"
-        );
+        assert_eq!(found.len(), 1, "the trimmed spelling keys to the same tag");
+        let found =
+            cross_user_dedup_matches(&conn, &root, other.id, &other_endpoint).expect("query");
+        assert!(found.is_empty(), "another endpoint is not a match");
 
         set_active_user(&conn, default.id).expect("switch back");
         let sftp = |id: &str, host: &str| {
@@ -26330,15 +26351,15 @@ mod tests {
         clear_user_session();
     }
 
-    /// A tag revision 2 made reads a trimmed copy of the server field:
-    /// ` https://h.test:8443` was tagged as `https://h.test:8443`, 8443 on
-    /// every surface, while the profile as saved keys with AeroCloud's 443
-    /// beside it. A list recorded at revision 2 is made again by the first
-    /// lookup of this build, so another account's profile with the same
-    /// field finds it, the encrypted profile is left as it was and the list
-    /// is recorded at the current revision. Revision 2 never shipped (it came
-    /// and went inside #1718); the lists main writes carry no revision and
-    /// are covered by `cross_user_dedup_makes_old_tags_again_before_it_matches`.
+    /// A stale tag recorded under revision 2 does not match a lookup of this
+    /// build by itself: here the stored tag is for a port-443 key while the
+    /// profile's endpoint `https://h.test:8443` keys on 8443. A list recorded
+    /// at revision 2 is made again by the first lookup of this build,
+    /// so another account's profile for that endpoint finds it, the encrypted
+    /// profile is left as it was and the list is recorded at the current
+    /// revision. Revision 2 never shipped (it came and went inside #1718); the
+    /// lists main writes carry no revision and are covered by
+    /// `cross_user_dedup_makes_old_tags_again_before_it_matches`.
     #[test]
     fn cross_user_dedup_makes_revision_2_tags_again_before_it_matches() {
         let _guard = test_lock();
@@ -26354,20 +26375,20 @@ mod tests {
                 "host": host, "port": 443, "username": "alice",
             })
         };
-        let padded = webdav("padded", " https://h.test:8443");
-        let same = webdav("same", " https://h.test:8443");
+        let padded = webdav("padded", "https://h.test:8443");
+        let same = webdav("same", "https://h.test:8443");
         replace_server_profiles_for(&mut conn, &root, default.id, std::slice::from_ref(&padded))
             .expect("save on default");
 
-        // The list as a revision 2 build left it: the tag of the trimmed
-        // field, as `profile_dedup_key` made it before revision 3, and the
-        // revision it recorded.
-        let key_of = |host: &str| {
+        // The list as a stale build left it: a tag made for another key than
+        // the one this build computes for the profile (the 443 key, where
+        // `opened_url` now opens 8443), and the revision 2 marker.
+        let key_of = |profile: &Value| {
             dedup_key(&ProfileView {
-                id: "padded",
+                id: profile["id"].as_str().unwrap(),
                 protocol: "webdav",
                 provider_id: None,
-                host,
+                host: profile["host"].as_str().unwrap(),
                 port: 443,
                 username: "alice",
                 used: None,
@@ -26375,14 +26396,12 @@ mod tests {
                 options: None,
             })
         };
-        assert_ne!(
-            key_of("https://h.test:8443"),
-            key_of(" https://h.test:8443")
-        );
+        let current_key = key_of(&padded);
+        assert_ne!(current_key, "webdav-host:h.test:443:alice");
         let revision_2_tag = user_crypto::metadata_tag(
             &user_crypto::secret_key_from_bytes(&root),
             b"dedup-key",
-            &key_of("https://h.test:8443"),
+            "webdav-host:h.test:443:alice",
         )
         .unwrap();
         let blob = || -> Vec<u8> {
@@ -26419,7 +26438,7 @@ mod tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(revision, "3");
+        assert_eq!(revision, DEDUP_KEY_REVISION);
         assert_eq!(blob(), saved_blob, "only the tag is written");
     }
 
