@@ -2238,17 +2238,18 @@ async fn enter_start_folder(
     match start {
         Some(start) if !reads_it_itself && !start.trim_matches('/').is_empty() => {
             if provider.provider_type() == ProviderType::Immich {
-                // Only an absent album or a path that is not an album folder
-                // falls back to the root (the CLI and MCP pool open at the root).
-                // Lookup, network, or auth failures still fail the open rather
-                // than silently leaving the session on `/`.
-                use crate::providers::ProviderError;
-                return match provider.cd(&format!("/{}", start.trim_matches('/'))).await {
-                    Ok(()) | Err(ProviderError::NotFound(_) | ProviderError::InvalidPath(_)) => {
-                        Ok(())
-                    }
-                    Err(other) => Err(other),
-                };
+                // Immich `connect()` leaves `current_path` at `/` and does not
+                // read `initial_path` itself, so enter the start folder with
+                // `cd` and fail closed when it cannot be opened, like other
+                // providers' start folders (`start_folder_error`). Falling
+                // back to `/` would leave `pwd()` at the account root, and a
+                // relative copy (`src_path: "."`) would then copy every photo
+                // in the account when the saved album disappeared.
+                let folder = format!("/{}", start.trim_matches('/'));
+                return provider
+                    .cd(&folder)
+                    .await
+                    .map_err(|error| crate::providers::start_folder_error(&folder, error));
             } else {
                 provider.cd(&format!("/{}", start.trim_matches('/'))).await
             }
@@ -2301,23 +2302,14 @@ fn shared_profile_config(
         &mut username,
         &mut password,
     );
-    // `host` is the saved field; a profile from an older or imported writer may
-    // keep the address only in `server`. Contract for `{username}` in `host`:
-    // it is filled from the profile's `username` (`server.username`), NOT a
-    // structured credential's `username` override, matching CLI
+    // One effective-address selector shared with `profile_identity`
+    // (`profile_server_address`), so a change to the field supplying the
+    // address changes the approved identity. Contract for `{username}` in
+    // `host`: it is filled from the profile's `username` (`server.username`),
+    // NOT a structured credential's `username` override, matching CLI
     // `profile_config_resolution` (`username_for_template`, expanded before
     // `profile_login_and_password`) and `connection_manifest::resolve_profile`.
-    let raw_host = profile
-        .get("host")
-        .and_then(Value::as_str)
-        .filter(|h| !h.trim().is_empty())
-        .or_else(|| {
-            profile
-                .get("server")
-                .and_then(Value::as_str)
-                .filter(|h| !h.trim().is_empty())
-        })
-        .unwrap_or(&server.host);
+    let raw_host = crate::profile_loader::profile_server_address(profile);
     let raw_host = crate::connection_manifest::expand_username_in_url(raw_host, &server.username)
         .unwrap_or_else(|_| raw_host.to_string());
     let (mut extra, mut host) =
@@ -2392,6 +2384,7 @@ type TempProviderConnectHook = Box<
     dyn FnMut(
         crate::providers::ProviderType,
         Option<&str>,
+        Option<&str>,
     ) -> Option<Result<(), crate::providers::ProviderError>>,
 >;
 
@@ -2404,16 +2397,17 @@ thread_local! {
 async fn connect_temp_provider(
     provider: &mut dyn crate::providers::StorageProvider,
     config_password: Option<&str>,
+    session_token: Option<&str>,
 ) -> Result<(), crate::providers::ProviderError> {
     #[cfg(test)]
     if let Some(result) = TEMP_PROVIDER_CONNECT_HOOK.with(|hook| {
         hook.borrow_mut()
             .as_mut()
-            .and_then(|hook| hook(provider.provider_type(), config_password))
+            .and_then(|hook| hook(provider.provider_type(), config_password, session_token))
     }) {
         return result;
     }
-    let _ = config_password;
+    let _ = (config_password, session_token);
     provider.connect().await
 }
 
@@ -2525,14 +2519,17 @@ pub(crate) async fn create_temp_provider_expecting(
     let prefer_github_pat =
         is_github && !github_explicit_oauth && (github_mode == "pat" || stored_pat_present);
 
+    let mut implicit_github_auth_error: Option<String> = None;
     let auth_provider = if prefer_github_pat {
         None
     } else {
         match crate::profile_auth::provider_for_profile(&scope, profile).await {
             Ok(found) => found,
-            Err(_) if is_github && !github_explicit_oauth => {
+            Err(e) if is_github && !github_explicit_oauth => {
                 // An implicit mode left over from profile_auth is not an OAuth
-                // choice on the profile: fall through to the PAT or github_pat.
+                // choice on the profile: fall through to the PAT or github_pat,
+                // keeping the error in case no PAT exists either.
+                implicit_github_auth_error = Some(e);
                 None
             }
             Err(e) => return Err(e),
@@ -2541,17 +2538,31 @@ pub(crate) async fn create_temp_provider_expecting(
 
     if let Some(mut provider) = auth_provider {
         let before = crate::profile_auth::saved_sign_in_secrets(&scope, profile).ok();
-        match connect_temp_provider(provider.as_mut(), None).await {
+        match connect_temp_provider(provider.as_mut(), None, None).await {
             Ok(()) => {
                 return crate::crypt_overlay_provider::wrap_connected_provider_for_profile_in_scope(
                     provider, profile, &scope,
                 )
                 .await;
             }
-            Err(_) if is_github && !github_explicit_oauth => {
+            Err(e) if is_github && !github_explicit_oauth => {
                 // An implicit OAuth mode from `profile_auth_config_<id>` could
-                // not connect: fall through to the saved PAT (or `github_pat`)
-                // below, as the `provider_for_profile` error arm above does.
+                // not connect: keep its redacted error so that, when no PAT is
+                // saved either, the caller gets the OAuth failure and not a
+                // misleading "GitHub token is required" error.
+                let secrets = crate::profile_auth::saved_sign_in_secrets(&scope, profile).and_then(
+                    |mut secrets| {
+                        let password =
+                            scope.read_profile(&server.id, &format!("server_{}", server.id))?;
+                        secrets.extend(password);
+                        Ok(secrets)
+                    },
+                );
+                let secrets = crate::mcp::pool::with_renewed_secrets(before, secrets);
+                let clean =
+                    crate::providers::redact_connection_secrets(&e.to_string(), secrets.as_deref());
+                implicit_github_auth_error =
+                    Some(format!("Connection to '{}' failed: {clean}", server.name));
             }
             Err(e) => {
                 // It signs in on its own, but the profile can have a password too.
@@ -2586,6 +2597,18 @@ pub(crate) async fn create_temp_provider_expecting(
         }
     }
 
+    // No fallback PAT exists after an implicit GitHub auth failure: surface
+    // that failure rather than a missing-token factory error.
+    if let Some(oauth_error) = implicit_github_auth_error {
+        if crate::profile_loader::parse_server_credential(&password, "")
+            .1
+            .trim()
+            .is_empty()
+        {
+            return Err(oauth_error);
+        }
+    }
+
     #[derive(serde::Deserialize)]
     struct SavedCreds {
         #[serde(default)]
@@ -2597,12 +2620,7 @@ pub(crate) async fn create_temp_provider_expecting(
     }
 
     let creds = SavedCreds {
-        server: profile
-            .get("server")
-            .or(profile.get("host"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string(),
+        server: crate::profile_loader::profile_server_address(profile).to_string(),
         username: profile
             .get("username")
             .and_then(|v| v.as_str())
@@ -2663,13 +2681,21 @@ pub(crate) async fn create_temp_provider_expecting(
     let mut provider = crate::providers::ProviderFactory::create(&provider_config)
         .map_err(|e| format!("Failed to create provider: {}", e))?;
 
-    let connected =
-        match connect_temp_provider(provider.as_mut(), provider_config.password.as_deref()).await {
-            Ok(()) => {
-                enter_start_folder(provider.as_mut(), provider_config.initial_path.as_deref()).await
-            }
-            Err(error) => Err(error),
-        };
+    let connected = match connect_temp_provider(
+        provider.as_mut(),
+        provider_config.password.as_deref(),
+        provider_config
+            .extra
+            .get("session_token")
+            .map(String::as_str),
+    )
+    .await
+    {
+        Ok(()) => {
+            enter_start_folder(provider.as_mut(), provider_config.initial_path.as_deref()).await
+        }
+        Err(error) => Err(error),
+    };
     let connect_result = connected.map_err(|e| {
         crate::providers::redact_secret_values(
             &e.to_string(),
@@ -5082,11 +5108,12 @@ mod shared_profile_tests {
         }
     }
 
-    /// Immich falls back to `/` only when the start folder is not an existing
-    /// album (`NotFound` / `InvalidPath`); network and auth errors still fail.
+    /// Immich `cd` failures never fall back to `/`: a missing or invalid album
+    /// fails with `InvalidPath` naming the start folder, and network/auth
+    /// errors keep their kind, so a relative copy never runs on account root.
     #[tokio::test]
-    async fn immich_start_folder_falls_back_only_for_missing_or_invalid_album() {
-        use crate::providers::{ProviderError, StorageProvider};
+    async fn immich_start_folder_never_falls_back_to_account_root() {
+        use crate::providers::ProviderError;
         for error in [
             ProviderError::NotFound("missing album".into()),
             ProviderError::InvalidPath("not an album folder".into()),
@@ -5095,26 +5122,35 @@ mod shared_profile_tests {
                 cd_error: Some(error),
                 current_path: "/".into(),
             };
-            enter_start_folder(&mut provider, Some("/Missing album"))
-                .await
-                .unwrap();
-            assert_eq!(provider.pwd().await.unwrap(), "/");
-        }
-        for error in [
-            ProviderError::ConnectionFailed("lookup timed out".into()),
-            ProviderError::AuthenticationFailed("api key rejected".into()),
-        ] {
-            let mut provider = ImmichStartMock {
-                cd_error: Some(error),
-                current_path: "/".into(),
-            };
-            let outcome = enter_start_folder(&mut provider, Some("/Photos")).await;
+            let outcome = enter_start_folder(&mut provider, Some("/Missing album")).await;
             assert!(
-                outcome.is_err(),
-                "network or auth errors must fail the open"
+                matches!(&outcome, Err(ProviderError::InvalidPath(msg))
+                    if msg.contains("/Missing album") && msg.contains("could not be opened")),
+                "missing or invalid start album must fail the open: {outcome:?}"
             );
-            assert_eq!(provider.pwd().await.unwrap(), "/");
         }
+        assert!(matches!(
+            enter_start_folder(
+                &mut ImmichStartMock {
+                    cd_error: Some(ProviderError::ConnectionFailed("timeout".into())),
+                    current_path: "/".into(),
+                },
+                Some("/Photos"),
+            )
+            .await,
+            Err(ProviderError::ConnectionFailed(_))
+        ));
+        assert!(matches!(
+            enter_start_folder(
+                &mut ImmichStartMock {
+                    cd_error: Some(ProviderError::AuthenticationFailed("denied".into())),
+                    current_path: "/".into(),
+                },
+                Some("/Photos"),
+            )
+            .await,
+            Err(ProviderError::AuthenticationFailed(_))
+        ));
     }
 
     /// `username` in a host URL template is the profile's `username`, matching
@@ -5193,7 +5229,7 @@ mod shared_profile_tests {
         let seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
         let seen_by_hook = seen.clone();
         TEMP_PROVIDER_CONNECT_HOOK.with(|hook| {
-            *hook.borrow_mut() = Some(Box::new(move |_kind, password| {
+            *hook.borrow_mut() = Some(Box::new(move |_kind, password, _session| {
                 let password = password.map(str::to_string);
                 seen_by_hook.lock().unwrap().push(password.clone());
                 if password.is_none() {
@@ -5247,5 +5283,445 @@ mod shared_profile_tests {
         TEMP_PROVIDER_CONNECT_HOOK.with(|hook| *hook.borrow_mut() = None);
         assert!(explicit_error.contains("Connection to"), "{explicit_error}");
         assert_eq!(*seen.lock().unwrap(), vec![None]);
+    }
+
+    /// Threads 1/4/6: an approved transfer plan pins profile A with `host: ""`
+    /// and `server` A. Changing only `server` to B must be refused before any
+    /// provider connects, for both `shared_profile_config` (Swift) and
+    /// `agent_provider_type` (FTP) paths.
+    #[test]
+    fn a_planned_transfer_refuses_a_server_field_change_before_connecting() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        const NAME: &str =
+            "ai_tools::shared_profile_tests::a_planned_transfer_refuses_a_server_field_change_before_connecting";
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(NAME) {
+            return;
+        }
+        let _session = crate::user_partitions::test_lock();
+        let (_conn, user_id) =
+            crate::provider_commands::owner_after_unlock_tests::open_first_account();
+        let store = crate::credential_store::CredentialStore::from_cache().unwrap();
+
+        let connect_calls = Arc::new(AtomicUsize::new(0));
+        let counter = connect_calls.clone();
+        TEMP_PROVIDER_CONNECT_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |_kind, _password, _session| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Some(Ok(()))
+            }));
+        });
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        for (protocol, addr_a, addr_b) in [
+            (
+                "swift",
+                "https://swift-a.test/auth",
+                "https://swift-b.test/auth",
+            ),
+            ("ftp", "ftp-a.example.test", "ftp-b.example.test"),
+        ] {
+            let mut profile = json!({
+                "id": format!("srv-field-{protocol}"), "name": format!("Field {protocol}"),
+                "protocol": protocol, "host": "", "server": addr_a,
+                "port": 0, "username": "u", "options": {}
+            });
+            crate::user_partitions::cli_replace_server_profiles_for_user(
+                &store,
+                user_id,
+                std::slice::from_ref(&profile),
+            )
+            .unwrap();
+            store
+                .store(
+                    "config_server_profiles",
+                    &json!([profile.clone()]).to_string(),
+                )
+                .unwrap();
+
+            let planned = load_saved_servers()
+                .unwrap()
+                .into_iter()
+                .find(|s| s.id == format!("srv-field-{protocol}"))
+                .expect("profile listed");
+            assert!(planned.identity.is_some());
+
+            // Plan side captured against A, profile now moves only `server` to B.
+            profile["server"] = json!(addr_b);
+            crate::user_partitions::cli_replace_server_profiles_for_user(
+                &store,
+                user_id,
+                std::slice::from_ref(&profile),
+            )
+            .unwrap();
+
+            let side = crate::cross_profile_commands::PlannedServer {
+                server: planned.clone(),
+                container: None,
+                role: "source",
+            };
+            let error = runtime
+                .block_on(side.open())
+                .err()
+                .expect("edited server must refuse a planned open");
+            assert!(
+                error.contains("changed after the call was approved"),
+                "{protocol}: {error}"
+            );
+
+            let direct = runtime
+                .block_on(create_temp_provider_expecting(
+                    &planned,
+                    planned.identity.as_deref(),
+                ))
+                .err()
+                .expect("direct expecting-open must refuse edited server");
+            assert!(
+                direct.contains("changed after the call was approved"),
+                "{direct}"
+            );
+        }
+        TEMP_PROVIDER_CONNECT_HOOK.with(|hook| *hook.borrow_mut() = None);
+        assert_eq!(
+            connect_calls.load(Ordering::SeqCst),
+            0,
+            "no provider may connect after the pinned server changed"
+        );
+    }
+
+    /// Thread 5: `create_temp_provider_expecting` injects a stored S3 session
+    /// token for `hasStoredSessionToken: true` and fails before connecting
+    /// when that token is missing.
+    #[test]
+    fn an_s3_profile_injects_its_stored_session_token_and_refuses_when_missing() {
+        use std::sync::{Arc, Mutex};
+        const NAME: &str =
+            "ai_tools::shared_profile_tests::an_s3_profile_injects_its_stored_session_token_and_refuses_when_missing";
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(NAME) {
+            return;
+        }
+        let _session = crate::user_partitions::test_lock();
+        let (conn, user_id) =
+            crate::provider_commands::owner_after_unlock_tests::open_first_account();
+        let root_key = crate::provider_commands::owner_after_unlock_tests::root();
+        let store = crate::credential_store::CredentialStore::from_cache().unwrap();
+        let profile = json!({
+            "id": "s3-sts-p", "name": "STS S3", "protocol": "s3",
+            "host": "s3.example.test", "port": 443, "username": "ak",
+            "hasStoredSessionToken": true, "options": {"bucket": "bkt"}
+        });
+        crate::user_partitions::cli_replace_server_profiles_for_user(
+            &store,
+            user_id,
+            std::slice::from_ref(&profile),
+        )
+        .unwrap();
+        store
+            .store(
+                "config_server_profiles",
+                &json!([profile.clone()]).to_string(),
+            )
+            .unwrap();
+        crate::user_partitions::set_user_credential_for(
+            &conn,
+            &root_key,
+            user_id,
+            "server_s3-sts-p",
+            "server",
+            "s3-password",
+        )
+        .unwrap();
+
+        let seen = Arc::new(Mutex::new(Vec::<(Option<String>, Option<String>)>::new()));
+        let seen_hook = seen.clone();
+        TEMP_PROVIDER_CONNECT_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |_kind, password, session_token| {
+                seen_hook.lock().unwrap().push((
+                    password.map(str::to_string),
+                    session_token.map(str::to_string),
+                ));
+                Some(Ok(()))
+            }));
+        });
+
+        let server = load_saved_servers()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == "s3-sts-p")
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let missing = runtime.block_on(create_temp_provider(&server));
+        assert!(
+            missing
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.contains("AWS session token")),
+            "missing required session token must be refused with its reason: {:?}",
+            missing.as_ref().err()
+        );
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "nothing connects without STS token"
+        );
+
+        let token_key = crate::profile_loader::aws_session_token_vault_key("s3-sts-p");
+        crate::user_partitions::set_user_credential_for(
+            &conn,
+            &root_key,
+            user_id,
+            &token_key,
+            "aws_session_token",
+            "sts-session-value-xyz",
+        )
+        .unwrap();
+
+        let opened = runtime
+            .block_on(create_temp_provider(&server))
+            .map_err(|e| panic!("S3 STS profile should connect: {e}"));
+        assert_eq!(opened.unwrap().provider_type(), ProviderType::S3);
+        TEMP_PROVIDER_CONNECT_HOOK.with(|hook| *hook.borrow_mut() = None);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![(
+                Some("s3-password".to_string()),
+                Some("sts-session-value-xyz".to_string())
+            )]
+        );
+    }
+
+    /// Thread 5: two accounts holding a profile with the same ID never read
+    /// each other's `server_<id>` secret, and an `SavedServerInfo` from account
+    /// A is refused after switching to B before connecting.
+    #[test]
+    fn two_accounts_with_matching_profile_ids_keep_secrets_separate() {
+        use std::sync::{Arc, Mutex};
+        const NAME: &str =
+            "ai_tools::shared_profile_tests::two_accounts_with_matching_profile_ids_keep_secrets_separate";
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(NAME) {
+            return;
+        }
+        let _session = crate::user_partitions::test_lock();
+        let (mut conn, user_a) =
+            crate::provider_commands::owner_after_unlock_tests::open_first_account();
+        let root_key = crate::provider_commands::owner_after_unlock_tests::root();
+        let user_b =
+            crate::user_partitions::create_user(&mut conn, &root_key, "Second", None, None, None)
+                .unwrap()
+                .id;
+        crate::user_partitions::set_active_user(&conn, user_a).unwrap();
+        let store = crate::credential_store::CredentialStore::from_cache().unwrap();
+
+        let list_for = |owner: &str| -> Vec<Value> {
+            [("sw", "swift"), ("ftp", "sftp")]
+                .iter()
+                .map(|(s, p)| {
+                    let host = if *p == "sftp" {
+                        format!("{}-{s}.test", owner.to_lowercase())
+                    } else {
+                        format!("https://{}-{s}.test", owner.to_lowercase())
+                    };
+                    json!({"id": format!("shared-{s}"), "name": format!("{owner} {s}"),
+                        "protocol": p, "host": host, "port": 0, "username": "u", "options": {}})
+                })
+                .collect()
+        };
+        crate::user_partitions::cli_replace_server_profiles_for_user(
+            &store,
+            user_a,
+            &list_for("A"),
+        )
+        .unwrap();
+        crate::user_partitions::cli_replace_server_profiles_for_user(
+            &store,
+            user_b,
+            &list_for("B"),
+        )
+        .unwrap();
+        for suffix in ["sw", "ftp"] {
+            crate::user_partitions::set_user_credential_for(
+                &conn,
+                &root_key,
+                user_a,
+                &format!("server_shared-{suffix}"),
+                "server",
+                &format!("secret-A-{suffix}"),
+            )
+            .unwrap();
+            crate::user_partitions::set_user_credential_for(
+                &conn,
+                &root_key,
+                user_b,
+                &format!("server_shared-{suffix}"),
+                "server",
+                &format!("secret-B-{suffix}"),
+            )
+            .unwrap();
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let seen_hook = seen.clone();
+        TEMP_PROVIDER_CONNECT_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |_kind, password, _session| {
+                seen_hook.lock().unwrap().push(password.map(str::to_string));
+                Some(Ok(()))
+            }));
+        });
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        for suffix in ["sw", "ftp"] {
+            crate::user_partitions::set_active_user(&conn, user_a).unwrap();
+            let id = format!("shared-{suffix}");
+            let server_a = load_saved_servers()
+                .unwrap()
+                .into_iter()
+                .find(|s| s.id == id)
+                .unwrap();
+            let secret_a = format!("secret-A-{suffix}");
+            let secret_b = format!("secret-B-{suffix}");
+
+            let _ = runtime
+                .block_on(create_temp_provider(&server_a))
+                .map_err(|e| panic!("account A opens its own {suffix}: {e}"));
+            assert_eq!(
+                seen.lock().unwrap().last().unwrap(),
+                &Some(secret_a.clone())
+            );
+
+            crate::user_partitions::set_active_user(&conn, user_b).unwrap();
+            let count_before = seen.lock().unwrap().len();
+            let stale = runtime
+                .block_on(create_temp_provider(&server_a))
+                .err()
+                .expect("A's server handle must not open under account B");
+            assert!(stale.contains("account changed"), "{stale}");
+            assert_eq!(
+                seen.lock().unwrap().len(),
+                count_before,
+                "refused account switch never connects"
+            );
+
+            let server_b = load_saved_servers()
+                .unwrap()
+                .into_iter()
+                .find(|s| s.id == id)
+                .unwrap();
+            let _ = runtime
+                .block_on(create_temp_provider(&server_b))
+                .map_err(|e| panic!("account B opens its own {suffix}: {e}"));
+            assert_eq!(
+                seen.lock().unwrap().last().unwrap(),
+                &Some(secret_b.clone())
+            );
+        }
+        crate::user_partitions::set_active_user(&conn, user_a).unwrap();
+        TEMP_PROVIDER_CONNECT_HOOK.with(|hook| *hook.borrow_mut() = None);
+    }
+
+    /// Thread 7: implicit GitHub OAuth failure with no `server_<id>` and no
+    /// `github_pat` returns the redacted OAuth error, not "GitHub token is
+    /// required", and never attempts a PAT connect.
+    #[test]
+    fn an_implicit_github_oauth_failure_without_pat_keeps_oauth_error() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        const NAME: &str =
+            "ai_tools::shared_profile_tests::an_implicit_github_oauth_failure_without_pat_keeps_oauth_error";
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(NAME) {
+            return;
+        }
+        let _session = crate::user_partitions::test_lock();
+        let (_conn, user_id) =
+            crate::provider_commands::owner_after_unlock_tests::open_first_account();
+        let store = crate::credential_store::CredentialStore::from_cache().unwrap();
+
+        let make_profile = |id: &str| {
+            json!({"id": id, "name": format!("Implicit {id}"), "protocol": "github",
+                "host": "owner/repo", "port": 443, "username": "", "options": {}})
+        };
+        let profile_a = make_profile("gh-implicit-err-a");
+        let profile_b = make_profile("gh-implicit-err-b");
+        let profiles = [profile_a, profile_b];
+        store
+            .store(
+                "config_server_profiles",
+                &serde_json::to_string(&profiles).unwrap(),
+            )
+            .unwrap();
+        crate::user_partitions::cli_replace_server_profiles_for_user(&store, user_id, &profiles)
+            .unwrap();
+
+        for (id, with_token) in [("gh-implicit-err-a", true), ("gh-implicit-err-b", false)] {
+            crate::user_partitions::store_signed_in_credential_for_user_typed_dual(
+                &store,
+                user_id,
+                &format!("profile_auth_config_{id}"),
+                "oauth",
+                r#"{"mode":"authorize"}"#,
+            )
+            .unwrap();
+            if with_token {
+                crate::user_partitions::store_signed_in_credential_for_user_typed_dual(
+                    &store,
+                    user_id,
+                    &format!("github_oauth_{id}"),
+                    "oauth",
+                    "gho_oauth_token_456",
+                )
+                .unwrap();
+            }
+        }
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = calls.clone();
+        TEMP_PROVIDER_CONNECT_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |_kind, _password, _session| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                Some(Err(crate::providers::ProviderError::ConnectionFailed(
+                    "oauth request failed with gho_oauth_token_456".into(),
+                )))
+            }));
+        });
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for (id, expected_part, expect_redacted_connect) in [
+            ("gh-implicit-err-a", "oauth request failed", true),
+            ("gh-implicit-err-b", "GitHub authorization missing", false),
+        ] {
+            let server = load_saved_servers()
+                .unwrap()
+                .into_iter()
+                .find(|s| s.id == id)
+                .unwrap();
+            let error = runtime
+                .block_on(create_temp_provider(&server))
+                .err()
+                .expect("implicit OAuth failure without PAT must return Err");
+            if expect_redacted_connect {
+                assert!(error.contains("Connection to"), "{id}: {error}");
+                assert!(error.contains("[REDACTED]"), "{id}: {error}");
+            }
+            assert!(error.contains(expected_part), "{id}: {error}");
+            assert!(!error.contains("GitHub token is required"), "{id}: {error}");
+            assert!(
+                !error.contains("gho_oauth_token_456"),
+                "{id} secret leaked: {error}"
+            );
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "{id}");
+        }
+        TEMP_PROVIDER_CONNECT_HOOK.with(|hook| *hook.borrow_mut() = None);
     }
 }

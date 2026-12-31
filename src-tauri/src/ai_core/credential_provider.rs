@@ -133,7 +133,10 @@ impl ServerProfile {
         Some(Self {
             id: p.get("id")?.as_str()?.to_string(),
             name: str_or("name", ""),
-            host: str_or("host", ""),
+            // The address the connection really opens (`host` or the `server`
+            // fallback), never `host` alone: an edit to `server` on a profile
+            // with an empty `host` must invalidate an approved target.
+            host: crate::profile_loader::profile_server_address(p).to_string(),
             port: p.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16,
             username: crate::bridge_shared::shown_profile_username(p),
             protocol: str_or("protocol", "ftp"),
@@ -843,6 +846,58 @@ mod tests {
             P::KDrive,
         ] {
             assert_eq!(super::RemotePaths::of(provider), Unclassified, "{provider}");
+        }
+    }
+
+    /// The `server` field supplies the address when `host` is blank, so the
+    /// connection identity must change when `server` changes (and agree with
+    /// the address the connection builder selects).
+    #[test]
+    fn connection_identity_binds_the_fallback_server_field() {
+        for protocol in ["swift", "ftp", "s3", "github", "gitlab"] {
+            let base = serde_json::json!({
+                "id": "p", "name": "lab", "protocol": protocol,
+                "host": "", "server": "https://a.example/auth", "username": "u", "port": 0,
+            });
+            let approved = super::profile_identity(&base).unwrap();
+            assert_eq!(
+                crate::profile_loader::profile_server_address(&base),
+                "https://a.example/auth"
+            );
+            assert_eq!(
+                super::ServerProfile::from_profile_json(&base).unwrap().host,
+                "https://a.example/auth"
+            );
+
+            let mut moved = base.clone();
+            moved["server"] = serde_json::json!("https://evil.example/auth");
+            let current = super::profile_identity(&moved).unwrap();
+            assert_ne!(current, approved, "{protocol}: server edit kept identity");
+            assert!(
+                super::approved_target_unchanged("lab", Some(&approved), Some(&current)).is_err()
+            );
+
+            // Unchanged profile keeps the identity.
+            assert_eq!(
+                super::profile_identity(&base).as_deref(),
+                Some(approved.as_str())
+            );
+
+            // When `host` supplies the address, `host` is what identity binds.
+            let mut both = base.clone();
+            both["host"] = serde_json::json!("https://h.example/auth");
+            assert_eq!(
+                crate::profile_loader::profile_server_address(&both),
+                "https://h.example/auth"
+            );
+            let both_id = super::profile_identity(&both).unwrap();
+            let mut both_server_edit = both.clone();
+            both_server_edit["server"] = serde_json::json!("https://unused.test");
+            assert_eq!(
+                super::profile_identity(&both_server_edit).unwrap(),
+                both_id,
+                "{protocol}: non-address server field must not invalidate"
+            );
         }
     }
 }

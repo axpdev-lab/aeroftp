@@ -463,6 +463,12 @@ pub fn insert_profile_option(
     if normalized_key == "tls_mode" && value.as_str().is_some_and(|v| v.trim().is_empty()) {
         return;
     }
+    // An empty branch is no branch: GUI `build_provider_config` skips it too.
+    // Inserting `branch: ""` would shadow the host's `@branch` suffix and land
+    // writes on the default branch instead.
+    if normalized_key == "branch" && value.as_str().is_some_and(|v| v.trim().is_empty()) {
+        return;
+    }
 
     if let Some(string_value) = value.as_str() {
         extra.insert(normalized_key, string_value.to_string());
@@ -566,6 +572,23 @@ pub fn apply_saved_ftp_tls_default(extra: &mut HashMap<String, String>, protocol
     if let Some(mode) = spec.default_options.get("tlsMode").and_then(|v| v.as_str()) {
         extra.insert("tls_mode".to_string(), mode.to_string());
     }
+}
+
+/// The address a saved profile connects to: a non-blank `host`, else a
+/// non-blank top-level `server` (some older or imported writers fill only
+/// `server`). The one selector for both connection setup and profile
+/// identity, so editing whichever field supplies the address changes what
+/// approvals and transfer plans pin.
+pub fn profile_server_address(profile: &serde_json::Value) -> &str {
+    let host = profile.get("host").and_then(|v| v.as_str()).unwrap_or("");
+    if !host.trim().is_empty() {
+        return host;
+    }
+    profile
+        .get("server")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("")
 }
 
 /// The provider options of a saved profile and the host to connect to, for a
@@ -2928,7 +2951,10 @@ mod tests {
 
 #[cfg(test)]
 mod provider_id_reach_tests {
-    use super::{apply_profile_options, insert_profile_option};
+    use super::{
+        apply_profile_options, insert_profile_option, profile_connection_extra,
+        profile_server_address,
+    };
     use serde_json::json;
     use std::collections::HashMap;
 
@@ -3074,6 +3100,87 @@ mod provider_id_reach_tests {
         assert_eq!(
             extra.get("session_token").map(String::as_str),
             Some("TOK-EXPLICIT")
+        );
+    }
+
+    #[test]
+    fn an_empty_branch_option_never_overrides_the_host_branch_or_existing_branch() {
+        use crate::providers::{ProviderConfig, ProviderType};
+        for (protocol, kind, host) in [
+            ("github", ProviderType::GitHub, "owner/repo@release"),
+            (
+                "gitlab",
+                ProviderType::GitLab,
+                "gitlab.test/group/repo@release",
+            ),
+        ] {
+            // `githubBranch: ""` must leave `branch` out so `@release` wins.
+            let profile = json!({"id": "p", "name": "P", "protocol": protocol,
+                "host": host, "username": "u", "options": {"githubBranch": ""}});
+            let (extra, _) = profile_connection_extra(&profile, kind, host);
+            assert!(!extra.contains_key("branch"), "{protocol}: {extra:?}");
+            let config = ProviderConfig {
+                name: "P".into(),
+                provider_type: kind,
+                host: host.into(),
+                port: Some(443),
+                username: None,
+                password: Some("token".into()),
+                initial_path: None,
+                extra,
+            };
+            let branch = if kind == ProviderType::GitHub {
+                crate::providers::github::GitHubConfig::from_provider_config(&config)
+                    .unwrap()
+                    .branch
+            } else {
+                crate::providers::gitlab::GitLabConfig::from_provider_config(&config)
+                    .unwrap()
+                    .branch
+            };
+            assert_eq!(branch, "release", "{protocol} host @release branch");
+
+            // An empty `githubBranch` does not clobber an explicit `branch`, and a
+            // direct empty `branch` is skipped in any key order.
+            for options in [
+                json!({"branch": "keep", "githubBranch": ""}),
+                json!({"githubBranch": "", "branch": "keep"}),
+            ] {
+                let profile = json!({"id": "p", "name": "P", "protocol": protocol,
+                    "host": host, "username": "u", "options": options});
+                let (extra, _) = profile_connection_extra(&profile, kind, host);
+                assert_eq!(
+                    extra.get("branch").map(String::as_str),
+                    Some("keep"),
+                    "{protocol} explicit branch kept: {options}"
+                );
+            }
+
+            // A non-empty `githubBranch` still reaches `extra.branch`.
+            let profile = json!({"id": "p", "name": "P", "protocol": protocol,
+                "host": "owner/repo", "username": "u", "options": {"githubBranch": "dev"}});
+            let (extra, _) = profile_connection_extra(&profile, kind, "owner/repo");
+            assert_eq!(extra.get("branch").map(String::as_str), Some("dev"));
+        }
+    }
+
+    #[test]
+    fn profile_server_address_selects_host_then_server() {
+        assert_eq!(
+            profile_server_address(&json!({"host": "https://h.test", "server": "s.test"})),
+            "https://h.test"
+        );
+        assert_eq!(
+            profile_server_address(&json!({"host": "  ", "server": "https://s.test/auth"})),
+            "https://s.test/auth"
+        );
+        assert_eq!(
+            profile_server_address(&json!({"host": "", "server": ""})),
+            ""
+        );
+        assert_eq!(
+            profile_server_address(&json!({"server": "only-server.test"})),
+            "only-server.test"
         );
     }
 }

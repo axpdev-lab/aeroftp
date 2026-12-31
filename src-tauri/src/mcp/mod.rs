@@ -173,7 +173,9 @@ fn safe_profile_record(p: &serde_json::Value) -> serde_json::Value {
         "id": p.get("id").and_then(|v| v.as_str()).unwrap_or(""),
         "name": p.get("name").and_then(|v| v.as_str()).unwrap_or("unnamed"),
         "protocol": p.get("protocol").and_then(|v| v.as_str()).unwrap_or(""),
-        "host": p.get("host").and_then(|v| v.as_str()).unwrap_or(""),
+        // Effective address (`host` or `server` fallback), matching
+        // `ServerProfile::from_profile_json` so the record roundtrips the identity.
+        "host": crate::profile_loader::profile_server_address(p),
         "port": p.get("port").and_then(|v| v.as_u64()).unwrap_or(0),
         // The name to show, read while the options that tell a Telnyx profile
         // are still here: its API key can be saved as the user name.
@@ -362,5 +364,31 @@ mod tests {
             profile_identity(&profile("KEY124")).as_deref()
         )
         .is_err());
+    }
+
+    /// A profile with its address only in `server` rebuilds from the safe
+    /// record with the same identity, and a `server` edit changes it.
+    #[test]
+    fn the_safe_record_keeps_a_server_field_only_identity() {
+        use crate::ai_core::credential_provider::{profile_identity, ServerProfile};
+        let saved = serde_json::json!({"id": "srv-only", "name": "srv", "protocol": "swift",
+            "host": "", "server": "https://swift-a.example/auth", "username": "u", "port": 0});
+        let record = super::safe_profile_record(&saved);
+        assert_eq!(
+            record["host"],
+            serde_json::json!("https://swift-a.example/auth")
+        );
+        let rebuilt = ServerProfile::from_safe_record(&record)
+            .expect("record rebuilds")
+            .connection_identity();
+        assert_eq!(Some(&rebuilt), profile_identity(&saved).as_ref());
+
+        let mut moved = saved.clone();
+        moved["server"] = serde_json::json!("https://swift-b.example/auth");
+        assert_ne!(
+            profile_identity(&moved).as_ref(),
+            Some(&rebuilt),
+            "server edit changes the identity"
+        );
     }
 }
