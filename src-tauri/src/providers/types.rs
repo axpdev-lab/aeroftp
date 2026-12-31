@@ -1880,13 +1880,7 @@ impl S3Config {
             .map(|v| v != "false")
             .unwrap_or(true);
 
-        // Absent means no consent: the profile has to say so, and only "true"
-        // says it. A stored value this build does not recognise is not consent.
-        let allow_cleartext_endpoint = config
-            .extra
-            .get("allow_cleartext_endpoint")
-            .map(|v| v.trim().eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
+        let allow_cleartext_endpoint = s3_cleartext_allowed(&config.extra);
 
         let skip_dir_markers = s3_skip_dir_markers(config);
         let filen_desktop_bridge = s3_provider_id(config) == Some("filen-desktop-s3");
@@ -2081,6 +2075,13 @@ fn s3_skip_dir_markers(config: &ProviderConfig) -> bool {
     s3_provider_id(config) == Some("filen-desktop-s3")
 }
 
+/// Missing or unrecognized values never grant consent, including on export.
+pub(crate) fn s3_cleartext_allowed(extra: &std::collections::HashMap<String, String>) -> bool {
+    extra
+        .get("allow_cleartext_endpoint")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"))
+}
+
 /// The endpoint URL an S3 connection uses (`None` = AWS) and whether it
 /// addresses buckets path-style.
 ///
@@ -2177,7 +2178,7 @@ fn normalize_s3_endpoint(endpoint: &str, configured_port: Option<u16>) -> String
     }
 }
 
-fn infer_s3_endpoint_scheme(host: &str, port: Option<u16>) -> &'static str {
+pub(crate) fn infer_s3_endpoint_scheme(host: &str, port: Option<u16>) -> &'static str {
     match port {
         Some(80) | Some(3900) | Some(9000) | Some(9001) | Some(9002) => "http",
         Some(443) => "https",
