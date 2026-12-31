@@ -324,7 +324,10 @@ async fn execute_cross_profile_entries_with(
     dest_name: &str,
     skip_existing: bool,
 ) -> Result<Value, String> {
-    use crate::cross_profile_transfer::{copy_one_file, should_skip_existing};
+    use crate::cross_profile_transfer::{
+        copy_one_file, copy_one_file_if_absent, skip_existing_decision, CopyFileOutcome,
+        SkipExistingDecision,
+    };
 
     let mut transferred = 0u64;
     let mut skipped = 0u64;
@@ -332,8 +335,9 @@ async fn execute_cross_profile_entries_with(
     let mut errors: Vec<String> = Vec::new();
 
     for entry in entries {
+        let mut create_only = false;
         if skip_existing {
-            match should_skip_existing(
+            match skip_existing_decision(
                 source_provider.mtime_precision(),
                 &mut *dest_provider,
                 &entry.dest_path,
@@ -341,11 +345,14 @@ async fn execute_cross_profile_entries_with(
             )
             .await
             {
-                Ok(true) => {
+                Ok(SkipExistingDecision::Skip) => {
                     skipped += 1;
                     continue;
                 }
-                Ok(false) => {}
+                Ok(SkipExistingDecision::Copy) => {}
+                Ok(SkipExistingDecision::CreateOnly) => {
+                    create_only = true;
+                }
                 Err(e) => {
                     failed += 1;
                     if errors.len() < 5 {
@@ -361,6 +368,19 @@ async fn execute_cross_profile_entries_with(
                     continue;
                 }
             }
+        }
+        if create_only {
+            match copy_one_file_if_absent(&mut *source_provider, &mut *dest_provider, entry).await {
+                Ok(CopyFileOutcome::Copied) => transferred += 1,
+                Ok(CopyFileOutcome::SkippedExisting) => skipped += 1,
+                Err(e) => {
+                    failed += 1;
+                    if errors.len() < 5 {
+                        errors.push(format!("{}: {}", entry.display_name, e));
+                    }
+                }
+            }
+            continue;
         }
         match copy_one_file(
             &mut *source_provider,
@@ -1941,6 +1961,10 @@ mod tests {
             uploads: Vec<String>,
             downloads: usize,
             disconnected: bool,
+            supports_create_only: bool,
+            create_only_conflict: bool,
+            create_only_calls: usize,
+            fail_download_already_exists: bool,
         }
 
         impl GuiProbeProvider {
@@ -1951,6 +1975,10 @@ mod tests {
                     uploads: Vec::new(),
                     downloads: 0,
                     disconnected: false,
+                    supports_create_only: false,
+                    create_only_conflict: false,
+                    create_only_calls: 0,
+                    fail_download_already_exists: false,
                 }
             }
         }
@@ -1995,6 +2023,11 @@ mod tests {
                 _progress: Option<Box<dyn Fn(u64, u64) + Send>>,
             ) -> Result<(), ProviderError> {
                 self.downloads += 1;
+                if self.fail_download_already_exists {
+                    return Err(ProviderError::AlreadyExists(
+                        "gui source 409 AlreadyExists".into(),
+                    ));
+                }
                 std::fs::write(local_path, b"hello").map_err(ProviderError::IoError)
             }
             async fn download_checked(
@@ -2020,6 +2053,22 @@ mod tests {
             ) -> Result<(), ProviderError> {
                 self.uploads.push(remote_path.to_string());
                 Ok(())
+            }
+            fn supports_upload_if_absent(&self) -> bool {
+                self.supports_create_only
+            }
+            async fn upload_if_absent(
+                &mut self,
+                _local_path: &str,
+                remote_path: &str,
+                _progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+            ) -> Result<(), ProviderError> {
+                self.create_only_calls += 1;
+                if self.create_only_conflict {
+                    Err(ProviderError::AlreadyExists(remote_path.into()))
+                } else {
+                    Ok(())
+                }
             }
             async fn mkdir(&mut self, _path: &str) -> Result<(), ProviderError> {
                 Ok(())
@@ -2138,6 +2187,64 @@ mod tests {
             assert_eq!(result2["transferred"], serde_json::json!(4));
             assert_eq!(result2["failed"], serde_json::json!(0));
             assert_eq!(dst2.uploads.len(), 4);
+        }
+
+        #[tokio::test]
+        async fn gui_cross_profile_create_only_conflict_skips_without_overwrite() {
+            let entries = vec![
+                entry("/src/a.txt", "/dst/a.txt"),
+                entry("/src/b.txt", "/dst/b.txt"),
+            ];
+            let mut src = GuiProbeProvider::new();
+            let mut dst = GuiProbeProvider::new();
+            dst.stat_errors.insert("/dst/a.txt".into(), || {
+                ProviderError::NotSupported("cannot prove absence".into())
+            });
+            dst.supports_create_only = true;
+            dst.create_only_conflict = true;
+
+            let result = super::super::execute_cross_profile_entries_with(
+                &mut src, &mut dst, &entries, "src-name", "dst-name", true,
+            )
+            .await
+            .expect("create-only conflict is a skip");
+
+            assert_eq!(result["skipped"], serde_json::json!(1));
+            assert_eq!(result["transferred"], serde_json::json!(1));
+            assert_eq!(result["failed"], serde_json::json!(0));
+            assert_eq!(dst.create_only_calls, 1);
+            assert_eq!(
+                dst.uploads,
+                vec!["/dst/b.txt".to_string()],
+                "zero overwriting upload calls for the conflicted file"
+            );
+        }
+
+        #[tokio::test]
+        async fn gui_cross_profile_source_already_exists_fails_cleanly() {
+            let entries = vec![entry("/src/a.txt", "/dst/a.txt")];
+            let mut src = GuiProbeProvider::new();
+            src.fail_download_already_exists = true;
+            let mut dst = GuiProbeProvider::new();
+            dst.stat_errors.insert("/dst/a.txt".into(), || {
+                ProviderError::NotSupported("cannot prove absence".into())
+            });
+            dst.supports_create_only = true;
+
+            let result = super::super::execute_cross_profile_entries_with(
+                &mut src, &mut dst, &entries, "src-name", "dst-name", true,
+            )
+            .await
+            .expect("source failure recorded per file");
+
+            assert_eq!(result["failed"], serde_json::json!(1));
+            assert_eq!(result["skipped"], serde_json::json!(0));
+            assert_eq!(result["transferred"], serde_json::json!(0));
+            let errors = result["errors"].as_array().expect("errors array");
+            let msg = errors[0].as_str().unwrap_or_default();
+            assert!(msg.contains("gui source 409 AlreadyExists"), "{msg}");
+            assert!(dst.uploads.is_empty(), "upload never called");
+            assert_eq!(dst.create_only_calls, 0, "upload_if_absent never called");
         }
     }
 }

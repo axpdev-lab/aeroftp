@@ -82,6 +82,9 @@ pub struct CrossProfileCopyOptions {
     pub source_size: Option<u64>,
     pub download_segments: crate::transfer_settings::DownloadSegmentsRequest,
     pub cancel_token: CancellationToken,
+    /// Create-only upload through `upload_if_absent`: an existing destination
+    /// is reported as `ProviderError::AlreadyExists` and never overwritten.
+    pub create_only: bool,
 }
 
 impl Default for CrossProfileCopyOptions {
@@ -93,11 +96,20 @@ impl Default for CrossProfileCopyOptions {
                     .to_string(),
             },
             cancel_token: CancellationToken::new(),
+            create_only: false,
         }
     }
 }
 
 // ── Core: single-file copy ─────────────────────────────────────────────────
+
+/// Outcome of a copy, distinguishing a create-only skip from a written file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CopyFileOutcome {
+    Copied,
+    /// Only a `ProviderError::AlreadyExists` from `upload_if_absent` maps here.
+    SkippedExisting,
+}
 
 /// Copy a single file from `source` to `dest` using a local temp-file bridge.
 ///
@@ -128,6 +140,7 @@ pub async fn copy_one_file(
         CrossProfileCopyOptions::default(),
     )
     .await
+    .map(|_| ())
 }
 
 /// Copy a single file with transfer-phase options used by the GUI DAG path.
@@ -135,6 +148,9 @@ pub async fn copy_one_file(
 /// Keeps the same temp-file bridge and delta upload behavior as
 /// [`copy_one_file`], while allowing the source download leg to opt into the
 /// shared segmented helper when the provider honestly supports it.
+/// With `options.create_only`, `Ok(CopyFileOutcome::SkippedExisting)` is
+/// returned only for `AlreadyExists` from `upload_if_absent`; every source or
+/// preparation error (including `AlreadyExists`) propagates as `Err`.
 pub async fn copy_one_file_with_options(
     source: &mut dyn StorageProvider,
     dest: &mut dyn StorageProvider,
@@ -142,7 +158,7 @@ pub async fn copy_one_file_with_options(
     dest_path: &str,
     source_modified: Option<&str>,
     options: CrossProfileCopyOptions,
-) -> Result<(), ProviderError> {
+) -> Result<CopyFileOutcome, ProviderError> {
     // Create a temp path that auto-deletes on drop. `into_temp_path` closes
     // the file handle first, so the segmented helper can atomically rename
     // over the path on every platform that supports the provider path.
@@ -160,6 +176,23 @@ pub async fn copy_one_file_with_options(
     check_copy_cancel(&options.cancel_token)?;
     ensure_parent_dir(dest, dest_path, &options.cancel_token).await?;
 
+    // Create-only copies must never fall back to delta or overwriting upload.
+    if options.create_only {
+        check_copy_cancel(&options.cancel_token)?;
+        if !dest.supports_upload_if_absent() {
+            return Err(ProviderError::NotSupported(
+                "Provider cannot guarantee a create-only upload".into(),
+            ));
+        }
+        return match dest.upload_if_absent(&tmp_path, dest_path, None).await {
+            Ok(()) => confirm_destination_has_file(dest, dest_path)
+                .await
+                .map(|()| CopyFileOutcome::Copied),
+            Err(ProviderError::AlreadyExists(_)) => Ok(CopyFileOutcome::SkippedExisting),
+            Err(err) => Err(err),
+        };
+    }
+
     // Try delta transfer first (SFTP-only today). Returns None for non-SFTP
     // destinations or when downcast/probe declines: in both cases we proceed
     // to the classic upload below.
@@ -169,7 +202,9 @@ pub async fn copy_one_file_with_options(
     {
         if result.used_delta {
             // Delta path completed the transfer; confirm the file is there.
-            return confirm_destination_has_file(dest, dest_path).await;
+            return confirm_destination_has_file(dest, dest_path)
+                .await
+                .map(|()| CopyFileOutcome::Copied);
         }
         if let Some(err) = result.hard_error {
             // Hard error must surface: never silently retry the classic path
@@ -182,7 +217,9 @@ pub async fn copy_one_file_with_options(
     // Classic upload: from temp file to destination
     check_copy_cancel(&options.cancel_token)?;
     dest.upload(&tmp_path, dest_path, None).await?;
-    confirm_destination_has_file(dest, dest_path).await
+    confirm_destination_has_file(dest, dest_path)
+        .await
+        .map(|()| CopyFileOutcome::Copied)
 }
 
 /// The error of a delta upload that must not go on as a whole one. When the
@@ -477,6 +514,63 @@ pub async fn should_skip_existing(
 /// over a destination file whose existence it could not verify.
 pub fn skip_existing_probe_message(dest_path: &str, err: &ProviderError) -> String {
     format!("skip-existing check failed for {dest_path}: {err}")
+}
+
+/// What to do for one file when `skip_existing` is enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkipExistingDecision {
+    /// Matching destination file found: skip without copying.
+    Skip,
+    /// Destination absent or different: copy with ordinary `upload`.
+    Copy,
+    /// `stat` returned `NotSupported` (such as ImageKit listings that can omit
+    /// files) and the backend offers create-only `upload_if_absent`: upload
+    /// create-only and treat `AlreadyExists` as a skip.
+    CreateOnly,
+}
+
+/// Resolve `skip_existing` for a file. Probe errors stay fail-closed except
+/// `NotFound` (`Copy`) and `NotSupported` on backends with
+/// `supports_upload_if_absent()` (`CreateOnly`). Every other `stat` error is
+/// returned unchanged and must fail the file rather than copy it.
+pub async fn skip_existing_decision(
+    source_precision: Option<std::time::Duration>,
+    dest: &mut dyn StorageProvider,
+    dest_path: &str,
+    source_entry: &CrossProfileTransferEntry,
+) -> Result<SkipExistingDecision, ProviderError> {
+    match should_skip_existing(source_precision, dest, dest_path, source_entry).await {
+        Ok(true) => Ok(SkipExistingDecision::Skip),
+        Ok(false) => Ok(SkipExistingDecision::Copy),
+        Err(ProviderError::NotSupported(_)) if dest.supports_upload_if_absent() => {
+            Ok(SkipExistingDecision::CreateOnly)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Create-only copy for a `CreateOnly` skip-existing decision. Calls
+/// `upload_if_absent` (never `upload`) and returns its typed
+/// [`CopyFileOutcome`]. Source `AlreadyExists` and other download/preparation
+/// failures are returned as `Err`, never as `SkippedExisting`.
+pub async fn copy_one_file_if_absent(
+    source: &mut dyn StorageProvider,
+    dest: &mut dyn StorageProvider,
+    entry: &CrossProfileTransferEntry,
+) -> Result<CopyFileOutcome, ProviderError> {
+    let options = CrossProfileCopyOptions {
+        create_only: true,
+        ..Default::default()
+    };
+    copy_one_file_with_options(
+        source,
+        dest,
+        &entry.source_path,
+        &entry.dest_path,
+        entry.modified.as_deref(),
+        options,
+    )
+    .await
 }
 
 /// The titles of this Immich account that a path does not name exactly: one
@@ -1687,7 +1781,7 @@ mod tests {
             .await;
 
             match wanted {
-                None => result.expect("the copy succeeds"),
+                None => assert_eq!(result.expect("the copy succeeds"), CopyFileOutcome::Copied),
                 Some(text) => {
                     let err = result.expect_err(case).to_string();
                     assert!(err.contains(text), "{case}: {err}");
@@ -1701,5 +1795,350 @@ mod tests {
                 staged[0]
             );
         }
+    }
+
+    struct CreateOnlyMock {
+        stat_mode: CreateOnlyStatMode,
+        can_create_only: bool,
+        create_only_exists: bool,
+        confirm_not_found: bool,
+        fail_download_already_exists: bool,
+        upload_calls: usize,
+        create_only_calls: usize,
+        stat_calls: usize,
+    }
+
+    #[derive(Clone, Copy)]
+    enum CreateOnlyStatMode {
+        NotSupported,
+        NotFound,
+        PermissionDenied,
+    }
+
+    impl CreateOnlyMock {
+        fn new(
+            stat_mode: CreateOnlyStatMode,
+            can_create_only: bool,
+            create_only_exists: bool,
+        ) -> Self {
+            Self {
+                stat_mode,
+                can_create_only,
+                create_only_exists,
+                confirm_not_found: false,
+                fail_download_already_exists: false,
+                upload_calls: 0,
+                create_only_calls: 0,
+                stat_calls: 0,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl StorageProvider for CreateOnlyMock {
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+        fn provider_type(&self) -> crate::providers::ProviderType {
+            crate::providers::ProviderType::ImageKit
+        }
+        fn display_name(&self) -> String {
+            "create-only-mock".into()
+        }
+        async fn connect(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn disconnect(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        fn is_connected(&self) -> bool {
+            true
+        }
+        async fn list(
+            &mut self,
+            _path: &str,
+        ) -> Result<Vec<crate::providers::RemoteEntry>, ProviderError> {
+            Ok(Vec::new())
+        }
+        async fn pwd(&mut self) -> Result<String, ProviderError> {
+            Ok("/".into())
+        }
+        async fn cd(&mut self, _path: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn cd_up(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn download(
+            &mut self,
+            _remote_path: &str,
+            local_path: &str,
+            _progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+        ) -> Result<(), ProviderError> {
+            if self.fail_download_already_exists {
+                return Err(ProviderError::AlreadyExists(
+                    "source 409 AlreadyExists during download_checked".into(),
+                ));
+            }
+            std::fs::write(local_path, b"hello").map_err(ProviderError::IoError)
+        }
+        async fn download_checked(
+            &mut self,
+            remote_path: &str,
+            local_path: &str,
+            _size_hint: Option<u64>,
+            on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+        ) -> Result<(), ProviderError> {
+            self.download(remote_path, local_path, on_progress).await
+        }
+        async fn download_to_bytes(
+            &mut self,
+            _remote_path: &str,
+        ) -> Result<Vec<u8>, ProviderError> {
+            Ok(b"hello".to_vec())
+        }
+        async fn upload(
+            &mut self,
+            _local_path: &str,
+            _remote_path: &str,
+            _progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+        ) -> Result<(), ProviderError> {
+            self.upload_calls += 1;
+            Ok(())
+        }
+        fn supports_upload_if_absent(&self) -> bool {
+            self.can_create_only
+        }
+        async fn upload_if_absent(
+            &mut self,
+            _local_path: &str,
+            remote_path: &str,
+            _progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+        ) -> Result<(), ProviderError> {
+            self.create_only_calls += 1;
+            if self.create_only_exists {
+                Err(ProviderError::AlreadyExists(remote_path.into()))
+            } else {
+                Ok(())
+            }
+        }
+        async fn mkdir(&mut self, _path: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn delete(&mut self, _path: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn rmdir(&mut self, _path: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn rmdir_recursive(&mut self, _path: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn rename(&mut self, _from: &str, _to: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn stat(
+            &mut self,
+            path: &str,
+        ) -> Result<crate::providers::RemoteEntry, ProviderError> {
+            self.stat_calls += 1;
+            let mode = if self.stat_calls > 1 && self.confirm_not_found {
+                CreateOnlyStatMode::NotFound
+            } else {
+                self.stat_mode
+            };
+            match mode {
+                CreateOnlyStatMode::NotSupported => Err(ProviderError::NotSupported(format!(
+                    "cannot prove absence of {path}"
+                ))),
+                CreateOnlyStatMode::NotFound => Err(ProviderError::NotFound(path.into())),
+                CreateOnlyStatMode::PermissionDenied => {
+                    Err(ProviderError::PermissionDenied("stat acl denied".into()))
+                }
+            }
+        }
+        async fn size(&mut self, path: &str) -> Result<u64, ProviderError> {
+            Ok(self.stat(path).await?.size)
+        }
+        async fn exists(&mut self, _path: &str) -> Result<bool, ProviderError> {
+            Ok(false)
+        }
+        async fn keep_alive(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn server_info(&mut self) -> Result<String, ProviderError> {
+            Ok("create-only-mock".into())
+        }
+    }
+
+    fn create_only_test_entry() -> CrossProfileTransferEntry {
+        CrossProfileTransferEntry {
+            source_path: "/src/f.bin".into(),
+            dest_path: "/dst/f.bin".into(),
+            display_name: "f.bin".into(),
+            size: 5,
+            modified: None,
+            is_dir: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn skip_existing_create_only_supported_absent_file_uses_upload_if_absent() {
+        let entry = create_only_test_entry();
+        let mut dest = CreateOnlyMock::new(CreateOnlyStatMode::NotSupported, true, false);
+        let decision = skip_existing_decision(None, &mut dest, &entry.dest_path, &entry)
+            .await
+            .expect("NotSupported with upload_if_absent is CreateOnly");
+        assert_eq!(decision, SkipExistingDecision::CreateOnly);
+
+        let mut src = CreateOnlyMock::new(CreateOnlyStatMode::NotFound, false, false);
+        let outcome = copy_one_file_if_absent(&mut src, &mut dest, &entry)
+            .await
+            .expect("create-only upload succeeds");
+        assert_eq!(outcome, CopyFileOutcome::Copied);
+        assert_eq!(dest.create_only_calls, 1);
+        assert_eq!(
+            dest.stat_calls, 2,
+            "upload_if_absent is followed by confirm stat"
+        );
+        assert_eq!(
+            dest.upload_calls, 0,
+            "create-only must never call overwriting upload"
+        );
+    }
+
+    #[tokio::test]
+    async fn skip_existing_create_only_already_exists_skips_without_overwriting() {
+        let entry = create_only_test_entry();
+        let mut dest = CreateOnlyMock::new(CreateOnlyStatMode::NotSupported, true, true);
+        let decision = skip_existing_decision(None, &mut dest, &entry.dest_path, &entry)
+            .await
+            .expect("NotSupported with upload_if_absent is CreateOnly");
+        assert_eq!(decision, SkipExistingDecision::CreateOnly);
+
+        let mut src = CreateOnlyMock::new(CreateOnlyStatMode::NotFound, false, false);
+        let outcome = copy_one_file_if_absent(&mut src, &mut dest, &entry)
+            .await
+            .expect("AlreadyExists maps to skip outcome");
+        assert_eq!(outcome, CopyFileOutcome::SkippedExisting);
+        assert_eq!(dest.create_only_calls, 1);
+        assert_eq!(
+            dest.stat_calls, 1,
+            "no post-upload stat when create-only skipped"
+        );
+        assert_eq!(
+            dest.upload_calls, 0,
+            "existing file must not be overwritten"
+        );
+    }
+
+    #[tokio::test]
+    async fn skip_existing_create_only_source_already_exists_fails_not_skips() {
+        let entry = create_only_test_entry();
+        let mut dest = CreateOnlyMock::new(CreateOnlyStatMode::NotSupported, true, false);
+        let decision = skip_existing_decision(None, &mut dest, &entry.dest_path, &entry)
+            .await
+            .expect("probe still resolves to CreateOnly");
+        assert_eq!(decision, SkipExistingDecision::CreateOnly);
+
+        let mut src = CreateOnlyMock::new(CreateOnlyStatMode::NotFound, false, false);
+        src.fail_download_already_exists = true;
+        let result = copy_one_file_if_absent(&mut src, &mut dest, &entry).await;
+        assert!(
+            matches!(result, Err(ProviderError::AlreadyExists(ref m)) if m.contains("source 409 AlreadyExists")),
+            "source AlreadyExists must propagate as Err, got {result:?}"
+        );
+        assert_eq!(dest.create_only_calls, 0, "upload_if_absent never called");
+        assert_eq!(dest.upload_calls, 0, "upload never called");
+    }
+
+    #[tokio::test]
+    async fn skip_existing_create_only_post_upload_confirm_not_found_fails() {
+        let entry = create_only_test_entry();
+
+        // Sequential stat: NotSupported (probe), NotFound (confirm) -> fail.
+        let mut missing = CreateOnlyMock::new(CreateOnlyStatMode::NotSupported, true, false);
+        missing.confirm_not_found = true;
+        assert_eq!(
+            skip_existing_decision(None, &mut missing, &entry.dest_path, &entry)
+                .await
+                .unwrap(),
+            SkipExistingDecision::CreateOnly
+        );
+        let mut src = CreateOnlyMock::new(CreateOnlyStatMode::NotFound, false, false);
+        let result = copy_one_file_if_absent(&mut src, &mut missing, &entry).await;
+        let err = result.expect_err("post-upload NotFound must fail the copy");
+        assert!(err.to_string().contains("not on the destination"), "{err}");
+        assert_eq!(missing.create_only_calls, 1);
+        assert_eq!(missing.stat_calls, 2);
+        assert_eq!(missing.upload_calls, 0, "never calls overwriting upload");
+
+        // Sequential stat: NotSupported (probe), NotSupported (confirm) -> succeed.
+        let mut unsupported = CreateOnlyMock::new(CreateOnlyStatMode::NotSupported, true, false);
+        assert_eq!(
+            skip_existing_decision(None, &mut unsupported, &entry.dest_path, &entry)
+                .await
+                .unwrap(),
+            SkipExistingDecision::CreateOnly
+        );
+        let mut src2 = CreateOnlyMock::new(CreateOnlyStatMode::NotFound, false, false);
+        let outcome = copy_one_file_if_absent(&mut src2, &mut unsupported, &entry)
+            .await
+            .expect("NotSupported on post-upload stat is tolerated");
+        assert_eq!(outcome, CopyFileOutcome::Copied);
+        assert_eq!(unsupported.create_only_calls, 1);
+        assert_eq!(unsupported.stat_calls, 2);
+        assert_eq!(unsupported.upload_calls, 0);
+    }
+
+    #[tokio::test]
+    async fn skip_existing_not_supported_without_create_only_fails_closed() {
+        let entry = create_only_test_entry();
+        let mut dest = CreateOnlyMock::new(CreateOnlyStatMode::NotSupported, false, false);
+        let decision = skip_existing_decision(None, &mut dest, &entry.dest_path, &entry).await;
+        assert!(matches!(
+            decision,
+            Err(ProviderError::NotSupported(ref msg)) if msg.contains("cannot prove absence")
+        ));
+        assert_eq!(dest.create_only_calls, 0);
+        assert_eq!(dest.upload_calls, 0);
+
+        // Defense in depth: even if called directly, create_only refuses an
+        // unsupported backend without calling upload or upload_if_absent.
+        let options = CrossProfileCopyOptions {
+            create_only: true,
+            ..Default::default()
+        };
+        let mut src = CreateOnlyMock::new(CreateOnlyStatMode::NotFound, false, false);
+        let result = copy_one_file_with_options(
+            &mut src,
+            &mut dest,
+            &entry.source_path,
+            &entry.dest_path,
+            entry.modified.as_deref(),
+            options,
+        )
+        .await;
+        assert!(matches!(result, Err(ProviderError::NotSupported(_))));
+        assert_eq!(dest.create_only_calls, 0);
+        assert_eq!(dest.upload_calls, 0);
+
+        // Non-NotSupported stat errors stay fail-closed even with create-only.
+        let mut denied = CreateOnlyMock::new(CreateOnlyStatMode::PermissionDenied, true, false);
+        assert!(matches!(
+            skip_existing_decision(None, &mut denied, &entry.dest_path, &entry).await,
+            Err(ProviderError::PermissionDenied(_))
+        ));
+        assert_eq!(denied.create_only_calls, 0);
+        assert_eq!(denied.upload_calls, 0);
+
+        // NotFound still resolves to ordinary Copy (classic upload path).
+        let mut missing = CreateOnlyMock::new(CreateOnlyStatMode::NotFound, false, false);
+        assert_eq!(
+            skip_existing_decision(None, &mut missing, &entry.dest_path, &entry)
+                .await
+                .unwrap(),
+            SkipExistingDecision::Copy
+        );
     }
 }

@@ -2975,10 +2975,15 @@ async fn execute_transfer_one_with(
     skip_existing: bool,
     started: std::time::Instant,
 ) -> Result<Value, ToolError> {
+    use crate::cross_profile_transfer::{
+        copy_one_file_if_absent, skip_existing_decision, CopyFileOutcome, SkipExistingDecision,
+    };
+
     let src_path = entry.source_path.as_str();
     let dst_path = entry.dest_path.as_str();
+    let mut create_only = false;
     if skip_existing {
-        match crate::cross_profile_transfer::should_skip_existing(
+        match skip_existing_decision(
             src_provider.mtime_precision(),
             &mut *dst_provider,
             dst_path,
@@ -2986,7 +2991,7 @@ async fn execute_transfer_one_with(
         )
         .await
         {
-            Ok(true) => {
+            Ok(SkipExistingDecision::Skip) => {
                 let _ = src_provider.disconnect().await;
                 let _ = dst_provider.disconnect().await;
                 let elapsed = started.elapsed().as_millis() as u64;
@@ -3001,7 +3006,10 @@ async fn execute_transfer_one_with(
                     "duration_ms": elapsed,
                 }));
             }
-            Ok(false) => {}
+            Ok(SkipExistingDecision::Copy) => {}
+            Ok(SkipExistingDecision::CreateOnly) => {
+                create_only = true;
+            }
             Err(e) => {
                 let message =
                     crate::cross_profile_transfer::skip_existing_probe_message(dst_path, &e);
@@ -3012,21 +3020,26 @@ async fn execute_transfer_one_with(
         }
     }
 
-    let copy_result = crate::cross_profile_transfer::copy_one_file(
-        &mut *src_provider,
-        &mut *dst_provider,
-        src_path,
-        dst_path,
-        entry.modified.as_deref(),
-    )
-    .await;
+    let upload_result: Result<CopyFileOutcome, crate::providers::ProviderError> = if create_only {
+        copy_one_file_if_absent(&mut *src_provider, &mut *dst_provider, entry).await
+    } else {
+        crate::cross_profile_transfer::copy_one_file(
+            &mut *src_provider,
+            &mut *dst_provider,
+            src_path,
+            dst_path,
+            entry.modified.as_deref(),
+        )
+        .await
+        .map(|()| CopyFileOutcome::Copied)
+    };
 
     let elapsed = started.elapsed().as_millis() as u64;
     let _ = src_provider.disconnect().await;
     let _ = dst_provider.disconnect().await;
 
-    match copy_result {
-        Ok(()) => {
+    match upload_result {
+        Ok(CopyFileOutcome::Copied) => {
             tracing::info!(
                 target: "aeroftp::mcp::transfer",
                 src_id = %src_server.id,
@@ -3048,6 +3061,16 @@ async fn execute_transfer_one_with(
                 "duration_ms": elapsed,
             }))
         }
+        Ok(CopyFileOutcome::SkippedExisting) => Ok(json!({
+            "src_server": src_server.name.as_str(),
+            "src_path": src_path,
+            "dst_server": dst_server.name.as_str(),
+            "dst_path": dst_path,
+            "transferred": false,
+            "skipped": true,
+            "bytes": 0,
+            "duration_ms": elapsed,
+        })),
         Err(e) => Err(ToolError::Exec(format!("transfer failed: {e}"))),
     }
 }
@@ -3221,6 +3244,10 @@ async fn execute_transfer_tree_with(
     max_files: u64,
     started: std::time::Instant,
 ) -> Result<Value, ToolError> {
+    use crate::cross_profile_transfer::{
+        copy_one_file_if_absent, skip_existing_decision, CopyFileOutcome, SkipExistingDecision,
+    };
+
     let total_planned = plan.total_files;
     let mut transferred_files: u64 = 0;
     let mut skipped_files: u64 = 0;
@@ -3236,8 +3263,9 @@ async fn execute_transfer_tree_with(
 
     for entry in plan.entries.iter() {
         crate::ai_core::tools::check_cancelled(ctx)?;
+        let mut create_only = false;
         if skip_existing {
-            match crate::cross_profile_transfer::should_skip_existing(
+            match skip_existing_decision(
                 src_provider.mtime_precision(),
                 &mut *dst_provider,
                 &entry.dest_path,
@@ -3245,7 +3273,7 @@ async fn execute_transfer_tree_with(
             )
             .await
             {
-                Ok(true) => {
+                Ok(SkipExistingDecision::Skip) => {
                     skipped_files += 1;
                     let done = transferred_files + skipped_files + failed_files;
                     if cadence.admit(files_pct(done), done >= total_planned) {
@@ -3259,7 +3287,10 @@ async fn execute_transfer_tree_with(
                     }
                     continue;
                 }
-                Ok(false) => {}
+                Ok(SkipExistingDecision::Copy) => {}
+                Ok(SkipExistingDecision::CreateOnly) => {
+                    create_only = true;
+                }
                 Err(e) => {
                     failed_files += 1;
                     errors.push(json!({
@@ -3284,18 +3315,27 @@ async fn execute_transfer_tree_with(
             }
         }
 
-        match crate::cross_profile_transfer::copy_one_file(
-            &mut *src_provider,
-            &mut *dst_provider,
-            &entry.source_path,
-            &entry.dest_path,
-            entry.modified.as_deref(),
-        )
-        .await
-        {
-            Ok(()) => {
+        let copy_result: Result<CopyFileOutcome, crate::providers::ProviderError> = if create_only {
+            copy_one_file_if_absent(&mut *src_provider, &mut *dst_provider, entry).await
+        } else {
+            crate::cross_profile_transfer::copy_one_file(
+                &mut *src_provider,
+                &mut *dst_provider,
+                &entry.source_path,
+                &entry.dest_path,
+                entry.modified.as_deref(),
+            )
+            .await
+            .map(|()| CopyFileOutcome::Copied)
+        };
+
+        match copy_result {
+            Ok(CopyFileOutcome::Copied) => {
                 transferred_files += 1;
                 total_bytes_transferred += entry.size;
+            }
+            Ok(CopyFileOutcome::SkippedExisting) => {
+                skipped_files += 1;
             }
             Err(e) => {
                 failed_files += 1;
@@ -9863,6 +9903,10 @@ mod tests {
         uploads: Vec<String>,
         downloads: usize,
         disconnected: bool,
+        supports_create_only: bool,
+        create_only_conflict: bool,
+        create_only_calls: usize,
+        fail_download_already_exists: bool,
     }
 
     impl ProbeProvider {
@@ -9873,6 +9917,10 @@ mod tests {
                 uploads: Vec::new(),
                 downloads: 0,
                 disconnected: false,
+                supports_create_only: false,
+                create_only_conflict: false,
+                create_only_calls: 0,
+                fail_download_already_exists: false,
             }
         }
     }
@@ -9920,6 +9968,11 @@ mod tests {
             _progress: Option<Box<dyn Fn(u64, u64) + Send>>,
         ) -> Result<(), crate::providers::ProviderError> {
             self.downloads += 1;
+            if self.fail_download_already_exists {
+                return Err(crate::providers::ProviderError::AlreadyExists(
+                    "remote source 409 AlreadyExists".into(),
+                ));
+            }
             std::fs::write(local_path, b"hello").map_err(crate::providers::ProviderError::IoError)
         }
         async fn download_checked(
@@ -9945,6 +9998,24 @@ mod tests {
         ) -> Result<(), crate::providers::ProviderError> {
             self.uploads.push(remote_path.to_string());
             Ok(())
+        }
+        fn supports_upload_if_absent(&self) -> bool {
+            self.supports_create_only
+        }
+        async fn upload_if_absent(
+            &mut self,
+            _local_path: &str,
+            remote_path: &str,
+            _progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+        ) -> Result<(), crate::providers::ProviderError> {
+            self.create_only_calls += 1;
+            if self.create_only_conflict {
+                Err(crate::providers::ProviderError::AlreadyExists(
+                    remote_path.into(),
+                ))
+            } else {
+                Ok(())
+            }
         }
         async fn mkdir(&mut self, _path: &str) -> Result<(), crate::providers::ProviderError> {
             Ok(())
@@ -10235,5 +10306,163 @@ mod tests {
         assert_eq!(last.total, 4);
         assert_eq!(last.item, "/src/d.txt");
         assert_eq!(last.tool, "aeroftp_transfer_tree");
+    }
+
+    #[tokio::test]
+    async fn transfer_one_create_only_conflict_and_source_already_exists() {
+        use crate::providers::ProviderError;
+        let src_server = server("src-id", "src-name");
+        let dst_server = server("dst-id", "dst-name");
+        let entry = probe_entry("/src/a.txt", "/dst/a.txt");
+
+        // Real upload_if_absent AlreadyExists -> skipped, 0 bytes, 0 upload.
+        let mut src = ProbeProvider::new();
+        let mut dst = ProbeProvider::new();
+        dst.stat_errors.insert("/dst/a.txt".into(), || {
+            ProviderError::NotSupported("cannot prove absence".into())
+        });
+        dst.supports_create_only = true;
+        dst.create_only_conflict = true;
+
+        let result = execute_transfer_one_with(
+            &mut src,
+            &mut dst,
+            &src_server,
+            &dst_server,
+            &entry,
+            true,
+            std::time::Instant::now(),
+        )
+        .await
+        .expect("upload_if_absent AlreadyExists is skipped");
+        assert_eq!(result["skipped"], json!(true));
+        assert_eq!(result["transferred"], json!(false));
+        assert_eq!(result["bytes"], json!(0));
+        assert_eq!(dst.create_only_calls, 1);
+        assert!(dst.uploads.is_empty(), "overwriting upload never called");
+
+        // Source AlreadyExists during download -> error, never skipped.
+        let mut src2 = ProbeProvider::new();
+        src2.fail_download_already_exists = true;
+        let mut dst2 = ProbeProvider::new();
+        dst2.stat_errors.insert("/dst/a.txt".into(), || {
+            ProviderError::NotSupported("cannot prove absence".into())
+        });
+        dst2.supports_create_only = true;
+
+        let result = execute_transfer_one_with(
+            &mut src2,
+            &mut dst2,
+            &src_server,
+            &dst_server,
+            &entry,
+            true,
+            std::time::Instant::now(),
+        )
+        .await;
+        match result {
+            Err(ToolError::Exec(msg)) => {
+                assert!(msg.contains("remote source 409 AlreadyExists"), "{msg}");
+            }
+            other => panic!("expected source AlreadyExists to fail, got {other:?}"),
+        }
+        assert!(dst2.uploads.is_empty(), "upload never called");
+        assert_eq!(dst2.create_only_calls, 0, "upload_if_absent never called");
+    }
+
+    #[tokio::test]
+    async fn transfer_tree_create_only_conflict_and_source_already_exists() {
+        use crate::providers::ProviderError;
+        let ctx = ProbeToolCtx {
+            sink: ProgressSink::default(),
+            creds: NoopCreds::default(),
+        };
+        let src_server = server("src-id", "src-name");
+        let dst_server = server("dst-id", "dst-name");
+
+        // Two create-only conflicts -> 2 skipped, 0 bytes, 0 overwriting upload.
+        let plan = crate::cross_profile_transfer::CrossProfileTransferPlan {
+            source_profile: "src-name".into(),
+            dest_profile: "dst-name".into(),
+            entries: vec![
+                probe_entry("/src/a.txt", "/dst/a.txt"),
+                probe_entry("/src/b.txt", "/dst/b.txt"),
+            ],
+            directories: Vec::new(),
+            total_files: 2,
+            total_bytes: 10,
+        };
+        let mut src = ProbeProvider::new();
+        let mut dst = ProbeProvider::new();
+        for path in ["/dst/a.txt", "/dst/b.txt"] {
+            dst.stat_errors.insert(path.to_string(), || {
+                ProviderError::NotSupported("cannot prove absence".into())
+            });
+        }
+        dst.supports_create_only = true;
+        dst.create_only_conflict = true;
+
+        let result = execute_transfer_tree_with(
+            &ctx,
+            &mut src,
+            &mut dst,
+            &src_server,
+            &dst_server,
+            "/src",
+            "/dst",
+            &plan,
+            true,
+            1_000,
+            std::time::Instant::now(),
+        )
+        .await
+        .expect("create-only conflicts counted as skipped");
+        let summary = &result["summary"];
+        assert_eq!(summary["skipped_files"], json!(2));
+        assert_eq!(summary["transferred_files"], json!(0));
+        assert_eq!(summary["failed_files"], json!(0));
+        assert_eq!(summary["total_bytes"], json!(0));
+        assert_eq!(dst.create_only_calls, 2);
+        assert!(dst.uploads.is_empty(), "zero overwriting upload calls");
+
+        // Source AlreadyExists during create-only copy -> failed, not skipped.
+        let fail_plan = crate::cross_profile_transfer::CrossProfileTransferPlan {
+            entries: vec![probe_entry("/src/a.txt", "/dst/a.txt")],
+            total_files: 1,
+            total_bytes: 5,
+            ..plan
+        };
+        let mut src2 = ProbeProvider::new();
+        src2.fail_download_already_exists = true;
+        let mut dst2 = ProbeProvider::new();
+        dst2.stat_errors.insert("/dst/a.txt".into(), || {
+            ProviderError::NotSupported("cannot prove absence".into())
+        });
+        dst2.supports_create_only = true;
+
+        let result = execute_transfer_tree_with(
+            &ctx,
+            &mut src2,
+            &mut dst2,
+            &src_server,
+            &dst_server,
+            "/src",
+            "/dst",
+            &fail_plan,
+            true,
+            1_000,
+            std::time::Instant::now(),
+        )
+        .await
+        .expect("source failure recorded in tree summary");
+        let summary = &result["summary"];
+        assert_eq!(summary["failed_files"], json!(1));
+        assert_eq!(summary["skipped_files"], json!(0));
+        assert_eq!(summary["transferred_files"], json!(0));
+        assert_eq!(summary["total_bytes"], json!(0));
+        let err = result["errors"][0]["error"].as_str().unwrap_or_default();
+        assert!(err.contains("remote source 409 AlreadyExists"), "{err}");
+        assert!(dst2.uploads.is_empty(), "upload never called");
+        assert_eq!(dst2.create_only_calls, 0, "upload_if_absent never called");
     }
 }
