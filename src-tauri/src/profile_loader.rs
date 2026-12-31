@@ -432,23 +432,24 @@ pub fn profile_start_folder(profile: &serde_json::Value) -> String {
 }
 
 /// Insert a single profile option into the `extra` map after normalizing the
-/// key and serializing primitive JSON values to strings.
+/// key and serializing primitive JSON values to strings. Returns `true` when
+/// an entry was written and `false` when skipped by the loader's rules.
 pub fn insert_profile_option(
     extra: &mut HashMap<String, String>,
     key: &str,
     value: &serde_json::Value,
-) {
+) -> bool {
     let normalized_key = canonicalize_profile_option_key(key);
     // Credential identity is the saved record's `id`, never an options
     // field a caller can choose (CWE-639). Skip here so every surface
     // that goes through this helper (CLI, MCP, agent, AI tools) agrees.
     if normalized_key == "profile_id" {
-        return;
+        return false;
     }
     // A launch link's secret handle belongs to that link's session: a
     // profile never carries one into a connection (launch_url::launch_secret).
     if normalized_key == "launch_secret" {
-        return;
+        return false;
     }
     // `ftpsMode` is only the fallback for profiles imported before the
     // importers wrote `tlsMode`: it never replaces a mode already set, so the
@@ -456,30 +457,37 @@ pub fn insert_profile_option(
     // callers walk a serde_json map, sorted today, insertion-ordered the day
     // a dependency enables `preserve_order`).
     if key == "ftpsMode" && extra.contains_key(&normalized_key) {
-        return;
+        return false;
     }
     // An empty TLS mode is no mode: it must not hide an imported `ftpsMode`
     // that came first, nor count as one set (CodeRabbit on #1524).
     if normalized_key == "tls_mode" && value.as_str().is_some_and(|v| v.trim().is_empty()) {
-        return;
+        return false;
     }
     // An empty branch is no branch: GUI `build_provider_config` skips it too.
     // Inserting `branch: ""` would shadow the host's `@branch` suffix and land
     // writes on the default branch instead.
     if normalized_key == "branch" && value.as_str().is_some_and(|v| v.trim().is_empty()) {
-        return;
+        return false;
     }
 
     if let Some(string_value) = value.as_str() {
         extra.insert(normalized_key, string_value.to_string());
+        true
     } else if let Some(bool_value) = value.as_bool() {
         extra.insert(normalized_key, bool_value.to_string());
+        true
     } else if let Some(number_value) = value.as_i64() {
         extra.insert(normalized_key, number_value.to_string());
+        true
     } else if let Some(number_value) = value.as_u64() {
         extra.insert(normalized_key, number_value.to_string());
+        true
     } else if let Some(number_value) = value.as_f64() {
         extra.insert(normalized_key, number_value.to_string());
+        true
+    } else {
+        false
     }
 }
 

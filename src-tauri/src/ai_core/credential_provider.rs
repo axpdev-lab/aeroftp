@@ -177,8 +177,10 @@ impl ServerProfile {
 /// A digest of the provider options a saved profile connects with, its
 /// secrets left out: an S3 profile edited to another bucket or region keeps
 /// its host, and a call approved for the old one must not land in the new
-/// one (Greptile on #1522). Keys are compared in their canonical form, so a
-/// key written two ways is the same option. Empty for a profile with none.
+/// one (Greptile on #1522). Keys are compared in their canonical form: a
+/// canonical key appearing once keeps its written value as before, and a
+/// canonical key appearing more than once is represented only by the winner
+/// `insert_profile_option` keeps. Empty for a profile with none.
 pub fn profile_destination(p: &serde_json::Value) -> String {
     profile_destination_without(p, &[])
 }
@@ -403,12 +405,10 @@ pub fn overlay_binding(profile: &serde_json::Value) -> serde_json::Value {
 /// Where the saved profile `p` connects as its loader resolves it, as one
 /// opaque digest, never the values: the host it resolves and the options its
 /// connect really uses ([`crate::profile_loader::profile_connection_extra`]:
-/// the preset defaults, and of two keys that are one option the value the
-/// loader keeps), secrets left out. [`profile_destination`] digests the
-/// options as written and keeps both spellings of an option, so a profile
-/// whose `basePath` and `base_path` swap their values keeps its digest there
-/// and opens another collection; here it does not (review on #1712, R11
-/// finding 4).
+/// the preset defaults and alias options resolved on top of the profile's own
+/// options, with its resolved host), secrets left out. [`profile_destination`]
+/// digests only the options written in the profile (one winner per canonical
+/// key), without preset or alias defaults (review on #1712, R11 finding 4).
 pub fn effective_profile_destination(p: &serde_json::Value) -> String {
     use sha2::{Digest, Sha256};
     let protocol = p.get("protocol").and_then(|v| v.as_str()).unwrap_or("ftp");
@@ -430,26 +430,43 @@ pub fn effective_profile_destination(p: &serde_json::Value) -> String {
 /// `excluded`.
 fn profile_destination_without(p: &serde_json::Value, excluded: &[&str]) -> String {
     use sha2::{Digest, Sha256};
-    let mut options: Vec<(String, String)> = p
-        .get("options")
-        .and_then(|v| v.as_object())
-        .map(|options| {
-            options
-                .iter()
-                .map(|(key, value)| {
-                    (
-                        crate::profile_loader::canonicalize_profile_option_key(key),
-                        value.to_string(),
-                    )
-                })
-                .filter(|(key, _)| {
-                    key != "profile_id"
-                        && !crate::ai_tools::is_secret_approval_key(key)
-                        && !excluded.contains(&key.as_str())
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    // Count canonical keys AFTER the historical filters (`profile_id`, secret
+    // keys, `excluded`), all applied to the canonical key as before.
+    let mut entries: Vec<(String, &str, &serde_json::Value)> = Vec::new();
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    if let Some(raw_options) = p.get("options").and_then(|v| v.as_object()) {
+        for (raw_key, value) in raw_options {
+            let canonical = crate::profile_loader::canonicalize_profile_option_key(raw_key);
+            if canonical != "profile_id"
+                && !crate::ai_tools::is_secret_approval_key(&canonical)
+                && !excluded.contains(&canonical.as_str())
+            {
+                *counts.entry(canonical.clone()).or_insert(0) += 1;
+                entries.push((canonical, raw_key.as_str(), value));
+            }
+        }
+    }
+
+    let mut options: Vec<(String, String)> = Vec::with_capacity(entries.len());
+    let mut extra_probe = std::collections::HashMap::new();
+    let mut duplicate_winners: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for (canonical, raw_key, value) in &entries {
+        if counts[canonical] == 1 {
+            // A single-occurrence key keeps its exact historical pair and JSON
+            // `value.to_string()` text, even when `insert_profile_option` skips
+            // it (empty branch, whitespace TLS mode, null, array, object).
+            options.push((canonical.clone(), value.to_string()));
+        } else if crate::profile_loader::insert_profile_option(&mut extra_probe, raw_key, value) {
+            // A duplicate group (`branch` + `githubBranch`, `basePath` +
+            // `base_path`, `ftpsMode` + `tlsMode`, ...) resolves to the one
+            // value `insert_profile_option` writes in original map order.
+            // Skipped candidates keep an earlier winner, and a group skipped
+            // in full contributes no pair.
+            duplicate_winners.insert(canonical.clone(), value.to_string());
+        }
+    }
+    options.extend(duplicate_winners);
     if options.is_empty() {
         return String::new();
     }
@@ -899,5 +916,232 @@ mod tests {
                 "{protocol}: non-address server field must not invalidate"
             );
         }
+    }
+
+    /// CodeRabbit outside-diff on PR #1839: `branch` and `githubBranch` share
+    /// canonical key `branch`. Swapping their values must produce different
+    /// digests and identities and be refused by `approved_target_unchanged`.
+    #[test]
+    fn swapped_branch_and_github_branch_values_change_identity_and_are_refused() {
+        for protocol in ["github", "gitlab"] {
+            let with_options = |options: serde_json::Value| {
+                serde_json::json!({
+                    "id": "repo-1", "name": "repo", "protocol": protocol,
+                    "host": "owner/repo", "port": 443, "username": "u", "options": options,
+                })
+            };
+            let a = with_options(serde_json::json!({"branch": "release", "githubBranch": "main"}));
+            let b = with_options(serde_json::json!({"branch": "main", "githubBranch": "release"}));
+
+            // Positive check that the winners differ as the loader resolves them.
+            for (record, expected) in [(&a, "main"), (&b, "release")] {
+                let kind = if protocol == "github" {
+                    crate::providers::ProviderType::GitHub
+                } else {
+                    crate::providers::ProviderType::GitLab
+                };
+                let (extra, _) =
+                    crate::profile_loader::profile_connection_extra(record, kind, "owner/repo");
+                assert_eq!(
+                    extra.get("branch").map(String::as_str),
+                    Some(expected),
+                    "{protocol} loader winner for {record}"
+                );
+            }
+
+            assert_ne!(
+                super::profile_destination(&a),
+                super::profile_destination(&b),
+                "{protocol}: destinations collided for swapped branch spellings"
+            );
+            let only_main = with_options(serde_json::json!({"branch": "main"}));
+            assert_eq!(
+                super::profile_destination(&a),
+                super::profile_destination(&only_main),
+                "{protocol}: Record A digest must equal the digest of its winner"
+            );
+
+            let id_a = super::profile_identity(&a).unwrap();
+            let id_b = super::profile_identity(&b).unwrap();
+            assert_ne!(id_a, id_b, "{protocol}: connection identities collided");
+            assert!(super::approved_target_unchanged(
+                "repo",
+                Some(&id_a),
+                super::profile_identity(&b).as_deref()
+            )
+            .is_err());
+            assert!(super::approved_target_unchanged(
+                "repo",
+                Some(&id_a),
+                super::profile_identity(&a).as_deref()
+            )
+            .is_ok());
+        }
+    }
+
+    /// Profiles without duplicate canonical keys keep the exact pre-change
+    /// digest bytes (same JSON formatting and SHA-256 hex), so no migration is
+    /// needed for normal profiles.
+    fn old_digest(p: &serde_json::Value, excluded: &[&str]) -> String {
+        use sha2::{Digest, Sha256};
+        let mut options: Vec<(String, String)> = p
+            .get("options")
+            .and_then(|v| v.as_object())
+            .map(|options| {
+                options
+                    .iter()
+                    .map(|(key, value)| {
+                        (
+                            crate::profile_loader::canonicalize_profile_option_key(key),
+                            value.to_string(),
+                        )
+                    })
+                    .filter(|(key, _)| {
+                        key != "profile_id"
+                            && !crate::ai_tools::is_secret_approval_key(key)
+                            && !excluded.contains(&key.as_str())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if options.is_empty() {
+            return String::new();
+        }
+        options.sort();
+        format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_string(&options).unwrap().as_bytes())
+        )
+    }
+
+    #[test]
+    fn profile_destination_without_duplicates_keeps_byte_identical_digest() {
+        let profile = serde_json::json!({
+            "id": "s", "name": "s", "protocol": "s3", "host": "s3.example.test",
+            "options": {
+                "Bucket": "bkt", "region": "eu-west-1", "pathStyle": false,
+                "timeout": 30, "profileId": "ignored"
+            }
+        });
+        assert_eq!(
+            super::profile_destination(&profile),
+            old_digest(&profile, &[])
+        );
+        assert_eq!(
+            super::profile_destination_without(&profile, super::WEBDAV_URL_OPTIONS),
+            old_digest(&profile, super::WEBDAV_URL_OPTIONS)
+        );
+        assert_eq!(
+            super::profile_destination_without(&profile, &["region"]),
+            old_digest(&profile, &["region"])
+        );
+        assert_eq!(
+            super::profile_destination(&serde_json::json!({"options": {}})),
+            ""
+        );
+        assert_eq!(
+            super::profile_destination(&serde_json::json!({})),
+            old_digest(&serde_json::json!({}), &[])
+        );
+
+        // Single-occurrence edge values that `insert_profile_option` skips or
+        // cannot write still hash with their historical pair and JSON text.
+        let edge_cases = [
+            serde_json::json!({"options": {"branch": ""}}),
+            serde_json::json!({"options": {"tlsMode": "   "}}),
+            serde_json::json!({"options": {"bucket": null}}),
+            serde_json::json!({"options": {"tags": ["a", 2]}}),
+            serde_json::json!({"options": {"meta": {"nested": [1, null]}}}),
+        ];
+        for single in edge_cases {
+            let digest = super::profile_destination(&single);
+            assert!(!digest.is_empty(), "{single}: expected non-empty digest");
+            assert_eq!(
+                digest,
+                old_digest(&single, &[]),
+                "{single}: single-occurrence digest changed"
+            );
+            assert_eq!(
+                super::profile_destination_without(&single, super::WEBDAV_URL_OPTIONS),
+                old_digest(&single, super::WEBDAV_URL_OPTIONS),
+                "{single}: excluded variant changed"
+            );
+        }
+    }
+
+    /// Duplicate canonical groups resolve to the loader's winner, while
+    /// single-occurrence historical edge values in the same profile keep
+    /// their exact historical pairs and serialization.
+    #[test]
+    fn duplicate_groups_resolve_loader_winner_and_singles_keep_history() {
+        use sha2::{Digest, Sha256};
+        let hash_of = |mut pairs: Vec<(String, String)>| -> String {
+            if pairs.is_empty() {
+                return String::new();
+            }
+            pairs.sort();
+            format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_string(&pairs).unwrap().as_bytes())
+            )
+        };
+        let base = |options: serde_json::Value| {
+            serde_json::json!({"id": "m", "name": "m", "protocol": "github",
+                "host": "owner/repo", "username": "u", "options": options})
+        };
+
+        // Mixed singles + duplicate `branch`/`githubBranch` group.
+        let mixed = base(serde_json::json!({
+            "branch": "main", "githubBranch": "develop",
+            "bucket": null, "tags": ["a"], "tlsMode": "   "
+        }));
+        let expected_mixed = hash_of(vec![
+            ("branch".into(), "\"develop\"".into()),
+            ("bucket".into(), "null".into()),
+            ("tags".into(), "[\"a\"]".into()),
+            ("tls_mode".into(), "\"   \"".into()),
+        ]);
+        assert_eq!(super::profile_destination(&mixed), expected_mixed);
+        assert!(!super::profile_destination(&mixed).is_empty());
+
+        // `branch` valid + empty `githubBranch` alias -> winner is `branch`.
+        for options in [
+            serde_json::json!({"branch": "main", "githubBranch": ""}),
+            serde_json::json!({"githubBranch": "", "branch": "main"}),
+        ] {
+            let profile = base(options);
+            assert_eq!(
+                super::profile_destination(&profile),
+                super::profile_destination(&base(serde_json::json!({"branch": "main"}))),
+                "valid branch must survive empty githubBranch alias"
+            );
+        }
+
+        // `ftpsMode` fallback paired with explicit `tlsMode`: `tlsMode` wins
+        // regardless of raw key order and of both spellings' iteration order.
+        for raw in [
+            r#"{"tlsMode":"explicit","ftpsMode":"implicit"}"#,
+            r#"{"ftpsMode":"implicit","tlsMode":"explicit"}"#,
+        ] {
+            let options: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let profile = base(options);
+            let canonical_only_tls = base(serde_json::json!({"tls_mode": "explicit"}));
+            assert_eq!(
+                super::profile_destination(&profile),
+                super::profile_destination(&canonical_only_tls),
+                "tlsMode winner failed for {raw}"
+            );
+        }
+
+        // A duplicate group every candidate of which the loader ignores
+        // contributes nothing; when it is the only group, digest is empty.
+        let all_skipped = base(serde_json::json!({"branch": "", "githubBranch": "   "}));
+        assert_eq!(super::profile_destination(&all_skipped), "");
+        let all_skipped_plus_single =
+            base(serde_json::json!({"branch": "", "githubBranch": "   ", "timeout": 5}));
+        assert_eq!(
+            super::profile_destination(&all_skipped_plus_single),
+            hash_of(vec![("timeout".into(), "5".into())])
+        );
     }
 }
