@@ -6764,7 +6764,9 @@ mod tests {
             let other = root.path().join("other");
             std::fs::create_dir(&dir).unwrap();
             std::fs::create_dir(&other).unwrap();
-            std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o555)).unwrap();
+            if replacement == "symlink" {
+                std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o555)).unwrap();
+            }
             let seen = std::fs::symlink_metadata(&dir).unwrap();
             let looked_at = if replacement == "symlink" {
                 other.clone()
@@ -6786,7 +6788,13 @@ mod tests {
                     if replacement == "symlink" {
                         std::os::unix::fs::symlink(&to, &at).unwrap();
                     } else {
+                        // On macOS/BSD, renaming a 0555 directory fails with
+                        // EACCES because rename checks write permission on the
+                        // moved directory itself; tighten to 0555 right after
+                        // rename, still before prepare_tree_dir opens `at`.
                         std::fs::rename(&to, &at).unwrap();
+                        std::fs::set_permissions(&at, std::fs::Permissions::from_mode(0o555))
+                            .unwrap();
                     }
                     *slot.lock().unwrap() = Some(std::fs::metadata(&look).unwrap());
                 }

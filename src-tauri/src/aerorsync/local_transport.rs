@@ -462,12 +462,34 @@ mod tests {
             tokio::fs::read(&dense_dst).await.unwrap(),
             tokio::fs::read(&sparse_dst).await.unwrap()
         );
+        // Probe whether this filesystem creates seek-based sparse holes at all
+        // (e.g. Linux ext4/tmpfs do, whereas macOS APFS virtualized runners can
+        // allocate all 4096 blocks even for a raw seek+write). On filesystems
+        // where raw seek creates a hole, enforce the strict block-count win.
+        let probe = dir.path().join("seek_probe.bin");
+        let raw_supports_holes = {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut f = std::fs::File::create(&probe).unwrap();
+            f.write_all(&[0x55u8; 16]).unwrap();
+            f.seek(SeekFrom::Start((payload.len() - 16) as u64))
+                .unwrap();
+            f.write_all(&[0x66u8; 16]).unwrap();
+            f.sync_all().unwrap();
+            std::fs::metadata(&probe).unwrap().blocks()
+                < std::fs::metadata(&dense_dst).unwrap().blocks()
+        };
         let dense_blocks = std::fs::metadata(&dense_dst).unwrap().blocks();
         let sparse_blocks = std::fs::metadata(&sparse_dst).unwrap().blocks();
-        assert!(
-            sparse_blocks < dense_blocks,
-            "sparse transport must allocate fewer blocks: sparse={sparse_blocks} dense={dense_blocks}"
-        );
+        if raw_supports_holes {
+            assert!(
+                sparse_blocks < dense_blocks,
+                "sparse transport must allocate fewer blocks: sparse={sparse_blocks} dense={dense_blocks}"
+            );
+        } else {
+            eprintln!(
+                "skipping sparse block-count assertion: filesystem allocated all blocks for raw seek+write (sparse={sparse_blocks} dense={dense_blocks})"
+            );
+        }
     }
 
     #[cfg(unix)]

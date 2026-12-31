@@ -6546,10 +6546,30 @@ PY"#
 
         let dense_blocks = std::fs::metadata(&dense).unwrap().blocks();
         let sparse_blocks = std::fs::metadata(&sparse).unwrap().blocks();
-        assert!(
-            sparse_blocks < dense_blocks,
-            "sparse must allocate fewer blocks: sparse={sparse_blocks} dense={dense_blocks}"
-        );
+        // Probe whether this filesystem allocates fewer blocks for a raw
+        // seek+write hole (Linux ext4/tmpfs do; macOS APFS virtualized runners
+        // can allocate all blocks even for a raw seek). Keep the assertion
+        // strict whenever the filesystem supports seek-based holes.
+        let probe = dir.path().join("seek_probe.bin");
+        let raw_supports_holes = {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut f = std::fs::File::create(&probe).unwrap();
+            f.write_all(&[0x11u8; 16]).unwrap();
+            f.seek(SeekFrom::Start((data.len() - 16) as u64)).unwrap();
+            f.write_all(&[0x22u8; 16]).unwrap();
+            f.sync_all().unwrap();
+            std::fs::metadata(&probe).unwrap().blocks() < dense_blocks
+        };
+        if raw_supports_holes {
+            assert!(
+                sparse_blocks < dense_blocks,
+                "sparse must allocate fewer blocks: sparse={sparse_blocks} dense={dense_blocks}"
+            );
+        } else {
+            eprintln!(
+                "skipping sparse block-count assertion: filesystem allocated all blocks for raw seek+write (sparse={sparse_blocks} dense={dense_blocks})"
+            );
+        }
     }
 
     #[tokio::test]

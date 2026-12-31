@@ -1772,10 +1772,14 @@ mod host_key_decision_tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let client = TcpStream::connect(addr).unwrap();
-        let (_server, _) = listener.accept().unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
+        #[cfg(unix)]
         let mut reader = client.try_clone().unwrap();
 
         let transport = SshRemoteShellTransport::new(SshTransportConfig::localhost_test(
@@ -1795,27 +1799,54 @@ mod host_key_decision_tests {
         };
 
         let started = std::time::Instant::now();
+        // On every OS (Windows included), shutting down the client socket sends
+        // TCP FIN so the peer observes EOF immediately instead of timing out.
+        let peer_thread = thread::spawn(move || {
+            let mut buf = [0u8; 16];
+            server.read(&mut buf)
+        });
+        // On Unix, `shutdown(Shutdown::Both)` also wakes a local thread blocked
+        // in `read()` on a cloned fd immediately. On Windows, Winsock `shutdown`
+        // does not wake a concurrent local blocking `recv()` (see the comment on
+        // the Unix-gated shutdown test above), so the local-unblock check is
+        // Unix-only while the peer-EOF and cleanup assertions run everywhere.
+        #[cfg(unix)]
         let reader_thread = thread::spawn(move || {
             let mut buf = [0u8; 16];
             reader.read(&mut buf)
         });
+
         thread::sleep(Duration::from_millis(30));
         cancel_handle.cancel();
 
-        let res = reader_thread.join().expect("reader thread must not panic");
-        let elapsed = started.elapsed();
+        let peer_res = peer_thread.join().expect("peer thread must not panic");
+        let peer_elapsed = started.elapsed();
         assert!(
-            elapsed < Duration::from_secs(2),
-            "shutdown must unblock read well before the 5s socket timeout, elapsed={elapsed:?}"
+            peer_elapsed < Duration::from_secs(2),
+            "shutdown must deliver FIN to peer before 5s timeout, elapsed={peer_elapsed:?}"
         );
-        match res {
-            Ok(0) => {}
-            Err(e)
-                if !matches!(
-                    e.kind(),
-                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-                ) => {}
-            other => panic!("expected EOF or non-timeout shutdown error, got {other:?}"),
+        assert!(
+            matches!(peer_res, Ok(0)),
+            "peer must observe EOF after client shutdown, got {peer_res:?}"
+        );
+
+        #[cfg(unix)]
+        {
+            let res = reader_thread.join().expect("reader thread must not panic");
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "shutdown must unblock read well before the 5s socket timeout, elapsed={elapsed:?}"
+            );
+            match res {
+                Ok(0) => {}
+                Err(e)
+                    if !matches!(
+                        e.kind(),
+                        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                    ) => {}
+                other => panic!("expected EOF or non-timeout shutdown error, got {other:?}"),
+            }
         }
         drop(guard);
         assert!(
