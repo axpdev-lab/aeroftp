@@ -475,20 +475,22 @@ fn profile_destination_without(p: &serde_json::Value, excluded: &[&str]) -> Stri
             duplicate_winners.insert(canonical.clone(), value.to_string());
         }
     }
-    // A duplicate-group winner that overrides a pre-seeded value uses a distinct
-    // `#override` tag: on `webdavs` a single `ftpsMode: "http"` is skipped by the
-    // loader (still HTTPS) yet hashes as `("tls_mode", "\"http\"")`, so an
-    // overriding duplicate group must never reuse that plain pair key.
+    // A duplicate-group winner that overrides a pre-seeded value tags the
+    // VALUE with an `override:` prefix instead of changing the key: profile
+    // values are always serialized JSON text, so no hand-written option key or
+    // value can ever produce `override:...`, whereas on `webdavs` a single
+    // `ftpsMode: "http"` is skipped by the loader (still HTTPS) yet hashes as
+    // `("tls_mode", "\"http\"")`.
     options.extend(
         duplicate_winners
             .into_iter()
             .map(|(canonical, value_json)| {
-                let key = if seeded_extra.contains_key(&canonical) {
-                    format!("{canonical}#override")
+                let encoded = if seeded_extra.contains_key(&canonical) {
+                    format!("override:{value_json}")
                 } else {
-                    canonical
+                    value_json
                 };
-                (key, value_json)
+                (canonical, encoded)
             }),
     );
     if options.is_empty() {
@@ -1247,8 +1249,8 @@ mod tests {
     /// CodeRabbit follow-up on `webdavs` seed: a single `ftpsMode: "http"` is
     /// skipped by the loader (still `https://`) yet keeps its historical
     /// `("tls_mode", "\"http\"")` digest pair, while a duplicate group that
-    /// overrides the seeded mode to `http` loads `http://` and must carry a
-    /// disambiguated digest pair (`tls_mode#override`).
+    /// overrides the seeded mode to `http` loads `http://` and tags the value
+    /// with `override:` (`("tls_mode", "override:\"http\"")`).
     #[test]
     fn webdavs_single_ftps_mode_differs_from_duplicate_group_override() {
         use crate::providers::{ProviderConfig, ProviderType, WebDavConfig};
@@ -1326,5 +1328,79 @@ mod tests {
             super::profile_identity(&p1).as_deref()
         )
         .is_ok());
+    }
+
+    #[test]
+    fn webdavs_handwritten_override_key_does_not_collide_with_duplicate_group() {
+        use crate::providers::{ProviderConfig, ProviderType, WebDavConfig};
+
+        let make_webdavs = |opts: serde_json::Value| {
+            serde_json::json!({
+                "id": "srv_webdavs_override_key",
+                "name": "W3",
+                "protocol": "webdavs",
+                "host": "dav.example.test",
+                "port": 443,
+                "username": "u",
+                "options": opts
+            })
+        };
+
+        let handwritten = make_webdavs(serde_json::json!({ "tls_mode#override": "http" }));
+        let duplicate = make_webdavs(serde_json::json!({ "ftpsMode": "http", "tlsMode": "http" }));
+
+        let opened_url = |profile: &serde_json::Value| -> String {
+            let (extra, host) = crate::profile_loader::profile_connection_extra(
+                profile,
+                ProviderType::WebDav,
+                "dav.example.test",
+            );
+            let config = ProviderConfig {
+                name: "W3".into(),
+                provider_type: ProviderType::WebDav,
+                host,
+                port: Some(443),
+                username: Some("u".into()),
+                password: None,
+                initial_path: None,
+                extra,
+            };
+            WebDavConfig::opened_url(&config).expect("WebDAV URL opens")
+        };
+
+        assert!(
+            opened_url(&handwritten).starts_with("https://"),
+            "handwritten tls_mode#override leaves webdavs on HTTPS"
+        );
+        assert!(
+            opened_url(&duplicate).starts_with("http://"),
+            "duplicate ftpsMode + tlsMode overrides webdavs to HTTP"
+        );
+        assert_eq!(
+            super::profile_destination(&handwritten),
+            old_digest(&handwritten, &[]),
+            "single handwritten key keeps its historical digest"
+        );
+        assert_ne!(
+            super::profile_destination(&handwritten),
+            super::profile_destination(&duplicate),
+            "handwritten key must never collide with a duplicate-group override"
+        );
+
+        let id_hand = super::profile_identity(&handwritten).unwrap();
+        let id_dup = super::profile_identity(&duplicate).unwrap();
+        assert_ne!(id_hand, id_dup);
+        assert!(super::approved_target_unchanged(
+            "W3",
+            Some(&id_hand),
+            super::profile_identity(&duplicate).as_deref()
+        )
+        .is_err());
+        assert!(super::approved_target_unchanged(
+            "W3",
+            Some(&id_dup),
+            super::profile_identity(&handwritten).as_deref()
+        )
+        .is_err());
     }
 }
