@@ -168,7 +168,8 @@ AeroFTP organizes integrations on three tiers. The figures below are generated i
 <p align="center">
   <sub>+ FTP, FTPS, SFTP, SCP, WebDAV, Swift protocols</sub><br>
   <sub>We reached out directly to providers to ensure quality integration.</sub><br>
-  <sub>Special thanks to MEGA, Koofr, FileLu, Felicloud, Storj, pCloud, IDrive, Jottacloud, InfiniCLOUD, and SourceForge for their responsive technical support.</sub>
+  <sub>Special thanks to MEGA, Koofr, FileLu, Felicloud, Storj, pCloud, IDrive, Jottacloud, InfiniCLOUD, Blomp, and SourceForge for their responsive technical support.</sub><br>
+  <sub>AeroFTP is listed among the <a href="https://www.blomp.com/apps/aeroftp/">apps that work with Blomp</a>.</sub>
 </p>
 
 <!-- The grid above is curated for layout; the table below is generated from
