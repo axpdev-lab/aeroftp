@@ -178,6 +178,9 @@ pub fn normalize_profile_option_key(key: &str) -> &str {
         "accessKey" => "access_key",
         "sasToken" => "sas_token",
         "pcloudRegion" => "region",
+        // GitHub and GitLab forms save the branch override as `githubBranch`,
+        // while both provider configs read `extra["branch"]`.
+        "githubBranch" => "branch",
         // S3 STS temporary credentials / AssumeRole (issue #301). The GUI
         // persists these in `options` as camelCase; CLI / MCP / schedulers load
         // the same profile through here, so they must map to the snake_case
@@ -1684,6 +1687,7 @@ mod tests {
         assert_eq!(normalize_profile_option_key("accessKey"), "access_key");
         assert_eq!(normalize_profile_option_key("sasToken"), "sas_token");
         assert_eq!(normalize_profile_option_key("pcloudRegion"), "region");
+        assert_eq!(normalize_profile_option_key("githubBranch"), "branch");
     }
 
     #[test]
@@ -1710,6 +1714,7 @@ mod tests {
             "allow_cleartext_storage_endpoint"
         );
         assert_eq!(canonicalize_profile_option_key("pcloudRegion"), "region");
+        assert_eq!(canonicalize_profile_option_key("githubBranch"), "branch");
         assert_eq!(
             canonicalize_profile_option_key("sessionToken"),
             "session_token"

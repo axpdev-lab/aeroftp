@@ -2237,7 +2237,16 @@ async fn enter_start_folder(
     );
     match start {
         Some(start) if !reads_it_itself && !start.trim_matches('/').is_empty() => {
-            provider.cd(&format!("/{}", start.trim_matches('/'))).await
+            if provider.provider_type() == ProviderType::Immich {
+                // Immich `cd` resolves an album title over the network and
+                // refuses nested paths. A start path that is not a single
+                // existing album must not turn a completed sign-in into a
+                // failed connection (the CLI and MCP pool open at the root).
+                let _ = provider.cd(&format!("/{}", start.trim_matches('/'))).await;
+                Ok(())
+            } else {
+                provider.cd(&format!("/{}", start.trim_matches('/'))).await
+            }
         }
         _ => Ok(()),
     }
@@ -2287,8 +2296,43 @@ fn shared_profile_config(
         &mut username,
         &mut password,
     );
-    let (extra, host) =
-        crate::profile_loader::profile_connection_extra(profile, provider_type, &server.host);
+    // `host` is the saved field; a profile from an older or imported writer may
+    // keep the address only in `server`. A `{username}` placeholder in the URL
+    // is filled by the same rule the CLI and profile creation use.
+    let raw_host = profile
+        .get("host")
+        .and_then(Value::as_str)
+        .filter(|h| !h.trim().is_empty())
+        .or_else(|| {
+            profile
+                .get("server")
+                .and_then(Value::as_str)
+                .filter(|h| !h.trim().is_empty())
+        })
+        .unwrap_or(&server.host);
+    let raw_host = crate::connection_manifest::expand_username_in_url(raw_host, &server.username)
+        .unwrap_or_else(|_| raw_host.to_string());
+    let (mut extra, mut host) =
+        crate::profile_loader::profile_connection_extra(profile, provider_type, &raw_host);
+    if host.trim().is_empty() {
+        if let Some(api_host) = crate::provider_commands::fixed_api_host(provider_type) {
+            host = api_host.to_string();
+        }
+    }
+    // The CLI and GUI config builders set these two from the resolved login:
+    // `imagekit_id` and `public_key` shadow `username` in the providers' config
+    // builders, so a missing or stale `options` value must not win.
+    match provider_type {
+        ProviderType::ImageKit => {
+            if !username.trim().is_empty() || !extra.contains_key("imagekit_id") {
+                extra.insert("imagekit_id".to_string(), username.trim().to_string());
+            }
+        }
+        ProviderType::Uploadcare if !username.trim().is_empty() => {
+            extra.insert("public_key".to_string(), username.trim().to_string());
+        }
+        _ => {}
+    }
     Some(crate::providers::ProviderConfig {
         name: server.name.clone(),
         provider_type,
@@ -2394,7 +2438,70 @@ pub(crate) async fn create_temp_provider_expecting(
         store: &store,
         user_id,
     };
-    if let Some(mut provider) = crate::profile_auth::provider_for_profile(&scope, profile).await? {
+
+    // Read a secret for the captured `user_id` only: `None` reads the legacy
+    // owner and fails closed (`ACCOUNT_CHANGED`) if an account became active.
+    let read_user_secret = |key: &str| -> Result<Option<String>, String> {
+        let resolved = match user_id {
+            Some(uid) => {
+                crate::user_partitions::resolve_credential_for_user_owner_aware(&store, uid, key)
+            }
+            None => crate::user_partitions::resolve_legacy_only_credential_checked(&store, key),
+        }?;
+        Ok(resolved.map(|secret| secret.to_string()))
+    };
+
+    // Password is stored separately in credential store with key "server_{id}"
+    // (migrated from inline password in profile: see ServerProfile.password DEPRECATED).
+    // Use the owner-aware reader of the captured account with the inline profile
+    // password as the legacy fallback, as the CLI and GUI do. `AuthScope::read_profile`
+    // is for `profile_auth`'s own keys: its owner-union gate hides a vault
+    // `server_<id>` copy whenever two accounts hold profile rows of the same id.
+    let mut password = read_user_secret(&format!("server_{}", server.id))?
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            profile
+                .get("password")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string()
+        });
+
+    // A GitHub profile with a saved PAT (explicit `pat` mode, or no mode choice
+    // while `server_<id>` holds a credential) opens with that PAT even when an
+    // older `profile_auth_config_<id>` row still names an OAuth mode. Explicit
+    // OAuth modes (`authorize` / `app`) and every other provider keep using
+    // `profile_auth` first.
+    let is_github = crate::providers::ProviderType::from_lowercase(&server.protocol)
+        == Some(crate::providers::ProviderType::GitHub);
+    let github_mode = profile
+        .pointer("/options/githubAuthMode")
+        .or_else(|| profile.pointer("/options/github_auth_mode"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let stored_pat_present = !crate::profile_loader::parse_server_credential(&password, "")
+        .1
+        .trim()
+        .is_empty();
+    let github_explicit_oauth = matches!(github_mode, "authorize" | "app");
+    let prefer_github_pat =
+        is_github && !github_explicit_oauth && (github_mode == "pat" || stored_pat_present);
+
+    let auth_provider = if prefer_github_pat {
+        None
+    } else {
+        match crate::profile_auth::provider_for_profile(&scope, profile).await {
+            Ok(found) => found,
+            Err(_) if is_github && !github_explicit_oauth => {
+                // An implicit mode left over from profile_auth is not an OAuth
+                // choice on the profile: fall through to the PAT or github_pat.
+                None
+            }
+            Err(e) => return Err(e),
+        }
+    };
+
+    if let Some(mut provider) = auth_provider {
         let before = crate::profile_auth::saved_sign_in_secrets(&scope, profile).ok();
         if let Err(e) = provider.connect().await {
             // It signs in on its own, but the profile can have a password too.
@@ -2415,6 +2522,22 @@ pub(crate) async fn create_temp_provider_expecting(
         .await;
     }
 
+    // GitHub PAT reconnect: the GUI also saves the token under `github_pat` and
+    // falls back to it when `server_<id>` is empty (`github_get_pat`). Explicit
+    // OAuth modes keep their `profile_auth` route and never use the global PAT.
+    if is_github
+        && github_mode != "authorize"
+        && github_mode != "app"
+        && crate::profile_loader::parse_server_credential(&password, "")
+            .1
+            .trim()
+            .is_empty()
+    {
+        if let Some(pat) = read_user_secret("github_pat")?.filter(|pat| !pat.trim().is_empty()) {
+            password = pat;
+        }
+    }
+
     #[derive(serde::Deserialize)]
     struct SavedCreds {
         #[serde(default)]
@@ -2424,21 +2547,6 @@ pub(crate) async fn create_temp_provider_expecting(
         #[serde(default)]
         password: String,
     }
-
-    // Password is stored separately in credential store with key "server_{id}"
-    // (migrated from inline password in profile: see ServerProfile.password DEPRECATED)
-    // MUV-3: prefer the active user's per-user store, fall back to the legacy
-    // vault, then to the inline profile password (legacy/pre-migration).
-    let password = scope
-        .read_profile(&server.id, &format!("server_{}", server.id))?
-        .unwrap_or_else(|| {
-            // Fallback: check inline password in profile (legacy/pre-migration)
-            profile
-                .get("password")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string()
-        });
 
     let creds = SavedCreds {
         server: profile
@@ -2491,6 +2599,18 @@ pub(crate) async fn create_temp_provider_expecting(
         shared_profile_config(server, profile, &creds.password)
             .ok_or_else(|| format!("Unsupported protocol: {}", server.protocol))?
     };
+
+    // Same vault STS session token injection as the CLI and the MCP pool.
+    crate::profile_loader::inject_vault_s3_session_token(
+        provider_config.provider_type,
+        Some(&server.id),
+        profile
+            .get("hasStoredSessionToken")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        &mut provider_config.extra,
+        |key| crate::profile_loader::resolve_vault_s3_session_token_captured(&store, user_id, key),
+    )?;
 
     let mut provider = crate::providers::ProviderFactory::create(&provider_config)
         .map_err(|e| format!("Failed to create provider: {}", e))?;
@@ -4503,5 +4623,305 @@ mod shared_profile_tests {
                 "aerovaultmount"
             ]
         );
+    }
+
+    /// Tracker #305: the eleven profile kinds AeroAgent in the app could not
+    /// open by name. Each maps to its expected `ProviderType` and a
+    /// `ProviderConfig` that `ProviderFactory` builds without a missing
+    /// credential or protocol error, and the factory's live provider reports
+    /// the same type.
+    #[test]
+    fn the_eleven_reported_profile_shapes_map_to_expected_configs() {
+        let cases = [
+            // (case label, profile, stored secret, expected ProviderType)
+            (
+                "swift",
+                json!({"id": "p1", "name": "Swift", "protocol": "swift",
+                    "host": "https://swift.test:8443/auth/v1.0", "port": 8443,
+                    "username": "alice"}),
+                "swift-pass",
+                ProviderType::Swift,
+            ),
+            (
+                "blomp preset on swift",
+                json!({"id": "p2", "name": "Blomp", "protocol": "swift",
+                    "providerId": "blomp", "host": "https://authenticate.blomp.com",
+                    "port": 443, "username": "blomp@example.test"}),
+                "blomp-pass",
+                ProviderType::Swift,
+            ),
+            (
+                "blomp bare alias",
+                json!({"id": "p2b", "name": "Blomp alias", "protocol": "blomp",
+                    "host": "https://authenticate.blomp.com", "port": 443,
+                    "username": "blomp@example.test"}),
+                "blomp-pass",
+                ProviderType::Swift,
+            ),
+            (
+                "backblaze native",
+                json!({"id": "p3", "name": "B2", "protocol": "backblaze",
+                    "host": "", "port": 0, "username": "key-id",
+                    "options": {"bucket": "photos"}}),
+                r#"{"username":"structured-key","password":"b2-secret"}"#,
+                ProviderType::Backblaze,
+            ),
+            (
+                "b2 alias",
+                json!({"id": "p3b", "name": "B2 alias", "protocol": "b2",
+                    "host": "", "port": 0, "username": "key-id",
+                    "options": {"bucket": "photos"}}),
+                "b2-secret",
+                ProviderType::Backblaze,
+            ),
+            (
+                "gitlab",
+                json!({"id": "p4", "name": "GitLab", "protocol": "gitlab",
+                    "host": "gitlab.example.test/group/project", "port": 443,
+                    "username": "", "options": {"githubBranch": "develop"}}),
+                "glpat-secret",
+                ProviderType::GitLab,
+            ),
+            (
+                "immich",
+                json!({"id": "p5", "name": "Immich", "protocol": "immich",
+                    "host": "https://immich.test:2283", "port": 2283,
+                    "username": "api-key"}),
+                "immich-api-key",
+                ProviderType::Immich,
+            ),
+            (
+                "pixelunion preset on immich",
+                json!({"id": "p6", "name": "PixelUnion", "protocol": "immich",
+                    "providerId": "pixelunion", "host": "https://alice.pixelunion.eu",
+                    "port": 443, "username": "api-key"}),
+                "pu-api-key",
+                ProviderType::Immich,
+            ),
+            (
+                "pixelunion bare alias",
+                json!({"id": "p6b", "name": "PixelUnion alias", "protocol": "pixelunion",
+                    "host": "https://alice.pixelunion.eu", "port": 443,
+                    "username": "api-key"}),
+                "pu-api-key",
+                ProviderType::Immich,
+            ),
+            (
+                "cloudinary",
+                json!({"id": "p7", "name": "Cloudinary", "protocol": "cloudinary",
+                    "host": "", "port": 0, "username": "cloud-api-key",
+                    "options": {"bucket": "mycloud"}}),
+                "cloud-api-secret",
+                ProviderType::Cloudinary,
+            ),
+            (
+                "imagekit",
+                json!({"id": "p8", "name": "ImageKit", "protocol": "imagekit",
+                    "host": "", "port": 0, "username": "endpoint-id"}),
+                "ik-private-key",
+                ProviderType::ImageKit,
+            ),
+            (
+                "uploadcare",
+                json!({"id": "p9", "name": "Uploadcare", "protocol": "uploadcare",
+                    "host": "", "port": 0, "username": "uc-public",
+                    "options": {"publicKey": "stale-public"}}),
+                "uc-secret",
+                ProviderType::Uploadcare,
+            ),
+            (
+                "drime",
+                json!({"id": "p10", "name": "Drime", "protocol": "drime",
+                    "host": "", "port": 0, "username": ""}),
+                "drime-token",
+                ProviderType::DrimeCloud,
+            ),
+            (
+                "drimecloud alias",
+                json!({"id": "p10b", "name": "Drime alias", "protocol": "drimecloud",
+                    "host": "", "port": 0, "username": ""}),
+                "drime-token",
+                ProviderType::DrimeCloud,
+            ),
+            (
+                "github pat",
+                json!({"id": "p11", "name": "GitHub", "protocol": "github",
+                    "host": "owner/repo", "port": 443, "username": "",
+                    "options": {"githubAuthMode": "pat", "githubBranch": "trunk"}}),
+                r#"{"access_token":"ghp_token_value"}"#,
+                ProviderType::GitHub,
+            ),
+        ];
+
+        for (label, profile, secret, expected_type) in cases {
+            let config =
+                config_of(&profile, secret).unwrap_or_else(|| panic!("{label}: not mapped"));
+            assert_eq!(config.provider_type, expected_type, "{label}");
+            assert!(config.password.is_some(), "{label}: missing password");
+            let built = ProviderFactory::create(&config)
+                .unwrap_or_else(|e| panic!("{label}: factory refused: {e}"));
+            assert_eq!(built.provider_type(), expected_type, "{label} live type");
+
+            match label {
+                "swift" => {
+                    assert_eq!(config.host, "https://swift.test:8443/auth/v1.0");
+                    assert_eq!(config.username.as_deref(), Some("alice"));
+                    assert_eq!(config.password.as_deref(), Some("swift-pass"));
+                }
+                "blomp preset on swift" | "blomp bare alias" => {
+                    assert_eq!(
+                        config.extra.get("provider_id").map(String::as_str),
+                        Some("blomp")
+                    );
+                    assert_eq!(
+                        config
+                            .extra
+                            .get("allow_cleartext_storage_endpoint")
+                            .map(String::as_str),
+                        Some("true"),
+                        "{label} Blomp cleartext storage preset"
+                    );
+                }
+                "backblaze native" => {
+                    // A structured credential record overrides the profile login.
+                    assert_eq!(config.username.as_deref(), Some("structured-key"));
+                    assert_eq!(config.password.as_deref(), Some("b2-secret"));
+                    assert_eq!(
+                        config.extra.get("bucket").map(String::as_str),
+                        Some("photos")
+                    );
+                }
+                "b2 alias" => {
+                    assert_eq!(
+                        config.extra.get("bucket").map(String::as_str),
+                        Some("photos")
+                    );
+                }
+                "gitlab" => {
+                    assert_eq!(config.password.as_deref(), Some("glpat-secret"));
+                    assert_eq!(
+                        config.extra.get("branch").map(String::as_str),
+                        Some("develop"),
+                        "githubBranch option reaches GitLab branch"
+                    );
+                }
+                "immich" => {
+                    assert_eq!(config.host, "https://immich.test:2283");
+                    assert_eq!(config.password.as_deref(), Some("immich-api-key"));
+                }
+                "pixelunion preset on immich" | "pixelunion bare alias" => {
+                    assert_eq!(
+                        config.extra.get("provider_id").map(String::as_str),
+                        Some("pixelunion")
+                    );
+                    assert_eq!(config.password.as_deref(), Some("pu-api-key"));
+                }
+                "cloudinary" => {
+                    assert_eq!(
+                        config.extra.get("cloud_name").map(String::as_str),
+                        Some("mycloud")
+                    );
+                    assert_eq!(config.host, "api.cloudinary.com");
+                    assert_eq!(config.username.as_deref(), Some("cloud-api-key"));
+                    assert_eq!(config.password.as_deref(), Some("cloud-api-secret"));
+                }
+                "imagekit" => {
+                    assert_eq!(
+                        config.extra.get("imagekit_id").map(String::as_str),
+                        Some("endpoint-id")
+                    );
+                    assert_eq!(config.host, "api.imagekit.io");
+                    assert_eq!(config.password.as_deref(), Some("ik-private-key"));
+                }
+                "uploadcare" => {
+                    assert_eq!(
+                        config.extra.get("public_key").map(String::as_str),
+                        Some("uc-public")
+                    );
+                    assert_eq!(config.host, "api.uploadcare.com");
+                }
+                "drime" | "drimecloud alias" => {
+                    assert_eq!(config.host, "app.drime.cloud");
+                    assert_eq!(config.password.as_deref(), Some("drime-token"));
+                }
+                "github pat" => {
+                    assert_eq!(config.password.as_deref(), Some("ghp_token_value"));
+                    assert_eq!(
+                        config.extra.get("branch").map(String::as_str),
+                        Some("trunk")
+                    );
+                    assert_eq!(config.host, "owner/repo");
+                }
+                _ => unreachable!(),
+            }
+        }
+    }
+
+    /// Edge shapes of the eleven kinds: option-only ImageKit id, empty-username
+    /// ImageKit still builds, Drime `drime_cloud` spelling, and address read
+    /// from `server` or `{username}` in `host`.
+    #[test]
+    fn profile_shapes_with_indirect_address_or_option_ids_still_build() {
+        let imagekit_from_option = json!({"id": "p", "name": "IK", "protocol": "imagekit",
+            "host": "", "username": "", "options": {"imagekitId": "option-endpoint"}});
+        let config = config_of(&imagekit_from_option, "ik-key").unwrap();
+        assert_eq!(
+            config.extra.get("imagekit_id").map(String::as_str),
+            Some("option-endpoint")
+        );
+        assert!(ProviderFactory::create(&config).is_ok());
+
+        let imagekit_no_login = json!({"id": "p", "name": "IK", "protocol": "imagekit",
+            "host": "api.imagekit.io", "username": ""});
+        let config = config_of(&imagekit_no_login, "ik-key").unwrap();
+        assert!(ProviderFactory::create(&config).is_ok());
+
+        let drime_snake = json!({"id": "p", "name": "Drime", "protocol": "drime_cloud",
+            "host": "", "username": ""});
+        let config = config_of(&drime_snake, "token").unwrap();
+        assert_eq!(config.provider_type, ProviderType::DrimeCloud);
+        assert!(ProviderFactory::create(&config).is_ok());
+
+        let cloudinary_option = json!({"id": "p", "name": "Cloud", "protocol": "cloudinary",
+            "host": "", "username": "key", "options": {"cloudName": "cloudfromoption"}});
+        let config = config_of(&cloudinary_option, "secret").unwrap();
+        assert_eq!(
+            config.extra.get("cloud_name").map(String::as_str),
+            Some("cloudfromoption")
+        );
+        assert_eq!(config.host, "api.cloudinary.com");
+        assert!(ProviderFactory::create(&config).is_ok());
+
+        let swift_server_field = json!({"id": "p", "name": "Swift", "protocol": "swift",
+            "host": "", "server": "https://swift.test:9000/auth", "username": "alice"});
+        let config = config_of(&swift_server_field, "pw").unwrap();
+        assert_eq!(config.host, "https://swift.test:9000/auth");
+
+        let immich_template = json!({"id": "p", "name": "Immich", "protocol": "immich",
+            "host": "https://{username}.immich.test", "username": "photos"});
+        let config = config_of(&immich_template, "key").unwrap();
+        assert_eq!(config.host, "https://photos.immich.test");
+    }
+
+    /// Every alias token of the manifest that points at one of the eleven kinds
+    /// is accepted by the shared builder rather than refused.
+    #[test]
+    fn manifest_aliases_for_the_eleven_kinds_are_not_refused() {
+        for (alias, expected) in [
+            ("blomp", ProviderType::Swift),
+            ("pixelunion", ProviderType::Immich),
+            ("b2", ProviderType::Backblaze),
+            ("backblazeb2", ProviderType::Backblaze),
+            ("backblaze-b2", ProviderType::Backblaze),
+            ("drimecloud", ProviderType::DrimeCloud),
+            ("drime_cloud", ProviderType::DrimeCloud),
+            ("webdavs", ProviderType::WebDav),
+        ] {
+            let profile = json!({"id": "p", "name": "P", "protocol": alias,
+                "host": "host.test/path", "username": "user",
+                "options": {"bucket": "b"}});
+            let config = config_of(&profile, "secret").expect(alias);
+            assert_eq!(config.provider_type, expected, "{alias}");
+        }
     }
 }
