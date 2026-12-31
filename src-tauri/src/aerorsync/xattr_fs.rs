@@ -919,7 +919,7 @@ mod tests {
         if needed <= 0 {
             return Vec::new();
         }
-        let mut buf = vec![0i8; needed as usize];
+        let mut buf = vec![0 as libc::c_char; needed as usize];
         // SAFETY: c_path is a live NUL-terminated CString and buf was sized by
         // the probe above, so its pointer and length match exactly.
         let got = unsafe { sys::listxattr_following(c_path.as_ptr(), buf.as_mut_ptr(), buf.len()) };

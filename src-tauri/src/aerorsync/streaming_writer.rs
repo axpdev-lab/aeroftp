@@ -198,6 +198,18 @@ fn claim_temp_with(
             Err(std::fs::TryLockError::Error(_)) => {}
         }
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Restrict the claimed fd to owner-only before truncation or writing,
+        // even when reusing a leftover temporary created with wider permissions.
+        if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+            if locked {
+                let _ = file.unlock();
+            }
+            return Err(e);
+        }
+    }
     if let Err(e) = file.set_len(0) {
         if locked {
             let _ = file.unlock();
@@ -304,7 +316,10 @@ fn open_temp(temp: &Path) -> io::Result<std::fs::File> {
         let mut options = std::fs::OpenOptions::new();
         options.create(true).write(true).truncate(false);
         #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+        {
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+        }
         #[cfg(windows)]
         {
             // Open the reparse point itself. A normal Windows open follows
@@ -754,20 +769,17 @@ async fn write_atomic_chunked_core(
     // rename) and retry. A second `AlreadyExists` is a real conflict -
     // another process is writing concurrently: and we bail with
     // `PreOpen` so the caller can pick a fallback.
-    let mut file = match OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&tmp_path)
-        .await
-    {
+    let mut open_opts = OpenOptions::new();
+    open_opts.create_new(true).write(true);
+    #[cfg(unix)]
+    open_opts.mode(0o600);
+    let mut file = match open_opts.open(&tmp_path).await {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             if let Err(remove_err) = fs::remove_file(&tmp_path).await {
                 return Err(WriteAtomicError::PreOpen(remove_err));
             }
-            OpenOptions::new()
-                .create_new(true)
-                .write(true)
+            open_opts
                 .open(&tmp_path)
                 .await
                 .map_err(WriteAtomicError::PreOpen)?
@@ -990,6 +1002,8 @@ impl StreamingAtomicWriter {
                     .to_os_string();
                 let mut options = cap_std::fs::OpenOptions::new();
                 options.write(true).create_new(true);
+                #[cfg(unix)]
+                cap_std::fs::OpenOptionsExt::mode(&mut options, 0o600);
                 match held.open_with(&temp_name, &options) {
                     Ok(file) => {
                         let claimed = ClaimedFile {
@@ -2571,5 +2585,52 @@ mod tests {
         assert_eq!(removals, 1, "one removal, by the guard");
         assert_eq!(names_in(dir.path()), ["a.bin"]);
         assert_eq!(std::fs::read(&target).unwrap(), b"the committed file");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn download_temporaries_are_created_and_reused_as_0600_before_finalize() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("secret.bin");
+
+        // Fresh StreamingAtomicWriter::new creates its temp with mode 0600.
+        let mut w = StreamingAtomicWriter::new(&target).await.unwrap();
+        let fresh_mode = std::fs::metadata(w.temp_path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(fresh_mode, 0o600, "fresh temp must be 0600 before writing");
+        w.write_all(b"secret").await.unwrap();
+        w.finalize(Some(0o640), None, None, None, false)
+            .await
+            .unwrap();
+        let final_mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(final_mode, 0o640, "finalize must restore requested mode");
+
+        // A pre-existing leftover temporary with wide permissions (0644) is
+        // tightened to 0600 on claim before truncation or writing.
+        let temp = temp_path_for_streaming(&target);
+        std::fs::write(&temp, b"stale").unwrap();
+        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let w2 = StreamingAtomicWriter::new(&target).await.unwrap();
+        let reused_mode = std::fs::metadata(&temp).unwrap().permissions().mode() & 0o777;
+        assert_eq!(reused_mode, 0o600, "reused temp must be tightened to 0600");
+        drop(w2);
+        let _ = std::fs::remove_file(&temp);
+
+        // Exclusive tree-download temporaries are created as 0600 as well.
+        let w3 = StreamingAtomicWriter::create_exclusive_in(held(dir.path()), &target)
+            .await
+            .unwrap();
+        let excl_mode = std::fs::metadata(w3.temp_path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(excl_mode, 0o600, "exclusive temp must be 0600");
+        drop(w3);
     }
 }

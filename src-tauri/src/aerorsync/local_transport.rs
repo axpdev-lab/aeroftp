@@ -29,6 +29,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use tokio::fs;
+use tokio::io::AsyncReadExt;
 
 use crate::aerorsync::delta_engine;
 use crate::aerorsync::streaming_writer::{write_atomic_chunked, write_atomic_chunked_sparse};
@@ -102,14 +103,31 @@ impl LocalDeltaTransport {
             });
         }
 
-        // Baseline: existing destination, empty if absent.
-        let baseline = match fs::read(dst).await {
-            Ok(bytes) => bytes,
+        // Check baseline size before allocating, and bound both reads so growth
+        // after metadata() cannot bypass the memory cap.
+        let baseline = match fs::metadata(dst).await {
+            Ok(dst_meta) => {
+                let dst_size = dst_meta.len();
+                if dst_size > LOCAL_DELTA_MAX_IN_MEMORY_BYTES {
+                    return Err(TransferError::Soft {
+                        detail: format!(
+                            "local delta baseline size {dst_size} exceeds in-memory cap {LOCAL_DELTA_MAX_IN_MEMORY_BYTES}; fallback to classic copy"
+                        ),
+                    });
+                }
+                match read_bounded(dst, LOCAL_DELTA_MAX_IN_MEMORY_BYTES, "baseline").await {
+                    Ok(bytes) => bytes,
+                    Err(TransferError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                        Vec::new()
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(TransferError::Io(e)),
         };
 
-        let source = fs::read(src).await.map_err(TransferError::Io)?;
+        let source = read_bounded(src, LOCAL_DELTA_MAX_IN_MEMORY_BYTES, "source").await?;
 
         // Compute delta against baseline using the same engine the SSH path
         // uses; this keeps the local fast path bit-for-bit consistent with
@@ -206,6 +224,26 @@ impl LocalDeltaTransport {
             warnings: Vec::new(),
         })
     }
+}
+
+/// Read up to `max_bytes` from `path`. Reading at most `max_bytes + 1` bytes
+/// guarantees a file that grows after `metadata()` cannot exhaust memory; a
+/// file exceeding the cap surfaces as a soft fallback error.
+async fn read_bounded(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>, TransferError> {
+    let file = fs::File::open(path).await.map_err(TransferError::Io)?;
+    let mut out = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut out)
+        .await
+        .map_err(TransferError::Io)?;
+    if out.len() as u64 > max_bytes {
+        return Err(TransferError::Soft {
+            detail: format!(
+                "local delta {label} size exceeds in-memory cap {max_bytes}; fallback to classic copy"
+            ),
+        });
+    }
+    Ok(out)
 }
 
 /// Name this transport reports. The application adapter copies it into
@@ -453,5 +491,26 @@ mod tests {
 
         let dst_mode = std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777;
         assert_eq!(dst_mode, 0o640);
+    }
+
+    #[tokio::test]
+    async fn oversized_baseline_falls_back_to_classic() {
+        let dir = tmp_dir();
+        let src = dir.path().join("small_src.bin");
+        let dst = dir.path().join("huge_dst.bin");
+        tokio::fs::write(&src, vec![0xABu8; 2048]).await.unwrap();
+        let f = std::fs::File::create(&dst).unwrap();
+        f.set_len(LOCAL_DELTA_MAX_IN_MEMORY_BYTES + 1).unwrap();
+        drop(f);
+
+        let transport = LocalDeltaTransport::new(1024);
+        let err = transport
+            .transfer(src.as_path(), dst.as_path())
+            .await
+            .expect_err("oversized baseline must return Soft fallback");
+        assert!(
+            matches!(err, TransferError::Soft { .. }),
+            "expected Soft fallback for oversized baseline, got {err:?}"
+        );
     }
 }

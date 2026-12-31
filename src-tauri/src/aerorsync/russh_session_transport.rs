@@ -526,9 +526,19 @@ impl RusshSessionTransport {
         let handler = RusshHandler::new(config.host_key_policy.clone());
         let ended = handler.ended.subscribe();
         let addr = format!("{}:{}", config.host, config.port);
-        let mut handle = client::connect(russh_config, &addr, handler)
-            .await
-            .map_err(|e| connect_error(&addr, e))?;
+        let connect_timeout = Duration::from_millis(config.connect_timeout_ms.max(1));
+        let mut handle = tokio::time::timeout(
+            connect_timeout,
+            client::connect(russh_config, &addr, handler),
+        )
+        .await
+        .map_err(|_| {
+            AerorsyncError::transport(format!(
+                "russh connect {addr} timed out after {} ms",
+                config.connect_timeout_ms
+            ))
+        })?
+        .map_err(|e| connect_error(&addr, e))?;
 
         // Auth precedence: password > agent > key-file. The paths are
         // exclusive on purpose: a profile that ships several credentials
@@ -630,8 +640,14 @@ impl RusshSessionTransport {
 
         // Run a fresh connect using the saved config. This re-uses the
         // existing `connect()` so all the host-key, algorithm pref, RSA
-        // hash retry logic remains the single source of truth.
-        let fresh = Self::connect(self.config.clone()).await?;
+        // hash retry logic remains the single source of truth. Wrap the wait
+        // so cancellation aborts reconnect promptly.
+        let fresh = unless_cancelled(
+            &self.cancel_flag,
+            "reconnect",
+            Self::connect(self.config.clone()),
+        )
+        .await??;
         // Pull the new handle out of `fresh` so we can plant it on `self`.
         // `fresh` is then dropped: its `Arc`s decrement to zero without
         // surfacing in observers because none of them ever saw it.
@@ -645,10 +661,22 @@ impl RusshSessionTransport {
             ));
         }
 
-        // Swap the new handle into the shared slot. From this point every
-        // existing clone produced via `share_session()` uses the new
-        // handle on the next `open_raw_channel` call.
+        // Swap the new handle into the shared slot after re-checking
+        // cancellation under the installation lock. If cancellation won while
+        // `Self::connect` was in flight, dispose of the fresh connection
+        // instead of retaining it.
         let mut guard = self.handle.inner.lock().await;
+        if self.cancel_flag.load(Ordering::SeqCst) {
+            drop(guard);
+            if let Some(Login { handle, .. }) = new_handle {
+                let _ = handle
+                    .disconnect(russh::Disconnect::ByApplication, "cancelled", "en-US")
+                    .await;
+            }
+            return Err(AerorsyncError::cancelled(
+                "RusshSessionTransport cancelled during reconnect",
+            ));
+        }
         *guard = new_handle;
         self.handle.connection.fetch_add(1, Ordering::SeqCst);
         drop(guard);
@@ -977,7 +1005,7 @@ impl RusshRawStream {
                         biased;
                         sent = &mut send => Room::Sent(sent),
                         _ = self.ended.changed() => Room::ConnectionEnded,
-                        message = incoming.wait(), if self.early.len() < EARLY_MESSAGES => {
+                        message = incoming.wait() => {
                             Room::Received(message)
                         }
                         _ = tokio::time::sleep_until(self.reply_by), if !self.answered => {
@@ -1020,7 +1048,13 @@ impl RusshRawStream {
                         );
                     }
                     Some(message @ (ChannelMsg::Data { .. } | ChannelMsg::Eof)) => {
-                        self.early.push_back(message);
+                        if self.early.len() < EARLY_MESSAGES {
+                            self.early.push_back(message);
+                        } else {
+                            break AerorsyncError::transport(format!(
+                                "russh channel.data: peer sent more than {EARLY_MESSAGES} unread messages while blocking writes"
+                            ));
+                        }
                     }
                     // Nothing the reader would use.
                     Some(_) => {}
@@ -2855,6 +2889,8 @@ mod tests {
         no_room: bool,
         /// How many lines a command that runs writes to stderr.
         complaints: usize,
+        /// How many small chunks a command that runs writes to stdout before closing.
+        stdout_burst: usize,
         /// A command that runs writes to stderr all the time, and never ends.
         mutters: bool,
         execs: Arc<AtomicU32>,
@@ -2912,7 +2948,13 @@ mod tests {
             for _ in 0..self.complaints {
                 session.extended_data(channel, 1, b"no space left\n".to_vec())?;
             }
-            session.data(channel, b"ok".to_vec())?;
+            if self.stdout_burst > 0 {
+                for _ in 0..self.stdout_burst {
+                    session.data(channel, b"x".to_vec())?;
+                }
+            } else {
+                session.data(channel, b"ok".to_vec())?;
+            }
             session.exit_status_request(channel, 0)?;
             session.eof(channel)?;
             session.close(channel)
@@ -3441,5 +3483,88 @@ mod tests {
         .await
         .expect("neither may hang");
         assert_eq!(output, b"hello there");
+    }
+
+    #[tokio::test]
+    async fn connect_honours_connect_timeout_ms_on_silent_peer() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let _accept = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+
+        let started = std::time::Instant::now();
+        let err = match RusshSessionTransport::connect(SshTransportConfig {
+            port,
+            connect_timeout_ms: 150,
+            io_timeout_ms: 5_000,
+            ..dummy_config()
+        })
+        .await
+        {
+            Ok(_) => panic!("silent TCP peer must trigger connect_timeout_ms"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind, AerorsyncErrorKind::TransportFailure, "{err}");
+        assert!(err.detail.contains("timed out"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "connect took too long: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_aborts_pending_reconnect_without_installing_handle() {
+        let server = RunsNoCommand {
+            recovers: true,
+            ..Default::default()
+        };
+        let mut transport = server.connect().await;
+
+        // Point reconnect at a silent TCP listener so Self::connect stays pending
+        // until cancel_handle() fires.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let silent_port = listener.local_addr().unwrap().port();
+        let _accept = tokio::spawn(async move {
+            let (_stream, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        });
+        transport.config.port = silent_port;
+        transport.config.connect_timeout_ms = 10_000;
+
+        let handle = transport.cancel_handle();
+        let err = cancel_while_waiting(handle, transport.reconnect()).await;
+        assert_eq!(err.kind, AerorsyncErrorKind::Cancelled, "{err}");
+        assert!(
+            transport.handle.inner.lock().await.is_none(),
+            "cancelled reconnect must leave the handle slot empty"
+        );
+    }
+
+    #[tokio::test]
+    async fn write_does_not_hang_when_stdout_fills_early_buffer_then_closes() {
+        // Exactly EARLY_MESSAGES stdout chunks plus Eof/Close must surface an
+        // explicit error promptly rather than hanging with incoming.wait() disabled.
+        for burst in [EARLY_MESSAGES, EARLY_MESSAGES + 5] {
+            let server = RunsNoCommand {
+                recovers: true,
+                no_room: true,
+                stdout_burst: burst,
+                ..Default::default()
+            };
+            let mut stream = server
+                .connect()
+                .await
+                .open_raw_channel(dummy_config().probe_request)
+                .await
+                .unwrap();
+            let err = tokio::time::timeout(REFUSAL_LIMIT, stream.write_bytes(&[7; 1000]))
+                .await
+                .expect("write must not hang when early buffer is full")
+                .expect_err("write must fail on overflow or closed channel");
+            assert_eq!(err.kind, AerorsyncErrorKind::TransportFailure, "{err}");
+        }
     }
 }

@@ -2281,7 +2281,7 @@ fn lookup_user_name(uid: u32) -> String {
     // SAFETY: libc::passwd is plain C data, so zeroed() is valid before getpwuid_r fills it; buf outlives the call and pw_name is read only when rc is 0 and non-null.
     unsafe {
         let mut pwd: libc::passwd = std::mem::zeroed();
-        let mut buf = [0i8; 1024];
+        let mut buf = [0 as libc::c_char; 1024];
         let mut result: *mut libc::passwd = std::ptr::null_mut();
         let rc = libc::getpwuid_r(
             uid as libc::uid_t,
@@ -2308,7 +2308,7 @@ fn lookup_group_name(gid: u32) -> String {
     // SAFETY: libc::group is plain C data, so zeroed() is valid before getgrgid_r fills it; buf outlives the call and gr_name is read only when rc is 0 and non-null.
     unsafe {
         let mut grp: libc::group = std::mem::zeroed();
-        let mut buf = [0i8; 1024];
+        let mut buf = [0 as libc::c_char; 1024];
         let mut result: *mut libc::group = std::ptr::null_mut();
         let rc = libc::getgrgid_r(
             gid as libc::gid_t,

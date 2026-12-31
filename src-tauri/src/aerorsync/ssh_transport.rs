@@ -23,12 +23,12 @@ use secrecy::SecretString;
 use sha2::{Digest, Sha256};
 use ssh2::{MethodType, Session};
 use std::io::Read;
-use std::net::{Shutdown, TcpStream};
+use std::net::{Shutdown, TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 use std::io::Write;
@@ -281,10 +281,30 @@ impl SshTransportConfig {
     }
 }
 
+/// Shared registry of active raw-stream TCP sockets so `cancel()` can shut
+/// them down and unblock reads stuck inside libssh2.
+type RawTcpRegistry = Arc<Mutex<Vec<(u64, Arc<TcpStream>)>>>;
+
 pub struct SshRemoteShellTransport {
     config: SshTransportConfig,
     active: Arc<Mutex<Option<ActiveSession>>>,
+    raw_tcps: RawTcpRegistry,
+    next_raw_id: Arc<AtomicU64>,
     cancel_flag: Arc<AtomicBool>,
+}
+
+/// Removes a raw worker's TCP handle from `raw_tcps` when its worker thread exits.
+struct RawTcpCleanupGuard {
+    id: u64,
+    raw_tcps: RawTcpRegistry,
+}
+
+impl Drop for RawTcpCleanupGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.raw_tcps.lock() {
+            guard.retain(|(entry_id, _)| *entry_id != self.id);
+        }
+    }
 }
 
 /// Shared runtime state for an in-flight SSH session. Holding a clone of the
@@ -305,6 +325,8 @@ impl SshRemoteShellTransport {
         Self {
             config,
             active: Arc::new(Mutex::new(None)),
+            raw_tcps: Arc::new(Mutex::new(Vec::new())),
+            next_raw_id: Arc::new(AtomicU64::new(1)),
             cancel_flag: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -312,11 +334,17 @@ impl SshRemoteShellTransport {
     fn build_cancel_handle(&self) -> CancelHandle {
         let flag = self.cancel_flag.clone();
         let active = self.active.clone();
+        let raw_tcps = self.raw_tcps.clone();
         let waker: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             if let Ok(guard) = active.lock() {
                 if let Some(session) = guard.as_ref() {
                     let _ = session.sender.send(WorkerCommand::Terminate);
                     let _ = session.tcp.shutdown(Shutdown::Both);
+                }
+            }
+            if let Ok(guard) = raw_tcps.lock() {
+                for (_, tcp) in guard.iter() {
+                    let _ = tcp.shutdown(Shutdown::Both);
                 }
             }
         });
@@ -497,6 +525,14 @@ impl RemoteShellTransport for SshRemoteShellTransport {
         // poisoned mutex, every in-flight and future operation observes
         // the cooperative cancel.
         self.cancel_flag.store(true, Ordering::SeqCst);
+        let raw_handles: Vec<Arc<TcpStream>> = self
+            .raw_tcps
+            .lock()
+            .map(|guard| guard.iter().map(|(_, tcp)| tcp.clone()).collect())
+            .unwrap_or_default();
+        for tcp in raw_handles {
+            let _ = tcp.shutdown(Shutdown::Both);
+        }
         let snapshot = self.snapshot_active()?;
         if let Some((sender, tcp)) = snapshot {
             let _ = sender.send(WorkerCommand::Terminate);
@@ -623,6 +659,50 @@ fn spawn_worker(
     Ok(tcp)
 }
 
+/// Resolve `(host, port)` and attempt `TcpStream::connect_timeout` across all
+/// resolved addresses within a single overall `timeout` budget.
+fn connect_tcp_with_timeout(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<TcpStream, AerorsyncError> {
+    let deadline = Instant::now() + timeout;
+    let addrs: Vec<_> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| AerorsyncError::transport(format!("resolve {host}:{port}: {e}")))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(AerorsyncError::transport(format!(
+            "resolve {host}:{port}: no addresses returned"
+        )));
+    }
+    let mut last_err = None;
+    for addr in addrs {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(AerorsyncError::transport(format!(
+                "tcp connect {host}:{port}: timed out after {} ms",
+                timeout.as_millis()
+            )));
+        };
+        if remaining.is_zero() {
+            return Err(AerorsyncError::transport(format!(
+                "tcp connect {host}:{port}: timed out after {} ms",
+                timeout.as_millis()
+            )));
+        }
+        match TcpStream::connect_timeout(&addr, remaining) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let err = last_err
+        .map(|e| e.to_string())
+        .unwrap_or_else(|| "no reachable address".to_string());
+    Err(AerorsyncError::transport(format!(
+        "tcp connect {host}:{port}: {err}"
+    )))
+}
+
 fn connect_and_auth(
     config: &SshTransportConfig,
 ) -> Result<(Session, Arc<TcpStream>), AerorsyncError> {
@@ -641,9 +721,11 @@ fn connect_and_auth(
             "the session logged in with a password; the libssh2 leg cannot repeat it",
         ));
     }
-    let tcp = TcpStream::connect((config.host.as_str(), config.port)).map_err(|e| {
-        AerorsyncError::transport(format!("tcp connect {}:{}: {e}", config.host, config.port))
-    })?;
+    let tcp = connect_tcp_with_timeout(
+        config.host.as_str(),
+        config.port,
+        Duration::from_millis(config.connect_timeout_ms.max(1)),
+    )?;
     tcp.set_read_timeout(Some(Duration::from_millis(config.io_timeout_ms)))
         .map_err(|e| AerorsyncError::transport(format!("set read timeout: {e}")))?;
     tcp.set_write_timeout(Some(Duration::from_millis(config.io_timeout_ms)))
@@ -941,22 +1023,16 @@ impl RawRemoteShellTransport for SshRemoteShellTransport {
 
         let config = self.config.clone();
         let cancel_flag = self.cancel_flag.clone();
+        let raw_tcps = self.raw_tcps.clone();
+        let raw_id = self.next_raw_id.fetch_add(1, Ordering::SeqCst);
         let (sender, receiver) = mpsc::channel::<RawWorkerCommand>();
         let stream_sender = sender.clone();
-        let tcp = tokio::task::spawn_blocking(move || {
-            spawn_raw_worker(config, request, receiver, cancel_flag)
+        tokio::task::spawn_blocking(move || {
+            spawn_raw_worker(config, request, receiver, cancel_flag, raw_id, raw_tcps)
         })
         .await
         .map_err(|e| AerorsyncError::transport(format!("spawn raw worker join: {e}")))??;
 
-        // Track the raw session's sender/tcp for the shared cancel-handle
-        // machinery. We cannot reuse `ActiveSession` directly because its
-        // `sender` type is the RSNP `WorkerCommand` channel, not our raw
-        // one. For now we accept that raw streams do not contribute to
-        // `cancel()`'s "WorkerCommand::Terminate" broadcast: the TCP fd
-        // shutdown in `cancel()` still unblocks a libssh2 read, which is
-        // the key forced-termination property.
-        let _ = tcp;
         Ok(SshRawStream {
             sender: stream_sender,
             cancel_flag: self.cancel_flag.clone(),
@@ -969,8 +1045,30 @@ fn spawn_raw_worker(
     request: RemoteExecRequest,
     receiver: mpsc::Receiver<RawWorkerCommand>,
     cancel_flag: Arc<AtomicBool>,
-) -> Result<Arc<TcpStream>, AerorsyncError> {
+    raw_id: u64,
+    raw_tcps: RawTcpRegistry,
+) -> Result<(), AerorsyncError> {
     let (session, tcp) = connect_and_auth(&config)?;
+    {
+        let mut guard = raw_tcps.lock().map_err(|_| {
+            AerorsyncError::transport(
+                "ssh transport raw-session mutex poisoned while registering socket",
+            )
+        })?;
+        guard.push((raw_id, tcp.clone()));
+    }
+    let cleanup_guard = RawTcpCleanupGuard {
+        id: raw_id,
+        raw_tcps,
+    };
+    if cancel_flag.load(Ordering::SeqCst) {
+        let _ = tcp.shutdown(Shutdown::Both);
+        drop(cleanup_guard);
+        return Err(AerorsyncError::cancelled(
+            "ssh transport was cancelled while opening raw stream",
+        ));
+    }
+
     let mut channel = session
         .channel_session()
         .map_err(|e| AerorsyncError::transport(format!("channel_session: {e}")))?;
@@ -986,6 +1084,7 @@ fn spawn_raw_worker(
     thread::spawn(move || {
         let mut channel = channel;
         let _tcp_guard = tcp_for_worker;
+        let _raw_cleanup = cleanup_guard;
         loop {
             if cancel_flag.load(Ordering::SeqCst) {
                 let _ = channel.close();
@@ -1081,7 +1180,7 @@ fn spawn_raw_worker(
             }
         }
     });
-    Ok(tcp)
+    Ok(())
 }
 
 /// Parse the protocol version from `rsync --version` output.
@@ -1657,5 +1756,72 @@ mod host_key_decision_tests {
     fn accept_any_passes_even_with_no_host_key() {
         assert!(decide_host_key(&SshHostKeyPolicy::AcceptAny, None).is_ok());
         assert!(decide_host_key(&SshHostKeyPolicy::AcceptAny, Some(IMPOSTOR)).is_ok());
+    }
+
+    #[test]
+    fn raw_tcp_handle_is_shut_down_on_cancel_and_removed_on_drop() {
+        use super::{RawTcpCleanupGuard, SshRemoteShellTransport, SshTransportConfig};
+        use std::io::Read;
+        use std::net::TcpStream;
+        use std::path::PathBuf;
+        use std::sync::atomic::Ordering;
+        use std::sync::Arc;
+        use std::thread;
+        use std::time::Duration;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (_server, _) = listener.accept().unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader = client.try_clone().unwrap();
+
+        let transport = SshRemoteShellTransport::new(SshTransportConfig::localhost_test(
+            PathBuf::from("/dev/null"),
+            1 << 20,
+        ));
+        let cancel_handle = transport.build_cancel_handle();
+        let id = transport.next_raw_id.fetch_add(1, Ordering::SeqCst);
+        transport
+            .raw_tcps
+            .lock()
+            .unwrap()
+            .push((id, Arc::new(client)));
+        let guard = RawTcpCleanupGuard {
+            id,
+            raw_tcps: transport.raw_tcps.clone(),
+        };
+
+        let reader_thread = thread::spawn(move || {
+            let mut buf = [0u8; 16];
+            reader.read(&mut buf)
+        });
+        thread::sleep(Duration::from_millis(30));
+        cancel_handle.cancel();
+
+        let res = reader_thread.join().expect("reader thread must not panic");
+        // Shutdown unblocks read immediately with 0 bytes (EOF) or error, never 5s timeout.
+        assert!(
+            matches!(res, Ok(0) | Err(_)),
+            "expected EOF or error after shutdown, got {res:?}"
+        );
+        drop(guard);
+        assert!(
+            transport.raw_tcps.lock().unwrap().is_empty(),
+            "RawTcpCleanupGuard must remove the finished raw socket entry"
+        );
+    }
+
+    #[test]
+    fn connect_tcp_with_timeout_bounds_zero_budget() {
+        use super::connect_tcp_with_timeout;
+        use std::time::Duration;
+
+        let err = connect_tcp_with_timeout("127.0.0.1", 1, Duration::ZERO)
+            .expect_err("zero budget must time out immediately");
+        assert_eq!(err.kind, AerorsyncErrorKind::TransportFailure);
+        assert!(err.detail.contains("timed out"), "{err}");
     }
 }
