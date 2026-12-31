@@ -152,6 +152,7 @@
             "cancelEditing": "Atšaukti redagavimą",
             "createAccount": "Sukurti paskyrą",
             "docs": "Dokumentacija",
+            "providerGuide": "{provider} vadovas",
             "fourshared": {
                 "backToExistingAccount": "Grįžti prie esamos paskyros",
                 "connectTo4shared": "Prisijungti prie 4shared",

@@ -152,6 +152,7 @@
             "cancelEditing": "Ghairi Kuhariri",
             "createAccount": "Unda Akaunti",
             "docs": "Nyaraka",
+            "providerGuide": "Mwongozo wa {provider}",
             "fourshared": {
                 "backToExistingAccount": "Rudi kwenye akaunti iliyopo",
                 "connectTo4shared": "Unganisha kwenye 4shared",

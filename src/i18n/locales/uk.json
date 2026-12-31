@@ -152,6 +152,7 @@
             "cancelEditing": "Скасувати редагування",
             "createAccount": "Створити обліковий запис",
             "docs": "Документація",
+            "providerGuide": "Посібник {provider}",
             "fourshared": {
                 "backToExistingAccount": "Повернутися до наявного облікового запису",
                 "connectTo4shared": "Підключитися до 4shared",

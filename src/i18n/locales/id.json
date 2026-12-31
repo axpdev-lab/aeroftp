@@ -152,6 +152,7 @@
             "cancelEditing": "Batal mengedit",
             "createAccount": "Buat Akun",
             "docs": "Dokumentasi",
+            "providerGuide": "Panduan {provider}",
             "fourshared": {
                 "backToExistingAccount": "Kembali ke akun yang ada",
                 "connectTo4shared": "Hubungkan ke 4shared",

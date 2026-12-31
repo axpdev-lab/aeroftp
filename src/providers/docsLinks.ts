@@ -143,3 +143,21 @@ export function getProviderDocsUrl(
     const slug = getProviderDocsSlug(providerId, protocol);
     return slug ? `${DOCS_BASE}/${slug}` : undefined;
 }
+
+/**
+ * AeroFTP pages published by the providers themselves, by registry preset id.
+ *
+ * Only a page of the provider that is about AeroFTP belongs here (a setup
+ * guide or an entry in its list of compatible apps), not its general help:
+ * that one is `helpUrl`. Quick Connect links it beside the AeroFTP docs.
+ */
+export const PROVIDER_ID_TO_GUIDE: Record<string, string> = {
+    blomp: 'https://www.blomp.com/apps/aeroftp/',
+};
+
+/** The provider's own page about AeroFTP, or undefined when it has none. */
+export function getProviderGuideUrl(providerId?: string | null): string | undefined {
+    return providerId && Object.prototype.hasOwnProperty.call(PROVIDER_ID_TO_GUIDE, providerId)
+        ? PROVIDER_ID_TO_GUIDE[providerId]
+        : undefined;
+}

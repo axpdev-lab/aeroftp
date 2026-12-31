@@ -152,6 +152,7 @@
             "cancelEditing": "რედაქტირების გაუქმება",
             "createAccount": "ანგარიშის შექმნა",
             "docs": "დოკუმენტები",
+            "providerGuide": "{provider}-ის სახელმძღვანელო",
             "fourshared": {
                 "backToExistingAccount": "არსებულ ანგარიშზე დაბრუნება",
                 "connectTo4shared": "4shared-თან დაკავშირება",

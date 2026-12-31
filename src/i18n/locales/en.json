@@ -1638,6 +1638,7 @@
             "generatePassword": "Generate Password",
             "generatePersonalLoginToken": "Generate personal login token",
             "docs": "Docs",
+            "providerGuide": "{provider} guide",
             "downloadMegacmd": "Download MEGAcmd",
             "emailAccount": "Email Account",
             "endToEndAes": "End-to-end encrypted with AES-256-GCM",

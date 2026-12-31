@@ -152,6 +152,7 @@
             "cancelEditing": "Anulare editare",
             "createAccount": "Creați cont",
             "docs": "Documentație",
+            "providerGuide": "Ghid {provider}",
             "fourshared": {
                 "backToExistingAccount": "Înapoi la contul existent",
                 "connectTo4shared": "Conectați-vă la 4shared",
