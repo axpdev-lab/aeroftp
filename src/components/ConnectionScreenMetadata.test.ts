@@ -312,6 +312,7 @@ describe('4shared and Swift share the modern QuickConnect columns', () => {
     it.each([
         ['its auth URL', 'https://authenticate.blomp.com'],
         ['the auth URL left to the preset default', ''],
+        ['the versioned auth URL of an rclone import', 'https://authenticate.blomp.com/v2.0'],
     ])('shows the Blomp guide link with a copy button for the same URL: %s', async (_name, host) => {
         profiles = [{ id: 'edited', name: 'Blomp account', port: 443, username: 'user@blomp.com',
             protocol: 'swift', providerId: 'blomp', host } as ServerProfile];
