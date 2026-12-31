@@ -2525,6 +2525,7 @@ export const PROVIDERS: ProviderConfig[] = [
         // (403), but the per-account Swift container named after the login email
         // works fully. swift.rs falls back to it; see discover_container().
         stable: true,
+        contactVerified: true,
         fields: [
             {
                 key: 'username',
