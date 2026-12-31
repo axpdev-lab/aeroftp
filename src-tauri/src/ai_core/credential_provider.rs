@@ -454,9 +454,10 @@ fn profile_destination_without(p: &serde_json::Value, excluded: &[&str]) -> Stri
     // candidate in a duplicate group looked accepted here while the loader
     // skipped it because `tls_mode` was already seeded.
     let protocol = p.get("protocol").and_then(|v| v.as_str()).unwrap_or("ftp");
-    let mut extra_probe = crate::providers::ProviderType::from_lowercase(protocol)
+    let seeded_extra = crate::providers::ProviderType::from_lowercase(protocol)
         .map(|kind| crate::profile_loader::seeded_profile_options(p, kind))
         .unwrap_or_default();
+    let mut extra_probe = seeded_extra.clone();
     let mut duplicate_winners: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
     for (canonical, raw_key, value) in &entries {
@@ -474,7 +475,22 @@ fn profile_destination_without(p: &serde_json::Value, excluded: &[&str]) -> Stri
             duplicate_winners.insert(canonical.clone(), value.to_string());
         }
     }
-    options.extend(duplicate_winners);
+    // A duplicate-group winner that overrides a pre-seeded value uses a distinct
+    // `#override` tag: on `webdavs` a single `ftpsMode: "http"` is skipped by the
+    // loader (still HTTPS) yet hashes as `("tls_mode", "\"http\"")`, so an
+    // overriding duplicate group must never reuse that plain pair key.
+    options.extend(
+        duplicate_winners
+            .into_iter()
+            .map(|(canonical, value_json)| {
+                let key = if seeded_extra.contains_key(&canonical) {
+                    format!("{canonical}#override")
+                } else {
+                    canonical
+                };
+                (key, value_json)
+            }),
+    );
     if options.is_empty() {
         return String::new();
     }
@@ -1224,6 +1240,90 @@ mod tests {
             "W",
             Some(&id_a),
             super::profile_identity(&a).as_deref()
+        )
+        .is_ok());
+    }
+
+    /// CodeRabbit follow-up on `webdavs` seed: a single `ftpsMode: "http"` is
+    /// skipped by the loader (still `https://`) yet keeps its historical
+    /// `("tls_mode", "\"http\"")` digest pair, while a duplicate group that
+    /// overrides the seeded mode to `http` loads `http://` and must carry a
+    /// disambiguated digest pair (`tls_mode#override`).
+    #[test]
+    fn webdavs_single_ftps_mode_differs_from_duplicate_group_override() {
+        use crate::providers::{ProviderConfig, ProviderType, WebDavConfig};
+        let profile = |options: serde_json::Value| {
+            serde_json::json!({
+                "id": "w2", "name": "W2", "protocol": "webdavs", "host": "dav.example.test",
+                "port": 443, "username": "u", "options": options,
+            })
+        };
+        let p1 = profile(serde_json::json!({"ftpsMode": "http"}));
+        let p2 = profile(serde_json::json!({"ftpsMode": "http", "tlsMode": "http"}));
+        let p3 = profile(serde_json::json!({"ftpsMode": "http", "tlsMode": null}));
+        let p4 = profile(serde_json::json!({"tlsMode": "http"}));
+
+        let opened_url = |p: &serde_json::Value| -> String {
+            let (extra, host) = crate::profile_loader::profile_connection_extra(
+                p,
+                ProviderType::WebDav,
+                "dav.example.test",
+            );
+            let config = ProviderConfig {
+                name: "w".into(),
+                provider_type: ProviderType::WebDav,
+                host,
+                port: Some(443),
+                username: Some("u".into()),
+                password: None,
+                initial_path: None,
+                extra,
+            };
+            WebDavConfig::opened_url(&config).expect("WebDAV URL opens")
+        };
+        assert!(opened_url(&p1).starts_with("https://"), "p1 loads HTTPS");
+        assert!(opened_url(&p2).starts_with("http://"), "p2 loads HTTP");
+        assert!(opened_url(&p3).starts_with("https://"), "p3 loads HTTPS");
+        assert!(opened_url(&p4).starts_with("http://"), "p4 loads HTTP");
+
+        // Both single-key profiles keep their exact historical digest bytes.
+        assert_eq!(super::profile_destination(&p1), old_digest(&p1, &[]));
+        assert_eq!(super::profile_destination(&p4), old_digest(&p4, &[]));
+        assert_ne!(super::profile_destination(&p1), "");
+
+        // The duplicate override never collides with either single key's pair.
+        assert_ne!(
+            super::profile_destination(&p1),
+            super::profile_destination(&p2)
+        );
+        assert_ne!(
+            super::profile_destination(&p2),
+            super::profile_destination(&p3)
+        );
+        assert_ne!(
+            super::profile_destination(&p1),
+            super::profile_destination(&p3)
+        );
+
+        let id1 = super::profile_identity(&p1).unwrap();
+        let id2 = super::profile_identity(&p2).unwrap();
+        assert_ne!(id1, id2, "connection identities must differ");
+        assert!(super::approved_target_unchanged(
+            "W2",
+            Some(&id1),
+            super::profile_identity(&p2).as_deref()
+        )
+        .is_err());
+        assert!(super::approved_target_unchanged(
+            "W2",
+            Some(&id2),
+            super::profile_identity(&p1).as_deref()
+        )
+        .is_err());
+        assert!(super::approved_target_unchanged(
+            "W2",
+            Some(&id1),
+            super::profile_identity(&p1).as_deref()
         )
         .is_ok());
     }
