@@ -526,19 +526,25 @@ impl RusshSessionTransport {
         let handler = RusshHandler::new(config.host_key_policy.clone());
         let ended = handler.ended.subscribe();
         let addr = format!("{}:{}", config.host, config.port);
-        let connect_timeout = Duration::from_millis(config.connect_timeout_ms.max(1));
-        let mut handle = tokio::time::timeout(
-            connect_timeout,
-            client::connect(russh_config, &addr, handler),
-        )
-        .await
-        .map_err(|_| {
-            AerorsyncError::transport(format!(
-                "russh connect {addr} timed out after {} ms",
-                config.connect_timeout_ms
-            ))
-        })?
-        .map_err(|e| connect_error(&addr, e))?;
+        let mut handle = if config.connect_timeout_ms > 0 {
+            let connect_timeout = Duration::from_millis(config.connect_timeout_ms);
+            tokio::time::timeout(
+                connect_timeout,
+                client::connect(russh_config, &addr, handler),
+            )
+            .await
+            .map_err(|_| {
+                AerorsyncError::transport(format!(
+                    "russh connect {addr} timed out after {} ms",
+                    config.connect_timeout_ms
+                ))
+            })?
+            .map_err(|e| connect_error(&addr, e))?
+        } else {
+            client::connect(russh_config, &addr, handler)
+                .await
+                .map_err(|e| connect_error(&addr, e))?
+        };
 
         // Auth precedence: password > agent > key-file. The paths are
         // exclusive on purpose: a profile that ships several credentials
@@ -927,6 +933,12 @@ pub struct RusshRawStream {
     pending: VecDeque<u8>,
     /// What the server sent while a write waited for room, still to be read.
     early: VecDeque<ChannelMsg>,
+    /// Accounted byte footprint of `early` (payload plus per-entry overhead).
+    early_bytes: usize,
+    /// Cap on `early_bytes` before `write_piece` stops polling `incoming` and
+    /// lets russh apply SSH receive-window backpressure. Defaults to
+    /// [`EARLY_BYTES`]; overridden in tests to exercise the cap cheaply.
+    early_limit: usize,
     /// True after `ChannelMsg::Eof` / `Close` / `None`. Subsequent
     /// `read_bytes` returns `Ok(vec![])` per [`RawByteStream`] contract.
     eof: bool,
@@ -957,6 +969,8 @@ impl RusshRawStream {
             ended,
             pending: VecDeque::new(),
             early: VecDeque::new(),
+            early_bytes: 0,
+            early_limit: EARLY_BYTES,
             eof: false,
             channel: Some(channel.split()),
             session,
@@ -1005,7 +1019,7 @@ impl RusshRawStream {
                         biased;
                         sent = &mut send => Room::Sent(sent),
                         _ = self.ended.changed() => Room::ConnectionEnded,
-                        message = incoming.wait() => {
+                        message = incoming.wait(), if self.early_bytes < self.early_limit => {
                             Room::Received(message)
                         }
                         _ = tokio::time::sleep_until(self.reply_by), if !self.answered => {
@@ -1048,14 +1062,9 @@ impl RusshRawStream {
                         );
                     }
                     Some(message @ (ChannelMsg::Data { .. } | ChannelMsg::Eof)) => {
-                        if self.early.len() < EARLY_MESSAGES {
-                            self.early.push_back(message);
-                        } else {
-                            let _ = channel.close().await;
-                            break AerorsyncError::transport(format!(
-                                "russh channel.data: peer sent more than {EARLY_MESSAGES} unread messages while blocking writes"
-                            ));
-                        }
+                        self.early_bytes =
+                            self.early_bytes.saturating_add(early_entry_bytes(&message));
+                        self.early.push_back(message);
                     }
                     // Nothing the reader would use.
                     Some(_) => {}
@@ -1068,10 +1077,26 @@ impl RusshRawStream {
     }
 }
 
-/// How many pieces of output are kept for the reader while a write waits for room. Past
-/// that they stay in russh's queue, and once that is full too, russh waits for
-/// the reader and sends nothing more.
-const EARLY_MESSAGES: usize = 64;
+/// How much output (payload plus per-message entry overhead) is kept for the
+/// reader while a write waits for room. Twice [`DELTA_SSH_CHANNEL_WINDOW`], so
+/// a server that writes a burst of small messages (signatures during an upload,
+/// or an error followed by `Close`) is drained without tripping an arbitrary
+/// message-count cap. Past this bound `write_piece` stops polling `incoming`
+/// and waits for write room: further output stays in russh's channel queue,
+/// russh stops returning receive window to the peer, and the reader drains
+/// both `early` and the queue in order once the write finishes.
+const EARLY_BYTES: usize = 2 * DELTA_SSH_CHANNEL_WINDOW as usize;
+
+/// Accounted byte footprint of one `early` entry. `Data` counts its payload
+/// plus the `ChannelMsg` slot so many tiny packets cannot grow the deque
+/// without bound; `Eof` is a single trailing marker and costs 0 so it never
+/// prevents polling the `Close` that follows it.
+fn early_entry_bytes(message: &ChannelMsg) -> usize {
+    match message {
+        ChannelMsg::Data { data } => data.len().saturating_add(std::mem::size_of::<ChannelMsg>()),
+        _ => 0,
+    }
+}
 
 /// How long a send may still take once the command has ended.
 const LAST_SEND_LIMIT: Duration = Duration::from_millis(250);
@@ -1140,6 +1165,7 @@ impl RawByteStream for RusshRawStream {
                 ));
             }
             let message = if let Some(early) = self.early.pop_front() {
+                self.early_bytes = self.early_bytes.saturating_sub(early_entry_bytes(&early));
                 Some(early)
             } else {
                 let wait = unless_cancelled(&self.cancel_flag, "read_bytes", incoming.wait());
@@ -2892,9 +2918,6 @@ mod tests {
         complaints: usize,
         /// How many small chunks a command that runs writes to stdout.
         stdout_burst: usize,
-        /// When true with `stdout_burst > 0`, leave the channel open after the
-        /// burst so the test can verify the client itself sends CHANNEL_CLOSE.
-        keep_open_after_burst: bool,
         /// A command that runs writes to stderr all the time, and never ends.
         mutters: bool,
         execs: Arc<AtomicU32>,
@@ -2959,9 +2982,6 @@ mod tests {
                 for _ in 0..self.stdout_burst {
                     session.data(channel, b"x".to_vec())?;
                     session.extended_data(channel, 1, b"e".to_vec())?;
-                }
-                if self.keep_open_after_burst {
-                    return Ok(());
                 }
             } else {
                 session.data(channel, b"ok".to_vec())?;
@@ -3355,7 +3375,7 @@ mod tests {
         let server = RunsNoCommand {
             recovers: true,
             no_room: true,
-            complaints: EARLY_MESSAGES * 2,
+            complaints: 128,
             ..Default::default()
         };
         let mut stream = server
@@ -3555,14 +3575,191 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn connect_timeout_zero_disables_explicit_connect_timeout() {
+        let host_key =
+            russh::keys::PrivateKey::random(&mut rand_010::rng(), Algorithm::Ed25519).unwrap();
+        let config = Arc::new({
+            let mut config = russh::server::Config::default();
+            config.keys = vec![host_key];
+            config
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            // Delay longer than 1 ms so clamping 0 -> 1 ms would fail here.
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let session = russh::server::run_stream(
+                config,
+                stream,
+                RunsNoCommand {
+                    recovers: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let _ = session.expect("ssh session").await;
+        });
+
+        let transport = tokio::time::timeout(
+            Duration::from_secs(5),
+            RusshSessionTransport::connect(SshTransportConfig {
+                port,
+                auth_password: Some(SecretString::from("any".to_string())),
+                connect_timeout_ms: 0,
+                io_timeout_ms: 5_000,
+                ..dummy_config()
+            }),
+        )
+        .await
+        .expect("connect_timeout_ms=0 must complete on delayed local peer")
+        .expect("connect_timeout_ms=0 must not clamp to 1 ms");
+        assert_eq!(transport.handshake_count(), 1);
+    }
+
+    /// Peer that emits `burst` distinct stdout pieces while not yet reading
+    /// the rest of the client's write, then reads all `expected_bytes` and
+    /// closes cleanly.
+    struct BurstThenReadsPeer {
+        burst: usize,
+        expected_bytes: usize,
+        received: usize,
+        done: bool,
+    }
+
+    impl russh::server::Handler for BurstThenReadsPeer {
+        type Error = russh::Error;
+
+        async fn auth_password(
+            &mut self,
+            _user: &str,
+            _password: &str,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _channel: Channel<russh::server::Msg>,
+            reply: russh::server::ChannelOpenHandle,
+            _session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn exec_request(
+            &mut self,
+            channel: russh::ChannelId,
+            _data: &[u8],
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            session.channel_success(channel)
+        }
+
+        async fn data(
+            &mut self,
+            channel: russh::ChannelId,
+            data: &[u8],
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            self.received += data.len();
+            if !self.done {
+                self.done = true;
+                for _ in 0..self.burst {
+                    session.data(channel, b"x".to_vec())?;
+                    session.extended_data(channel, 1, b"e".to_vec())?;
+                }
+            } else {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            if self.received >= self.expected_bytes {
+                session.eof(channel)?;
+                session.close(channel)?;
+            }
+            Ok(())
+        }
+    }
+
+    async fn run_speaks_much_then_reads(burst: usize, early_limit_override: Option<usize>) {
+        const WRITE_LEN: usize = 8_000;
+        let host_key =
+            russh::keys::PrivateKey::random(&mut rand_010::rng(), Algorithm::Ed25519).unwrap();
+        let config = Arc::new({
+            let mut config = russh::server::Config::default();
+            config.keys = vec![host_key];
+            config.window_size = 1_000;
+            config
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let session = russh::server::run_stream(
+                config,
+                stream,
+                BurstThenReadsPeer {
+                    burst,
+                    expected_bytes: WRITE_LEN,
+                    received: 0,
+                    done: false,
+                },
+            )
+            .await;
+            let _ = session.expect("ssh session").await;
+        });
+
+        let transport = RusshSessionTransport::connect(SshTransportConfig {
+            port,
+            auth_password: Some(SecretString::from("any".to_string())),
+            io_timeout_ms: 30_000,
+            ..dummy_config()
+        })
+        .await
+        .expect("login");
+        let mut stream = transport
+            .open_raw_channel(dummy_config().probe_request)
+            .await
+            .unwrap();
+        if let Some(limit) = early_limit_override {
+            stream.early_limit = limit;
+        }
+        tokio::time::timeout(Duration::from_secs(20), stream.write_bytes(&[7; WRITE_LEN]))
+            .await
+            .expect("write must not hang")
+            .expect("peer burst followed by reads must succeed");
+        if let Some(limit) = early_limit_override {
+            assert!(
+                stream.early_bytes >= limit,
+                "expected early_bytes ({}) to reach the cap ({limit})",
+                stream.early_bytes
+            );
+        }
+        let mut output = Vec::new();
+        loop {
+            let chunk = tokio::time::timeout(REFUSAL_LIMIT, stream.read_bytes(64))
+                .await
+                .expect("read must not hang")
+                .unwrap();
+            if chunk.is_empty() {
+                break;
+            }
+            output.extend_from_slice(&chunk);
+        }
+        assert_eq!(output, vec![b'x'; burst]);
+        assert_eq!(stream.early_bytes, 0);
+    }
+
+    #[tokio::test]
     async fn write_does_not_hang_when_stdout_fills_early_buffer_then_closes() {
-        // EARLY_MESSAGES - 1 distinct stdout chunks plus Eof fills `self.early`
-        // to exact capacity (EARLY_MESSAGES) right before `Close` arrives.
-        // Keeping `incoming.wait()` active must observe `Close` promptly.
+        // 63+ distinct stdout chunks plus Eof before `Close` previously filled
+        // the old 64-message `early` cap and hid `Close` forever. Under the
+        // byte bound (`EARLY_BYTES`), `incoming.wait()` stays active and
+        // observes `Close` promptly.
         let server_close = RunsNoCommand {
             recovers: true,
             no_room: true,
-            stdout_burst: EARLY_MESSAGES - 1,
+            stdout_burst: 63,
             ..Default::default()
         };
         let transport_close = server_close.connect().await;
@@ -3572,33 +3769,24 @@ mod tests {
             .unwrap();
         let err = tokio::time::timeout(REFUSAL_LIMIT, stream_close.write_bytes(&[7; 1000]))
             .await
-            .expect("write must not hang when early buffer is full")
+            .expect("write must not hang when peer writes many small chunks then closes")
             .expect_err("write must fail on closed channel");
         assert_eq!(err.kind, AerorsyncErrorKind::TransportFailure, "{err}");
         assert!(err.detail.contains("the command ended"), "{err}");
+    }
 
-        // EARLY_MESSAGES + 1 distinct stdout chunks while the server keeps the
-        // channel open must return a bounded-buffer error AND close the channel
-        // on the wire while the shared transport stays alive.
-        let server_overflow = RunsNoCommand {
-            recovers: true,
-            no_room: true,
-            stdout_burst: EARLY_MESSAGES + 1,
-            keep_open_after_burst: true,
-            ..Default::default()
-        };
-        let transport_overflow = server_overflow.connect().await;
-        let mut stream_overflow = transport_overflow
-            .open_raw_channel(dummy_config().probe_request)
-            .await
-            .unwrap();
-        let err = tokio::time::timeout(REFUSAL_LIMIT, stream_overflow.write_bytes(&[7; 1000]))
-            .await
-            .expect("write must not hang on early buffer overflow")
-            .expect_err("write must fail on overflow");
-        assert_eq!(err.kind, AerorsyncErrorKind::TransportFailure, "{err}");
-        assert!(err.detail.contains("unread messages"), "{err}");
-        server_overflow.assert_closed(1).await;
-        drop(transport_overflow);
+    #[tokio::test]
+    async fn write_tolerates_more_than_64_small_messages_and_backpressures_past_byte_cap() {
+        // Regression proof for A1: a peer that sends 30, 65, or 80 small pieces
+        // while blocking writes and then reads on must succeed without error
+        // and deliver every byte intact.
+        run_speaks_much_then_reads(30, None).await;
+        run_speaks_much_then_reads(65, None).await;
+        run_speaks_much_then_reads(80, None).await;
+
+        // Past `early_limit`, `write_piece` stops polling `incoming` and waits
+        // for write room instead of erroring; unread pieces stay in russh's
+        // channel queue and are drained in order by `read_bytes`.
+        run_speaks_much_then_reads(80, Some(128)).await;
     }
 }

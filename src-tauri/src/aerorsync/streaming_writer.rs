@@ -672,16 +672,21 @@ pub enum WriteAtomicError {
 /// Atomic-ish write of `data` to `local_path`:
 ///
 /// 1. Open `<local_path>.aerotmp.<pid>.<counter>.<nanos>` with
-///    `create_new` (U-14 uniqueness). If it already exists (stale from
-///    a prior crash), remove it once and retry.
+///    `create_new` (U-14 uniqueness) and mode `0o600` on Unix so in-flight
+///    content is never readable by other local users. If it already exists
+///    (stale from a prior crash), remove it once and retry.
 /// 2. Write `data` in chunks of `chunk_size` bytes; optionally sleep
 ///    `inter_chunk_delay` between chunks (test-only knob used to
 ///    reproduce a stable mid-write drop window).
 /// 3. `sync_all()` the temp file: durability commit on the temp before
 ///    the rename that makes the new data visible under `local_path`.
-/// 4. If `preserve_mode` is provided, apply it to the temp before
-///    rename (U-09) so the final inode keeps the caller-specified
-///    perms. Skipped silently on non-unix.
+/// 4. If `preserve_mode` is `Some(mode)`, apply `mode & 0o0777` to the temp
+///    before rename (U-09) so the final inode keeps the caller-specified
+///    perms without setuid/setgid/sticky bits. When `preserve_mode` is
+///    `None`, the published file intentionally keeps mode `0o600` on Unix
+///    rather than mutating or querying the process-wide `umask`; callers
+///    that want group or world permissions must pass an explicit mode.
+///    Skipped silently on non-unix.
 /// 5. If `preserve_mtime` is provided, apply it to the temp before
 ///    rename so the final inode reflects the remote file-list metadata.
 /// 6. `rename` onto `local_path`. Atomic within the same filesystem; an
@@ -931,7 +936,9 @@ pub struct StreamingAtomicWriter {
 }
 
 impl StreamingAtomicWriter {
-    /// Open `<target>.aerotmp` for writing. If a stale `.aerotmp` from a
+    /// Open `<target>.aerotmp` for writing with mode `0o600` on Unix (a
+    /// reused stale temporary is tightened to `0o600` on the claimed fd
+    /// before truncation or writing). If a stale `.aerotmp` from a
     /// previous (crashed) session is in the way, it is truncated rather
     /// than erroring out: this is the idempotent recovery path the W2.3
     /// acceptance test 7 pins. One another writer is still writing is
@@ -1073,9 +1080,13 @@ impl StreamingAtomicWriter {
     /// Commit the temp file as `target`:
     ///
     ///   1. `flush` + `sync_all` on the open handle.
-    ///   2. apply `mode` with `fchmod` while the handle is still open
-    ///      (Unix only). ACL apply requires chmod first: a later chmod
-    ///      would rewrite the mask.
+    ///   2. if `mode` is `Some(mode)`, apply `mode & 0o0777` with `fchmod`
+    ///      while the handle is still open (Unix only). ACL apply requires
+    ///      chmod first: a later chmod would rewrite the mask. When `mode`
+    ///      is `None`, the published file intentionally keeps the
+    ///      temporary's `0o600` mode on Unix rather than querying the
+    ///      process-wide `umask`; callers that want wider permissions must
+    ///      pass an explicit mode.
     ///   3. apply the access ACL on the same file descriptor (Linux B2).
     ///   4. keep the handle, and with it the claim on the temp, through
     ///      the steps below, and on failure until the temp is removed.
@@ -2633,8 +2644,26 @@ mod tests {
         assert_eq!(excl_mode, 0o600, "exclusive temp must be 0600");
         drop(w3);
 
+        // Streaming finalize(None, ...) intentionally keeps 0600 on Unix.
+        let target_no_mode = dir.path().join("stream_private.bin");
+        let mut w_priv = StreamingAtomicWriter::new(&target_no_mode).await.unwrap();
+        w_priv.write_all(b"private-stream").await.unwrap();
+        w_priv
+            .finalize(None, None, None, None, false)
+            .await
+            .unwrap();
+        let stream_no_mode = std::fs::metadata(&target_no_mode)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            stream_no_mode, 0o600,
+            "streaming finalize(None, ...) must keep declared 0600 mode"
+        );
+
         // Bulk write_atomic_chunked path: with preserve_mode = None the
-        // published file inherits the temporary's creation mode (0600), and
+        // published file intentionally keeps the temporary's 0600 mode, and
         // with preserve_mode = Some(0640) the final file gets 0640.
         let bulk_no_mode = dir.path().join("bulk_private.bin");
         write_atomic_chunked(&bulk_no_mode, b"private", 4096, None, None, None)

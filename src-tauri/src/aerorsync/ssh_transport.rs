@@ -155,6 +155,11 @@ pub struct SshTransportConfig {
     pub port: u16,
     pub username: String,
     pub private_key_path: PathBuf,
+    /// Maximum time in milliseconds allowed to establish the SSH connection
+    /// (TCP connect plus SSH handshake/key exchange on the russh leg; TCP
+    /// connect and libssh2 session timeout on the libssh2 leg). `0` disables
+    /// the explicit connect timeout on both legs, falling back to the OS TCP
+    /// timeout and (on russh) `inactivity_timeout`.
     pub connect_timeout_ms: u64,
     pub io_timeout_ms: u64,
     /// How often the blocking worker thread wakes up to observe a pending
@@ -721,11 +726,17 @@ fn connect_and_auth(
             "the session logged in with a password; the libssh2 leg cannot repeat it",
         ));
     }
-    let tcp = connect_tcp_with_timeout(
-        config.host.as_str(),
-        config.port,
-        Duration::from_millis(config.connect_timeout_ms.max(1)),
-    )?;
+    let tcp = if config.connect_timeout_ms > 0 {
+        connect_tcp_with_timeout(
+            config.host.as_str(),
+            config.port,
+            Duration::from_millis(config.connect_timeout_ms),
+        )?
+    } else {
+        TcpStream::connect((config.host.as_str(), config.port)).map_err(|e| {
+            AerorsyncError::transport(format!("tcp connect {}:{}: {e}", config.host, config.port))
+        })?
+    };
     tcp.set_read_timeout(Some(Duration::from_millis(config.io_timeout_ms)))
         .map_err(|e| AerorsyncError::transport(format!("set read timeout: {e}")))?;
     tcp.set_write_timeout(Some(Duration::from_millis(config.io_timeout_ms)))
