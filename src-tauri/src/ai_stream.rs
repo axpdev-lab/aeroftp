@@ -2971,10 +2971,11 @@ mod reply_size_limit_tests {
             let _ = read_request(&mut socket).await;
             socket.write_all(head.as_bytes()).await.unwrap();
             let mut buf = [0u8; 256];
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
                 while matches!(socket.read(&mut buf).await, Ok(n) if n > 0) {}
             })
-            .await;
+            .await
+            .expect("peer closed the connection before the fixture close deadline");
         });
 
         let sink = Errors::default();
@@ -2991,9 +2992,9 @@ mod reply_size_limit_tests {
             "{result}"
         );
         assert!(result.contains("502"), "{result}");
-        tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        tokio::time::timeout(std::time::Duration::from_secs(10), server)
             .await
-            .expect("client closed instead of waiting for the error body")
+            .expect("server task finished before the outer join deadline")
             .unwrap();
         let done = sink.0.into_inner().unwrap();
         assert_eq!(done.len(), 1, "{done:?}");

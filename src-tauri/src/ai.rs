@@ -700,6 +700,34 @@ fn ai_reply_too_large_error(limit: usize) -> AIError {
     ))
 }
 
+/// Drain complete lines from `buffer` without their `\n` or `\r\n` delimiter,
+/// refusing a line or unterminated tail longer than `max_line_bytes`.
+fn take_bounded_pull_lines(
+    buffer: &mut String,
+    max_line_bytes: usize,
+) -> Result<Vec<String>, String> {
+    let limit_error = || {
+        format!(
+            "AI server reply exceeded the maximum allowed size of {max_line_bytes} bytes per line"
+        )
+    };
+    let mut lines = Vec::new();
+    while let Some(end) = buffer.find('\n') {
+        let raw = &buffer[..end];
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if line.len() > max_line_bytes {
+            return Err(limit_error());
+        }
+        lines.push(line.to_string());
+        buffer.drain(..=end);
+    }
+    let tail = buffer.strip_suffix('\r').unwrap_or(buffer);
+    if tail.len() > max_line_bytes {
+        return Err(limit_error());
+    }
+    Ok(lines)
+}
+
 /// Read an AI HTTP response body in chunks, refusing as soon as more than
 /// `limit` bytes would be kept. An over-cap `Content-Length` is refused before
 /// any body byte is read; dropping `response` on refusal aborts the transfer.
@@ -2006,17 +2034,8 @@ pub async fn ollama_pull_model(
                 raw_buffer = bytes[valid_up_to..].to_vec();
             }
         }
-        if buffer.len() > MAX_PULL_LINE_BYTES {
-            return Err(format!(
-                "AI server reply exceeded the maximum allowed size of {MAX_PULL_LINE_BYTES} bytes per line"
-            ));
-        }
-
-        while let Some(line_end) = buffer.find('\n') {
-            let line = buffer[..line_end].trim().to_string();
-            buffer = buffer[line_end + 1..].to_string();
-
-            if line.is_empty() {
+        for line in take_bounded_pull_lines(&mut buffer, MAX_PULL_LINE_BYTES)? {
+            if line.trim().is_empty() {
                 continue;
             }
 
@@ -2662,12 +2681,64 @@ mod bounded_reply_tests {
                     let mut buf = [0u8; 256];
                     while matches!(socket.read(&mut buf).await, Ok(n) if n > 0) {}
                 };
-                let _ = tokio::time::timeout(Duration::from_secs(5), close).await;
+                tokio::time::timeout(Duration::from_secs(3), close)
+                    .await
+                    .expect("peer closed the connection before the fixture close deadline");
             } else {
                 let _ = socket.shutdown().await;
             }
         });
         (format!("http://{address}"), server)
+    }
+
+    /// Outer join deadline (10s) is longer than the fixture close deadline (3s)
+    /// so a peer that never closes fails as a fixture timeout, not a join hang.
+    async fn join_server(server: tokio::task::JoinHandle<()>) {
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("fixture server finished before the outer join deadline")
+            .unwrap();
+    }
+
+    #[test]
+    fn ollama_pull_line_cap_measures_each_line_without_its_delimiter() {
+        let limit = MAX_PULL_LINE_BYTES;
+
+        // Exact-limit line with LF, CRLF, or an unterminated tail.
+        for suffix in ["\n", "\r\n", ""] {
+            let mut buffer = format!("{}{}", "x".repeat(limit), suffix);
+            let lines = take_bounded_pull_lines(&mut buffer, limit).unwrap();
+            if suffix.is_empty() {
+                assert!(lines.is_empty());
+                assert_eq!(buffer.len(), limit);
+            } else {
+                assert_eq!(lines, ["x".repeat(limit)]);
+                assert!(buffer.is_empty());
+            }
+        }
+
+        // Oversized complete line (with another line behind it) and oversized tail.
+        for body in [
+            format!("{}\nshort\n", "x".repeat(limit + 1)),
+            "x".repeat(limit + 1),
+        ] {
+            let mut buffer = body;
+            let error = take_bounded_pull_lines(&mut buffer, limit).unwrap_err();
+            assert!(
+                error.contains("exceeded the maximum allowed size"),
+                "{error}"
+            );
+        }
+
+        // Multiple short lines plus an exact-limit line in one chunk exceed the
+        // cap in total length, but each line on its own fits.
+        let first = "a".repeat(limit / 2);
+        let second = "b".repeat(limit / 2 + 1);
+        let exact = "c".repeat(limit);
+        let mut buffer = format!("{first}\n{second}\r\n{exact}\nleftover");
+        let lines = take_bounded_pull_lines(&mut buffer, limit).unwrap();
+        assert_eq!(lines, [first, second, exact]);
+        assert_eq!(buffer, "leftover");
     }
 
     fn content_length_head(status: &str, length: usize, content_type: &str) -> String {
@@ -2693,7 +2764,7 @@ mod bounded_reply_tests {
         let parsed: serde_json::Value = read_response_json_bounded(response, json_body.len())
             .await
             .unwrap();
-        server.await.unwrap();
+        join_server(server).await;
         let expected: serde_json::Value = serde_json::from_slice(json_body).unwrap();
         assert_eq!(parsed, expected);
 
@@ -2707,7 +2778,7 @@ mod bounded_reply_tests {
             let (base, server) = one_response(head.clone(), framed.clone(), false).await;
             let response = client.get(&base).send().await.unwrap();
             let text = read_response_text_bounded(response, limit).await.unwrap();
-            server.await.unwrap();
+            join_server(server).await;
             assert_eq!(text, full);
         }
     }
@@ -2729,10 +2800,7 @@ mod bounded_reply_tests {
         .expect_err("over-limit Content-Length must be refused");
         assert!(error.to_string().contains(OVER_LIMIT), "{error}");
         assert!(error.to_string().contains("4096"), "{error}");
-        tokio::time::timeout(Duration::from_secs(5), server)
-            .await
-            .expect("client closed the socket instead of reading")
-            .unwrap();
+        join_server(server).await;
     }
 
     #[tokio::test]
@@ -2755,10 +2823,7 @@ mod bounded_reply_tests {
         .expect("refusal must not wait for end of stream")
         .expect_err("body past the limit must be refused");
         assert!(error.to_string().contains(OVER_LIMIT), "{error}");
-        tokio::time::timeout(Duration::from_secs(5), server)
-            .await
-            .expect("client aborted the transfer on exceeding the limit")
-            .unwrap();
+        join_server(server).await;
     }
 
     #[test]
@@ -2801,7 +2866,7 @@ mod bounded_reply_tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains(OVER_LIMIT), "{error}");
-        server.await.unwrap();
+        join_server(server).await;
 
         // Model catalog JSON body through list_models.
         let (base, server) = one_response(
@@ -2819,7 +2884,7 @@ mod bounded_reply_tests {
         .unwrap_err()
         .to_string();
         assert!(error.contains(OVER_LIMIT), "{error}");
-        server.await.unwrap();
+        join_server(server).await;
 
         // Non-success error body of post_openai_chat: keeps status and the size reason.
         let (base, server) = one_response(
@@ -2841,7 +2906,7 @@ mod bounded_reply_tests {
             error.contains("500") && error.contains(OVER_LIMIT),
             "{error}"
         );
-        server.await.unwrap();
+        join_server(server).await;
 
         // A normal whole chat reply well under the cap still succeeds end to end.
         let reply = serde_json::json!({
@@ -2855,7 +2920,7 @@ mod bounded_reply_tests {
         )
         .await;
         let answer = call_ai(custom_request(base)).await.unwrap();
-        server.await.unwrap();
+        join_server(server).await;
         assert_eq!(answer.content, "fine");
     }
 }
