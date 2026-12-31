@@ -17,6 +17,8 @@ const mocks = vi.hoisted(() => ({
     invoke: vi.fn(),
     profiles: [] as unknown[],
     vaultState: {} as Record<string, unknown>,
+    copyText: vi.fn(async () => undefined),
+    copySecret: vi.fn(async () => undefined),
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({ invoke: mocks.invoke }));
@@ -38,7 +40,7 @@ vi.mock('../hooks/useActivityLog', () => {
     const value = { log: () => undefined };
     return { useActivityLog: () => value };
 });
-vi.mock('../utils/clipboard', () => ({ copyText: vi.fn(async () => undefined), copySecret: vi.fn(async () => undefined) }));
+vi.mock('../utils/clipboard', () => ({ copyText: mocks.copyText, copySecret: mocks.copySecret }));
 vi.mock('../utils/pickPath', () => ({ pickFile: vi.fn(async () => '/sync/local-dir'), pickSave: vi.fn(async () => null) }));
 vi.mock('../utils/serverProfileStore', () => ({ loadSavedServerProfiles: vi.fn(async () => mocks.profiles) }));
 vi.mock('../utils/speedTest', async (original) => ({
@@ -457,6 +459,28 @@ describe('ShareLinkModal (Discussion #1527)', () => {
         await act(async () => { xButton().click(); });
         expect(onClose).toHaveBeenCalledTimes(1);
         expect(confirmOpen()).toBe(false);
+    });
+
+    it('auto-clears copied passwords and link+password blocks while bare links stay on copyText', async () => {
+        const onClose = vi.fn();
+        const pending = await creating(onClose);
+        await act(async () => pending.resolve(link));
+        await flush();
+        expect(host.textContent).toContain('shareLinkModal.copyPassword');
+
+        await click('shareLinkModal.copyPassword');
+        expect(mocks.copySecret).toHaveBeenCalledWith(link.password);
+        expect(mocks.copyText).not.toHaveBeenCalledWith(link.password);
+
+        await click('shareLinkModal.copyAll');
+        expect(mocks.copySecret).toHaveBeenCalledWith(`${link.url}\nPassword: ${link.password}`);
+
+        mocks.copyText.mockClear();
+        mocks.copySecret.mockClear();
+        const linkBtn = buttons().find(b => b.textContent === 'shareLinkModal.copyLink' || b.textContent === 'shareLinkModal.linkCopied')!;
+        await act(async () => linkBtn.click());
+        expect(mocks.copyText).toHaveBeenCalledWith(link.url);
+        expect(mocks.copySecret).not.toHaveBeenCalled();
     });
 
     it('asks before dropping options typed in, and closes from the backdrop when none were', async () => {

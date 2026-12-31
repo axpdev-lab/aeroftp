@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
-import React, { act } from 'react';
+import React, { act, useState } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CopyableFormFields } from './CopyableFormFields';
@@ -81,6 +81,18 @@ describe('copying QuickConnect fields', () => {
         expect(mocks.invoke).toHaveBeenCalledWith('copy_secret_to_clipboard', { text: 'sibling-secret', clearAfterSecs: 30 });
     });
 
+    it('treats explicitly marked data-clipboard-secret text inputs as secrets', async () => {
+        await act(async () => root.render(React.createElement(CopyableFormFields, {
+            enabled: true, className: 'relative',
+            children: React.createElement('input', {
+                type: 'text', readOnly: true, value: 'api-key-123', 'data-clipboard-secret': 'true',
+            }),
+        })));
+        await hover(container.querySelector('input')!);
+        await act(async () => copyButton()!.click());
+        expect(mocks.invoke).toHaveBeenCalledWith('copy_secret_to_clipboard', { text: 'api-key-123', clearAfterSecs: 30 });
+    });
+
     it.each(['password', 'number', 'checkbox', 'file'])('does not offer copying for %s inputs', async type => {
         const input = await render(type, type === 'file' ? '' : '1');
         await hover(input);
@@ -113,5 +125,43 @@ describe('copying QuickConnect fields', () => {
         await hover(input);
         await act(async () => copyButton()!.click());
         expect(copyButton()!.title).toBe('common.copy');
+    });
+});
+
+describe('CopyableFormFields secret registration without hover history', () => {
+    it('copies both fields of a shared reveal as secrets when neither was hovered before reveal', async () => {
+        let setRevealed!: React.Dispatch<React.SetStateAction<boolean>>;
+        function SharedRevealHarness() {
+            const [revealed, setRev] = useState(false);
+            setRevealed = setRev;
+            const type = revealed ? 'text' : 'password';
+            return React.createElement(CopyableFormFields, {
+                enabled: true, className: 'relative',
+                children: React.createElement('div', { className: 'grid' },
+                    React.createElement('div', { className: 'wrap-a' },
+                        React.createElement('input', { type, value: 'first-secret', readOnly: true }),
+                    ),
+                    React.createElement('div', { className: 'wrap-b' },
+                        React.createElement('input', { type, value: 'second-secret', readOnly: true }),
+                    ),
+                ),
+            });
+        }
+        await act(async () => root.render(React.createElement(SharedRevealHarness)));
+        // Shared reveal driven directly by state: zero pointerover, focus, or click events.
+        await act(async () => setRevealed(true));
+
+        const inputs = container.querySelectorAll<HTMLInputElement>('input[type="text"]');
+        expect(inputs).toHaveLength(2);
+
+        await hover(inputs[0]);
+        await act(async () => copyButton()!.click());
+
+        await hover(inputs[1]);
+        await act(async () => copyButton()!.click());
+
+        expect(mocks.invoke).toHaveBeenCalledWith('copy_secret_to_clipboard', { text: 'first-secret', clearAfterSecs: 30 });
+        expect(mocks.invoke).toHaveBeenCalledWith('copy_secret_to_clipboard', { text: 'second-secret', clearAfterSecs: 30 });
+        expect(mocks.invoke).not.toHaveBeenCalledWith('copy_to_clipboard', expect.anything());
     });
 });

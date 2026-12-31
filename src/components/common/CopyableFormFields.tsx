@@ -28,13 +28,33 @@ export function CopyableFormFields({ enabled, children, className }: {
     const [field, setField] = useState<TextField | null>(null);
     const [position, setPosition] = useState({ left: 0, top: 0 });
     const [copiedField, setCopiedField] = useState<TextField | null>(null);
-    // Inputs seen as password fields, even after an eye toggle changes their
-    // DOM type to "text": copying them routes to the 30s secret auto-clear.
-    const [passwordFields] = useState(() => new WeakSet<Element>());
+    // Fields recorded while hidden (`type="password"` or explicit secret
+    // marker), even after a shared eye toggle changes DOM type to "text" on
+    // several inputs at once: copying them routes to the 30s secret auto-clear.
+    const [secretFields] = useState(() => new WeakSet<Element>());
     const { copy, copied } = useClipboardCopy();
     const visible = enabled && canCopy(field);
 
     useEffect(() => { if (!enabled) setField(null); }, [enabled]);
+
+    // Runs synchronously after every commit, before paint, so every password
+    // input is registered from its initial hidden commit before any reveal
+    // button can turn it (and sibling fields sharing its state) into text.
+    useLayoutEffect(() => {
+        root.current?.querySelectorAll('input[type="password"], [data-clipboard-secret="true"]')
+            .forEach(el => secretFields.add(el));
+    });
+
+    useEffect(() => {
+        const node = root.current;
+        if (!node || typeof MutationObserver === 'undefined') return;
+        const observer = new MutationObserver(() => {
+            node.querySelectorAll('input[type="password"], [data-clipboard-secret="true"]')
+                .forEach(el => secretFields.add(el));
+        });
+        observer.observe(node, { childList: true, subtree: true, attributes: true, attributeFilter: ['type'] });
+        return () => observer.disconnect();
+    }, [secretFields]);
 
     useLayoutEffect(() => {
         if (!visible || !field || !root.current) return;
@@ -77,8 +97,6 @@ export function CopyableFormFields({ enabled, children, className }: {
 
     const enter = (target: EventTarget) => {
         if (!enabled || !(target instanceof Element)) return;
-        if (target instanceof HTMLInputElement && target.type === 'password') passwordFields.add(target);
-        target.parentElement?.querySelectorAll('input[type="password"]').forEach(el => passwordFields.add(el));
         if (button.current?.contains(target)) return;
         // Existing explicit copy controls (e.g. revealed Crypt secrets) already
         // cover their input, so do not place a second button over those fields.
@@ -114,7 +132,11 @@ export function CopyableFormFields({ enabled, children, className }: {
                         event.preventDefault();
                         event.stopPropagation();
                         if (enabled && canCopy(field)
-                            && await copy(field.value, { secret: passwordFields.has(field) || field.type === 'password' })) {
+                            && await copy(field.value, {
+                                secret: secretFields.has(field)
+                                    || field.type === 'password'
+                                    || field.getAttribute('data-clipboard-secret') === 'true',
+                            })) {
                             setCopiedField(field);
                         }
                     }}
