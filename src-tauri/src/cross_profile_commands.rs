@@ -408,6 +408,7 @@ where
 
     on_start();
 
+    let mut last_attempt_err = String::new();
     for attempt in 1..=CROSS_PROFILE_MAX_RETRY {
         if cancel_token.is_cancelled() {
             on_cancelled();
@@ -420,17 +421,28 @@ where
                 on_complete();
                 return TransferOutcome::Success;
             }
-            Ok(CopyFileOutcome::SkippedExisting) => {
+            Ok(CopyFileOutcome::SkippedExisting) if attempt == 1 => {
                 on_skip();
                 return TransferOutcome::Skipped {
                     reason: "Skipped existing destination file".to_string(),
                 };
+            }
+            Ok(CopyFileOutcome::SkippedExisting) => {
+                // A conflict on a retry does not prove the file predated this
+                // transfer: an earlier attempt may have stored it before its
+                // answer was lost.
+                let error = crate::providers::ProviderError::TransferFailed(format!(
+                    "create-only retry conflicted with AlreadyExists after an earlier ambiguous error ({last_attempt_err}); destination state is unconfirmed"
+                ));
+                on_error(&error);
+                return transfer_failed(error.to_string());
             }
             Err(err) if copy_is_over(attempt, &err) => {
                 on_error(&err);
                 return transfer_failed(err.to_string());
             }
             Err(err) => {
+                last_attempt_err = err.to_string();
                 tracing::warn!(
                     "cross-profile: attempt {}/{} failed for {}: {}",
                     attempt,
@@ -1689,5 +1701,78 @@ mod tests {
             0,
             "upload_if_absent never called"
         );
+    }
+
+    #[tokio::test]
+    async fn create_only_retry_conflict_after_ambiguous_error_fails_not_skips() {
+        let entry = skip_probe_entry();
+        let cancel = CancellationToken::new();
+        let counters = CrossProfileBatchCounters::new();
+        let skips = std::sync::atomic::AtomicUsize::new(0);
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+
+        let outcome = execute_entry_with(
+            &entry,
+            true,
+            None,
+            &cancel,
+            || async {
+                let mut dest = StatProbeDest::new(
+                    Some(ProviderError::NotSupported("no absence proof".into())),
+                    None,
+                );
+                dest.supports_create_only = true;
+                Ok(Box::new(dest) as Box<dyn crate::providers::StorageProvider>)
+            },
+            |_| {
+                let attempt = attempts.fetch_add(1, Ordering::Relaxed) + 1;
+                async move {
+                    if attempt == 1 {
+                        Err(ProviderError::TransferFailed(
+                            "lost upload answer after sending".into(),
+                        ))
+                    } else {
+                        Ok(CopyFileOutcome::SkippedExisting)
+                    }
+                }
+            },
+            || {},
+            || {
+                skips.fetch_add(1, Ordering::Relaxed);
+            },
+            || {},
+            || {},
+            |err| {
+                counters.record_file_error(CrossProfileFileFailure {
+                    source_path: entry.remote_path.clone(),
+                    dest_path: entry.local_path.clone(),
+                    error: err.to_string(),
+                });
+            },
+        )
+        .await;
+
+        match outcome {
+            TransferOutcome::Failed(f) => {
+                assert!(
+                    f.message.contains("unconfirmed") || f.message.contains("ambiguous"),
+                    "{}",
+                    f.message
+                );
+                assert!(
+                    f.message.contains("lost upload answer after sending"),
+                    "{}",
+                    f.message
+                );
+            }
+            other => panic!("expected Failed on retry conflict, got {other:?}"),
+        }
+        assert_eq!(skips.load(Ordering::Relaxed), 0, "on_skip never called");
+        assert_eq!(attempts.load(Ordering::Relaxed), 2, "no further retries");
+        assert_eq!(counters.failed.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.skipped.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.transferred.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.bytes_transferred.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.take_failures().len(), 1);
     }
 }

@@ -80939,8 +80939,20 @@ async fn execute_cross_profile_plan(
             let attempt_result = if create_only {
                 match copy_one_file_if_absent(source, dest, entry).await {
                     Ok(CopyFileOutcome::Copied) => Ok(()),
-                    Ok(CopyFileOutcome::SkippedExisting) => {
+                    Ok(CopyFileOutcome::SkippedExisting) if attempt == 1 => {
                         file_skipped = true;
+                        break;
+                    }
+                    Ok(CopyFileOutcome::SkippedExisting) => {
+                        // A retry conflict does not prove the file predated
+                        // this transfer: an earlier attempt may have stored it.
+                        let ambiguous = ProviderError::TransferFailed(format!(
+                            "create-only retry conflicted with AlreadyExists after an earlier ambiguous error ({last_error}); destination state is unconfirmed"
+                        ));
+                        last_error = ambiguous.to_string();
+                        if !quiet {
+                            eprintln!("FAILED: {}", last_error);
+                        }
                         break;
                     }
                     Err(e) => Err(e),
@@ -81063,6 +81075,7 @@ mod cross_profile_skip_tests {
         upload_if_absent_calls: usize,
         fail_download_already_exists: bool,
         download_attempts: usize,
+        create_only_lost_then_conflict: bool,
     }
 
     impl MockPeer {
@@ -81077,6 +81090,7 @@ mod cross_profile_skip_tests {
                 upload_if_absent_calls: 0,
                 fail_download_already_exists: false,
                 download_attempts: 0,
+                create_only_lost_then_conflict: false,
             }
         }
         fn dest(stat_error: Option<ProviderError>, existing_match: bool) -> Self {
@@ -81090,6 +81104,7 @@ mod cross_profile_skip_tests {
                 upload_if_absent_calls: 0,
                 fail_download_already_exists: false,
                 download_attempts: 0,
+                create_only_lost_then_conflict: false,
             }
         }
     }
@@ -81174,6 +81189,14 @@ mod cross_profile_skip_tests {
             _progress: Option<Box<dyn Fn(u64, u64) + Send>>,
         ) -> Result<(), ProviderError> {
             self.upload_if_absent_calls += 1;
+            if self.create_only_lost_then_conflict {
+                if self.upload_if_absent_calls == 1 {
+                    return Err(ProviderError::TransferFailed(
+                        "lost upload answer after storing bytes".into(),
+                    ));
+                }
+                return Err(ProviderError::AlreadyExists(remote_path.into()));
+            }
             if self.create_only_exists {
                 Err(ProviderError::AlreadyExists(remote_path.into()))
             } else {
@@ -81450,6 +81473,50 @@ mod cross_profile_skip_tests {
                 dst.upload_if_absent_calls, 0,
                 "upload_if_absent never called"
             );
+        });
+    }
+
+    #[test]
+    fn cli_create_only_retry_conflict_after_ambiguous_error_fails_not_skips() {
+        run_with_cli_stack(async {
+            let cli = Cli::try_parse_from(["aeroftp", "--retries-sleep", "0s", "profiles"])
+                .expect("cli args");
+            let mut src = MockPeer::source();
+            let mut dst = MockPeer::dest(
+                Some(ProviderError::NotSupported("cannot prove absence".into())),
+                false,
+            );
+            dst.supports_create_only = true;
+            dst.create_only_lost_then_conflict = true;
+
+            let summary = execute_cross_profile_plan(
+                &mut src,
+                &mut dst,
+                &plan(),
+                true,
+                &cli,
+                true,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .expect("retry conflict reported in summary");
+
+            assert_eq!(summary.skipped_files, 0);
+            assert_eq!(summary.failed_files, 1);
+            assert_eq!(summary.transferred_files, 0);
+            assert_eq!(summary.total_bytes, 0);
+            assert_eq!(summary.failures.len(), 1);
+            let recorded = summary.failures[0]["error"].as_str().unwrap_or_default();
+            assert!(
+                recorded.contains("ambiguous") || recorded.contains("unconfirmed"),
+                "{recorded}"
+            );
+            assert!(
+                recorded.contains("lost upload answer after storing bytes"),
+                "{recorded}"
+            );
+            assert_eq!(dst.upload_if_absent_calls, 2, "stops after retry conflict");
+            assert_eq!(dst.uploads, 0, "overwriting upload never called");
         });
     }
 }
