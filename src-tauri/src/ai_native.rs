@@ -1272,7 +1272,15 @@ pub(crate) async fn call(
     } else {
         crate::ai::MAX_ERROR_BODY_BYTES
     };
-    let text = crate::ai::read_response_text_bounded(response, limit).await?;
+    let text = crate::ai::read_response_text_bounded(response, limit)
+        .await
+        .map_err(|error| {
+            if status.is_success() {
+                error
+            } else {
+                AIError::Api(format!("[{status}] {error}"))
+            }
+        })?;
     if !status.is_success() {
         return Err(AIError::Api(format!(
             "[{status}] {}",
@@ -1621,9 +1629,10 @@ pub(crate) async fn stream(
         )
         .into());
     }
+    let mut budget =
+        crate::ai::StreamReplyBudget::from_response(&response, crate::ai::MAX_STREAM_BODY_BYTES)?;
     let mut bytes = response.bytes_stream();
     let mut buffer = Vec::new();
-    let mut budget = crate::ai::StreamReplyBudget::new(crate::ai::MAX_STREAM_BODY_BYTES);
     let mut state = StreamState::default();
     loop {
         let next = tokio::select! {

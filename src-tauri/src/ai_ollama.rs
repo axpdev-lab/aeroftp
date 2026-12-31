@@ -67,6 +67,9 @@ async fn window_of(client: &Client, request: &AIRequest) -> Window {
     let ask = |call: reqwest::RequestBuilder| async {
         let call = with_key(call, request).timeout(std::time::Duration::from_secs(5));
         let response = call.send().await.ok()?;
+        if !response.status().is_success() {
+            return None;
+        }
         crate::ai::read_response_json_bounded::<Value>(response, crate::ai::MAX_JSON_BODY_BYTES)
             .await
             .ok()
@@ -298,6 +301,65 @@ mod tests {
         );
         let silent = read_window("m", &Value::Null, &Value::Null);
         assert!(silent.model.or(silent.chosen).or(silent.loaded).is_none());
+    }
+
+    #[tokio::test]
+    async fn window_probes_do_not_read_bodies_of_failed_responses() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut raw = Vec::new();
+                let header_end = loop {
+                    if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break end + 4;
+                    }
+                    let mut part = [0u8; 4096];
+                    let read = socket.read(&mut part).await.unwrap_or(0);
+                    assert!(read > 0, "client sent probe headers");
+                    raw.extend_from_slice(&part[..read]);
+                };
+                let head = String::from_utf8_lossy(&raw[..header_end]).to_lowercase();
+                let length: usize = head
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:")?.trim().parse().ok())
+                    .unwrap_or(0);
+                let mut body_received = raw.len() - header_end;
+                while body_received < length {
+                    let mut part = [0u8; 4096];
+                    let read = socket.read(&mut part).await.unwrap_or(0);
+                    assert!(read > 0, "client finished probe body");
+                    body_received += read;
+                }
+                // 8 MiB declared, well under the 32 MiB JSON cap: a reader that
+                // ignored status would block on the missing body until timeout.
+                let head = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 8388608\r\nConnection: close\r\n\r\n";
+                socket.write_all(head.as_bytes()).await.unwrap();
+                let close = async {
+                    let mut part = [0u8; 256];
+                    while matches!(socket.read(&mut part).await, Ok(n) if n > 0) {}
+                };
+                tokio::time::timeout(std::time::Duration::from_secs(3), close)
+                    .await
+                    .expect("client closed probe socket without waiting for the 8 MiB body");
+            }
+        });
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let url = format!("http://{address}");
+        let window = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            window_of(&client, &request(url)),
+        )
+        .await
+        .expect("window_of returned from headers without reading error bodies");
+        assert!(window.model.is_none() && window.chosen.is_none() && window.loaded.is_none());
+        tokio::time::timeout(std::time::Duration::from_secs(6), server)
+            .await
+            .expect("probe server finished before outer join deadline")
+            .unwrap();
     }
 
     #[derive(Default)]

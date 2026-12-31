@@ -700,32 +700,77 @@ fn ai_reply_too_large_error(limit: usize) -> AIError {
     ))
 }
 
-/// Drain complete lines from `buffer` without their `\n` or `\r\n` delimiter,
-/// refusing a line or unterminated tail longer than `max_line_bytes`.
-fn take_bounded_pull_lines(
-    buffer: &mut String,
-    max_line_bytes: usize,
-) -> Result<Vec<String>, String> {
-    let limit_error = || {
-        format!(
-            "AI server reply exceeded the maximum allowed size of {max_line_bytes} bytes per line"
-        )
-    };
-    let mut lines = Vec::new();
-    while let Some(end) = buffer.find('\n') {
-        let raw = &buffer[..end];
-        let line = raw.strip_suffix('\r').unwrap_or(raw);
-        if line.len() > max_line_bytes {
+/// Incremental UTF-8 and line reader for an Ollama pull stream. Keeps only an
+/// incomplete character suffix (at most 3 bytes) between chunks, refuses
+/// permanently invalid UTF-8 at once, and counts pending bytes in the open line.
+#[derive(Default)]
+struct PullLineDecoder {
+    buffer: String,
+    pending: Vec<u8>,
+}
+
+impl PullLineDecoder {
+    fn push(&mut self, bytes: &[u8], max_line_bytes: usize) -> Result<Vec<String>, String> {
+        self.pending.extend_from_slice(bytes);
+        match std::str::from_utf8(&self.pending) {
+            Ok(text) => {
+                self.buffer.push_str(text);
+                self.pending.clear();
+            }
+            Err(error) => {
+                let valid_up_to = error.valid_up_to();
+                if error.error_len().is_some() {
+                    self.pending.clear();
+                    return Err("Ollama pull stream contains invalid UTF-8".into());
+                }
+                let valid = std::str::from_utf8(&self.pending[..valid_up_to])
+                    .map_err(|_| "Ollama pull stream contains invalid UTF-8".to_string())?;
+                self.buffer.push_str(valid);
+                self.pending.drain(..valid_up_to);
+            }
+        }
+        self.take_lines(max_line_bytes)
+    }
+
+    /// Drain complete lines without their `\n` or `\r\n` delimiter and check
+    /// the unterminated tail plus any pending incomplete UTF-8 bytes.
+    fn take_lines(&mut self, max_line_bytes: usize) -> Result<Vec<String>, String> {
+        let limit_error = || {
+            format!(
+                "AI server reply exceeded the maximum allowed size of {max_line_bytes} bytes per line"
+            )
+        };
+        let mut lines = Vec::new();
+        while let Some(end) = self.buffer.find('\n') {
+            let raw = &self.buffer[..end];
+            let line = raw.strip_suffix('\r').unwrap_or(raw);
+            if line.len() > max_line_bytes {
+                self.pending.clear();
+                self.buffer.clear();
+                return Err(limit_error());
+            }
+            lines.push(line.to_string());
+            self.buffer.drain(..=end);
+        }
+        let tail = if self.pending.is_empty() {
+            self.buffer.strip_suffix('\r').unwrap_or(&self.buffer)
+        } else {
+            self.buffer.as_str()
+        };
+        if tail.len().saturating_add(self.pending.len()) > max_line_bytes {
+            self.pending.clear();
+            self.buffer.clear();
             return Err(limit_error());
         }
-        lines.push(line.to_string());
-        buffer.drain(..=end);
+        Ok(lines)
     }
-    let tail = buffer.strip_suffix('\r').unwrap_or(buffer);
-    if tail.len() > max_line_bytes {
-        return Err(limit_error());
+
+    fn finish(&self) -> Result<&str, String> {
+        if !self.pending.is_empty() {
+            return Err("Ollama pull stream ended with an incomplete UTF-8 character".into());
+        }
+        Ok(&self.buffer)
     }
-    Ok(lines)
 }
 
 /// Read an AI HTTP response body in chunks, refusing as soon as more than
@@ -787,6 +832,21 @@ pub(crate) struct StreamReplyBudget {
 impl StreamReplyBudget {
     pub(crate) fn new(limit: usize) -> Self {
         Self { limit, used: 0 }
+    }
+
+    /// Refuses an over-limit `Content-Length` from the headers, before any body
+    /// byte is awaited on a stream client that has no total read timeout.
+    pub(crate) fn from_response(
+        response: &reqwest::Response,
+        limit: usize,
+    ) -> Result<Self, AIError> {
+        if response
+            .content_length()
+            .is_some_and(|length| length > limit as u64)
+        {
+            return Err(ai_reply_too_large_error(limit));
+        }
+        Ok(Self::new(limit))
     }
 
     pub(crate) fn add(&mut self, chunk_bytes: usize) -> Result<(), AIError> {
@@ -962,8 +1022,13 @@ mod gemini {
             .send()
             .await?;
 
-        let mut body: serde_json::Value =
-            read_response_json_bounded(response, MAX_JSON_BODY_BYTES).await?;
+        let status = response.status();
+        let limit = if status.is_success() {
+            MAX_JSON_BODY_BYTES
+        } else {
+            MAX_ERROR_BODY_BYTES
+        };
+        let mut body: serde_json::Value = read_response_json_bounded(response, limit).await?;
         let gemini_response = GeminiResponse::deserialize(&body)
             .map_err(|e| AIError::InvalidResponse(e.to_string()))?;
 
@@ -1517,8 +1582,13 @@ mod anthropic {
             .send()
             .await?;
 
-        let mut whole: serde_json::Value =
-            read_response_json_bounded(response, MAX_JSON_BODY_BYTES).await?;
+        let status = response.status();
+        let limit = if status.is_success() {
+            MAX_JSON_BODY_BYTES
+        } else {
+            MAX_ERROR_BODY_BYTES
+        };
+        let mut whole: serde_json::Value = read_response_json_bounded(response, limit).await?;
         let blocks = whole["content"].as_array_mut().into_iter().flatten();
         for block in blocks.filter(|block| block["type"] == "tool_use") {
             crate::ai_native::claude_input(block, "").map_err(AIError::InvalidResponse)?;
@@ -2019,22 +2089,11 @@ pub async fn ollama_pull_model(
     }
 
     let mut stream = response.bytes_stream();
-    let mut buffer = String::new();
-    let mut raw_buffer: Vec<u8> = Vec::new();
+    let mut decoder = PullLineDecoder::default();
 
     while let Some(chunk) = stream.next().await {
         let bytes = chunk.map_err(|e| format!("Stream error: {}", e))?;
-        raw_buffer.extend_from_slice(&bytes);
-        match String::from_utf8(std::mem::take(&mut raw_buffer)) {
-            Ok(s) => buffer.push_str(&s),
-            Err(e) => {
-                let valid_up_to = e.utf8_error().valid_up_to();
-                let bytes = e.into_bytes();
-                buffer.push_str(std::str::from_utf8(&bytes[..valid_up_to]).unwrap_or_default());
-                raw_buffer = bytes[valid_up_to..].to_vec();
-            }
-        }
-        for line in take_bounded_pull_lines(&mut buffer, MAX_PULL_LINE_BYTES)? {
+        for line in decoder.push(&bytes, MAX_PULL_LINE_BYTES)? {
             if line.trim().is_empty() {
                 continue;
             }
@@ -2059,9 +2118,10 @@ pub async fn ollama_pull_model(
     }
 
     // Process remaining buffer after stream closes
-    if !buffer.trim().is_empty() {
-        let line = buffer.trim().to_string();
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&line) {
+    let remaining = decoder.finish()?;
+    if !remaining.trim().is_empty() {
+        let line = remaining.trim();
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(line) {
             let status = parsed["status"].as_str().unwrap_or("").to_string();
             let total = parsed["total"].as_u64();
             let completed = parsed["completed"].as_u64();
@@ -2651,12 +2711,32 @@ mod bounded_reply_tests {
     const OVER_LIMIT: &str = "exceeded the maximum allowed size";
 
     async fn read_request_head(socket: &mut TcpStream) {
-        let mut head = Vec::new();
+        let mut raw = Vec::new();
         let mut part = [0u8; 4096];
-        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+        let header_end = loop {
+            if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break end + 4;
+            }
             let read = socket.read(&mut part).await.unwrap_or(0);
             assert!(read > 0, "client closed before sending request headers");
-            head.extend_from_slice(&part[..read]);
+            raw.extend_from_slice(&part[..read]);
+        };
+        let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
+        let length: usize = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                if name.eq_ignore_ascii_case("content-length") {
+                    value.trim().parse().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        while raw.len() < header_end + length {
+            let read = socket.read(&mut part).await.unwrap_or(0);
+            assert!(read > 0, "client closed before sending its request body");
+            raw.extend_from_slice(&part[..read]);
         }
     }
 
@@ -2702,18 +2782,19 @@ mod bounded_reply_tests {
 
     #[test]
     fn ollama_pull_line_cap_measures_each_line_without_its_delimiter() {
-        let limit = MAX_PULL_LINE_BYTES;
+        let limit = 32;
 
         // Exact-limit line with LF, CRLF, or an unterminated tail.
         for suffix in ["\n", "\r\n", ""] {
-            let mut buffer = format!("{}{}", "x".repeat(limit), suffix);
-            let lines = take_bounded_pull_lines(&mut buffer, limit).unwrap();
+            let mut decoder = PullLineDecoder::default();
+            let input = format!("{}{}", "x".repeat(limit), suffix);
+            let lines = decoder.push(input.as_bytes(), limit).unwrap();
             if suffix.is_empty() {
                 assert!(lines.is_empty());
-                assert_eq!(buffer.len(), limit);
+                assert_eq!(decoder.finish().unwrap().len(), limit);
             } else {
                 assert_eq!(lines, ["x".repeat(limit)]);
-                assert!(buffer.is_empty());
+                assert_eq!(decoder.finish().unwrap(), "");
             }
         }
 
@@ -2722,8 +2803,8 @@ mod bounded_reply_tests {
             format!("{}\nshort\n", "x".repeat(limit + 1)),
             "x".repeat(limit + 1),
         ] {
-            let mut buffer = body;
-            let error = take_bounded_pull_lines(&mut buffer, limit).unwrap_err();
+            let mut decoder = PullLineDecoder::default();
+            let error = decoder.push(body.as_bytes(), limit).unwrap_err();
             assert!(
                 error.contains("exceeded the maximum allowed size"),
                 "{error}"
@@ -2732,13 +2813,84 @@ mod bounded_reply_tests {
 
         // Multiple short lines plus an exact-limit line in one chunk exceed the
         // cap in total length, but each line on its own fits.
-        let first = "a".repeat(limit / 2);
-        let second = "b".repeat(limit / 2 + 1);
+        let first = "a".repeat(10);
+        let second = "b".repeat(11);
         let exact = "c".repeat(limit);
-        let mut buffer = format!("{first}\n{second}\r\n{exact}\nleftover");
-        let lines = take_bounded_pull_lines(&mut buffer, limit).unwrap();
+        let mut decoder = PullLineDecoder::default();
+        let chunk = format!("{first}\n{second}\r\n{exact}\nleftover");
+        let lines = decoder.push(chunk.as_bytes(), limit).unwrap();
         assert_eq!(lines, [first, second, exact]);
-        assert_eq!(buffer, "leftover");
+        assert_eq!(decoder.finish().unwrap(), "leftover");
+    }
+
+    #[test]
+    fn ollama_pull_decoder_rejects_invalid_utf8_and_keeps_only_incomplete_suffix() {
+        let limit = 1024;
+        // Bypass report: initial 0xFF followed by a flood of valid bytes.
+        let mut decoder = PullLineDecoder::default();
+        let mut first = vec![0xFF];
+        first.extend_from_slice(&[b'a'; 16 * 1024]);
+        let error = decoder.push(&first, limit).unwrap_err();
+        assert!(error.contains("invalid UTF-8"), "{error}");
+        assert!(decoder.pending.is_empty(), "pending cleared on error");
+
+        // Incomplete sequence followed by an invalid continuation byte.
+        let mut decoder = PullLineDecoder::default();
+        assert!(decoder.push(b"abc\xE2", limit).unwrap().is_empty());
+        assert_eq!(decoder.pending, [0xE2]);
+        assert!(decoder
+            .push(b"\xFFmore", limit)
+            .unwrap_err()
+            .contains("invalid UTF-8"));
+
+        // Overlong encoding inside a JSON line is permanently invalid.
+        let mut decoder = PullLineDecoder::default();
+        assert!(decoder.push(b"{\"status\":\"\xC0\xAF\"}\n", limit).is_err());
+
+        // A 2-byte char and a 4-byte char fed one byte per chunk decode whole.
+        let source = "{\"status\":\"pé🦀\"}\n";
+        let mut decoder = PullLineDecoder::default();
+        let mut lines = Vec::new();
+        for byte in source.as_bytes() {
+            lines.extend(decoder.push(&[*byte], limit).unwrap());
+        }
+        assert_eq!(lines.len(), 1);
+        assert_eq!(decoder.pending.len(), 0);
+        let parsed: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(parsed["status"], "pé🦀");
+
+        // Retained incomplete-character bytes count toward the open line limit.
+        let mut decoder = PullLineDecoder::default();
+        assert!(decoder.push(b"01234567", 10).unwrap().is_empty());
+        assert!(decoder.push(&[0xF0, 0x9F], 10).unwrap().is_empty()); // 8 + 2 = exact limit
+        assert_eq!(decoder.pending.len(), 2);
+        let error = decoder.push(&[0xA6], 10).unwrap_err(); // 8 + 3 = over limit
+        assert!(
+            error.contains("exceeded the maximum allowed size"),
+            "{error}"
+        );
+        assert!(
+            decoder.pending.is_empty(),
+            "pending cleared on line-limit error"
+        );
+
+        // A CR inside an open line is only a delimiter once LF or EOF follows it.
+        let mut decoder = PullLineDecoder::default();
+        assert!(decoder.push(b"ab\r", 3).unwrap().is_empty());
+        let error = decoder.push(&[0xC3], 3).unwrap_err(); // 3 + 1 bytes, CR not stripped
+        assert!(
+            error.contains("exceeded the maximum allowed size"),
+            "{error}"
+        );
+        assert!(decoder.pending.is_empty() && decoder.buffer.is_empty());
+
+        // Truncated UTF-8 at EOF is refused by finish(); completing it is accepted.
+        let mut decoder = PullLineDecoder::default();
+        assert!(decoder.push(b"{\"status\":\"", 64).unwrap().is_empty());
+        assert!(decoder.push(&[0xE2, 0x82], 64).unwrap().is_empty());
+        assert!(decoder.finish().is_err(), "truncated UTF-8 refused at EOF");
+        assert!(decoder.push(&[0xAC], 64).unwrap().is_empty());
+        assert_eq!(decoder.finish().unwrap(), "{\"status\":\"€");
     }
 
     fn content_length_head(status: &str, length: usize, content_type: &str) -> String {
@@ -2922,5 +3074,125 @@ mod bounded_reply_tests {
         let answer = call_ai(custom_request(base)).await.unwrap();
         join_server(server).await;
         assert_eq!(answer.content, "fine");
+    }
+
+    fn adapter_request(
+        provider: &str,
+        model: &str,
+        base_url: String,
+        extra: serde_json::Value,
+    ) -> AIRequest {
+        let mut value = serde_json::json!({
+            "provider_type": provider, "model": model, "base_url": base_url,
+            "api_key": "fixture-key",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        if let (Some(obj), Some(extra_obj)) = (value.as_object_mut(), extra.as_object()) {
+            for (key, val) in extra_obj {
+                obj.insert(key.clone(), val.clone());
+            }
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[tokio::test]
+    async fn native_and_responses_adapters_keep_503_status_on_oversized_error_body() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for provider in ["native", "responses"] {
+            let (base, server) = one_response(
+                content_length_head(
+                    "503 Service Unavailable",
+                    MAX_ERROR_BODY_BYTES + 1,
+                    "application/json",
+                ),
+                Vec::new(),
+                true,
+            )
+            .await;
+            let error = match provider {
+                "native" => {
+                    let request =
+                        adapter_request("openrouter", "fixture-model", base, serde_json::json!({}));
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        crate::ai_native::call(&client, &request),
+                    )
+                    .await
+                    .expect("native call refused headers promptly")
+                    .unwrap_err()
+                    .to_string()
+                }
+                _ => {
+                    let request = adapter_request(
+                        "openai",
+                        "gpt-4o",
+                        base,
+                        serde_json::json!({"use_responses_api": true}),
+                    );
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        crate::openai_responses::call(&client, &request),
+                    )
+                    .await
+                    .expect("responses call refused headers promptly")
+                    .unwrap_err()
+                    .to_string()
+                }
+            };
+            assert!(error.contains("503"), "{provider}: {error}");
+            assert!(error.contains(OVER_LIMIT), "{provider}: {error}");
+            join_server(server).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn gemini_and_anthropic_use_error_cap_only_for_unsuccessful_status() {
+        let pad = "a".repeat(MAX_ERROR_BODY_BYTES);
+        let gemini_ok = serde_json::json!({
+            "candidates": [{"content": {"parts": [{"text": &pad}]}, "finishReason": "STOP"}]
+        })
+        .to_string();
+        let anthropic_ok = serde_json::json!({
+            "content": [{"type": "text", "text": &pad}], "stop_reason": "end_turn"
+        })
+        .to_string();
+        for (provider, model, success_body) in [
+            ("google", "gemini-2.0-flash", gemini_ok),
+            ("anthropic", "claude-3-5-sonnet-latest", anthropic_ok),
+        ] {
+            let declared = success_body.len();
+            assert!(declared > MAX_ERROR_BODY_BYTES && declared < MAX_JSON_BODY_BYTES);
+            let request_for =
+                |base: String| adapter_request(provider, model, base, serde_json::json!({}));
+
+            // An error body of the exact same declared size is refused from headers.
+            let (base, server) = one_response(
+                content_length_head("500 Internal Server Error", declared, "application/json"),
+                Vec::new(),
+                true,
+            )
+            .await;
+            let error = tokio::time::timeout(Duration::from_secs(5), call_ai(request_for(base)))
+                .await
+                .expect("oversized error body refused from headers")
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(OVER_LIMIT), "{provider}: {error}");
+            join_server(server).await;
+
+            // An equally sized successful JSON reply is accepted.
+            let (base, server) = one_response(
+                content_length_head("200 OK", declared, "application/json"),
+                success_body.into_bytes(),
+                false,
+            )
+            .await;
+            let answer = tokio::time::timeout(Duration::from_secs(10), call_ai(request_for(base)))
+                .await
+                .expect("successful large reply read promptly")
+                .unwrap();
+            join_server(server).await;
+            assert_eq!(answer.content, pad);
+        }
     }
 }
