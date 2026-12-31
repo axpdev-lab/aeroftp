@@ -2238,12 +2238,17 @@ async fn enter_start_folder(
     match start {
         Some(start) if !reads_it_itself && !start.trim_matches('/').is_empty() => {
             if provider.provider_type() == ProviderType::Immich {
-                // Immich `cd` resolves an album title over the network and
-                // refuses nested paths. A start path that is not a single
-                // existing album must not turn a completed sign-in into a
-                // failed connection (the CLI and MCP pool open at the root).
-                let _ = provider.cd(&format!("/{}", start.trim_matches('/'))).await;
-                Ok(())
+                // Only an absent album or a path that is not an album folder
+                // falls back to the root (the CLI and MCP pool open at the root).
+                // Lookup, network, or auth failures still fail the open rather
+                // than silently leaving the session on `/`.
+                use crate::providers::ProviderError;
+                return match provider.cd(&format!("/{}", start.trim_matches('/'))).await {
+                    Ok(()) | Err(ProviderError::NotFound(_) | ProviderError::InvalidPath(_)) => {
+                        Ok(())
+                    }
+                    Err(other) => Err(other),
+                };
             } else {
                 provider.cd(&format!("/{}", start.trim_matches('/'))).await
             }
@@ -2297,8 +2302,11 @@ fn shared_profile_config(
         &mut password,
     );
     // `host` is the saved field; a profile from an older or imported writer may
-    // keep the address only in `server`. A `{username}` placeholder in the URL
-    // is filled by the same rule the CLI and profile creation use.
+    // keep the address only in `server`. Contract for `{username}` in `host`:
+    // it is filled from the profile's `username` (`server.username`), NOT a
+    // structured credential's `username` override, matching CLI
+    // `profile_config_resolution` (`username_for_template`, expanded before
+    // `profile_login_and_password`) and `connection_manifest::resolve_profile`.
     let raw_host = profile
         .get("host")
         .and_then(Value::as_str)
@@ -2377,6 +2385,36 @@ pub(crate) fn agent_provider_type(protocol: &str) -> Option<crate::providers::Pr
         "dosya" => ProviderType::Dosya,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+type TempProviderConnectHook = Box<
+    dyn FnMut(
+        crate::providers::ProviderType,
+        Option<&str>,
+    ) -> Option<Result<(), crate::providers::ProviderError>>,
+>;
+
+#[cfg(test)]
+thread_local! {
+    static TEMP_PROVIDER_CONNECT_HOOK: std::cell::RefCell<Option<TempProviderConnectHook>> =
+        std::cell::RefCell::new(None);
+}
+
+async fn connect_temp_provider(
+    provider: &mut dyn crate::providers::StorageProvider,
+    config_password: Option<&str>,
+) -> Result<(), crate::providers::ProviderError> {
+    #[cfg(test)]
+    if let Some(result) = TEMP_PROVIDER_CONNECT_HOOK.with(|hook| {
+        hook.borrow_mut()
+            .as_mut()
+            .and_then(|hook| hook(provider.provider_type(), config_password))
+    }) {
+        return result;
+    }
+    let _ = config_password;
+    provider.connect().await
 }
 
 /// [`create_temp_provider`] for a call approved for `server` while it
@@ -2503,23 +2541,33 @@ pub(crate) async fn create_temp_provider_expecting(
 
     if let Some(mut provider) = auth_provider {
         let before = crate::profile_auth::saved_sign_in_secrets(&scope, profile).ok();
-        if let Err(e) = provider.connect().await {
-            // It signs in on its own, but the profile can have a password too.
-            let secrets = crate::profile_auth::saved_sign_in_secrets(&scope, profile);
-            let secrets = secrets.and_then(|mut secrets| {
-                let password = scope.read_profile(&server.id, &format!("server_{}", server.id))?;
-                secrets.extend(password);
-                Ok(secrets)
-            });
-            let secrets = crate::mcp::pool::with_renewed_secrets(before, secrets);
-            let clean =
-                crate::providers::redact_connection_secrets(&e.to_string(), secrets.as_deref());
-            return Err(format!("Connection to '{}' failed: {clean}", server.name));
+        match connect_temp_provider(provider.as_mut(), None).await {
+            Ok(()) => {
+                return crate::crypt_overlay_provider::wrap_connected_provider_for_profile_in_scope(
+                    provider, profile, &scope,
+                )
+                .await;
+            }
+            Err(_) if is_github && !github_explicit_oauth => {
+                // An implicit OAuth mode from `profile_auth_config_<id>` could
+                // not connect: fall through to the saved PAT (or `github_pat`)
+                // below, as the `provider_for_profile` error arm above does.
+            }
+            Err(e) => {
+                // It signs in on its own, but the profile can have a password too.
+                let secrets = crate::profile_auth::saved_sign_in_secrets(&scope, profile);
+                let secrets = secrets.and_then(|mut secrets| {
+                    let password =
+                        scope.read_profile(&server.id, &format!("server_{}", server.id))?;
+                    secrets.extend(password);
+                    Ok(secrets)
+                });
+                let secrets = crate::mcp::pool::with_renewed_secrets(before, secrets);
+                let clean =
+                    crate::providers::redact_connection_secrets(&e.to_string(), secrets.as_deref());
+                return Err(format!("Connection to '{}' failed: {clean}", server.name));
+            }
         }
-        return crate::crypt_overlay_provider::wrap_connected_provider_for_profile_in_scope(
-            provider, profile, &scope,
-        )
-        .await;
     }
 
     // GitHub PAT reconnect: the GUI also saves the token under `github_pat` and
@@ -2615,12 +2663,13 @@ pub(crate) async fn create_temp_provider_expecting(
     let mut provider = crate::providers::ProviderFactory::create(&provider_config)
         .map_err(|e| format!("Failed to create provider: {}", e))?;
 
-    let connected = match provider.connect().await {
-        Ok(()) => {
-            enter_start_folder(provider.as_mut(), provider_config.initial_path.as_deref()).await
-        }
-        Err(error) => Err(error),
-    };
+    let connected =
+        match connect_temp_provider(provider.as_mut(), provider_config.password.as_deref()).await {
+            Ok(()) => {
+                enter_start_folder(provider.as_mut(), provider_config.initial_path.as_deref()).await
+            }
+            Err(error) => Err(error),
+        };
     let connect_result = connected.map_err(|e| {
         crate::providers::redact_secret_values(
             &e.to_string(),
@@ -4923,5 +4972,280 @@ mod shared_profile_tests {
             let config = config_of(&profile, "secret").expect(alias);
             assert_eq!(config.provider_type, expected, "{alias}");
         }
+    }
+
+    struct ImmichStartMock {
+        cd_error: Option<crate::providers::ProviderError>,
+        current_path: String,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::providers::StorageProvider for ImmichStartMock {
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+        fn provider_type(&self) -> ProviderType {
+            ProviderType::Immich
+        }
+        fn display_name(&self) -> String {
+            "immich-start-mock".into()
+        }
+        async fn connect(&mut self) -> Result<(), crate::providers::ProviderError> {
+            Ok(())
+        }
+        async fn disconnect(&mut self) -> Result<(), crate::providers::ProviderError> {
+            Ok(())
+        }
+        fn is_connected(&self) -> bool {
+            true
+        }
+        async fn list(
+            &mut self,
+            _p: &str,
+        ) -> Result<Vec<crate::providers::RemoteEntry>, crate::providers::ProviderError> {
+            Ok(vec![])
+        }
+        async fn pwd(&mut self) -> Result<String, crate::providers::ProviderError> {
+            Ok(self.current_path.clone())
+        }
+        async fn cd(&mut self, path: &str) -> Result<(), crate::providers::ProviderError> {
+            if let Some(error) = self.cd_error.take() {
+                return Err(error);
+            }
+            self.current_path = path.to_string();
+            Ok(())
+        }
+        async fn cd_up(&mut self) -> Result<(), crate::providers::ProviderError> {
+            Ok(())
+        }
+        async fn download(
+            &mut self,
+            _remote: &str,
+            _local: &str,
+            _cb: Option<Box<dyn Fn(u64, u64) + Send>>,
+        ) -> Result<(), crate::providers::ProviderError> {
+            Ok(())
+        }
+        async fn download_to_bytes(
+            &mut self,
+            _remote: &str,
+        ) -> Result<Vec<u8>, crate::providers::ProviderError> {
+            Ok(vec![])
+        }
+        async fn upload(
+            &mut self,
+            _local: &str,
+            _remote: &str,
+            _cb: Option<Box<dyn Fn(u64, u64) + Send>>,
+        ) -> Result<(), crate::providers::ProviderError> {
+            Ok(())
+        }
+        async fn mkdir(&mut self, _p: &str) -> Result<(), crate::providers::ProviderError> {
+            Ok(())
+        }
+        async fn delete(&mut self, _p: &str) -> Result<(), crate::providers::ProviderError> {
+            Ok(())
+        }
+        async fn rmdir(&mut self, _p: &str) -> Result<(), crate::providers::ProviderError> {
+            Ok(())
+        }
+        async fn rmdir_recursive(
+            &mut self,
+            _p: &str,
+        ) -> Result<(), crate::providers::ProviderError> {
+            Ok(())
+        }
+        async fn rename(
+            &mut self,
+            _f: &str,
+            _t: &str,
+        ) -> Result<(), crate::providers::ProviderError> {
+            Ok(())
+        }
+        async fn stat(
+            &mut self,
+            _p: &str,
+        ) -> Result<crate::providers::RemoteEntry, crate::providers::ProviderError> {
+            Err(crate::providers::ProviderError::NotSupported("stat".into()))
+        }
+        async fn size(&mut self, _p: &str) -> Result<u64, crate::providers::ProviderError> {
+            Ok(0)
+        }
+        async fn exists(&mut self, _p: &str) -> Result<bool, crate::providers::ProviderError> {
+            Ok(true)
+        }
+        async fn keep_alive(&mut self) -> Result<(), crate::providers::ProviderError> {
+            Ok(())
+        }
+        async fn server_info(&mut self) -> Result<String, crate::providers::ProviderError> {
+            Ok("mock".into())
+        }
+    }
+
+    /// Immich falls back to `/` only when the start folder is not an existing
+    /// album (`NotFound` / `InvalidPath`); network and auth errors still fail.
+    #[tokio::test]
+    async fn immich_start_folder_falls_back_only_for_missing_or_invalid_album() {
+        use crate::providers::{ProviderError, StorageProvider};
+        for error in [
+            ProviderError::NotFound("missing album".into()),
+            ProviderError::InvalidPath("not an album folder".into()),
+        ] {
+            let mut provider = ImmichStartMock {
+                cd_error: Some(error),
+                current_path: "/".into(),
+            };
+            enter_start_folder(&mut provider, Some("/Missing album"))
+                .await
+                .unwrap();
+            assert_eq!(provider.pwd().await.unwrap(), "/");
+        }
+        for error in [
+            ProviderError::ConnectionFailed("lookup timed out".into()),
+            ProviderError::AuthenticationFailed("api key rejected".into()),
+        ] {
+            let mut provider = ImmichStartMock {
+                cd_error: Some(error),
+                current_path: "/".into(),
+            };
+            let outcome = enter_start_folder(&mut provider, Some("/Photos")).await;
+            assert!(
+                outcome.is_err(),
+                "network or auth errors must fail the open"
+            );
+            assert_eq!(provider.pwd().await.unwrap(), "/");
+        }
+    }
+
+    /// `username` in a host URL template is the profile's `username`, matching
+    /// CLI `profile_config_resolution`, even when the structured credential
+    /// carries another login.
+    #[test]
+    fn host_template_uses_profile_username_not_credential_override() {
+        let profile = json!({"id": "p", "name": "Immich", "protocol": "immich",
+            "host": "https://{username}.immich.test", "username": "profile-user"});
+        let config =
+            config_of(&profile, r#"{"username":"slot-user","password":"api-key"}"#).unwrap();
+        assert_eq!(config.username.as_deref(), Some("slot-user"));
+        assert_eq!(config.host, "https://profile-user.immich.test");
+    }
+
+    /// An implicit GitHub OAuth provider (mode inherited from
+    /// `profile_auth_config_<id>`, `options.githubAuthMode` unset) whose connect
+    /// fails falls through to `github_pat`; an explicit `authorize` profile
+    /// with the same failure still errors and never uses `github_pat`.
+    #[test]
+    fn an_implicit_github_oauth_failure_falls_back_to_saved_github_pat() {
+        use std::sync::{Arc, Mutex};
+        const NAME: &str =
+            "ai_tools::shared_profile_tests::an_implicit_github_oauth_failure_falls_back_to_saved_github_pat";
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(NAME) {
+            return;
+        }
+        let _session = crate::user_partitions::test_lock();
+        let (_conn, user_id) =
+            crate::provider_commands::owner_after_unlock_tests::open_first_account();
+        let store = crate::credential_store::CredentialStore::from_cache().unwrap();
+        let mut profile = json!({
+            "id": "gh-implicit-pat", "name": "GH Implicit", "protocol": "github",
+            "host": "owner/repo", "port": 443, "username": "", "options": {}
+        });
+        let save = |profile: &Value| {
+            store
+                .store(
+                    "config_server_profiles",
+                    &json!([profile.clone()]).to_string(),
+                )
+                .unwrap();
+            crate::user_partitions::cli_replace_server_profiles_for_user(
+                &store,
+                user_id,
+                std::slice::from_ref(profile),
+            )
+            .unwrap();
+        };
+        save(&profile);
+
+        // `server_gh-implicit-pat` is deliberately absent: no per-profile PAT.
+        crate::user_partitions::store_active_credential_typed_dual(
+            &store,
+            "github_pat",
+            "github",
+            "ghp_saved_pat_123",
+        )
+        .unwrap();
+        for (key, value) in [
+            (
+                "profile_auth_config_gh-implicit-pat".to_string(),
+                r#"{"mode":"authorize"}"#,
+            ),
+            (
+                "github_oauth_gh-implicit-pat".to_string(),
+                "gho_oauth_token_456",
+            ),
+        ] {
+            crate::user_partitions::store_signed_in_credential_for_user_typed_dual(
+                &store, user_id, &key, "oauth", value,
+            )
+            .unwrap();
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let seen_by_hook = seen.clone();
+        TEMP_PROVIDER_CONNECT_HOOK.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |_kind, password| {
+                let password = password.map(str::to_string);
+                seen_by_hook.lock().unwrap().push(password.clone());
+                if password.is_none() {
+                    Some(Err(crate::providers::ProviderError::ConnectionFailed(
+                        "forced implicit OAuth connect failure".into(),
+                    )))
+                } else if password.as_deref() == Some("ghp_saved_pat_123") {
+                    Some(Ok(()))
+                } else {
+                    Some(Err(crate::providers::ProviderError::AuthenticationFailed(
+                        "unexpected credential used for PAT connect".into(),
+                    )))
+                }
+            }));
+        });
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let open = |runtime: &tokio::runtime::Runtime| {
+            let server = load_saved_servers()
+                .unwrap()
+                .into_iter()
+                .find(|s| s.id == "gh-implicit-pat")
+                .expect("saved GitHub profile listed");
+            runtime.block_on(create_temp_provider(&server))
+        };
+
+        let opened = open(&runtime);
+        assert!(
+            opened.is_ok(),
+            "implicit OAuth failure should fall back: {:?}",
+            opened.as_ref().err()
+        );
+        assert_eq!(opened.unwrap().provider_type(), ProviderType::GitHub);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![None, Some("ghp_saved_pat_123".to_string())]
+        );
+
+        // Explicit OAuth setting (`options.githubAuthMode = "authorize"`):
+        // the same failed OAuth connect must be returned as an error.
+        seen.lock().unwrap().clear();
+        profile["options"] = json!({"githubAuthMode": "authorize"});
+        save(&profile);
+        let explicit = open(&runtime);
+        let explicit_error = explicit
+            .err()
+            .expect("explicit OAuth connect failure must return Err");
+        TEMP_PROVIDER_CONNECT_HOOK.with(|hook| *hook.borrow_mut() = None);
+        assert!(explicit_error.contains("Connection to"), "{explicit_error}");
+        assert_eq!(*seen.lock().unwrap(), vec![None]);
     }
 }
