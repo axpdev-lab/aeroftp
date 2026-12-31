@@ -1176,6 +1176,8 @@ export const PROVIDERS: ProviderConfig[] = [
         features: {
             shareLink: true,
             sync: true,
+            // Altare U3 keeps no file versions; s3.rs shuts its version gate.
+            versioning: false,
         },
         healthCheckUrl: 'https://u3.altare.global',
         helpUrl: 'https://docs.altare.gg/u3',
