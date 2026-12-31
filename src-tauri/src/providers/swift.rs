@@ -86,10 +86,16 @@ fn preset_owns_auth_host(provider_id: &str, host: &str) -> bool {
 
 impl SwiftConfig {
     pub fn from_provider_config(config: &super::ProviderConfig) -> Result<Self, ProviderError> {
-        let auth_url = if config.host.starts_with("http") {
-            config.host.clone()
+        // A URL scheme is case-insensitive (RFC 3986), and "http" alone can be the
+        // start of a schemeless host name.
+        let host = config.host.trim();
+        let has_scheme = host.split_once("://").is_some_and(|(scheme, _)| {
+            scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+        });
+        let auth_url = if has_scheme {
+            host.to_string()
         } else {
-            format!("https://{}", config.host)
+            format!("https://{host}")
         };
         Ok(Self {
             auth_url,
@@ -4498,6 +4504,53 @@ mod tests {
         };
         let swift = SwiftConfig::from_provider_config(&config).expect("swift config");
         assert!(!swift.allow_cleartext_storage_endpoint);
+    }
+
+    /// The form reads the scheme case-insensitively and ignores outer spaces, so
+    /// an address it calls Blomp has to reach Blomp here too. A schemeless host
+    /// whose name starts with "http" still gets its `https://`.
+    #[test]
+    fn the_auth_url_scheme_is_read_like_the_form_reads_it() {
+        let auth_url = |host: &str| {
+            SwiftConfig::from_provider_config(&super::super::ProviderConfig {
+                name: "Swift".to_string(),
+                provider_type: ProviderType::Swift,
+                host: host.to_string(),
+                port: None,
+                username: Some("user".to_string()),
+                password: Some("pw".to_string()),
+                initial_path: None,
+                extra: std::collections::HashMap::new(),
+            })
+            .expect("swift config")
+            .auth_url
+        };
+        for (host, want) in [
+            (
+                "HTTPS://authenticate.blomp.com/v2.0",
+                "https://authenticate.blomp.com/v2.0/tokens",
+            ),
+            (
+                " https://authenticate.blomp.com ",
+                "https://authenticate.blomp.com/v2.0/tokens",
+            ),
+            (
+                "Http://keystone.internal:5000",
+                "http://keystone.internal:5000/v2.0/tokens",
+            ),
+            (
+                "httpstore.example.com",
+                "https://httpstore.example.com/v2.0/tokens",
+            ),
+            (
+                "authenticate.blomp.com",
+                "https://authenticate.blomp.com/v2.0/tokens",
+            ),
+        ] {
+            let posted = SwiftProvider::keystone_v2_tokens_url(&auth_url(host));
+            let parsed = reqwest::Url::parse(&posted).map(|url| url.to_string());
+            assert_eq!(parsed.as_deref(), Ok(want), "{host:?}");
+        }
     }
 
     /// A cleartext Keystone was never an HTTPS session to begin with, so there is
