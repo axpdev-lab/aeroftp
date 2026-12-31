@@ -558,6 +558,8 @@ describe('storageDedup', () => {
         { "host": "foo://local.webdav.filen.io", "port": 1900, "key": "webdav-host:foo:80:alice" },
         { "host": "foo://10.example.com", "port": 8443, "key": "webdav-host:foo:alice" },
         { "host": "https://nas.home:8443", "port": 65536, "key": "webdav-host:nas.home:8443:alice" },
+        { "host": "https://nas.home", "port": 65536, "key": "webdav-host:nas.home:alice" },
+        { "host": "https://nas.home", "port": 70000, "key": "webdav-host:nas.home:443~-~-~4464:alice" },
         { "host": "nas.home", "port": 74979, "key": "webdav-host:nas.home:9443:alice" },
         { "host": "foo://10.1.2.3", "port": 8443, "key": "webdav-host:foo:80:alice" },
         { "host": "foo://172.16.0.1", "port": 8443, "key": "webdav-host:foo:80:alice" },

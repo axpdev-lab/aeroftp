@@ -556,8 +556,10 @@ const aeroCloudWebDavPort = (
 ): number | undefined => {
     const { host, port } = splitServerField(serverFieldWithPort(rawHost, fieldPort || undefined));
     // As `direct_provider_config`: a scheme URL is kept whole by the split,
-    // so the port field goes to `WebDavConfig` as a fallback.
-    return webDavUrlPort(presetWebDavServer(extra.providerId, host) ?? host, port ?? fieldPort, username, extra);
+    // so the port field goes to `WebDavConfig` as a fallback. Only a u16 port
+    // reaches `WebDavConfig` there (`u16::try_from(field_port).ok()`), else 0.
+    const fallback = Number.isInteger(fieldPort) && fieldPort >= 0 && fieldPort <= 65535 ? fieldPort : 0;
+    return webDavUrlPort(presetWebDavServer(extra.providerId, host) ?? host, port ?? fallback, username, extra);
 };
 
 /**

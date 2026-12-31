@@ -6769,20 +6769,31 @@ pub fn export_rclone(
                 let host = raw_host.trim_end_matches('/');
                 let host_has_own_path = crate::providers::types::webdav_host_has_own_path(host);
                 let effective_base = if host_has_own_path { "" } else { base_path };
-                // Some host strings already carry the scheme (`https://...`)
-                // because the GUI persists the full URL as the host on
-                // certain WebDAV presets. In that case we MUST NOT prepend
-                // another scheme or the URL becomes `https://https://...`
-                // and rclone refuses to dial.
-                let url = if let Some((written_scheme, rest)) = http_scheme_of(host) {
+                // Some host strings already carry the scheme (`https://...`,
+                // `webdavs://...`) because the GUI persists the full URL as
+                // the host on certain WebDAV presets. In that case we MUST
+                // NOT prepend another scheme or rclone refuses to dial, and
+                // rclone only speaks http/https URLs.
+                fn url_scheme(raw: &str) -> Option<(&'static str, &str)> {
+                    let (scheme, rest) = raw.split_once("://")?;
+                    if scheme.eq_ignore_ascii_case("http")
+                        || scheme.eq_ignore_ascii_case("webdav")
+                        || scheme.eq_ignore_ascii_case("dav")
+                    {
+                        Some(("http", rest))
+                    } else if scheme.eq_ignore_ascii_case("https")
+                        || scheme.eq_ignore_ascii_case("webdavs")
+                        || scheme.eq_ignore_ascii_case("davs")
+                    {
+                        Some(("https", rest))
+                    } else {
+                        None
+                    }
+                }
+                let url = if let Some((scheme, rest)) = url_scheme(host) {
                     // Same port rule as `WebDavConfig::opened_url`: a port in
                     // the URL's authority wins, else the port field when it
                     // is not the scheme default (or 443 on `http`).
-                    let scheme = if written_scheme.eq_ignore_ascii_case("https://") {
-                        "https"
-                    } else {
-                        "http"
-                    };
                     let host = crate::util::endpoint::webdav_scheme_url(
                         scheme,
                         rest,
@@ -11954,6 +11965,42 @@ user = t
         assert!(
             !conf.contains("remote = nas:/vault"),
             "must not bypass the alias:\n{conf}"
+        );
+    }
+
+    #[test]
+    fn test_export_rclone_webdav_alias_urls_export_as_http_urls_with_the_port() {
+        let mk = |id: &str, host: &str, port: u32| RcloneExportServer {
+            id: id.to_string(),
+            name: id.to_string(),
+            host: host.to_string(),
+            port,
+            username: "u".to_string(),
+            protocol: Some("webdav".to_string()),
+            options: None,
+            provider_id: None,
+        };
+        let servers = vec![
+            mk("w1", "webdavs://h.test/dav", 8443),
+            mk("w2", "webdav://h.test/dav", 5005),
+            mk("w3", "davs://h.test/dav", 443),
+            mk("w4", "dav://h.test/dav", 80),
+        ];
+        let tmp = std::env::temp_dir().join("aeroftp-test-export-webdav-alias-schemes.conf");
+        export_rclone(&servers, &HashMap::new(), &tmp).expect("should export");
+        let conf = std::fs::read_to_string(&tmp).expect("read conf");
+        std::fs::remove_file(&tmp).ok();
+        assert!(conf.contains("url = https://h.test:8443/dav"), "{conf}");
+        assert!(conf.contains("url = http://h.test:5005/dav"), "{conf}");
+        assert!(conf.contains("url = https://h.test/dav"), "{conf}");
+        assert!(conf.contains("url = http://h.test/dav"), "{conf}");
+        assert!(
+            !conf.contains("webdavs://") && !conf.contains("davs://"),
+            "{conf}"
+        );
+        assert!(
+            !conf.contains("url = http://webdav://") && !conf.contains("url = https://webdav://"),
+            "{conf}"
         );
     }
 

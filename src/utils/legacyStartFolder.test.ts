@@ -6,7 +6,7 @@ import localHostCases from '../shared/local-host-cases.json';
 import endpointCases from '../shared/endpoint-cases.json';
 import s3EndpointCases from '../shared/s3-endpoint-cases.json';
 import type { ServerProfile } from '../types';
-import { SETTLE_WAIT_LIMIT_MS, captureIsOf, connectEndpoint, destinationKey, endpointUrl, isLocalOrFilenHost, keepWrittenForConnect, profileKeepsWrittenStart, profileKeepsWrittenStartAt, profileScanRoot, profileStartAndScope, resolveSavedKeepWritten, s3EffectiveEndpoint, sameDestination, scanCaptureAfterReconnect, scanCaptureOf, providerRootsAtInitialPath, sameEndpoint, startAndScope, webdavConnectUrl, webdavUserNameRefused, type SavedKeepWrittenDeps } from './legacyStartFolder';
+import { SETTLE_WAIT_LIMIT_MS, captureIsOf, connectEndpoint, destinationKey, endpointUrl, isLocalOrFilenHost, keepWrittenForConnect, profileKeepsWrittenStart, profileKeepsWrittenStartAt, profileScanRoot, profileStartAndScope, readServerField, resolveSavedKeepWritten, s3EffectiveEndpoint, sameDestination, scanCaptureAfterReconnect, scanCaptureOf, providerRootsAtInitialPath, sameEndpoint, startAndScope, webdavConnectUrl, webdavUserNameRefused, type SavedKeepWrittenDeps } from './legacyStartFolder';
 import { tabConnectFolder } from './tabReopenFolder';
 import { usedScanRoot } from './protonPaths';
 import { SCAN_INCOMPLETE_MARKER, compareOutcome, describeScanIncompleteError, isScanIncompleteError } from './scanCompleteness';
@@ -656,6 +656,14 @@ describe('tab scan capture (review on #1712, M12)', () => {
         expect(recapture).toBeGreaterThan(0);
         expect(store).toBeGreaterThan(recapture);
         expect(quota).toBeGreaterThan(store);
+    });
+});
+
+describe('readServerField on a padded scheme URL', () => {
+    it('reads the scheme on the trimmed field and returns the field whole', () => {
+        for (const field of [' https://h.test/dav:123', 'https://h.test/dav:123 ', '\thttp://h.test:8443/dav:5005\n', ' davs://h.test/dav:123 ']) {
+            expect(readServerField(field)).toEqual([field, null]);
+        }
     });
 });
 

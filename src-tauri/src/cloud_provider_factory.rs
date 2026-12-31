@@ -253,15 +253,22 @@ fn resolved_target_identity(
     if account.is_none() && principal.is_none() {
         return None;
     }
-    Some(identity_digest(serde_json::json!({
+    let mut value = serde_json::json!({
         "protocol": config.provider_type.to_string(), "host": config.host, "port": config.port.unwrap_or(config.provider_type.default_port()),
         "principal": principal, "account": account, "root": config.initial_path,
         "options": options, "overlay": overlay_identity(binding),
-    })))
+    });
+    // As `gui_target_identity`: a WebDAV profile that opens another endpoint
+    // since port honoring changed must not reuse the old endpoint's baseline.
+    if let Some(endpoint) = webdav_endpoint_binding(config) {
+        value["endpoint"] = serde_json::Value::String(endpoint);
+    }
+    Some(identity_digest(value))
 }
 
 /// The endpoint a WebDAV config opens now, when it is not the one the same
-/// config opened before a port written inside the server field was honored
+/// config opened before a port written inside the server field or the port
+/// field of a server URL with a scheme was honored
 /// (`WebDavConfig::opened_url_before_written_port`); `None` when both reach
 /// the same endpoint (compared as normalized URLs, so `https://h:443/x` and
 /// `https://h/x` agree), for every other provider, and for a config the
@@ -2600,6 +2607,56 @@ mod tests {
         let mut other = webdav("dav.example.test:80/team", 443);
         other.provider_type = ProviderType::Ftp;
         assert_eq!(now(&other), earlier(&other));
+    }
+
+    /// AeroCloud's `resolved_target_identity` carries the same endpoint
+    /// binding as `gui_target_identity`: a scheme URL whose port field now
+    /// moves the endpoint to 8443 gets a fresh identity, while one that still
+    /// opens the same collection keeps the digest earlier builds computed.
+    #[test]
+    fn an_aerocloud_webdav_target_follows_a_scheme_url_endpoint_that_moves() {
+        let webdav = |host: &str, port: u16| ProviderConfig {
+            name: "saved profile".into(),
+            provider_type: ProviderType::WebDav,
+            host: host.into(),
+            port: Some(port),
+            username: Some("alice".into()),
+            password: Some("synthetic-password".into()),
+            initial_path: None,
+            extra: HashMap::new(),
+        };
+        let binding = serde_json::Value::Null;
+        let earlier = |config: &ProviderConfig| {
+            let (principal, options) = target_selectors(config);
+            identity_digest(serde_json::json!({
+                "protocol": config.provider_type.to_string(), "host": config.host, "port": config.port.unwrap_or(config.provider_type.default_port()),
+                "principal": principal, "account": Some("acct"), "root": config.initial_path,
+                "options": options, "overlay": overlay_identity(&binding),
+            }))
+        };
+        let id = |config: &ProviderConfig| {
+            resolved_target_identity(config, &binding, Some("acct")).unwrap()
+        };
+
+        for moved in [
+            webdav("https://dav.example.test/team", 8443),
+            webdav("dav.example.test:80/team", 443),
+        ] {
+            assert_ne!(id(&moved), earlier(&moved), "{}", moved.host);
+        }
+        assert_ne!(
+            id(&webdav("https://dav.example.test/team", 8443)),
+            id(&webdav("https://dav.example.test/team", 443))
+        );
+        for same in [
+            webdav("https://dav.example.test/team", 443),
+            webdav("http://dav.example.test/team", 443),
+            webdav("http://dav.example.test/team", 80),
+            webdav("https://dav.example.test:8443/team", 443),
+            webdav("dav.example.test/team", 8443),
+        ] {
+            assert_eq!(id(&same), earlier(&same), "{}", same.host);
+        }
     }
 
     /// The target a GUI sync index records changes with every selector of the

@@ -2516,6 +2516,27 @@ mod tests {
         }
     }
 
+    /// `aerocloud_webdav_port` passes the profile port as a `u16`
+    /// (`u16::try_from(field_port).ok()` in `direct_provider_config`): a port
+    /// field over 65535 never reaches `WebDavConfig` and falls back to the
+    /// scheme's default. Held equal to the TS `aeroCloudWebDavPort`.
+    #[test]
+    fn aerocloud_webdav_port_falls_back_for_a_field_port_over_u16() {
+        let extra = SurfaceExtra::new();
+        assert_eq!(
+            aerocloud_webdav_port("https://nas.home", 65536, "alice", &extra),
+            Some(443)
+        );
+        assert_eq!(
+            aerocloud_webdav_port("https://nas.home", 70000, "alice", &extra),
+            Some(443)
+        );
+        assert_eq!(
+            aerocloud_webdav_port("https://nas.home", 8443, "alice", &extra),
+            Some(8443)
+        );
+    }
+
     /// A WebDAV profile with no preset keys with the host and the port the
     /// connection opens (`effective_webdav_endpoint`), 443 left out as for
     /// the user-hosted presets: the key held the host alone, so `nas.home` on

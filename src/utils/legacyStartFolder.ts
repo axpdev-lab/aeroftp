@@ -396,8 +396,12 @@ const SERVER_URL_SCHEMES: ReadonlySet<string> = new Set(['http', 'https', 'webda
  * WebDAV scheme is returned as written.
  */
 export const readServerField = (server: string): [string, number | null] => {
-    const schemeAt = server.indexOf('://');
-    if (schemeAt >= 0 && SERVER_URL_SCHEMES.has(server.slice(0, schemeAt).toLowerCase())) return [server, null];
+    // The scheme is read on the trimmed field, as `WebDavConfig::opened_url`
+    // trims `host` (`has_server_url_scheme` in Rust); the text itself is
+    // returned as written.
+    const trimmed = rustTrim(server);
+    const schemeAt = trimmed.indexOf('://');
+    if (schemeAt >= 0 && SERVER_URL_SCHEMES.has(trimmed.slice(0, schemeAt).toLowerCase())) return [server, null];
     const found = server.search(/[/?#]/);
     const end = found < 0 ? server.length : found;
     const authority = server.slice(0, end);

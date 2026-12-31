@@ -253,7 +253,7 @@ pub fn endpoint_url(host: Option<&str>, port: Option<u64>, scheme: Option<&str>)
     // request path, so `/dav` and `/dav/` open one collection (review on
     // #1712, M03). A query or fragment after it stays as written.
     let split = |rest: &str| -> (String, String) {
-        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
         let authority = &rest[..end];
         let name_start = authority.rfind('@').map_or(0, |at| at + 1);
         let path = &rest[end..];

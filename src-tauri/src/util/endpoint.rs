@@ -104,9 +104,10 @@ pub(crate) fn split_authority_port(authority: &str) -> (String, Option<u64>) {
 }
 
 /// Whether `server` is a URL with an HTTP or WebDAV scheme: its port
-/// belongs to its authority and its slashes are not a path.
+/// belongs to its authority and its slashes are not a path. The scheme is
+/// read on the trimmed field, as `WebDavConfig::opened_url` trims `host`.
 fn has_server_url_scheme(server: &str) -> bool {
-    server.split_once("://").is_some_and(|(scheme, _)| {
+    server.trim().split_once("://").is_some_and(|(scheme, _)| {
         matches!(
             scheme.to_ascii_lowercase().as_str(),
             "http" | "https" | "webdav" | "webdavs" | "dav" | "davs"
@@ -366,6 +367,22 @@ mod tests {
 
     /// #1506 Requested 188: the host is what the URL parser says, so query,
     /// fragment, userinfo and port tricks cannot make a public host look local.
+    #[test]
+    fn a_padded_scheme_url_is_returned_whole_without_splitting_its_path_tail() {
+        for field in [
+            " https://h.test/dav:123",
+            "https://h.test/dav:123 ",
+            "\thttp://h.test:8443/dav:5005\n",
+            " davs://h.test/dav:123 ",
+        ] {
+            assert_eq!(
+                read_server_field(field),
+                (field.to_string(), None),
+                "{field:?}"
+            );
+        }
+    }
+
     #[test]
     fn endpoint_host_is_the_host_the_request_reaches() {
         for (endpoint, host) in [

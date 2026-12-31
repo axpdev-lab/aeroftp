@@ -186,6 +186,16 @@
       "server": "https://files.example\\dav",
       "port": 8443,
       "url": "https://files.example:8443\\dav"
+    },
+    {
+      "server": "https://files.example:443\\dav",
+      "port": 443,
+      "url": "https://files.example\\dav"
+    },
+    {
+      "server": "https://files.example\\DAV",
+      "port": 8443,
+      "url": "https://files.example:8443\\DAV"
     }
   ]
 }
