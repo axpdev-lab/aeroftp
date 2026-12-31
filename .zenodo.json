@@ -8,6 +8,13 @@
       "affiliation": "Axpdev Lab"
     }
   ],
+  "contributors": [
+    {
+      "name": "Kirsh, Ehud",
+      "orcid": "0009-0003-8688-6155",
+      "type": "Researcher"
+    }
+  ],
   "access_right": "open",
   "license": "gpl-3.0-or-later",
   "upload_type": "software",
@@ -27,6 +34,11 @@
       "identifier": "https://docs.aeroftp.app",
       "relation": "isDocumentedBy",
       "resource_type": "publication-softwaredocumentation"
+    },
+    {
+      "identifier": "https://github.com/axpdev-lab/aerovault",
+      "relation": "requires",
+      "resource_type": "software"
     }
   ]
 }

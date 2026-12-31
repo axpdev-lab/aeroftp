@@ -100,6 +100,9 @@ jobs:
       - name: apt-install keeps the cache prefix literal and single-line
         run: python3 .github/scripts/test-apt-cache-promotion.py -v
 
+      - name: Zenodo and citation metadata agree
+        run: python3 .github/scripts/test_citation_metadata.py -v
+
       - name: Every checkout sets persist-credentials false
         run: python3 -m unittest discover -s .github/scripts -p test_workflow_checkout_credentials.py -v
 
