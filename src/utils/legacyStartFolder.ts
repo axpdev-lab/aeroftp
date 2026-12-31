@@ -296,7 +296,7 @@ export const webdavSchemeUrl = (
         && !(scheme === 'http' && port === 443)
         ? port
         : null;
-    const found = rest.search(/[/?#]/);
+    const found = rest.search(/[/?#\\]/);
     const end = found < 0 ? rest.length : found;
     const authority = rest.slice(0, end);
     if (fieldPort !== null && fieldPort !== defaultPort && authority !== '' && !authorityHasPort(authority)) {
@@ -418,7 +418,7 @@ export const endpointUrl = (endpoint: ConnectEndpoint): string | null => {
     // The path loses its trailing slashes, as the WebDAV builder trims them
     // (`/dav` and `/dav/` open one collection); a query or fragment stays.
     const split = (rest: string): [string, string] => {
-        const found = rest.search(/[/?#]/);
+        const found = rest.search(/[/?#\\]/);
         const end = found < 0 ? rest.length : found;
         const authority = rest.slice(0, end);
         const nameStart = authority.lastIndexOf('@') + 1;

@@ -215,7 +215,7 @@ fn authority_has_port(authority: &str) -> bool {
 pub(crate) fn webdav_scheme_url(scheme: &str, rest: &str, field_port: Option<u16>) -> String {
     let default_port: u16 = if scheme == "http" { 80 } else { 443 };
     let field_port = field_port.filter(|port| *port != 0 && !(scheme == "http" && *port == 443));
-    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
     let (authority, tail) = rest.split_at(end);
     if let Some(port) = field_port.filter(|port| *port != default_port) {
         if !authority.is_empty() && !authority_has_port(authority) {

@@ -2373,6 +2373,38 @@ mod tests {
             }
         }
         assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+
+        // Direct factory test for top-level profile `port` fallback on scheme URLs:
+        // a scheme URL without an authority port takes `profile["port"]`, while an
+        // explicit port in the URL authority still wins.
+        for (host, profile_port, expected) in [
+            ("https://h.test/dav", 8443u16, "https://h.test:8443/dav"),
+            (
+                "https://h.test:9443/dav",
+                8443u16,
+                "https://h.test:9443/dav",
+            ),
+        ] {
+            let profile = serde_json::json!({
+                "id": "srv_job", "name": "Job", "protocol": "webdav",
+                "host": host, "port": profile_port, "username": "u",
+                "options": { "webdavScheme": "auto" },
+            });
+            partitions::cli_replace_server_profiles_for_user(&store, user, &[profile])
+                .expect("store the profile");
+            let config = CloudConfig {
+                protocol_type: "webdav".into(),
+                server_profile: "Job".into(),
+                server_profile_id: Some("srv_job".into()),
+                ..CloudConfig::default()
+            };
+            let (_, provider_config) =
+                direct_provider_config(&store, &config, ProviderType::WebDav, Some(user))
+                    .expect("direct_provider_config builds");
+            let opened = crate::providers::types::WebDavConfig::opened_url(&provider_config)
+                .expect("opened_url resolves");
+            assert_eq!(opened, expected, "{host} port={profile_port}");
+        }
         CredentialStore::clear_cache();
     }
 
