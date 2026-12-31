@@ -448,7 +448,15 @@ fn profile_destination_without(p: &serde_json::Value, excluded: &[&str]) -> Stri
     }
 
     let mut options: Vec<(String, String)> = Vec::with_capacity(entries.len());
-    let mut extra_probe = std::collections::HashMap::new();
+    // Seed the probe with the same initial options (protocol/preset defaults
+    // and alias options such as `webdavs` `tls_mode = "https"`) that the real
+    // loader has before `apply_profile_options`. Without this, an `ftpsMode`
+    // candidate in a duplicate group looked accepted here while the loader
+    // skipped it because `tls_mode` was already seeded.
+    let protocol = p.get("protocol").and_then(|v| v.as_str()).unwrap_or("ftp");
+    let mut extra_probe = crate::providers::ProviderType::from_lowercase(protocol)
+        .map(|kind| crate::profile_loader::seeded_profile_options(p, kind))
+        .unwrap_or_default();
     let mut duplicate_winners: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
     for (canonical, raw_key, value) in &entries {
@@ -1143,5 +1151,80 @@ mod tests {
             super::profile_destination(&all_skipped_plus_single),
             hash_of(vec![("timeout".into(), "5".into())])
         );
+    }
+
+    /// CodeRabbit on `webdavs` seed: alias `webdavs` seeds `tls_mode = https`
+    /// before profile options run, so a duplicate-group `ftpsMode` is skipped
+    /// and a `tlsMode: null` is skipped, keeping `https`. A single explicit
+    /// `tlsMode: "http"` overrides the seed to `http`. The two must not share
+    /// a digest or connection identity.
+    #[test]
+    fn webdavs_seeded_tls_mode_separates_skipped_ftps_mode_from_explicit_tls_mode() {
+        use crate::providers::ProviderType;
+        let profile = |options: serde_json::Value| {
+            serde_json::json!({
+                "id": "w1", "name": "W", "protocol": "webdavs", "host": "dav.example.test",
+                "port": 443, "username": "u", "options": options,
+            })
+        };
+        let a = profile(serde_json::json!({"ftpsMode": "http", "tlsMode": null}));
+        let b = profile(serde_json::json!({"tlsMode": "http"}));
+
+        // Real loader transport modes for a schemeless host on `webdavs`.
+        let (extra_a, _) = crate::profile_loader::profile_connection_extra(
+            &a,
+            ProviderType::WebDav,
+            "dav.example.test",
+        );
+        let (extra_b, _) = crate::profile_loader::profile_connection_extra(
+            &b,
+            ProviderType::WebDav,
+            "dav.example.test",
+        );
+        assert_eq!(
+            extra_a.get("tls_mode").map(String::as_str),
+            Some("https"),
+            "Profile A must keep the seeded HTTPS mode"
+        );
+        assert_eq!(
+            extra_b.get("tls_mode").map(String::as_str),
+            Some("http"),
+            "Profile B must override to HTTP"
+        );
+
+        assert_ne!(
+            super::profile_destination(&a),
+            super::profile_destination(&b),
+            "destinations must differ for HTTPS vs HTTP"
+        );
+        // Duplicate `tls_mode` group is skipped in full in A, so A digests nothing.
+        assert_eq!(super::profile_destination(&a), "");
+        assert_eq!(
+            super::profile_destination(&b),
+            old_digest(&b, &[]),
+            "single-occurrence Profile B keeps historical digest"
+        );
+
+        let id_a = super::profile_identity(&a).unwrap();
+        let id_b = super::profile_identity(&b).unwrap();
+        assert_ne!(id_a, id_b, "connection identities must differ");
+        assert!(super::approved_target_unchanged(
+            "W",
+            Some(&id_a),
+            super::profile_identity(&b).as_deref()
+        )
+        .is_err());
+        assert!(super::approved_target_unchanged(
+            "W",
+            Some(&id_b),
+            super::profile_identity(&a).as_deref()
+        )
+        .is_err());
+        assert!(super::approved_target_unchanged(
+            "W",
+            Some(&id_a),
+            super::profile_identity(&a).as_deref()
+        )
+        .is_ok());
     }
 }

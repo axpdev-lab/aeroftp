@@ -599,21 +599,16 @@ pub fn profile_server_address(profile: &serde_json::Value) -> &str {
         .unwrap_or("")
 }
 
-/// The provider options of a saved profile and the host to connect to, for a
-/// surface that connects a profile without a form: the profile's own options
-/// (bucket, region, endpoint, container, key path, profile id, ...) plus the
-/// per-protocol defaults a profile leaves implicit. Azure stores its container
-/// as `bucket`; an S3 preset may store only a bucket and its provider id, the
-/// endpoint and region coming from the preset (and the host from the endpoint
-/// when the profile has none); MEGA defaults to the native client.
-///
-/// The MCP pool and AeroCloud both build their connection here, so a profile
-/// reaches the provider the same way through either.
-pub fn profile_connection_extra(
+/// The initial options a saved profile starts from before its own `options`
+/// are applied: protocol and preset defaults (with the same per-protocol and
+/// relaxed-value exemptions as [`profile_connection_extra`]), protocol alias
+/// options (such as `webdavs` seeding `tls_mode = "https"`), and `provider_id`.
+/// One source of truth for the loader and for any reader that replays
+/// `insert_profile_option` precedence over `profile.options`.
+pub(crate) fn seeded_profile_options(
     profile: &serde_json::Value,
     provider_type: ProviderType,
-    host: &str,
-) -> (HashMap<String, String>, String) {
+) -> HashMap<String, String> {
     let mut extra = HashMap::new();
     if let Some(spec) = crate::connection_manifest::provider_spec(provider_type) {
         let raw_protocol = profile
@@ -665,6 +660,25 @@ pub fn profile_connection_extra(
             extra.insert("provider_id".into(), id.into());
         }
     }
+    extra
+}
+
+/// The provider options of a saved profile and the host to connect to, for a
+/// surface that connects a profile without a form: the profile's own options
+/// (bucket, region, endpoint, container, key path, profile id, ...) plus the
+/// per-protocol defaults a profile leaves implicit. Azure stores its container
+/// as `bucket`; an S3 preset may store only a bucket and its provider id, the
+/// endpoint and region coming from the preset (and the host from the endpoint
+/// when the profile has none); MEGA defaults to the native client.
+///
+/// The MCP pool and AeroCloud both build their connection here, so a profile
+/// reaches the provider the same way through either.
+pub fn profile_connection_extra(
+    profile: &serde_json::Value,
+    provider_type: ProviderType,
+    host: &str,
+) -> (HashMap<String, String>, String) {
+    let mut extra = seeded_profile_options(profile, provider_type);
     apply_profile_options(&mut extra, profile);
     // A profile without a `protocol` field still gets the FTP TLS default of
     // the type it connects as.
