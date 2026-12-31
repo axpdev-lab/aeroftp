@@ -5383,7 +5383,7 @@ fn webdav_is_local_bridge(host: &str, port: u32) -> bool {
 /// offline export cannot probe, so it writes the bridges' default, plain
 /// HTTP, and a note says where to change it. Elsewhere the GUI keeps the
 /// user's choice in `options.webdavScheme` (`tls_mode` after normalization);
-/// without one, port 80 is HTTP and the rest HTTPS.
+/// automatic mode follows WebDavConfig::opened_url, including private hosts.
 fn webdav_export_scheme(
     host: &str,
     port: u32,
@@ -5399,7 +5399,9 @@ fn webdav_export_scheme(
     match saved.as_deref() {
         Some("http") => "http",
         Some("https") => "https",
+        _ if matches!(port, 0 | 443) => "https",
         _ if port == 80 => "http",
+        _ if crate::providers::WebDavConfig::is_local_or_filen_host(host) => "http",
         _ => "https",
     }
 }
@@ -18353,6 +18355,48 @@ token = {\"access_token\":\"acc\",\"token_type\":\"Zoho-oauthtoken\",\"refresh_t
         let secrets = result.provider_secrets.get(&id).expect("the app");
         assert_eq!(secrets.oauth_client_id.as_deref(), Some("my-app"));
         assert_eq!(secrets.oauth_client_secret.as_deref(), Some("my-secret"));
+    }
+
+    #[test]
+    fn webdav_auto_scheme_matches_native_on_private_hosts() {
+        for (host, port, expected) in [
+            ("192.168.1.5:5005/team", 80, "http://192.168.1.5:5005/team"),
+            ("192.168.1.5/team", 443, "https://192.168.1.5/team"),
+            ("192.168.1.5/team", 5005, "http://192.168.1.5:5005/team"),
+            ("192.168.1.5/team", 0, "https://192.168.1.5/team"),
+            ("192.168.1.5/team", 80, "http://192.168.1.5/team"),
+            (
+                "192.168.1.5.example/team",
+                5005,
+                "https://192.168.1.5.example:5005/team",
+            ),
+        ] {
+            for options in [
+                serde_json::json!({}),
+                serde_json::json!({"webdavScheme":"auto"}),
+            ] {
+                let profile = server_with("dav", "webdav", host, port, None, options);
+                let native =
+                    webdav_connect_url("custom-webdav", host, port, &profile.username).unwrap();
+                assert_eq!(native, expected);
+                let (_, conf) = export_to_string(&[profile], "private-dav");
+                let sections = parse_rclone_conf(&conf);
+                assert_eq!(sections["dav"]["url"], native, "{host} on {port}");
+            }
+        }
+        let tls = server_with(
+            "dav",
+            "webdav",
+            "192.168.1.5/team",
+            5005,
+            None,
+            serde_json::json!({"webdavScheme":"https"}),
+        );
+        let (_, conf) = export_to_string(&[tls], "private-dav-tls");
+        assert_eq!(
+            parse_rclone_conf(&conf)["dav"]["url"],
+            "https://192.168.1.5:5005/team"
+        );
     }
 
     #[test]
