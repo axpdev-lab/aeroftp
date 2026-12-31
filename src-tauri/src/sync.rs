@@ -295,13 +295,15 @@ pub struct CompareOptions {
     /// Compare by size
     pub compare_size: bool,
     /// Compare by checksum (slower but accurate). Best-effort by default: when a
-    /// checksum is unavailable on either side the comparison falls back to
-    /// size/timestamp (see `strict_checksum`).
+    /// checksum is unavailable on either side, or the two are of different
+    /// algorithms, the comparison falls back to size/timestamp (see
+    /// `strict_checksum`).
     pub compare_checksum: bool,
     /// CHECKSUM-01: when set together with `compare_checksum`, a missing checksum
-    /// on either side is reported as a `Conflict` instead of silently degrading to
-    /// size/timestamp, so "I asked for checksum comparison" never quietly becomes
-    /// "I compared sizes". Default false preserves the best-effort behavior.
+    /// on either side, or two of different algorithms, is reported as a
+    /// `Conflict` instead of silently degrading to size/timestamp, so "I asked
+    /// for checksum comparison" never quietly becomes "I compared sizes".
+    /// Default false preserves the best-effort behavior.
     #[serde(default)]
     pub strict_checksum: bool,
     /// Patterns to exclude (e.g., "node_modules", ".git")
@@ -1101,6 +1103,27 @@ pub fn compare_timestamps(
     }
 }
 
+/// Whether the digests of a pair are equal, or `None` when they cannot tell:
+/// one is missing, they are of different algorithms (the local walk hashes
+/// with SHA-256, S3 answers MD5), the algorithm is not named or not known, or
+/// a value is not a hex digest of its length.
+fn digests_equal(local: &FileInfo, remote: &FileInfo) -> Option<bool> {
+    fn known(info: &FileInfo) -> Option<(usize, &str)> {
+        let hex = info.checksum.as_deref()?;
+        // The length of the digest stands for its algorithm.
+        let len = match info.checksum_alg.as_deref()?.to_ascii_lowercase().as_str() {
+            "sha256" | "sha-256" => 64,
+            "sha1" | "sha-1" => 40,
+            "md5" => 32,
+            _ => return None,
+        };
+        (hex.len() == len && hex.bytes().all(|c| c.is_ascii_hexdigit())).then_some((len, hex))
+    }
+    let (local_len, local_hex) = known(local)?;
+    let (remote_len, remote_hex) = known(remote)?;
+    (local_len == remote_len).then(|| local_hex.eq_ignore_ascii_case(remote_hex))
+}
+
 /// Compare a single file pair and determine status
 pub fn compare_file_pair(
     local: Option<&FileInfo>,
@@ -1124,44 +1147,23 @@ pub fn compare_file_pair(
 
             // ──── Checksum Comparison (when enabled) ────
             // Local file checksums are computed via SHA-256 in get_local_files_recursive
-            // when options.compare_checksum is true. Remote checksums are provider-dependent
-            // and may not always be available.
+            // when options.compare_checksum is true. Remote checksums are provider-dependent:
+            // they may be missing, or of another algorithm.
             if options.compare_checksum {
-                match (&l.checksum, &r.checksum) {
-                    (Some(l_hash), Some(r_hash)) => {
-                        if l_hash == r_hash {
-                            return SyncStatus::Identical;
-                        }
-                        // Hashes differ - determine which is newer by timestamp
-                        if options.compare_timestamp {
-                            return compare_timestamps(
-                                l.modified,
-                                r.modified,
-                                options.modify_window,
-                            )
+                match digests_equal(l, r) {
+                    Some(true) => return SyncStatus::Identical,
+                    // Different content: the timestamps say which is newer.
+                    Some(false) if options.compare_timestamp => {
+                        return compare_timestamps(l.modified, r.modified, options.modify_window)
                             .unwrap_or(SyncStatus::Conflict);
-                        } else {
-                            // No timestamp comparison, but hashes differ
-                            return SyncStatus::Conflict;
-                        }
                     }
-                    (None, None) => {
-                        // CHECKSUM-01: in strict mode an unavailable checksum is a
-                        // conflict, not a silent downgrade to size/timestamp.
-                        if options.strict_checksum {
-                            return SyncStatus::Conflict;
-                        }
-                        // Best-effort: checksums not available, fall through to
-                        // size/timestamp.
-                    }
-                    _ => {
-                        // One side has a checksum, the other does not.
-                        if options.strict_checksum {
-                            return SyncStatus::Conflict;
-                        }
-                        // Best-effort: can't use checksum comparison, fall through
-                        // to size/timestamp.
-                    }
+                    Some(false) => return SyncStatus::Conflict,
+                    // CHECKSUM-01: in strict mode a pair the checksums cannot
+                    // decide is a conflict, not a silent downgrade to
+                    // size/timestamp.
+                    None if options.strict_checksum => return SyncStatus::Conflict,
+                    // Best-effort: fall through to size/timestamp.
+                    None => {}
                 }
             }
 
@@ -1292,10 +1294,8 @@ pub fn generate_sync_reason(
                 if l.size != r.size {
                     parts.push(format!("local: {} bytes, remote: {} bytes", l.size, r.size));
                 }
-                if let (Some(lc), Some(rc)) = (&l.checksum, &r.checksum) {
-                    if lc != rc {
-                        parts.push("checksums differ".to_string());
-                    }
+                if digests_equal(l, r) == Some(false) {
+                    parts.push("checksums differ".to_string());
                 }
                 parts.join(", ")
             } else {
@@ -6189,29 +6189,10 @@ fn current_pair_converged(local: &FileInfo, remote: &FileInfo, options: &Compare
         return local.is_dir && remote.is_dir;
     }
     if options.compare_checksum {
-        match (&local.checksum, &remote.checksum) {
-            (Some(left), Some(right)) => {
-                let algorithm = local
-                    .checksum_alg
-                    .as_deref()
-                    .zip(remote.checksum_alg.as_deref());
-                return algorithm.is_some_and(|(a, b)| {
-                    let len = match a.to_ascii_lowercase().as_str() {
-                        "sha256" | "sha-256" => 64,
-                        "sha1" | "sha-1" => 40,
-                        "md5" => 32,
-                        _ => return false,
-                    };
-                    a.eq_ignore_ascii_case(b)
-                        && left.len() == len
-                        && right.len() == len
-                        && left.bytes().all(|c| c.is_ascii_hexdigit())
-                        && right.bytes().all(|c| c.is_ascii_hexdigit())
-                        && left.eq_ignore_ascii_case(right)
-                });
-            }
-            _ if options.strict_checksum => return false,
-            _ => {}
+        match digests_equal(local, remote) {
+            Some(equal) => return equal,
+            None if options.strict_checksum => return false,
+            None => {}
         }
     }
     options.compare_size
@@ -15954,6 +15935,155 @@ mod tests {
             compare_file_pair(Some(&grown), Some(&remote), &opts),
             SyncStatus::LocalNewer
         );
+    }
+
+    fn hashed(info: FileInfo, alg: Option<&str>, hex: &str) -> FileInfo {
+        FileInfo {
+            checksum: Some(hex.to_string()),
+            checksum_alg: alg.map(str::to_string),
+            ..info
+        }
+    }
+
+    fn by_checksum(compare_timestamp: bool, strict_checksum: bool) -> CompareOptions {
+        CompareOptions {
+            compare_timestamp,
+            compare_checksum: true,
+            strict_checksum,
+            ..CompareOptions::default()
+        }
+    }
+
+    /// Two digests of one algorithm decide the pair, whatever the case of the
+    /// digest and the spelling of the algorithm.
+    #[test]
+    fn compare_file_pair_decides_on_digests_of_one_algorithm() {
+        let now = Some(Utc::now());
+        let sha = "ab".repeat(32);
+        let local = hashed(mk_file_info("a", 5, now), Some("sha256"), &sha);
+        let same = hashed(
+            mk_file_info("a", 5, now),
+            Some("SHA-256"),
+            &sha.to_uppercase(),
+        );
+        let other = hashed(mk_file_info("a", 5, now), Some("sha256"), &"cd".repeat(32));
+        for strict in [false, true] {
+            for times in [false, true] {
+                let opts = by_checksum(times, strict);
+                assert_eq!(
+                    compare_file_pair(Some(&local), Some(&same), &opts),
+                    SyncStatus::Identical,
+                    "{opts:?}"
+                );
+                assert_eq!(
+                    compare_file_pair(Some(&local), Some(&other), &opts),
+                    SyncStatus::Conflict,
+                    "{opts:?}"
+                );
+            }
+        }
+        let newer = FileInfo {
+            modified: now.map(|t| t + chrono::Duration::seconds(60)),
+            ..other
+        };
+        assert_eq!(
+            compare_file_pair(Some(&local), Some(&newer), &by_checksum(true, false)),
+            SyncStatus::RemoteNewer
+        );
+    }
+
+    /// The local side is hashed with SHA-256, while S3 answers MD5 and
+    /// ownCloud may answer SHA-1. Two digests of different algorithms, or of
+    /// one nobody named, say nothing about the content: the pair is compared
+    /// as if one side had no digest.
+    #[test]
+    fn compare_file_pair_ignores_digests_it_cannot_compare() {
+        let now = Some(Utc::now());
+        let sha = "ab".repeat(32);
+        let local = hashed(mk_file_info("a", 5, now), Some("sha256"), &sha);
+        for (alg, hex) in [
+            (Some("md5"), "ab".repeat(16)),
+            (Some("sha1"), "ab".repeat(20)),
+            (Some("dropbox"), "cd".repeat(32)),
+            (None, "cd".repeat(32)),
+            // The same text under another name is no proof of equality.
+            (None, sha.clone()),
+            // Named SHA-256, but not a digest of that length.
+            (Some("sha256"), "ab".repeat(16)),
+        ] {
+            let remote = |size, modified| hashed(mk_file_info("a", size, modified), alg, &hex);
+            let status = |remote: &FileInfo, opts: &CompareOptions| {
+                compare_file_pair(Some(&local), Some(remote), opts)
+            };
+            let later = now.map(|t| t + chrono::Duration::seconds(60));
+
+            // `backup` and `remote_backup`: no timestamps.
+            let backup = by_checksum(false, false);
+            assert_eq!(
+                status(&remote(5, now), &backup),
+                SyncStatus::Identical,
+                "{alg:?}"
+            );
+            assert_eq!(
+                status(&remote(6, now), &backup),
+                SyncStatus::SizeMismatch,
+                "{alg:?}"
+            );
+
+            let timed = by_checksum(true, false);
+            assert_eq!(
+                status(&remote(5, now), &timed),
+                SyncStatus::Identical,
+                "{alg:?}"
+            );
+            assert_eq!(
+                status(&remote(6, now), &timed),
+                SyncStatus::SizeMismatch,
+                "{alg:?}"
+            );
+            assert_eq!(
+                status(&remote(5, later), &timed),
+                SyncStatus::RemoteNewer,
+                "{alg:?}"
+            );
+
+            for times in [false, true] {
+                let strict = by_checksum(times, true);
+                let remote = remote(5, now);
+                assert_eq!(status(&remote, &strict), SyncStatus::Conflict, "{alg:?}");
+                let reason =
+                    generate_sync_reason(&SyncStatus::Conflict, Some(&local), Some(&remote), false);
+                assert!(!reason.contains("checksums differ"), "{alg:?}: {reason}");
+            }
+        }
+    }
+
+    /// Both sides moved away from the baseline and are the same file again. A
+    /// digest that cannot be compared must not hide that, just as a missing
+    /// one does not.
+    #[test]
+    fn an_incomparable_digest_converges_like_a_missing_one() {
+        let now = DateTime::<Utc>::from_timestamp(1_750_000_000, 0);
+        let local = hashed(mk_file_info("a", 5, now), Some("sha256"), &"ab".repeat(32));
+        let md5 = hashed(mk_file_info("a", 5, now), Some("md5"), &"ab".repeat(16));
+        let missing = mk_file_info("a", 5, now);
+        for remote in [&md5, &missing] {
+            assert!(current_pair_converged(
+                &local,
+                remote,
+                &by_checksum(true, false)
+            ));
+            assert!(!current_pair_converged(
+                &local,
+                remote,
+                &by_checksum(true, true)
+            ));
+            assert!(!current_pair_converged(
+                &local,
+                remote,
+                &by_checksum(false, false)
+            ));
+        }
     }
 
     /// The decisions under the default window (2 s): what the MCP walk uses

@@ -40335,6 +40335,94 @@ mod connect_install_cancel_tests {
         assert_eq!(inventory.files[0].checksum_hex, Some("ab".repeat(32)));
     }
 
+    /// S3 answers the MD5 of a single-part object and the local walk hashes
+    /// with SHA-256: the `backup` profile called every such pair a conflict.
+    #[tokio::test]
+    async fn a_backup_compare_does_not_mistake_an_s3_md5_for_other_content() {
+        // "hello": its MD5 is the ETag of a single-part PUT.
+        const ETAG: &str = "\"5d41402abc4b2a76b9719d911017c592\"";
+        const LISTING: &str = "<ListBucketResult><Name>b</Name><IsTruncated>false</IsTruncated>\
+            <Contents><Key>a.txt</Key><Size>5</Size>\
+            <LastModified>2026-09-06T20:11:32.000Z</LastModified></Contents></ListBucketResult>";
+        let app = axum::Router::new().fallback(axum::routing::any(
+            |request: axum::extract::Request| async move {
+                let head = request.method() == axum::http::Method::HEAD;
+                let answer = axum::http::Response::builder();
+                if head {
+                    answer
+                        .header("content-length", "5")
+                        .header("etag", ETAG)
+                        .body(axum::body::Body::empty())
+                } else {
+                    answer.body(axum::body::Body::from(LISTING))
+                }
+                .unwrap()
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await });
+
+        let mut s3 = crate::providers::S3Provider::new(crate::providers::S3Config {
+            endpoint: Some(endpoint),
+            region: "us-east-1".to_string(),
+            access_key_id: "key".to_string(),
+            secret_access_key: secrecy::SecretString::from("secret".to_string()),
+            session_token: None,
+            role_arn: None,
+            role_external_id: None,
+            role_session_name: None,
+            role_duration_seconds: None,
+            role_mfa_serial: None,
+            role_mfa_token_code: None,
+            bucket: "b".to_string(),
+            prefix: None,
+            path_style: true,
+            storage_class: None,
+            sse_mode: None,
+            sse_kms_key_id: None,
+            verify_cert: true,
+            allow_cleartext_endpoint: false,
+            skip_dir_markers: false,
+            filen_desktop_bridge: false,
+        })
+        .unwrap();
+        s3.connect().await.unwrap();
+        let state = ProviderState::new();
+        install_connected_provider(&state, Box::new(s3), Some("S3".into()), None)
+            .await
+            .unwrap();
+        let epoch = state.gui_target_epoch.load(Ordering::SeqCst);
+        assert!(resolve_provider_list_session_model(&state.provider, 8)
+            .await
+            .is_clone_pool());
+        let inventory = compared(&state, epoch, true).await.unwrap();
+        let remote = compare_inventory_rows("/", inventory.files, inventory.directories).unwrap();
+        assert_eq!(remote["a.txt"].checksum_alg.as_deref(), Some("md5"));
+
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("a.txt"), "hello").unwrap();
+        let root = folder.path().to_str().unwrap();
+        let (local, _, _) =
+            crate::get_local_files_recursive_checked(root, root, &[], true, None, None, None)
+                .await
+                .unwrap();
+        assert_eq!(local["a.txt"].checksum_alg.as_deref(), Some("sha256"));
+
+        let backup = crate::sync::SyncProfile::backup();
+        let options = crate::sync::CompareOptions {
+            compare_timestamp: backup.compare_timestamp,
+            compare_size: backup.compare_size,
+            compare_checksum: backup.compare_checksum,
+            direction: backup.direction,
+            ..Default::default()
+        };
+        let report = crate::sync::classify_with_summary(local, remote, &options, None);
+        server.abort();
+        assert!(report.differences.is_empty(), "{:?}", report.differences);
+        assert_eq!(report.summary.identical_count, 1);
+    }
+
     /// A clear answers the target it left: the page goes on with that one, not
     /// with what it would read after another overlay took its place.
     #[tokio::test]
