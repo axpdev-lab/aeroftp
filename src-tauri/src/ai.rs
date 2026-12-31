@@ -808,8 +808,21 @@ pub(crate) async fn read_response_text_bounded(
     response: reqwest::Response,
     limit: usize,
 ) -> Result<String, AIError> {
+    let content_type = response.headers().get(http::header::CONTENT_TYPE).cloned();
     let bytes = read_response_bytes_bounded(response, limit).await?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    // Decode with reqwest's own text decoder on an in-memory response: no second
+    // HTTP request, full charset/BOM/quoted-parameter parity, byte cap already met.
+    let mut builder = http::Response::builder();
+    if let Some(value) = content_type {
+        builder = builder.header(http::header::CONTENT_TYPE, value);
+    }
+    let in_memory = builder
+        .body(bytes)
+        .map_err(|e| AIError::InvalidResponse(format!("Invalid response header: {e}")))?;
+    reqwest::Response::from(in_memory)
+        .text()
+        .await
+        .map_err(|e| AIError::Request(e.without_url()))
 }
 
 pub(crate) async fn read_response_json_bounded<T: serde::de::DeserializeOwned>(
@@ -3194,5 +3207,113 @@ mod bounded_reply_tests {
             join_server(server).await;
             assert_eq!(answer.content, pad);
         }
+    }
+
+    async fn bounded_vs_reqwest_text(content_type: Option<&str>, body: &[u8]) -> (String, String) {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let head = |length: usize| {
+            let content_type = match content_type {
+                Some(value) => format!("Content-Type: {value}\r\n"),
+                None => String::new(),
+            };
+            format!(
+                "HTTP/1.1 200 OK\r\n{content_type}Content-Length: {length}\r\nConnection: close\r\n\r\n"
+            )
+        };
+        let (base, server) = one_response(head(body.len()), body.to_vec(), false).await;
+        let response = client.get(&base).send().await.unwrap();
+        let bounded = read_response_text_bounded(response, body.len())
+            .await
+            .unwrap();
+        join_server(server).await;
+
+        let (base, server) = one_response(head(body.len()), body.to_vec(), false).await;
+        let reference = client
+            .get(&base)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        join_server(server).await;
+        (bounded, reference)
+    }
+
+    #[tokio::test]
+    async fn utf8_bom_is_stripped_and_matches_reqwest_text() {
+        let clean = "Hello, monde! Euro sign: € and accents: éà";
+        let mut with_bom = b"\xEF\xBB\xBF".to_vec();
+        with_bom.extend_from_slice(clean.as_bytes());
+
+        for content_type in [Some("text/plain; charset=utf-8"), Some("text/plain"), None] {
+            let (bounded, reference) = bounded_vs_reqwest_text(content_type, &with_bom).await;
+            assert_eq!(bounded, clean, "{content_type:?}");
+            assert_eq!(reference, clean, "{content_type:?}");
+            assert!(!bounded.starts_with('\u{FEFF}'));
+
+            let (plain, plain_ref) = bounded_vs_reqwest_text(content_type, clean.as_bytes()).await;
+            assert_eq!(plain, plain_ref);
+            assert_eq!(plain, clean);
+        }
+    }
+
+    #[tokio::test]
+    async fn windows_1252_and_iso_8859_1_match_reqwest_text_and_keep_the_byte_cap() {
+        // Includes smart quotes, euro sign, en-dash and Latin-1 letters/currency.
+        let raw = [0x22u8, 0x93, 0x94, 0x80, 0x96, 0xE9, 0xA3, 0xB0];
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        for content_type in [
+            "text/plain; charset=windows-1252",
+            "text/plain; charset=iso-8859-1",
+            "text/plain; charset=\"windows-1252\"",
+            "text/plain; CHARSET=WINDOWS-1252",
+        ] {
+            let (bounded, reference) = bounded_vs_reqwest_text(Some(content_type), &raw).await;
+            assert_eq!(bounded, reference, "{content_type}");
+            assert_eq!(
+                bounded,
+                "\u{0022}\u{201C}\u{201D}\u{20AC}\u{2013}\u{00E9}\u{00A3}\u{00B0}"
+            );
+
+            // One byte less than the raw length still trips the byte cap.
+            let (base, server) = one_response(
+                content_length_head("200 OK", raw.len(), content_type),
+                raw.to_vec(),
+                false,
+            )
+            .await;
+            let response = client.get(&base).send().await.unwrap();
+            let error = read_response_text_bounded(response, raw.len() - 1)
+                .await
+                .unwrap_err();
+            join_server(server).await;
+            assert!(error.to_string().contains(OVER_LIMIT), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn quoted_charset_trap_and_bom_overrides_match_reqwest_text() {
+        // A naive split on ';' would mistake the quoted note for a charset param.
+        let trap = r#"text/plain; note="x;charset=windows-1252;y"; charset=utf-8"#;
+        let (bounded, reference) = bounded_vs_reqwest_text(Some(trap), b"\xC3\xA9").await;
+        assert_eq!(bounded, reference);
+        assert_eq!(bounded, "\u{00E9}");
+
+        // UTF-16LE BOM selects UTF-16LE even with a charset=utf-8 header.
+        for content_type in [Some("text/plain; charset=utf-8"), None] {
+            let (bounded, reference) =
+                bounded_vs_reqwest_text(content_type, b"\xFF\xFE\x41\x00").await;
+            assert_eq!(bounded, reference);
+            assert_eq!(bounded, "A");
+        }
+
+        // UTF-8 BOM overrides a discordant windows-1252 charset declaration.
+        let discordant = b"\xEF\xBB\xBF\xC3\xA9";
+        let (bounded, reference) =
+            bounded_vs_reqwest_text(Some("text/plain; charset=windows-1252"), discordant).await;
+        assert_eq!(bounded, reference);
+        assert_eq!(bounded, "\u{00E9}");
     }
 }
