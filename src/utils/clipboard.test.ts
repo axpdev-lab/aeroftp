@@ -158,14 +158,37 @@ describe('copySecret and copyText commands', () => {
         expect(invokeMock).toHaveBeenCalledWith('copy_to_clipboard', { text: 'https://example.org/share' });
     });
 
-    it('copySecret falls back to the web clipboard only when native invoke fails', async () => {
-        invokeMock.mockRejectedValueOnce(new Error('native unavailable'));
-        const webWrite = vi.fn().mockResolvedValue(undefined);
-        vi.stubGlobal('navigator', { clipboard: { writeText: webWrite } });
-        await copySecret('fallback-secret');
-        expect(invokeMock).toHaveBeenCalledWith('copy_secret_to_clipboard', { text: 'fallback-secret', clearAfterSecs: 30 });
-        expect(webWrite).toHaveBeenCalledWith('fallback-secret');
-        expect(invokeMock).toHaveBeenCalledTimes(1);
+    it('copySecret falls back to the web clipboard and clears it after the delay if unchanged', async () => {
+        vi.useFakeTimers();
+        try {
+            invokeMock.mockRejectedValueOnce(new Error('native unavailable'));
+            const webWrite = vi.fn().mockResolvedValue(undefined);
+            const webRead = vi.fn().mockResolvedValue('fallback-secret');
+            vi.stubGlobal('navigator', { clipboard: { writeText: webWrite, readText: webRead } });
+            await copySecret('fallback-secret', 30);
+            expect(invokeMock).toHaveBeenCalledWith('copy_secret_to_clipboard', { text: 'fallback-secret', clearAfterSecs: 30 });
+            expect(webWrite).toHaveBeenCalledWith('fallback-secret');
+            await vi.advanceTimersByTimeAsync(30_000);
+            expect(webRead).toHaveBeenCalledTimes(1);
+            expect(webWrite).toHaveBeenLastCalledWith('');
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('copySecret fallback preserves newer clipboard content when replaced before timer fires', async () => {
+        vi.useFakeTimers();
+        try {
+            invokeMock.mockRejectedValueOnce(new Error('native unavailable'));
+            const webWrite = vi.fn().mockResolvedValue(undefined);
+            const webRead = vi.fn().mockResolvedValue('https://example.org/other');
+            vi.stubGlobal('navigator', { clipboard: { writeText: webWrite, readText: webRead } });
+            await copySecret('fallback-secret', 30);
+            await vi.advanceTimersByTimeAsync(30_000);
+            expect(webWrite).toHaveBeenCalledTimes(1);
+        } finally {
+            vi.useRealTimers();
+        }
     });
 
     it('copySecret rejects when both native and web paths fail', async () => {

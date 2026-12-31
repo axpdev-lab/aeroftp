@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { Eye, EyeOff, Loader2, AlertTriangle } from 'lucide-react';
 import { useTranslation } from '../i18n';
@@ -15,32 +15,54 @@ export const CryptoLabTab: React.FC = () => {
     const [password, setPassword] = useState('');
     const [showPassword, setShowPassword] = useState(false);
     const [output, setOutput] = useState('');
+    const [outputIsSecret, setOutputIsSecret] = useState(false);
     const [loading, setLoading] = useState(false);
     const [error, setError] = useState('');
+    const requestSeqRef = useRef(0);
+
+    const switchMode = useCallback((nextMode: 'encrypt' | 'decrypt') => {
+        requestSeqRef.current += 1;
+        setMode(nextMode);
+        setInput('');
+        setOutput('');
+        setOutputIsSecret(false);
+        setError('');
+        setLoading(false);
+    }, []);
 
     const execute = useCallback(async () => {
         setError('');
         setOutput('');
+        setOutputIsSecret(false);
         if (!input.trim()) { setError(t('cyberTools.cryptoNoInput')); return; }
         if (!password) { setError(t('cyberTools.cryptoNoPassword')); return; }
 
+        const seq = ++requestSeqRef.current;
+        const opMode = mode;
         setLoading(true);
         try {
-            if (mode === 'encrypt') {
+            if (opMode === 'encrypt') {
                 const result: string = await invoke('crypto_encrypt_text', {
                     plaintext: input, password, algorithm
                 });
+                if (requestSeqRef.current !== seq) return;
                 setOutput(result);
+                setOutputIsSecret(false);
             } else {
                 const result: string = await invoke('crypto_decrypt_text', {
                     encoded: input.trim(), password
                 });
+                if (requestSeqRef.current !== seq) return;
                 setOutput(result);
+                setOutputIsSecret(true);
             }
         } catch (e) {
+            if (requestSeqRef.current !== seq) return;
             setError(String(e));
         }
-        setLoading(false);
+        if (requestSeqRef.current === seq) {
+            setLoading(false);
+        }
     }, [mode, algorithm, input, password, t]);
 
     return (
@@ -49,10 +71,10 @@ export const CryptoLabTab: React.FC = () => {
 
             {/* Mode */}
             <div className="flex gap-2">
-                <PillButton active={mode === 'encrypt'} onClick={() => { setMode('encrypt'); setInput(''); setOutput(''); setError(''); }}>
+                <PillButton active={mode === 'encrypt'} onClick={() => switchMode('encrypt')}>
                     {t('cyberTools.cryptoEncrypt')}
                 </PillButton>
-                <PillButton active={mode === 'decrypt'} onClick={() => { setMode('decrypt'); setInput(''); setOutput(''); setError(''); }}>
+                <PillButton active={mode === 'decrypt'} onClick={() => switchMode('decrypt')}>
                     {t('cyberTools.cryptoDecrypt')}
                 </PillButton>
             </div>
@@ -127,7 +149,7 @@ export const CryptoLabTab: React.FC = () => {
                         <code className="flex-1 px-3 py-2 text-xs font-mono rounded bg-gray-50 dark:bg-gray-900 text-gray-800 dark:text-gray-200 break-all border border-gray-200 dark:border-gray-700 select-all max-h-40 overflow-y-auto">
                             {output}
                         </code>
-                        <CopyButton text={output} label={t('cyberTools.cryptoCopy')} secret={mode === 'decrypt'} />
+                        <CopyButton text={output} label={t('cyberTools.cryptoCopy')} secret={outputIsSecret} />
                     </div>
                 </div>
             )}

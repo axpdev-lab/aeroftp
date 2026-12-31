@@ -16,18 +16,25 @@
 //! XWayland, which takes the write at any time, so it clears the clipboard and
 //! writes for a window in the background.
 
+/// Serializes application clipboard writes (including GTK writes) with
+/// delayed secret-clear ownership checks and clears, so a pending timer can
+/// never interleave with a new copy and erase newer clipboard content, and
+/// each write assigns its generation token atomically with the write itself.
+static CLIPBOARD_OP_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Put `text` on the clipboard, done when this returns.
 ///
 /// One write: a second one from a thread of its own could put a copied secret
 /// back after the user had replaced it. It blocks, so call it from the
 /// blocking pool and never from the main thread, which does the GTK write.
 pub fn write_text(text: String) -> Result<(), String> {
-    write_text_raw(text)?;
-    // Any new clipboard write from AeroFTP supersedes an earlier pending
-    // secret-clear timer, so a non-secret link copied seconds later cannot be
-    // wiped by the Wayland background-read fallback.
-    SECRET_CLEAR_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    Ok(())
+    write_text_returning_generation(text).map(|_| ())
+}
+
+fn write_text_returning_generation(text: String) -> Result<u64, String> {
+    serialized_write_with_generation(&CLIPBOARD_OP_LOCK, &SECRET_CLEAR_GENERATION, || {
+        write_text_raw(text)
+    })
 }
 
 fn write_text_raw(text: String) -> Result<(), String> {
@@ -128,21 +135,40 @@ fn with_kept_arboard<T>(
     written
 }
 
-fn read_with_arboard() -> Result<String, String> {
-    with_kept_arboard(|clipboard| {
-        clipboard
-            .get_text()
-            .map_err(|e| format!("Clipboard read failed: {}", e))
-    })
+/// Result of reading the clipboard back before a delayed secret clear.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ClipboardRead {
+    /// Clipboard currently holds UTF-8 text.
+    Text(String),
+    /// Clipboard is empty or holds non-text data (for example an image or file)
+    /// that definitely cannot be the copied text secret.
+    NotText,
+    /// Clipboard could not be read (for example a background Wayland window
+    /// whose compositor refuses reads).
+    Unavailable(String),
+}
+
+fn read_with_arboard() -> ClipboardRead {
+    let mut kept = CLIPBOARD
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(clipboard) = kept.as_mut() else {
+        return ClipboardRead::Unavailable("Clipboard connection not initialized".to_string());
+    };
+    match clipboard.get_text() {
+        Ok(text) => ClipboardRead::Text(text),
+        Err(arboard::Error::ContentNotAvailable) => ClipboardRead::NotText,
+        Err(err) => ClipboardRead::Unavailable(format!("Clipboard read failed: {err}")),
+    }
 }
 
 const DEFAULT_SECRET_CLEAR_SECS: u64 = 30;
 const MIN_SECRET_CLEAR_SECS: u64 = 1;
 const MAX_SECRET_CLEAR_SECS: u64 = 300;
 
-/// Monotonic generation of the last secret copy. Any pending timer whose
+/// Monotonic generation of the last clipboard write. Any pending timer whose
 /// generation is no longer current is a no-op, so an older timer can never
-/// clear a newer secret or restart a newer countdown.
+/// clear a newer secret or a non-secret copy made in the meantime.
 static SECRET_CLEAR_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn normalize_secret_clear_secs(clear_after_secs: Option<u64>) -> u64 {
@@ -153,19 +179,19 @@ fn normalize_secret_clear_secs(clear_after_secs: Option<u64>) -> u64 {
 
 /// Whether the clipboard should be cleared given what reading it returned.
 ///
-/// On a successful read we clear only when the text still equals the copied
-/// secret, so anything the user copied meanwhile is preserved. On a failed
-/// read (for example a background window on Wayland where clipboard read is
-/// refused, or an empty/non-text selection) we clear anyway as a deliberate
-/// fallback: otherwise a copied secret could sit on the clipboard forever on
-/// the exact compositors where background reads fail.
-fn should_clear_from_read(secret: &str, read: &Result<String, String>) -> bool {
+/// On `Text(current)` we clear only when it still equals the copied secret.
+/// On `NotText` (image/file/empty) the clipboard no longer holds our secret,
+/// so we do not erase the user's non-text item. On `Unavailable` (for example
+/// a Wayland compositor refusing background reads) we clear anyway as a
+/// deliberate fallback so a copied secret cannot sit on the clipboard forever.
+fn should_clear_from_read(secret: &str, read: &ClipboardRead) -> bool {
     if secret.is_empty() {
         return false;
     }
     match read {
-        Ok(current) => current == secret,
-        Err(_) => true,
+        ClipboardRead::Text(current) => current == secret,
+        ClipboardRead::NotText => false,
+        ClipboardRead::Unavailable(_) => true,
     }
 }
 
@@ -177,7 +203,7 @@ fn run_secret_clear_check<R, C>(
     clear_clipboard: C,
 ) -> Result<bool, String>
 where
-    R: FnOnce() -> Result<String, String>,
+    R: FnOnce() -> ClipboardRead,
     C: FnOnce() -> Result<(), String>,
 {
     if secret.is_empty() || expected_generation != current_generation() {
@@ -185,7 +211,7 @@ where
     }
     let read = read_current();
     // Re-check after the (potentially slow) read: a new copy may have landed
-    // on another thread while we were reading the clipboard.
+    // if called outside the serialized lock.
     if expected_generation != current_generation() {
         return Ok(false);
     }
@@ -196,13 +222,62 @@ where
     Ok(true)
 }
 
+/// Serialized write transaction used by `write_secret_with_clear` and tests:
+/// holds `op_lock` across the write and generation assignment so concurrent
+/// writes always receive generations in exact write order.
+fn serialized_write_with_generation<W>(
+    op_lock: &std::sync::Mutex<()>,
+    generation_counter: &std::sync::atomic::AtomicU64,
+    write: W,
+) -> Result<u64, String>
+where
+    W: FnOnce() -> Result<(), String>,
+{
+    let _guard = op_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    write()?;
+    Ok(generation_counter
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        .wrapping_add(1))
+}
+
+/// Serialized clear check used by the timer and tests: holds `op_lock` across
+/// the ownership check and clear so no application write can interleave
+/// between them.
+fn serialized_secret_clear_check<R, C>(
+    op_lock: &std::sync::Mutex<()>,
+    expected_generation: u64,
+    secret: &str,
+    generation_counter: &std::sync::atomic::AtomicU64,
+    read_current: R,
+    clear_clipboard: C,
+) -> Result<bool, String>
+where
+    R: FnOnce() -> ClipboardRead,
+    C: FnOnce() -> Result<(), String>,
+{
+    let _guard = op_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    run_secret_clear_check(
+        expected_generation,
+        secret,
+        || generation_counter.load(std::sync::atomic::Ordering::SeqCst),
+        read_current,
+        clear_clipboard,
+    )
+}
+
 /// Write `text` on the clipboard and clear it after `clear_after_secs` unless
-/// it has been replaced or superseded by another secret copy.
+/// it has been replaced or superseded by another copy.
 ///
-/// The initial write uses `write_text` (GTK for an active window on Linux so
-/// Wayland browsers can paste it). The delayed clear goes through
-/// `write_with_arboard("")` directly, never GTK, because by then the user is
-/// usually in another app and Wayland drops GTK writes from background windows.
+/// The initial write uses `write_text_returning_generation` (serialized with
+/// `CLIPBOARD_OP_LOCK`, using GTK for an active window on Linux so Wayland
+/// browsers can paste it). The delayed clear also acquires `CLIPBOARD_OP_LOCK`
+/// and writes through `write_with_arboard("")` directly, never GTK, because by
+/// then the user is usually in another app and Wayland drops GTK writes from
+/// background windows.
 ///
 /// The timer runs on the app async runtime and therefore outlives the window,
 /// modal, or tab that started it. It is detached (not tied to any component)
@@ -211,22 +286,19 @@ where
 /// write is attempted, to avoid blocking shutdown on clipboard IPC.
 pub fn write_secret_with_clear(text: String, clear_after_secs: Option<u64>) -> Result<(), String> {
     if text.is_empty() {
-        SECRET_CLEAR_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         return write_text(text);
     }
-    write_text(text.clone())?;
-    let generation = SECRET_CLEAR_GENERATION
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-        .wrapping_add(1);
+    let generation = write_text_returning_generation(text.clone())?;
     let delay = std::time::Duration::from_secs(normalize_secret_clear_secs(clear_after_secs));
     let secret = zeroize::Zeroizing::new(text);
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(delay).await;
         let _ = tauri::async_runtime::spawn_blocking(move || {
-            let _ = run_secret_clear_check(
+            let _ = serialized_secret_clear_check(
+                &CLIPBOARD_OP_LOCK,
                 generation,
                 secret.as_str(),
-                || SECRET_CLEAR_GENERATION.load(std::sync::atomic::Ordering::SeqCst),
+                &SECRET_CLEAR_GENERATION,
                 read_with_arboard,
                 || write_with_arboard(String::new()),
             );
@@ -241,11 +313,13 @@ mod tests {
     #[cfg(target_os = "linux")]
     use super::goes_through_gtk;
     use super::{
-        normalize_secret_clear_secs, run_secret_clear_check, should_clear_from_read,
+        normalize_secret_clear_secs, run_secret_clear_check, serialized_secret_clear_check,
+        serialized_write_with_generation, should_clear_from_read, ClipboardRead,
         DEFAULT_SECRET_CLEAR_SECS, SECRET_CLEAR_GENERATION,
     };
     use std::cell::Cell;
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -269,18 +343,38 @@ mod tests {
     }
 
     #[test]
-    fn should_clear_only_for_matching_or_unreadable_clipboard() {
-        assert!(should_clear_from_read("pw", &Ok("pw".to_string())));
-        assert!(!should_clear_from_read("pw", &Ok("other".to_string())));
-        assert!(!should_clear_from_read("pw", &Ok(String::new())));
-        assert!(!should_clear_from_read("pw", &Ok("PW".to_string())));
+    fn should_clear_only_for_matching_or_unavailable_clipboard() {
+        assert!(should_clear_from_read(
+            "pw",
+            &ClipboardRead::Text("pw".to_string())
+        ));
+        assert!(!should_clear_from_read(
+            "pw",
+            &ClipboardRead::Text("other".to_string())
+        ));
+        assert!(!should_clear_from_read(
+            "pw",
+            &ClipboardRead::Text(String::new())
+        ));
+        assert!(!should_clear_from_read(
+            "pw",
+            &ClipboardRead::Text("PW".to_string())
+        ));
+        // Non-text item (image/file) copied after the secret must not be erased.
+        assert!(!should_clear_from_read("pw", &ClipboardRead::NotText));
         // Wayland background read refused: fall back to clearing anyway.
         assert!(should_clear_from_read(
             "pw",
-            &Err("clipboard read refused".to_string())
+            &ClipboardRead::Unavailable("clipboard read refused".to_string())
         ));
-        assert!(!should_clear_from_read("", &Ok(String::new())));
-        assert!(!should_clear_from_read("", &Err("refused".to_string())));
+        assert!(!should_clear_from_read(
+            "",
+            &ClipboardRead::Text(String::new())
+        ));
+        assert!(!should_clear_from_read(
+            "",
+            &ClipboardRead::Unavailable("refused".to_string())
+        ));
     }
 
     #[test]
@@ -290,7 +384,7 @@ mod tests {
             7,
             "old-secret",
             || 8,
-            || -> Result<String, String> { panic!("read must not run for superseded timer") },
+            || -> ClipboardRead { panic!("read must not run for superseded timer") },
             || {
                 cleared.set(true);
                 Ok(())
@@ -307,7 +401,7 @@ mod tests {
             3,
             "copied-password",
             || 3,
-            || Ok("copied-password".to_string()),
+            || ClipboardRead::Text("copied-password".to_string()),
             || {
                 cleared.set(true);
                 Ok(())
@@ -324,7 +418,24 @@ mod tests {
             3,
             "copied-password",
             || 3,
-            || Ok("https://example.org/link".to_string()),
+            || ClipboardRead::Text("https://example.org/link".to_string()),
+            || {
+                cleared.set(true);
+                Ok(())
+            },
+        );
+        assert_eq!(outcome, Ok(false));
+        assert!(!cleared.get());
+    }
+
+    #[test]
+    fn non_text_item_copied_after_secret_is_preserved() {
+        let cleared = Cell::new(false);
+        let outcome = run_secret_clear_check(
+            4,
+            "copied-password",
+            || 4,
+            || ClipboardRead::NotText,
             || {
                 cleared.set(true);
                 Ok(())
@@ -341,7 +452,7 @@ mod tests {
             4,
             "copied-password",
             || 4,
-            || Err("Wayland background read refused".to_string()),
+            || ClipboardRead::Unavailable("Wayland background read refused".to_string()),
             || {
                 cleared.set(true);
                 Ok(())
@@ -367,7 +478,7 @@ mod tests {
                     6
                 }
             },
-            || Ok("first-secret".to_string()),
+            || ClipboardRead::Text("first-secret".to_string()),
             || {
                 cleared.set(true);
                 Ok(())
@@ -378,13 +489,70 @@ mod tests {
     }
 
     #[test]
+    fn serialized_write_assigns_generation_in_write_order_and_blocks_stale_clear() {
+        let lock = Mutex::new(());
+        let counter = AtomicU64::new(0);
+        let clipboard = Mutex::new(String::new());
+
+        let gen_a = serialized_write_with_generation(&lock, &counter, || {
+            *clipboard.lock().unwrap() = "secret-a".to_string();
+            Ok(())
+        })
+        .unwrap();
+        let gen_b = serialized_write_with_generation(&lock, &counter, || {
+            *clipboard.lock().unwrap() = "secret-b".to_string();
+            Ok(())
+        })
+        .unwrap();
+        assert!(gen_b > gen_a);
+        assert_eq!(counter.load(Ordering::SeqCst), gen_b);
+
+        let cleared_a = serialized_secret_clear_check(
+            &lock,
+            gen_a,
+            "secret-a",
+            &counter,
+            || ClipboardRead::Text(clipboard.lock().unwrap().clone()),
+            || {
+                clipboard.lock().unwrap().clear();
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!cleared_a);
+        assert_eq!(*clipboard.lock().unwrap(), "secret-b");
+
+        let gen_link = serialized_write_with_generation(&lock, &counter, || {
+            *clipboard.lock().unwrap() = "https://example.org/share".to_string();
+            Ok(())
+        })
+        .unwrap();
+        assert!(gen_link > gen_b);
+
+        let cleared_b = serialized_secret_clear_check(
+            &lock,
+            gen_b,
+            "secret-b",
+            &counter,
+            || ClipboardRead::Unavailable("Wayland background read refused".to_string()),
+            || {
+                clipboard.lock().unwrap().clear();
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert!(!cleared_b);
+        assert_eq!(*clipboard.lock().unwrap(), "https://example.org/share");
+    }
+
+    #[test]
     fn empty_secret_never_clears_on_timer() {
         let cleared = Cell::new(false);
         let outcome = run_secret_clear_check(
             1,
             "",
             || 1,
-            || Ok(String::new()),
+            || ClipboardRead::Text(String::new()),
             || {
                 cleared.set(true);
                 Ok(())
@@ -400,7 +568,7 @@ mod tests {
             2,
             "secret",
             || 2,
-            || Ok("secret".to_string()),
+            || ClipboardRead::Text("secret".to_string()),
             || Err("clipboard write failed".to_string()),
         );
         assert_eq!(outcome, Err("clipboard write failed".to_string()));
