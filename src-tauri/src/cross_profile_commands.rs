@@ -333,109 +333,129 @@ impl TransferExecutor for CrossProfileExecutor {
     }
 }
 
-impl CrossProfileExecutor {
-    async fn execute_entry(&self, entry: TransferEntry) -> TransferOutcome {
-        if self.cancel_token.is_cancelled() {
-            self.emit_cancelled_once();
+#[allow(clippy::too_many_arguments)]
+async fn execute_entry_with<OpenFut, CopyFut>(
+    entry: &TransferEntry,
+    skip_existing: bool,
+    source_mtime_precision: Option<Duration>,
+    cancel_token: &CancellationToken,
+    open_dest: impl FnOnce() -> OpenFut,
+    mut copy_once: impl FnMut() -> CopyFut,
+    on_cancelled: impl Fn(),
+    on_skip: impl Fn(),
+    on_start: impl Fn(),
+    on_complete: impl Fn(),
+    on_error: impl Fn(&crate::providers::ProviderError),
+) -> TransferOutcome
+where
+    OpenFut:
+        std::future::Future<Output = Result<Box<dyn crate::providers::StorageProvider>, String>>,
+    CopyFut: std::future::Future<Output = Result<(), crate::providers::ProviderError>>,
+{
+    if cancel_token.is_cancelled() {
+        on_cancelled();
+        return transfer_cancelled();
+    }
+
+    if skip_existing {
+        match open_dest().await {
+            Ok(provider) => {
+                let mut dest = ProviderGuard::new(provider, "destination");
+                match probe_skip_existing(source_mtime_precision, dest.provider_mut(), entry).await
+                {
+                    Ok(true) => {
+                        let _ = dest.disconnect().await;
+                        on_skip();
+                        return TransferOutcome::Skipped {
+                            reason: "Skipped existing destination file".to_string(),
+                        };
+                    }
+                    Ok(false) => {
+                        let _ = dest.disconnect().await;
+                    }
+                    Err(err) => {
+                        let _ = dest.disconnect().await;
+                        if cancel_token.is_cancelled() {
+                            on_cancelled();
+                            return transfer_cancelled();
+                        }
+                        let error = skip_probe_failure_error(&entry.local_path, &err);
+                        on_error(&error);
+                        return transfer_failed(error.to_string());
+                    }
+                }
+            }
+            Err(err) => {
+                if cancel_token.is_cancelled() {
+                    on_cancelled();
+                    return transfer_cancelled();
+                }
+                let error = skip_probe_failure_error(
+                    &entry.local_path,
+                    &crate::providers::ProviderError::ConnectionFailed(err),
+                );
+                on_error(&error);
+                return transfer_failed(error.to_string());
+            }
+        }
+    }
+
+    on_start();
+
+    for attempt in 1..=CROSS_PROFILE_MAX_RETRY {
+        if cancel_token.is_cancelled() {
+            on_cancelled();
             return transfer_cancelled();
         }
 
-        if self.skip_existing {
-            match self.dest.open().await {
-                Ok(provider) => {
-                    let mut dest = ProviderGuard::new(provider, "destination");
-                    match probe_skip_existing(
-                        self.source_mtime_precision,
-                        dest.provider_mut(),
-                        &entry,
-                    )
-                    .await
-                    {
-                        Ok(true) => {
-                            let _ = dest.disconnect().await;
-                            self.emit_file_skip(&entry);
-                            return TransferOutcome::Skipped {
-                                reason: "Skipped existing destination file".to_string(),
-                            };
-                        }
-                        Ok(false) => {
-                            let _ = dest.disconnect().await;
-                        }
-                        Err(err) => {
-                            let _ = dest.disconnect().await;
-                            if self.cancel_token.is_cancelled() {
-                                self.emit_cancelled_once();
-                                return transfer_cancelled();
-                            }
-                            return self.fail_skip_probe(&entry, err);
-                        }
-                    }
-                }
-                Err(err) => {
-                    if self.cancel_token.is_cancelled() {
-                        self.emit_cancelled_once();
+        let result = copy_once().await;
+        match result {
+            Ok(()) => {
+                on_complete();
+                return TransferOutcome::Success;
+            }
+            Err(err) if copy_is_over(attempt, &err) => {
+                on_error(&err);
+                return transfer_failed(err.to_string());
+            }
+            Err(err) => {
+                tracing::warn!(
+                    "cross-profile: attempt {}/{} failed for {}: {}",
+                    attempt,
+                    CROSS_PROFILE_MAX_RETRY,
+                    entry.remote_path,
+                    err
+                );
+                tokio::select! {
+                    _ = tokio::time::sleep(CROSS_PROFILE_RETRY_DELAY) => {}
+                    _ = cancel_token.cancelled() => {
+                        on_cancelled();
                         return transfer_cancelled();
                     }
-                    return self.fail_skip_probe(
-                        &entry,
-                        crate::providers::ProviderError::ConnectionFailed(err),
-                    );
                 }
             }
         }
-
-        self.emit_file_start(&entry);
-
-        for attempt in 1..=CROSS_PROFILE_MAX_RETRY {
-            if self.cancel_token.is_cancelled() {
-                self.emit_cancelled_once();
-                return transfer_cancelled();
-            }
-
-            let result = self.copy_entry_once(&entry).await;
-            match result {
-                Ok(()) => {
-                    self.emit_file_complete(&entry);
-                    return TransferOutcome::Success;
-                }
-                Err(err) if copy_is_over(attempt, &err) => {
-                    self.emit_file_error(&entry, &err);
-                    return transfer_failed(err.to_string());
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        "cross-profile: attempt {}/{} failed for {}: {}",
-                        attempt,
-                        CROSS_PROFILE_MAX_RETRY,
-                        entry.remote_path,
-                        err
-                    );
-                    tokio::select! {
-                        _ = tokio::time::sleep(CROSS_PROFILE_RETRY_DELAY) => {}
-                        _ = self.cancel_token.cancelled() => {
-                            self.emit_cancelled_once();
-                            return transfer_cancelled();
-                        }
-                    }
-                }
-            }
-        }
-
-        transfer_failed("cross-profile retry loop exhausted".to_string())
     }
 
-    /// Record a skip-existing probe failure once as this file's terminal
-    /// result and return the matching outcome, without starting a copy or a
-    /// copy retry. `execute_batch` runs with `max_retries: 0` and a no-op
-    /// sink, so `emit_file_error` is the single counter/event update.
-    fn fail_skip_probe(
-        &self,
-        entry: &TransferEntry,
-        err: crate::providers::ProviderError,
-    ) -> TransferOutcome {
-        let error = skip_probe_failure_error(&entry.local_path, &err);
-        self.emit_file_error(entry, &error);
-        transfer_failed(error.to_string())
+    transfer_failed("cross-profile retry loop exhausted".to_string())
+}
+
+impl CrossProfileExecutor {
+    async fn execute_entry(&self, entry: TransferEntry) -> TransferOutcome {
+        execute_entry_with(
+            &entry,
+            self.skip_existing,
+            self.source_mtime_precision,
+            &self.cancel_token,
+            || self.dest.open(),
+            || self.copy_entry_once(&entry),
+            || self.emit_cancelled_once(),
+            || self.emit_file_skip(&entry),
+            || self.emit_file_start(&entry),
+            || self.emit_file_complete(&entry),
+            |err| self.emit_file_error(&entry, err),
+        )
+        .await
     }
 
     async fn copy_entry_once(
@@ -1138,33 +1158,66 @@ mod tests {
         ];
         for probe_err in cases {
             let exact_reason = probe_err.to_string();
-            let mut dest = StatProbeDest {
-                stat_error: Some(probe_err),
-                existing: None,
-                stat_calls: 0,
-                uploads: 0,
-            };
             let entry = skip_probe_entry();
-            let probe = probe_skip_existing(None, &mut dest, &entry).await;
-            let probe_err = probe.expect_err("non-NotFound probe error must not become Ok(false)");
-            assert_eq!(probe_err.to_string(), exact_reason);
-
-            // The Err arm of execute_entry's skip check, without AppHandle.
             let counters = CrossProfileBatchCounters::new();
-            let failure = skip_probe_failure_error(&entry.local_path, &probe_err);
-            assert!(failure.to_string().contains(&exact_reason));
-            assert!(failure.to_string().contains(&entry.local_path));
-            counters.record_file_error(CrossProfileFileFailure {
-                source_path: entry.remote_path.clone(),
-                dest_path: entry.local_path.clone(),
-                error: failure.to_string(),
-            });
-            let outcome = transfer_failed(failure.to_string());
+            let cancel = CancellationToken::new();
+            let copy_attempts = std::sync::atomic::AtomicUsize::new(0);
+            let started = std::sync::atomic::AtomicUsize::new(0);
+            let mut probe_err = Some(probe_err);
+
+            let outcome = execute_entry_with(
+                &entry,
+                true,
+                None,
+                &cancel,
+                move || {
+                    let err = probe_err.take();
+                    async move {
+                        Ok(Box::new(StatProbeDest {
+                            stat_error: err,
+                            existing: None,
+                            stat_calls: 0,
+                            uploads: 0,
+                        })
+                            as Box<dyn crate::providers::StorageProvider>)
+                    }
+                },
+                || {
+                    copy_attempts.fetch_add(1, Ordering::Relaxed);
+                    async { Ok(()) }
+                },
+                || {},
+                || {
+                    counters.skipped.fetch_add(1, Ordering::Relaxed);
+                    counters.terminal.fetch_add(1, Ordering::Relaxed);
+                },
+                || {
+                    started.fetch_add(1, Ordering::Relaxed);
+                },
+                || {
+                    counters.transferred.fetch_add(1, Ordering::Relaxed);
+                    counters.terminal.fetch_add(1, Ordering::Relaxed);
+                },
+                |err| {
+                    counters.record_file_error(CrossProfileFileFailure {
+                        source_path: entry.remote_path.clone(),
+                        dest_path: entry.local_path.clone(),
+                        error: err.to_string(),
+                    });
+                },
+            )
+            .await;
+
             match outcome {
                 TransferOutcome::Failed(f) => {
                     assert!(!f.retryable);
                     assert!(f.message.contains(&exact_reason), "{}", f.message);
                     assert!(f.message.contains(&entry.local_path), "{}", f.message);
+                    let recorded = counters.take_failures();
+                    assert_eq!(recorded.len(), 1);
+                    assert_eq!(recorded[0].error, f.message);
+                    assert_eq!(recorded[0].source_path, entry.remote_path);
+                    assert_eq!(recorded[0].dest_path, entry.local_path);
                 }
                 other => panic!("expected failed outcome, got {other:?}"),
             }
@@ -1172,54 +1225,126 @@ mod tests {
             assert_eq!(counters.terminal.load(Ordering::Relaxed), 1);
             assert_eq!(counters.transferred.load(Ordering::Relaxed), 0);
             assert_eq!(counters.skipped.load(Ordering::Relaxed), 0);
-            let recorded = counters.take_failures();
-            assert_eq!(recorded.len(), 1);
-            assert_eq!(recorded[0].error, failure.to_string());
-            assert_eq!(recorded[0].source_path, entry.remote_path);
-            assert_eq!(recorded[0].dest_path, entry.local_path);
-            assert_eq!(dest.stat_calls, 1, "probe error is not retried");
-            assert_eq!(dest.uploads, 0, "destination must not be overwritten");
+            assert_eq!(started.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                copy_attempts.load(Ordering::Relaxed),
+                0,
+                "destination must not be copied over after a probe error"
+            );
         }
     }
 
     #[tokio::test]
     async fn skip_probe_not_found_proceeds_and_matching_entry_skips() {
         let entry = skip_probe_entry();
-        let mut missing = StatProbeDest {
-            stat_error: Some(ProviderError::NotFound("no such file".into())),
-            existing: None,
-            stat_calls: 0,
-            uploads: 0,
-        };
-        assert!(!probe_skip_existing(None, &mut missing, &entry)
-            .await
-            .expect("NotFound is Ok(false)"));
-        assert_eq!(missing.stat_calls, 1);
+        let cancel = CancellationToken::new();
 
-        let mut matching = StatProbeDest {
-            stat_error: None,
-            existing: Some(crate::providers::RemoteEntry::file(
-                "f.bin".into(),
-                "/dst/f.bin".into(),
-                entry.size,
-            )),
-            stat_calls: 0,
-            uploads: 0,
-        };
-        assert!(probe_skip_existing(None, &mut matching, &entry)
-            .await
-            .expect("matching size skips"));
-        assert_eq!(matching.uploads, 0);
+        let copy_attempts = std::sync::atomic::AtomicUsize::new(0);
+        let outcome = execute_entry_with(
+            &entry,
+            true,
+            None,
+            &cancel,
+            || async {
+                Ok(Box::new(StatProbeDest {
+                    stat_error: Some(ProviderError::NotFound("no such file".into())),
+                    existing: None,
+                    stat_calls: 0,
+                    uploads: 0,
+                })
+                    as Box<dyn crate::providers::StorageProvider>)
+            },
+            || {
+                copy_attempts.fetch_add(1, Ordering::Relaxed);
+                async { Ok(()) }
+            },
+            || {},
+            || {},
+            || {},
+            || {},
+            |_| {},
+        )
+        .await;
+        assert!(matches!(outcome, TransferOutcome::Success));
+        assert_eq!(copy_attempts.load(Ordering::Relaxed), 1);
+
+        let skip_copy_attempts = std::sync::atomic::AtomicUsize::new(0);
+        let matching_entry =
+            crate::providers::RemoteEntry::file("f.bin".into(), "/dst/f.bin".into(), entry.size);
+        let outcome = execute_entry_with(
+            &entry,
+            true,
+            None,
+            &cancel,
+            move || {
+                let existing = matching_entry.clone();
+                async move {
+                    Ok(Box::new(StatProbeDest {
+                        stat_error: None,
+                        existing: Some(existing),
+                        stat_calls: 0,
+                        uploads: 0,
+                    })
+                        as Box<dyn crate::providers::StorageProvider>)
+                }
+            },
+            || {
+                skip_copy_attempts.fetch_add(1, Ordering::Relaxed);
+                async { Ok(()) }
+            },
+            || {},
+            || {},
+            || {},
+            || {},
+            |_| {},
+        )
+        .await;
+        assert!(matches!(outcome, TransferOutcome::Skipped { .. }));
+        assert_eq!(skip_copy_attempts.load(Ordering::Relaxed), 0);
     }
 
-    #[test]
-    fn destination_open_error_message_keeps_exact_reason() {
-        let error = skip_probe_failure_error(
-            "/dst/f.bin",
-            &ProviderError::ConnectionFailed("dial timeout 10s".into()),
-        );
-        let message = error.to_string();
-        assert!(message.contains("skip-existing check failed for /dst/f.bin"));
-        assert!(message.contains("dial timeout 10s"));
+    #[tokio::test]
+    async fn destination_open_error_fails_without_copying() {
+        let entry = skip_probe_entry();
+        let counters = CrossProfileBatchCounters::new();
+        let cancel = CancellationToken::new();
+        let copy_attempts = std::sync::atomic::AtomicUsize::new(0);
+
+        let outcome = execute_entry_with(
+            &entry,
+            true,
+            None,
+            &cancel,
+            || async { Err("dial timeout 10s".to_string()) },
+            || {
+                copy_attempts.fetch_add(1, Ordering::Relaxed);
+                async { Ok(()) }
+            },
+            || {},
+            || {},
+            || {},
+            || {},
+            |err| {
+                counters.record_file_error(CrossProfileFileFailure {
+                    source_path: entry.remote_path.clone(),
+                    dest_path: entry.local_path.clone(),
+                    error: err.to_string(),
+                });
+            },
+        )
+        .await;
+
+        match outcome {
+            TransferOutcome::Failed(f) => {
+                assert!(f
+                    .message
+                    .contains("skip-existing check failed for /dst/f.bin"));
+                assert!(f.message.contains("dial timeout 10s"));
+            }
+            other => panic!("expected failed outcome, got {other:?}"),
+        }
+        assert_eq!(counters.failed.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.terminal.load(Ordering::Relaxed), 1);
+        assert_eq!(copy_attempts.load(Ordering::Relaxed), 0);
     }
 }
