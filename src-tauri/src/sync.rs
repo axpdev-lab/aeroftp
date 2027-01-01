@@ -16037,7 +16037,8 @@ mod tests {
     /// identical on its size alone.
     #[test]
     fn compare_file_pair_ignores_digests_it_cannot_compare() {
-        let now = Some(Utc::now());
+        let at = Utc::now();
+        let now = Some(at);
         let sha = "ab".repeat(32);
         let local = hashed(mk_file_info("a", 5, now), Some("sha256"), &sha);
         for (alg, hex) in [
@@ -16118,7 +16119,7 @@ mod tests {
 
             // Nor does a baseline call it identical.
             let remote = remote(5, now);
-            let index = index_with(&["a"], 5, now.unwrap());
+            let index = index_with(&["a"], 5, at);
             let report = classify_with_summary(
                 HashMap::from([("a".to_string(), local.clone())]),
                 HashMap::from([("a".to_string(), remote)]),
