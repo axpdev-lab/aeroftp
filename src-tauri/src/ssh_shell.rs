@@ -210,7 +210,7 @@ async fn connect<H: Handler<Error = russh::Error> + Send + 'static>(
     let socket = TcpStream::connect(addr).await?;
     if config.nodelay {
         if let Err(e) = socket.set_nodelay(true) {
-            tracing::warn!("SSH Shell: set_nodelay failed: {e}");
+            tracing::warn!("SSH: set_nodelay failed: {e}");
         }
     }
     let stream = OpeningStream {
@@ -218,6 +218,20 @@ async fn connect<H: Handler<Error = russh::Error> + Send + 'static>(
         opening: OpeningState::Pending(dropped),
     };
     client::connect_stream(config, stream, handler).await
+}
+
+/// [`client::connect`], closing the socket and ending russh's session task
+/// promptly if the future is dropped during the handshake (for example by a
+/// timeout or caller cancellation).
+pub(crate) async fn connect_guarded<H: Handler<Error = russh::Error> + Send + 'static>(
+    config: Arc<Config>,
+    addr: impl ToSocketAddrs,
+    handler: H,
+) -> Result<Handle<H>, russh::Error> {
+    let (opening, dropped) = Opening::new();
+    let handle = connect(config, addr, handler, dropped).await?;
+    opening.done();
+    Ok(handle)
 }
 
 /// Open an SSH shell session to a remote server.

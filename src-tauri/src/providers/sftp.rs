@@ -2792,7 +2792,7 @@ pub(crate) async fn ssh_login_pinned(
         host_key_sha256_hex,
         private_key,
         auth_method,
-        |ssh_config, handler| client::connect(ssh_config, addr, handler),
+        |ssh_config, handler| crate::ssh_shell::connect_guarded(ssh_config, addr, handler),
     )
     .await
 }
@@ -12560,5 +12560,58 @@ mod tests {
 
         let (landed, _) = download_over_a_part(&v2, at_v2, &recorded, &v1).await;
         assert!(landed == v2, "the old version was published unread");
+    }
+
+    #[tokio::test]
+    async fn ssh_login_timeout_during_kex_closes_socket_and_task() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer_closed = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.write_all(b"SSH-2.0-OpenSSH_8.9\r\n").await.unwrap();
+            stream.flush().await.unwrap();
+            let mut buf = [0u8; 256];
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                match tokio::time::timeout_at(deadline, stream.read(&mut buf)).await {
+                    Ok(Ok(0)) | Ok(Err(_)) => return true,
+                    Ok(Ok(_)) => continue,
+                    Err(_) => return false,
+                }
+            }
+        });
+
+        let config = SftpConfig {
+            host: "127.0.0.1".to_string(),
+            port,
+            username: "test".to_string(),
+            password: Some(secrecy::SecretString::from("pw".to_string())),
+            private_key_path: None,
+            key_passphrase: None,
+            timeout_secs: 30,
+            initial_path: None,
+            trust_unknown_hosts: true,
+        };
+        let timed_out = tokio::time::timeout(
+            std::time::Duration::from_millis(150),
+            ssh_login_pinned(
+                &config,
+                false,
+                Arc::new(std::sync::OnceLock::new()),
+                Arc::new(std::sync::OnceLock::new()),
+                Arc::new(std::sync::OnceLock::new()),
+            ),
+        )
+        .await;
+        assert!(
+            timed_out.is_err(),
+            "mid-KEX stalled peer must time out under caller deadline"
+        );
+        assert!(
+            peer_closed.await.unwrap(),
+            "peer socket must close promptly when ssh_login_pinned is dropped during KEX"
+        );
     }
 }
