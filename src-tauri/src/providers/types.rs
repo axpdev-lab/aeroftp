@@ -770,10 +770,12 @@ impl WebDavConfig {
     }
 
     /// [`Self::opened_url`] as it was before a port written inside a
-    /// schemeless server field was honored: the field kept whole and the
-    /// separate port field deciding the port. Only for the GUI sync target
-    /// (`cloud_provider_factory::gui_target_identity`), which must tell a
-    /// profile that now opens another endpoint from one that opens the same.
+    /// schemeless server field was honored and before the port field was
+    /// applied to a server URL with a scheme: the URL authority kept whole
+    /// and the separate port field deciding the port of a schemeless host.
+    /// Only for the GUI sync target (`cloud_provider_factory::gui_target_identity`),
+    /// which must tell a profile that now opens another endpoint from one
+    /// that opens the same.
     pub(crate) fn opened_url_before_written_port(
         config: &ProviderConfig,
     ) -> Result<String, ProviderError> {
@@ -798,7 +800,12 @@ impl WebDavConfig {
         // A port written inside a schemeless host (`192.168.1.5:5005/dav`,
         // or after its path, `nas/dav:5005`, the form CloudPanel saves) is
         // the port the URL reaches and wins over the separate field, so it
-        // is the port the scheme is resolved from. The field is read by the
+        // is the port the scheme is resolved from. A host with an explicit
+        // HTTP/WebDAV scheme keeps its scheme, and a port field other than
+        // 0, the scheme default and the other scheme's default (443 on http,
+        // 80 on https) is written into its authority when the
+        // authority names no port (`util::endpoint::webdav_scheme_url`).
+        // A schemeless field is read by the
         // one rule every reader of a server field shares
         // (`util::endpoint::read_server_field`: AeroCloud, AeroAgent, the AI
         // worker and the dav folder identity split it the same way), so one
@@ -854,10 +861,19 @@ impl WebDavConfig {
             _ => format!(":{}", port),
         };
 
+        let url_port = if honor_written_port {
+            config.port
+        } else {
+            None
+        };
         let mut raw_url = if let Some((scheme, rest)) = trimmed_host.split_once("://") {
             match scheme.to_ascii_lowercase().as_str() {
-                "http" | "webdav" | "dav" => format!("http://{rest}"),
-                "https" | "webdavs" | "davs" => format!("https://{rest}"),
+                "http" | "webdav" | "dav" => {
+                    crate::util::endpoint::webdav_scheme_url("http", rest, url_port)
+                }
+                "https" | "webdavs" | "davs" => {
+                    crate::util::endpoint::webdav_scheme_url("https", rest, url_port)
+                }
                 _ => format!("{}://{}{}", resolved_scheme, trimmed_host, port_suffix),
             }
         } else {
@@ -1082,6 +1098,101 @@ mod webdav_config_tests {
     fn explicit_scheme_in_host_wins_over_everything() {
         let cfg = build("https://cloud.example.com:1234", Some(80), Some("http"));
         assert_eq!(cfg.url, "https://cloud.example.com:1234");
+    }
+
+    #[test]
+    fn explicit_scheme_urls_honor_the_port_field() {
+        for (host, port, expected) in [
+            (
+                "https://cloud.example.com/dav",
+                Some(8443),
+                "https://cloud.example.com:8443/dav",
+            ),
+            ("http://host/dav", Some(5005), "http://host:5005/dav"),
+            ("webdav://host/dav", Some(5005), "http://host:5005/dav"),
+            ("webdavs://host/dav", Some(5005), "https://host:5005/dav"),
+            ("dav://host/dav", Some(5005), "http://host:5005/dav"),
+            ("davs://host/dav", Some(8443), "https://host:8443/dav"),
+            // A port in the URL's authority always wins.
+            ("https://host:9443/dav", Some(8443), "https://host:9443/dav"),
+            ("http://host:9443/dav", Some(8443), "http://host:9443/dav"),
+            // Scheme defaults, missing port and port 0 write no suffix.
+            ("https://host/dav", Some(443), "https://host/dav"),
+            ("https://host/dav", None, "https://host/dav"),
+            ("https://host/dav", Some(0), "https://host/dav"),
+            ("http://host/dav", Some(80), "http://host/dav"),
+            ("http://host/dav", None, "http://host/dav"),
+            ("http://host/dav", Some(0), "http://host/dav"),
+            // Port 443 is the WebDAV port field's form default: `http://` left
+            // on the untouched field still opens plain HTTP on 80.
+            ("http://nas.local/dav", Some(443), "http://nas.local/dav"),
+            ("webdav://nas.local/dav", Some(443), "http://nas.local/dav"),
+            // Symmetric leftover port rule: 80 on an https URL is the other
+            // scheme's default port field and is omitted. A port 80 written
+            // in the URL authority still wins and stays spelled out.
+            ("https://host/dav", Some(80), "https://host/dav"),
+            ("webdavs://host/dav", Some(80), "https://host/dav"),
+            ("davs://host/dav", Some(80), "https://host/dav"),
+            ("https://host:80/dav", Some(80), "https://host:80/dav"),
+            ("http://host:443/dav", Some(443), "http://host:443/dav"),
+            // Authority shapes and the rest of the URL survive intact.
+            ("https://[::1]/dav", Some(8443), "https://[::1]:8443/dav"),
+            (
+                "https://user@host/dav",
+                Some(8443),
+                "https://user@host:8443/dav",
+            ),
+            (
+                "https://host/dav?x=1",
+                Some(8443),
+                "https://host:8443/dav?x=1",
+            ),
+            (
+                "HTTPS://Host.Example/dav#frag",
+                Some(8443),
+                "https://Host.Example:8443/dav#frag",
+            ),
+        ] {
+            assert_eq!(build(host, port, None).url, expected, "{host} on {port:?}");
+        }
+
+        let cfg = |host: &str, port: Option<u16>| ProviderConfig {
+            name: "test".to_string(),
+            provider_type: ProviderType::WebDav,
+            host: host.to_string(),
+            port,
+            username: Some("alice".to_string()),
+            password: Some("p".to_string()),
+            initial_path: None,
+            extra: std::collections::HashMap::new(),
+        };
+        assert_eq!(
+            WebDavConfig::from_provider_config(&cfg(
+                "https://host/remote.php/dav/files/{username}/",
+                Some(8443)
+            ))
+            .unwrap()
+            .url,
+            "https://host:8443/remote.php/dav/files/alice/"
+        );
+
+        // The pre-fix URL reader keeps ignoring the port field on scheme URLs
+        // (for the GUI sync target identity migration), and agrees with the
+        // current reader where the endpoint did not move.
+        let moved = cfg("https://host/dav", Some(8443));
+        assert_eq!(
+            WebDavConfig::opened_url_before_written_port(&moved).unwrap(),
+            "https://host/dav"
+        );
+        assert_eq!(
+            WebDavConfig::opened_url(&moved).unwrap(),
+            "https://host:8443/dav"
+        );
+        let same = cfg("http://host/dav", Some(443));
+        assert_eq!(
+            WebDavConfig::opened_url_before_written_port(&same).unwrap(),
+            WebDavConfig::opened_url(&same).unwrap()
+        );
     }
 
     #[test]

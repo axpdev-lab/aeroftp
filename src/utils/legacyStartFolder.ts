@@ -265,12 +265,55 @@ const withoutDefaultPort = (authority: string, scheme: string): string => {
     return authority;
 };
 
+/** Whether a URL authority (`[userinfo@]host[:port]`) writes a port or port
+ *  separator: after the last `@`, after `]` of a bracketed IPv6 literal or
+ *  at any `:` of another name. */
+const authorityHasPort = (authority: string): boolean => {
+    const name = authority.slice(authority.lastIndexOf('@') + 1);
+    if (name.startsWith('[')) {
+        const close = name.indexOf(']');
+        return close === -1 || name[close + 1] === ':';
+    }
+    return name.includes(':');
+};
+
+/**
+ * The URL for a WebDAV server field that carries an HTTP or WebDAV scheme:
+ * `scheme://rest` with the port field honored. A port in the URL's authority
+ * wins; else a port other than `0` and the scheme default is written into the
+ * authority, with `443` on `http` also read as the WebDAV form default and
+ * `80` on `https` as a leftover default port field (so `http://nas/dav` on
+ * the untouched 443 field opens 80 and `https://host/dav` on a leftover 80
+ * field opens 443). Path, query, fragment, user info and `{username}` stay as
+ * written. Mirrors `util::endpoint::webdav_scheme_url` in Rust.
+ */
+export const webdavSchemeUrl = (
+    scheme: 'http' | 'https',
+    rest: string,
+    port: number | null | undefined,
+): string => {
+    const defaultPort = scheme === 'http' ? 80 : 443;
+    const fieldPort = typeof port === 'number' && Number.isInteger(port) && port > 0 && port <= 65535
+        && !(scheme === 'http' && port === 443)
+        && !(scheme === 'https' && port === 80)
+        ? port
+        : null;
+    const found = rest.search(/[/?#\\]/);
+    const end = found < 0 ? rest.length : found;
+    const authority = rest.slice(0, end);
+    if (fieldPort !== null && fieldPort !== defaultPort && authority !== '' && !authorityHasPort(authority)) {
+        return `${scheme}://${authority}:${fieldPort}${rest.slice(end)}`;
+    }
+    return `${scheme}://${rest}`;
+};
+
 /**
  * The URL a WebDAV connection to `endpoint` opens, in one canonical
  * spelling; mirrors `jianguoyun_dav_folder::endpoint_url` in Rust. A server
  * URL with a scheme names its own scheme (`webdav`/`dav` read as `http`,
- * `webdavs`/`davs` as `https`) and port, and the separate fields are
- * ignored; one without takes the scheme field (`http` or `https`, else the
+ * `webdavs`/`davs` as `https`) and keeps a port in its authority; with no
+ * port in its authority it takes `endpoint.port` by [`webdavSchemeUrl`].
+ * One without a scheme takes the scheme field (`http` or `https`, else the
  * scheme the WebDAV provider resolves: `https` for 443, `http` for 80, and
  * for any other port `http` on a local or Filen host, `https` otherwise,
  * [`isLocalOrFilenHost`]) and the port field, missing or zero being 443. The scheme and the
@@ -355,8 +398,12 @@ const SERVER_URL_SCHEMES: ReadonlySet<string> = new Set(['http', 'https', 'webda
  * WebDAV scheme is returned as written.
  */
 export const readServerField = (server: string): [string, number | null] => {
-    const schemeAt = server.indexOf('://');
-    if (schemeAt >= 0 && SERVER_URL_SCHEMES.has(server.slice(0, schemeAt).toLowerCase())) return [server, null];
+    // The scheme is read on the trimmed field, as `WebDavConfig::opened_url`
+    // trims `host` (`has_server_url_scheme` in Rust); the text itself is
+    // returned as written.
+    const trimmed = rustTrim(server);
+    const schemeAt = trimmed.indexOf('://');
+    if (schemeAt >= 0 && SERVER_URL_SCHEMES.has(trimmed.slice(0, schemeAt).toLowerCase())) return [server, null];
     const found = server.search(/[/?#]/);
     const end = found < 0 ? server.length : found;
     const authority = server.slice(0, end);
@@ -375,9 +422,10 @@ export const endpointUrl = (endpoint: ConnectEndpoint): string | null => {
     if (endpoint.host === null) return null;
     const host = endpoint.host.trim();
     // The path loses its trailing slashes, as the WebDAV builder trims them
-    // (`/dav` and `/dav/` open one collection); a query or fragment stays.
-    const split = (rest: string): [string, string] => {
-        const found = rest.search(/[/?#]/);
+    // (`/dav` and `/dav/` open one collection); a query or fragment stays. `\`
+    // ends the authority only on a URL with a scheme, as `opened_url` splits.
+    const split = (rest: string, schemeUrl: boolean): [string, string] => {
+        const found = rest.search(schemeUrl ? /[/?#\\]/ : /[/?#]/);
         const end = found < 0 ? rest.length : found;
         const authority = rest.slice(0, end);
         const nameStart = authority.lastIndexOf('@') + 1;
@@ -392,13 +440,15 @@ export const endpointUrl = (endpoint: ConnectEndpoint): string | null => {
     const schemeAt = host.indexOf('://');
     if (schemeAt >= 0) {
         const written = host.slice(0, schemeAt).toLowerCase();
-        const scheme = ['http', 'webdav', 'dav'].includes(written)
-            ? 'http'
-            : ['https', 'webdavs', 'davs'].includes(written)
-                ? 'https'
-                : written;
-        const [authority, path] = split(host.slice(schemeAt + 3));
-        return `${scheme}://${withoutDefaultPort(authority, scheme)}${path}`;
+        const rest = host.slice(schemeAt + 3);
+        if (['http', 'webdav', 'dav', 'https', 'webdavs', 'davs'].includes(written)) {
+            const scheme = ['http', 'webdav', 'dav'].includes(written) ? 'http' : 'https';
+            const withPort = webdavSchemeUrl(scheme, rest, endpoint.port);
+            const [authority, path] = split(withPort.slice(scheme.length + 3), true);
+            return `${scheme}://${withoutDefaultPort(authority, scheme)}${path}`;
+        }
+        const [authority, path] = split(rest, true);
+        return `${written}://${withoutDefaultPort(authority, written)}${path}`;
     }
     // A port written in the server field, after its host or closing its
     // path, wins over the port field ([`readServerField`], the rule every
@@ -406,7 +456,7 @@ export const endpointUrl = (endpoint: ConnectEndpoint): string | null => {
     // port, not two, and `host/dav:123` opens 123. A written or field port 0
     // is the default of the connect's preset, else 443.
     const [hostText, embeddedPort] = readServerField(host);
-    const [authority, writtenPath] = split(hostText);
+    const [authority, writtenPath] = split(hostText, false);
     // As `WebDavConfig::opened_url`: a port written in the field wins and a
     // written 0 is the default (the preset's, else 443); with none written
     // the port field applies, 0 or unset being the default too.

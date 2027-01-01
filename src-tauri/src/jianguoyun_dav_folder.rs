@@ -154,9 +154,15 @@ pub fn endpoint_of(profile: &Value) -> (Option<String>, Option<&str>) {
             crate::providers::ProviderType::WebDav,
             &server,
         );
+        // A URL with a scheme is kept whole by `server_field_with_port` and
+        // `parse_server_field_for`: hand `endpoint_url` the port field too,
+        // as `WebDavConfig::opened_url` reads it on the connect.
+        let port = embedded_port
+            .map(u64::from)
+            .or_else(|| profile.get("port").and_then(Value::as_u64));
         endpoint_url(
             Some(parsed_host.as_str()),
-            embedded_port.map(u64::from),
+            port,
             options.get("tls_mode").map(String::as_str),
         )
     });
@@ -217,9 +223,13 @@ fn without_default_port(authority: &str, scheme: &str) -> String {
 /// The URL a WebDAV connection opens, in one canonical spelling, as
 /// `WebDavConfig::from_provider_config` composes it: a server URL with a
 /// scheme names its own scheme (`webdav`/`dav` read as `http`,
-/// `webdavs`/`davs` as `https`) and port, and the separate fields are
-/// ignored; a URL without one takes the scheme `scheme` names (`http` or
-/// `https`), else the default for the port (`https` for 443, `http` for 80),
+/// `webdavs`/`davs` as `https`) and keeps a port in its authority; with no
+/// port in its authority it takes the port argument by the same rule as
+/// `WebDavConfig` (`util::endpoint::webdav_scheme_url`: default port, 443 on
+/// http and 80 on https omitted, 0 and missing being the scheme default); a
+/// URL without
+/// a scheme takes the scheme `scheme` names (`http` or `https`), else the
+/// default for the port (`https` for 443, `http` for 80),
 /// else the scheme the WebDAV provider resolves for `auto` from the host
 /// (`http` for a local or Filen host, `https` for everything else, exactly
 /// as `WebDavConfig::from_provider_config` decides), and the port, a port
@@ -238,13 +248,20 @@ fn without_default_port(authority: &str, scheme: &str) -> String {
 pub fn endpoint_url(host: Option<&str>, port: Option<u64>, scheme: Option<&str>) -> Option<String> {
     let host = host?.trim();
     // `[scheme://]authority[/path...]`, the authority folded only in its
-    // host name (after any `user@`).
+    // host name (after any `user@`). `\` ends the authority only on a URL
+    // with a scheme: a schemeless field is split only at `/`, `?` or `#`, as
+    // `WebDavConfig::opened_url` splits it.
     // The path keeps its case but not its trailing slashes: the WebDAV
     // builder (`WebDavProvider::build_url`) trims them before it appends a
     // request path, so `/dav` and `/dav/` open one collection (review on
     // #1712, M03). A query or fragment after it stays as written.
-    let split = |rest: &str| -> (String, String) {
-        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let split = |rest: &str, scheme_url: bool| -> (String, String) {
+        let seps: &[char] = if scheme_url {
+            &['/', '\\', '?', '#']
+        } else {
+            &['/', '?', '#']
+        };
+        let end = rest.find(seps).unwrap_or(rest.len());
         let authority = &rest[..end];
         let name_start = authority.rfind('@').map_or(0, |at| at + 1);
         let path = &rest[end..];
@@ -259,13 +276,28 @@ pub fn endpoint_url(host: Option<&str>, port: Option<u64>, scheme: Option<&str>)
         )
     };
     if let Some((written, rest)) = host.split_once("://") {
-        let scheme = match written.to_ascii_lowercase().as_str() {
-            "http" | "webdav" | "dav" => "http".to_string(),
-            "https" | "webdavs" | "davs" => "https".to_string(),
-            other => other.to_string(),
+        let lower = written.to_ascii_lowercase();
+        let scheme = match lower.as_str() {
+            "http" | "webdav" | "dav" => "http",
+            "https" | "webdavs" | "davs" => "https",
+            _ => {
+                let scheme = lower;
+                let (authority, path) = split(rest, true);
+                let authority = without_default_port(&authority, &scheme);
+                return Some(format!("{scheme}://{authority}{path}"));
+            }
         };
-        let (authority, path) = split(rest);
-        let authority = without_default_port(&authority, &scheme);
+        let with_port = crate::util::endpoint::webdav_scheme_url(
+            scheme,
+            rest,
+            port.and_then(|p| u16::try_from(p).ok()),
+        );
+        let rest = with_port
+            .split_once("://")
+            .map(|(_, r)| r)
+            .unwrap_or(&with_port);
+        let (authority, path) = split(rest, true);
+        let authority = without_default_port(&authority, scheme);
         return Some(format!("{scheme}://{authority}{path}"));
     }
     // A port written in the server field, after its host or closing its
@@ -274,7 +306,7 @@ pub fn endpoint_url(host: Option<&str>, port: Option<u64>, scheme: Option<&str>)
     // WebDAV builder's): the argument is only embedded when the host carries
     // no port of its own. A written or argument port 0 is the default.
     let (host_text, embedded_port) = crate::util::endpoint::read_server_field(host);
-    let (authority, path) = split(&host_text);
+    let (authority, path) = split(&host_text, false);
     let port = embedded_port
         .map(u64::from)
         .or(port)
@@ -1231,6 +1263,71 @@ mod tests {
         );
     }
 
+    /// A schemeless server field containing a backslash is kept whole by
+    /// `WebDavConfig::opened_url` (its schemeless branch cuts the authority
+    /// only at `/`, `?` or `#`): `endpoint_url` spells the same endpoint URL,
+    /// and a `\` after a written scheme still ends the authority.
+    #[test]
+    fn a_schemeless_backslash_field_matches_the_webdav_url_builder() {
+        for (host, port, expected) in [
+            (
+                "files.example\\dav",
+                Some(8443u16),
+                "https://files.example\\dav:8443",
+            ),
+            (
+                "files.example\\dav",
+                Some(443),
+                "https://files.example\\dav",
+            ),
+            ("files.example\\dav", None, "https://files.example\\dav"),
+            (
+                "files.example:8443\\dav",
+                Some(8443),
+                "https://files.example:8443\\dav:8443",
+            ),
+        ] {
+            let cfg = ProviderConfig {
+                name: "t".into(),
+                provider_type: crate::providers::ProviderType::WebDav,
+                host: host.to_string(),
+                port,
+                username: Some("alice".into()),
+                password: None,
+                initial_path: None,
+                extra: std::collections::HashMap::new(),
+            };
+            let mut profile_with_port = serde_json::json!({
+                "protocol": "webdav", "host": host, "username": "alice",
+            });
+            if let Some(p) = port {
+                profile_with_port["port"] = serde_json::json!(p);
+            }
+            assert_eq!(
+                endpoint_url(Some(host), port.map(u64::from), None).as_deref(),
+                Some(expected),
+                "endpoint_url {host} on {port:?}"
+            );
+            assert_eq!(
+                crate::providers::WebDavConfig::opened_url(&cfg)
+                    .ok()
+                    .as_deref(),
+                Some(expected),
+                "opened_url {host} on {port:?}"
+            );
+            assert_eq!(
+                endpoint_of(&profile_with_port).0.as_deref(),
+                Some(expected),
+                "endpoint_of {host} on {port:?}"
+            );
+        }
+        // A backslash after a scheme is a path separator.
+        assert_eq!(
+            endpoint_url(Some("https://files.example\\DAV"), Some(8443), None).as_deref(),
+            Some("https://files.example:8443\\DAV")
+        );
+    }
+
     /// An edit that moves a profile to another server URL or user drops the
     /// answer it carried, an edit of anything else keeps it, and an import's
     /// own different answer for the new endpoint stays.
@@ -1257,13 +1354,19 @@ mod tests {
         assert!(edit(one, "x@y.z", Some("present")).get(FIELD).is_none());
         assert_eq!(edit(one, "a@b.c", Some("present"))[FIELD], "present");
         assert_eq!(edit(two, "a@b.c", Some("absent"))[FIELD], "absent");
-        // A server URL with a scheme names its own port: a port field edit
-        // leaves the endpoint as it was (the connection ignores the field).
+        // A server URL with a scheme and no port in its authority takes the
+        // port field: a custom port edit moves the endpoint and drops the
+        // answer, while the default 443 keeps it.
         let mut port_field = vec![serde_json::json!({
             "id": "srv", "host": one, "port": 8443, "username": "a@b.c", FIELD: "present",
         })];
         forget_moved_answers(&before, &mut port_field);
-        assert_eq!(port_field[0][FIELD], "present");
+        assert!(port_field[0].get(FIELD).is_none());
+        let mut default_port_field = vec![serde_json::json!({
+            "id": "srv", "host": one, "port": 443, "username": "a@b.c", FIELD: "present",
+        })];
+        forget_moved_answers(&before, &mut default_port_field);
+        assert_eq!(default_port_field[0][FIELD], "present");
         // Without a scheme the port field chooses the service: a port-only
         // edit names another one, and no port is the default 443.
         let bare = |port: Option<u64>| {

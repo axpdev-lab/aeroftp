@@ -5112,9 +5112,11 @@ fn webdav_connect_target(
 /// override, so the scheme is the one each connect resolves, written in the
 /// host or not: `http` and `https` on one host and port are two transports
 /// (review R10 on #1712). The port is each URL's own, as the request uses it:
-/// the one written in the URL, else the scheme's default (the connect writes a
-/// non-default configured port into the URL, and a host with its own scheme
-/// keeps that scheme's).
+/// the one written in the URL, else the scheme's default. On a server URL
+/// with a scheme the port field is not written into the authority when it
+/// is `0`, when it is the scheme's default port, or when it is the other
+/// scheme's default port (`443` on `http`, `80` on `https`), and a port
+/// written in the authority always wins.
 fn same_webdav_target(expected: &url::Url, actual: &url::Url, compare_host: bool) -> bool {
     let path = |url: &url::Url| url.path().trim_end_matches('/').to_string();
     path(expected) == path(actual)
@@ -37760,7 +37762,8 @@ mod restored_transfer_owner_tests {
     // Review R11 on #1712 (F1): the liveness probe rebuilds the tab's target
     // from the server field as the connect does, so a tab of
     // `dav.example.test:8443` with the port field 443 is not the slot of
-    // `dav.example.test` on 443, and is the slot on 8443.
+    // `dav.example.test` on 443, and is the slot on 8443 (a scheme URL slot
+    // with the port field 8443 included, since #1826 Requested #304).
     #[test]
     fn a_webdav_tab_written_with_its_port_is_the_slot_of_that_port_only() {
         for profile in [None, Some("srv_dav")] {
@@ -37770,9 +37773,10 @@ mod restored_transfer_owner_tests {
                     ("dav.example.test:8443", port, true),
                     ("dav.example.test", Some(8443), true),
                     ("https://dav.example.test:8443", None, true),
+                    ("https://dav.example.test", Some(8443), true),
                     ("dav.example.test", Some(443), false),
                     ("dav.example.test", None, false),
-                    ("https://dav.example.test", Some(8443), false),
+                    ("https://dav.example.test", Some(9443), false),
                 ] {
                     let slot = webdav_connect_config(server, slot_port).unwrap();
                     assert_eq!(
@@ -37835,6 +37839,9 @@ mod restored_transfer_owner_tests {
             ProviderType::WebDav,
             &crate::cloud_provider_factory::server_field_with_port(server, port.map(u64::from)),
         );
+        // As `cloud_provider_factory::direct_provider_config`: a scheme URL
+        // is kept whole by the split, so the port field goes to the builder.
+        let cloud_port = cloud_port.or(port);
         let (agent_host, agent_port) =
             crate::cloud_provider_factory::server_address(ProviderType::WebDav, server, port);
         [
@@ -37929,6 +37936,62 @@ mod restored_transfer_owner_tests {
                     assert_eq!(url, None, "{server} on {port:?}: {reader} opened it");
                 }
             }
+        }
+    }
+
+    // #1826 Requested #304: a server field written with an HTTP or WebDAV
+    // scheme still honors the port field on every reader (GUI, CLI/MCP,
+    // AeroCloud, AeroAgent) and in the `dav` answer identity, while a port
+    // written in the URL authority wins and a scheme default or form-default
+    // port adds no suffix.
+    #[test]
+    fn every_reader_of_a_webdav_scheme_url_honors_the_port_field() {
+        for (server, port, opened) in [
+            ("https://h.test/dav", Some(8443), "https://h.test:8443/dav"),
+            ("http://h.test/dav", Some(5005), "http://h.test:5005/dav"),
+            ("webdav://h.test/dav", Some(5005), "http://h.test:5005/dav"),
+            ("davs://h.test/dav", Some(8443), "https://h.test:8443/dav"),
+            (
+                "https://h.test:9443/dav",
+                Some(8443),
+                "https://h.test:9443/dav",
+            ),
+            ("https://[::1]/dav", Some(8443), "https://[::1]:8443/dav"),
+            ("https://h.test/dav", Some(443), "https://h.test/dav"),
+            ("https://h.test/dav", Some(80), "https://h.test/dav"),
+            ("https://h.test:80/dav", Some(80), "https://h.test:80/dav"),
+            ("https://h.test/dav", None, "https://h.test/dav"),
+            ("https://h.test/dav", Some(0), "https://h.test/dav"),
+            ("http://h.test/dav", Some(80), "http://h.test/dav"),
+            ("http://h.test/dav", Some(443), "http://h.test/dav"),
+            ("http://h.test/dav", None, "http://h.test/dav"),
+        ] {
+            let urls = webdav_reader_urls(server, port);
+            for (reader, url) in &urls {
+                assert_eq!(
+                    url.as_deref(),
+                    Some(opened),
+                    "{server} on {port:?}: {reader}"
+                );
+            }
+            let mut profile = serde_json::json!({
+                "protocol": "webdav", "host": server, "username": "alice",
+            });
+            if let Some(port) = port {
+                profile["port"] = port.into();
+            }
+            assert_eq!(
+                crate::jianguoyun_dav_folder::endpoint_of(&profile)
+                    .0
+                    .as_deref(),
+                Some(opened),
+                "{server} on {port:?}: endpoint_of"
+            );
+            let config = webdav_connect_config(server, port).unwrap();
+            assert!(
+                crate::jianguoyun_dav_folder::answers_for_config(&profile, &config),
+                "{server} on {port:?}: the profile's answer is not about its connect"
+            );
         }
     }
 

@@ -31,7 +31,7 @@ import { connectTlsMode, isRelaxedValue, presetOwnsProfileAddress } from './prof
 import { quotaView } from './quotaView';
 import { asciiLower, rustTrim } from './rustText';
 import { splitInlineHostPort } from './launchUrlProfile';
-import { isLocalOrFilenHost, readServerField } from './legacyStartFolder';
+import { isLocalOrFilenHost, readServerField, webdavSchemeUrl } from './legacyStartFolder';
 import { USERNAME_TEMPLATE } from './usernameTemplate';
 
 const OAUTH_PROTOCOLS: ReadonlyArray<ProviderType> = [
@@ -480,9 +480,10 @@ const expandUsernameInWebDavUrl = (url: string, username: string): string | unde
 
 /**
  * The port of the URL `WebDavConfig::from_provider_config` builds from a WebDAV
- * host and port, as a URL parser reads it: a known scheme is the URL as
- * written, so its port is the one after the host or the scheme's; a host with
- * no scheme gets the port after it unless it is 443 or 80 (no port is 443),
+ * host and port, as a URL parser reads it: a known scheme keeps the scheme
+ * (`webdav`/`dav` as `http`, `webdavs`/`davs` as `https`) and a port in its
+ * authority, else takes the port field (`webdavSchemeUrl`); a host with no
+ * scheme gets the port after it unless it is 443 or 80 (no port is 443),
  * the default of the scheme the builder then picks. `undefined` when it builds
  * no URL a parser takes. Mirrors the Rust `webdav_url_port`.
  */
@@ -524,7 +525,7 @@ const webDavUrlPort = (rawHost: string, port: number, username: string, extra: S
         // after it all, where no authority reads it.
         url = known === undefined
             ? `${scheme}://${host}${suffix}`
-            : `${known === 80 ? 'http' : 'https'}://${host.slice(schemeEnd + 3)}`;
+            : webdavSchemeUrl(known === 80 ? 'http' : 'https', host.slice(schemeEnd + 3), port || null);
     } else {
         const cut = schemeless.search(/[/?#]/);
         const authority = cut === -1 ? schemeless : schemeless.slice(0, cut);
@@ -554,7 +555,11 @@ const aeroCloudWebDavPort = (
     rawHost: string, fieldPort: number, username: string, extra: SurfaceExtra,
 ): number | undefined => {
     const { host, port } = splitServerField(serverFieldWithPort(rawHost, fieldPort || undefined));
-    return webDavUrlPort(presetWebDavServer(extra.providerId, host) ?? host, port ?? 0, username, extra);
+    // As `direct_provider_config`: a scheme URL is kept whole by the split,
+    // so the port field goes to `WebDavConfig` as a fallback. Only a u16 port
+    // reaches `WebDavConfig` there (`u16::try_from(field_port).ok()`), else 0.
+    const fallback = Number.isInteger(fieldPort) && fieldPort >= 0 && fieldPort <= 65535 ? fieldPort : 0;
+    return webDavUrlPort(presetWebDavServer(extra.providerId, host) ?? host, port ?? fallback, username, extra);
 };
 
 /**
@@ -745,11 +750,7 @@ const webDavKeyAccount = (userNorm: string | undefined, id: string): string =>
  * surfaces open for it on main, each read through that surface's own code:
  * AeroCloud (`aeroCloudWebDavPort`), the GUI from My Servers
  * (`guiSavedWebDavPort`), the GUI form (`guiFormWebDavPort`), MCP and the CLI
- * (`cliWebDavPort`). They read the server field apart: `h.test/dav:123` is
- * 123 for AeroCloud and the port field for the others,
- * `https://nas.home:8443` is 8443 for MCP and the CLI and 443 for the others,
- * `nas.home:8443` on the port field 443 is 443 from My Servers and 8443 for
- * the others. One port when every surface that builds a URL opens the same;
+ * (`cliWebDavPort`). One port when every surface that builds a URL opens the same;
  * else every surface's port in that fixed order, `undefined` for a surface
  * that builds none, so two profiles share a key only when each surface opens
  * them on the same port (the same set in another order is two servers). A

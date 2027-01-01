@@ -6,7 +6,7 @@ import localHostCases from '../shared/local-host-cases.json';
 import endpointCases from '../shared/endpoint-cases.json';
 import s3EndpointCases from '../shared/s3-endpoint-cases.json';
 import type { ServerProfile } from '../types';
-import { SETTLE_WAIT_LIMIT_MS, captureIsOf, connectEndpoint, destinationKey, endpointUrl, isLocalOrFilenHost, keepWrittenForConnect, profileKeepsWrittenStart, profileKeepsWrittenStartAt, profileScanRoot, profileStartAndScope, resolveSavedKeepWritten, s3EffectiveEndpoint, sameDestination, scanCaptureAfterReconnect, scanCaptureOf, providerRootsAtInitialPath, sameEndpoint, startAndScope, webdavConnectUrl, webdavUserNameRefused, type SavedKeepWrittenDeps } from './legacyStartFolder';
+import { SETTLE_WAIT_LIMIT_MS, captureIsOf, connectEndpoint, destinationKey, endpointUrl, isLocalOrFilenHost, keepWrittenForConnect, profileKeepsWrittenStart, profileKeepsWrittenStartAt, profileScanRoot, profileStartAndScope, readServerField, resolveSavedKeepWritten, s3EffectiveEndpoint, sameDestination, scanCaptureAfterReconnect, scanCaptureOf, providerRootsAtInitialPath, sameEndpoint, startAndScope, webdavConnectUrl, webdavSchemeUrl, webdavUserNameRefused, type SavedKeepWrittenDeps } from './legacyStartFolder';
 import { tabConnectFolder } from './tabReopenFolder';
 import { usedScanRoot } from './protonPaths';
 import { SCAN_INCOMPLETE_MARKER, compareOutcome, describeScanIncompleteError, isScanIncompleteError } from './scanCompleteness';
@@ -248,8 +248,12 @@ describe('resolveSavedKeepWritten', () => {
         const bareAt = (port: number) => connectEndpoint({ server: 'files.example.test/one/dav', port, username: 'a@b.c' });
         await expect(resolve('srv_dav', { settle: async () => null, loadProfiles: async () => [bare] }, bareAt(443))).resolves.toBe(true);
         await expect(resolve('srv_dav', { settle: async () => null, loadProfiles: async () => [bare] }, bareAt(8443))).resolves.toBe(false);
-        // With a scheme the URL names its own port: the field does not move it.
-        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles: async () => [{ ...stored, port: 8443 } as ServerProfile] }, same)).resolves.toBe(true);
+        // With a scheme and no port in the URL authority, the port field moves
+        // the port: another field is another endpoint, the same field (or its
+        // default 443) is the same one.
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles: async () => [{ ...stored, port: 8443 } as ServerProfile] }, same)).resolves.toBe(false);
+        const sameField = { host: 'https://files.example.test/one/dav', port: 8443, scheme: null, username: 'a@b.c' };
+        await expect(resolve('srv_dav', { settle: async () => null, loadProfiles: async () => [{ ...stored, port: 8443 } as ServerProfile] }, sameField)).resolves.toBe(true);
         // The WebDAV scheme of a bare host chooses the service too: a form
         // that connects over http does not read the answer saved for the
         // https default, and an explicit https on 443 is that default.
@@ -652,6 +656,33 @@ describe('tab scan capture (review on #1712, M12)', () => {
         expect(recapture).toBeGreaterThan(0);
         expect(store).toBeGreaterThan(recapture);
         expect(quota).toBeGreaterThan(store);
+    });
+});
+
+describe('endpointUrl on schemeless fields with a backslash and webdavSchemeUrl port types', () => {
+    it('does not cut a schemeless server field at a backslash, as opened_url does', () => {
+        // `WebDavConfig::opened_url` finds no `/`, `?` or `#` separator, so
+        // it keeps the field whole and appends the port suffix after it.
+        expect(endpointUrl({ host: 'files.example\\dav', port: 8443, scheme: null, username: null }))
+            .toBe('https://files.example\\dav:8443');
+        expect(endpointUrl({ host: 'files.example\\dav', port: 443, scheme: null, username: null }))
+            .toBe('https://files.example\\dav');
+    });
+
+    it('omits a fractional port field rather than spelling it in the authority', () => {
+        expect(webdavSchemeUrl('https', 'host/dav', 8443.5)).toBe('https://host/dav');
+        expect(webdavSchemeUrl('http', 'host/dav', 5005.25)).toBe('http://host/dav');
+        expect(endpointUrl({ host: 'https://host/dav', port: 8443.5, scheme: null, username: null }))
+            .toBe('https://host/dav');
+        expect(webdavSchemeUrl('https', 'host/dav', 8443)).toBe('https://host:8443/dav');
+    });
+});
+
+describe('readServerField on a padded scheme URL', () => {
+    it('reads the scheme on the trimmed field and returns the field whole', () => {
+        for (const field of [' https://h.test/dav:123', 'https://h.test/dav:123 ', '\thttp://h.test:8443/dav:5005\n', ' davs://h.test/dav:123 ']) {
+            expect(readServerField(field)).toEqual([field, null]);
+        }
     });
 });
 

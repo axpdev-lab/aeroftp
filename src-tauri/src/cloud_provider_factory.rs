@@ -253,15 +253,22 @@ fn resolved_target_identity(
     if account.is_none() && principal.is_none() {
         return None;
     }
-    Some(identity_digest(serde_json::json!({
+    let mut value = serde_json::json!({
         "protocol": config.provider_type.to_string(), "host": config.host, "port": config.port.unwrap_or(config.provider_type.default_port()),
         "principal": principal, "account": account, "root": config.initial_path,
         "options": options, "overlay": overlay_identity(binding),
-    })))
+    });
+    // As `gui_target_identity`: a WebDAV profile that opens another endpoint
+    // since port honoring changed must not reuse the old endpoint's baseline.
+    if let Some(endpoint) = webdav_endpoint_binding(config) {
+        value["endpoint"] = serde_json::Value::String(endpoint);
+    }
+    Some(identity_digest(value))
 }
 
 /// The endpoint a WebDAV config opens now, when it is not the one the same
-/// config opened before a port written inside the server field was honored
+/// config opened before a port written inside the server field or the port
+/// field of a server URL with a scheme was honored
 /// (`WebDavConfig::opened_url_before_written_port`); `None` when both reach
 /// the same endpoint (compared as normalized URLs, so `https://h:443/x` and
 /// `https://h/x` agree), for every other provider, and for a config the
@@ -1488,7 +1495,39 @@ fn direct_provider_config(
                 crate::util::endpoint::with_job_port(&host, port),
                 Some(port),
             ),
-            None => (host, embedded_port),
+            None => {
+                // A server URL with a scheme is kept whole by
+                // `server_field_with_port` and `parse_server_field_for`, so
+                // the port field did not travel in `embedded_port`. Pass it
+                // to `WebDavConfig` ONLY when it moves the URL `WebDavConfig`
+                // opens compared to no port field: keeping `port: None` when
+                // the endpoint is unchanged preserves the pre-PR
+                // `resolved_target_identity` digest (cleanup receipts). The
+                // rule is the one `opened_url` uses (`webdav_scheme_url`), so
+                // this never introduces a second port rule. A port written in
+                // the URL authority still wins there either way.
+                let profile_port = profile
+                    .as_ref()
+                    .and_then(|p| p.get("port"))
+                    .and_then(|v| v.as_u64())
+                    .and_then(|n| u16::try_from(n).ok());
+                let moving_port = profile_port.filter(|p| {
+                    if embedded_port.is_some() {
+                        return false;
+                    }
+                    let Some((written, rest)) = host.trim().split_once("://") else {
+                        return false;
+                    };
+                    let scheme = match written.to_ascii_lowercase().as_str() {
+                        "http" | "webdav" | "dav" => "http",
+                        "https" | "webdavs" | "davs" => "https",
+                        _ => return false,
+                    };
+                    crate::util::endpoint::webdav_scheme_url(scheme, rest, Some(*p))
+                        != crate::util::endpoint::webdav_scheme_url(scheme, rest, None)
+                });
+                (host, embedded_port.or(moving_port))
+            }
         }
     } else {
         let port = extra
@@ -2361,6 +2400,38 @@ mod tests {
             }
         }
         assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+
+        // Direct factory test for top-level profile `port` fallback on scheme URLs:
+        // a scheme URL without an authority port takes `profile["port"]`, while an
+        // explicit port in the URL authority still wins.
+        for (host, profile_port, expected) in [
+            ("https://h.test/dav", 8443u16, "https://h.test:8443/dav"),
+            (
+                "https://h.test:9443/dav",
+                8443u16,
+                "https://h.test:9443/dav",
+            ),
+        ] {
+            let profile = serde_json::json!({
+                "id": "srv_job", "name": "Job", "protocol": "webdav",
+                "host": host, "port": profile_port, "username": "u",
+                "options": { "webdavScheme": "auto" },
+            });
+            partitions::cli_replace_server_profiles_for_user(&store, user, &[profile])
+                .expect("store the profile");
+            let config = CloudConfig {
+                protocol_type: "webdav".into(),
+                server_profile: "Job".into(),
+                server_profile_id: Some("srv_job".into()),
+                ..CloudConfig::default()
+            };
+            let (_, provider_config) =
+                direct_provider_config(&store, &config, ProviderType::WebDav, Some(user))
+                    .expect("direct_provider_config builds");
+            let opened = crate::providers::types::WebDavConfig::opened_url(&provider_config)
+                .expect("opened_url resolves");
+            assert_eq!(opened, expected, "{host} port={profile_port}");
+        }
         CredentialStore::clear_cache();
     }
 
@@ -2523,6 +2594,22 @@ mod tests {
         assert_eq!(now(&renamed), now(&moved));
         assert_ne!(now(&webdav("dav.example.test:8080/team", 443)), now(&moved));
 
+        // #1826 Requested #304: a scheme URL whose port field now moves the
+        // port it opens also moves to a fresh target key, and one that still
+        // opens the same endpoint (https on 443, http on the form default 443)
+        // keeps its history.
+        let moved_url = webdav("https://dav.example.test/team", 8443);
+        assert_eq!(
+            crate::providers::types::WebDavConfig::opened_url_before_written_port(&moved_url)
+                .unwrap(),
+            "https://dav.example.test/team"
+        );
+        assert_eq!(
+            crate::providers::types::WebDavConfig::opened_url(&moved_url).unwrap(),
+            "https://dav.example.test:8443/team"
+        );
+        assert_ne!(now(&moved_url), earlier(&moved_url));
+
         // Control: the same collection in both builds keeps the earlier key,
         // and so keeps its history. No written port; a written port equal to
         // the separate one (`https://h:443/team` is `https://h/team`).
@@ -2530,6 +2617,9 @@ mod tests {
             webdav("dav.example.test/team", 443),
             webdav("dav.example.test:443/team", 443),
             webdav("dav.example.test", 443),
+            webdav("https://dav.example.test/team", 443),
+            webdav("http://dav.example.test/team", 443),
+            webdav("http://dav.example.test/team", 80),
         ] {
             assert_eq!(now(&same), earlier(&same), "{}", same.host);
         }
@@ -2537,6 +2627,148 @@ mod tests {
         let mut other = webdav("dav.example.test:80/team", 443);
         other.provider_type = ProviderType::Ftp;
         assert_eq!(now(&other), earlier(&other));
+    }
+
+    /// AeroCloud's `resolved_target_identity` carries the same endpoint
+    /// binding as `gui_target_identity`: a scheme URL whose port field now
+    /// moves the endpoint to 8443 gets a fresh identity, while one that still
+    /// opens the same collection keeps the digest earlier builds computed.
+    #[test]
+    fn an_aerocloud_webdav_target_follows_a_scheme_url_endpoint_that_moves() {
+        let webdav = |host: &str, port: u16| ProviderConfig {
+            name: "saved profile".into(),
+            provider_type: ProviderType::WebDav,
+            host: host.into(),
+            port: Some(port),
+            username: Some("alice".into()),
+            password: Some("synthetic-password".into()),
+            initial_path: None,
+            extra: HashMap::new(),
+        };
+        let binding = serde_json::Value::Null;
+        let earlier = |config: &ProviderConfig| {
+            let (principal, options) = target_selectors(config);
+            identity_digest(serde_json::json!({
+                "protocol": config.provider_type.to_string(), "host": config.host, "port": config.port.unwrap_or(config.provider_type.default_port()),
+                "principal": principal, "account": Some("acct"), "root": config.initial_path,
+                "options": options, "overlay": overlay_identity(&binding),
+            }))
+        };
+        let id = |config: &ProviderConfig| {
+            resolved_target_identity(config, &binding, Some("acct")).unwrap()
+        };
+
+        for moved in [
+            webdav("https://dav.example.test/team", 8443),
+            webdav("dav.example.test:80/team", 443),
+        ] {
+            assert_ne!(id(&moved), earlier(&moved), "{}", moved.host);
+        }
+        assert_ne!(
+            id(&webdav("https://dav.example.test/team", 8443)),
+            id(&webdav("https://dav.example.test/team", 443))
+        );
+        for same in [
+            webdav("https://dav.example.test/team", 443),
+            webdav("http://dav.example.test/team", 443),
+            webdav("http://dav.example.test/team", 80),
+            webdav("https://dav.example.test:8443/team", 443),
+            webdav("dav.example.test/team", 8443),
+        ] {
+            assert_eq!(id(&same), earlier(&same), "{}", same.host);
+        }
+    }
+
+    /// Through `direct_provider_config`: a scheme-URL WebDAV profile keeps
+    /// the pre-PR `config.port` (`None`) whenever the port field does not
+    /// move the URL `opened_url` builds, so `resolved_target_identity` (which
+    /// hashes `config.port`) keeps its pre-PR digest and cleanup receipts.
+    /// Only when the port field changes the opened URL is it passed on.
+    #[test]
+    fn an_aerocloud_scheme_url_keeps_its_port_config_unless_the_opened_url_moves() {
+        use crate::credential_store::CredentialStore;
+        use crate::user_partitions as partitions;
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "cloud_provider_factory::tests::an_aerocloud_scheme_url_keeps_its_port_config_unless_the_opened_url_moves",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = partitions::test_lock();
+        let temporary = tempfile::TempDir::new().expect("temporary config");
+        std::env::set_var("XDG_CONFIG_HOME", temporary.path());
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("factory-scheme-port-test-pass")
+            .expect("bootstrap vault");
+        CredentialStore::unlock_with_master("factory-scheme-port-test-pass", None)
+            .expect("unlock vault");
+        let store = CredentialStore::from_cache().expect("cached vault");
+        partitions::init_or_migrate_cli(&store).expect("init partitions");
+        let user = partitions::cli_get_active_user(&store)
+            .expect("active user")
+            .expect("the fixture account")
+            .id;
+        partitions::store_credential_for_user(&store, user, "server_srv_port", "server", "pw")
+            .expect("store the password");
+
+        let binding = serde_json::Value::Null;
+        let build = |host: &str, field_port: u16| {
+            let profile = serde_json::json!({
+                "id": "srv_port", "name": "Port", "protocol": "webdav",
+                "host": host, "port": field_port, "username": "u",
+                "options": { "webdavScheme": "auto" },
+            });
+            partitions::cli_replace_server_profiles_for_user(&store, user, &[profile])
+                .expect("store the profile");
+            let config = CloudConfig {
+                protocol_type: "webdav".into(),
+                server_profile: "Port".into(),
+                server_profile_id: Some("srv_port".into()),
+                ..CloudConfig::default()
+            };
+            let (_, provider_config) =
+                direct_provider_config(&store, &config, ProviderType::WebDav, Some(user))
+                    .expect("direct_provider_config builds");
+            provider_config
+        };
+        let identity = |provider_config: &ProviderConfig| {
+            resolved_target_identity(provider_config, &binding, Some("acct"))
+                .expect("an account is named")
+        };
+
+        for (host, field_port, opened_url) in [
+            ("https://h:8443/dav", 8443u16, "https://h:8443/dav"),
+            ("https://h:9443/dav", 8443, "https://h:9443/dav"),
+            ("https://h/dav", 80, "https://h/dav"),
+            ("https://h/dav", 443, "https://h/dav"),
+        ] {
+            let provider_config = build(host, field_port);
+            let mut pre_pr = provider_config.clone();
+            pre_pr.port = None;
+            assert_eq!(provider_config.port, None, "{host} on {field_port}");
+            assert_eq!(
+                crate::providers::types::WebDavConfig::opened_url(&provider_config).unwrap(),
+                opened_url,
+                "opened URL {host} on {field_port}"
+            );
+            assert_eq!(
+                identity(&provider_config),
+                identity(&pre_pr),
+                "pre-PR digest must be unchanged for {host} on {field_port}"
+            );
+        }
+
+        let moved = build("https://h/dav", 8443);
+        let mut pre_pr_moved = moved.clone();
+        pre_pr_moved.port = None;
+        assert_eq!(moved.port, Some(8443));
+        assert_eq!(
+            crate::providers::types::WebDavConfig::opened_url(&moved).unwrap(),
+            "https://h:8443/dav"
+        );
+        assert_ne!(identity(&moved), identity(&pre_pr_moved));
+        CredentialStore::clear_cache();
     }
 
     /// The target a GUI sync index records changes with every selector of the
@@ -3829,10 +4061,10 @@ mod tests {
         CredentialStore::clear_cache();
     }
 
-    /// A full URL keeps its port inside its authority: the WebDAV builder
-    /// ignores a separate port for a host that carries its own scheme, so a
-    /// split here would connect `https://host:8443` to port 443 (review on
-    /// #1712).
+    /// A full URL is not split here: its authority keeps its port inside the
+    /// URL, and the WebDAV builder reads that port or the separate port
+    /// field (`WebDavConfig::opened_url`). Cutting the authority port off
+    /// would connect `https://host:8443` to port 443 (review on #1712).
     #[test]
     fn test_parse_server_field_full_url_keeps_its_port() {
         for server in [
