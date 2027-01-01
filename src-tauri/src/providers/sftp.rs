@@ -2426,7 +2426,7 @@ fn classic_binary_fallback(
 
 impl SftpProvider {
     /// Normalize path (ensure absolute)
-    fn normalize_path(&self, path: &str) -> String {
+    pub(crate) fn normalize_path(&self, path: &str) -> String {
         resolve_remote_path(&self.current_dir, &self.home_dir, path)
     }
 
@@ -9696,8 +9696,7 @@ mod tests {
     /// name, so an upload goes by delta only where LSTAT says there is a regular
     /// file, or nothing yet. Over a folder or a pipe no upload goes at all. A
     /// file delta refuses for its size costs no LSTAT. What the server refuses
-    /// after data was sent is an error, and so is a link it does not take: an
-    /// ordinary upload would send the content of its target.
+    /// after data was sent is an error.
     #[tokio::test]
     async fn what_is_at_the_destination_decides_how_an_upload_goes() {
         use crate::delta_sync_rsync::{try_delta_upload_with_batch, DeltaStop, DeltaSyncResult};
@@ -9794,16 +9793,9 @@ mod tests {
             );
         }
 
-        let mut refused = vec![(big.clone(), false, Ordinary), (big.clone(), true, Error)];
-        #[cfg(unix)]
-        {
-            let link = dir.path().join("link");
-            std::os::unix::fs::symlink(&big, &link).unwrap();
-            refused.extend([(link.clone(), false, Error), (link, true, Error)]);
-        }
-        for (local, sent, verdict) in refused {
-            let label = format!("{}, sent {sent}", local.display());
-            let (uploads, result) = upload_over(LstatAnswer::Regular, &local, Some(sent)).await;
+        for (sent, verdict) in [(false, Ordinary), (true, Error)] {
+            let label = format!("sent {sent}");
+            let (uploads, result) = upload_over(LstatAnswer::Regular, &big, Some(sent)).await;
             assert_eq!(
                 (uploads, verdict_of(&result, &label)),
                 (1, verdict),
@@ -9812,6 +9804,134 @@ mod tests {
             let words = result.fallback_reason.or(result.hard_error).unwrap();
             assert!(words.contains(DENIED), "{label}: {words}");
             assert_eq!(result.delta_refused, verdict == Error, "{label}");
+        }
+    }
+
+    /// The login folder of a native session need not be the folder of the SFTP
+    /// session, so one absolute path goes to both: what LSTAT looks at is what
+    /// rsync writes. Downloads read the file the ordinary download would.
+    #[tokio::test]
+    async fn delta_and_sftp_mean_the_same_file() {
+        use crate::delta_sync_rsync::{
+            delta_path, try_delta_download_with_batch, try_delta_upload_with_batch,
+            ClassicFallbackStage, DeltaStop,
+        };
+        use crate::delta_transport::{BoundMetadata, ClassicFallbackMetadata};
+        use crate::rsync_over_ssh::{RsyncError, RsyncStats, DEFAULT_MIN_FILE_SIZE};
+        use russh_sftp::protocol::{Attrs, FileAttributes, SftpString, StatusCode};
+
+        type Paths = Arc<std::sync::Mutex<Vec<String>>>;
+
+        /// Holds one link, at `/home/u/link.bin`.
+        struct OneLink(Paths);
+        impl russh_sftp::server::Handler for OneLink {
+            type Error = StatusCode;
+            fn unimplemented(&self) -> Self::Error {
+                StatusCode::OpUnsupported
+            }
+            async fn lstat(&mut self, id: u32, path: SftpString) -> Result<Attrs, Self::Error> {
+                let path = path.to_string();
+                let found = path == "/home/u/link.bin";
+                self.0.lock().unwrap().push(path);
+                if !found {
+                    return Err(StatusCode::NoSuchFile);
+                }
+                let attrs = FileAttributes {
+                    size: Some(3),
+                    permissions: Some(0o120777),
+                    ..Default::default()
+                };
+                Ok(Attrs { id, attrs })
+            }
+        }
+        #[derive(Debug)]
+        struct Binds(Paths);
+        #[async_trait::async_trait]
+        impl ClassicFallbackMetadata for Binds {
+            fn kept(&self) -> &'static str {
+                "attributes"
+            }
+            fn can_bind(&self) -> bool {
+                true
+            }
+            fn fail_on_metadata_loss(&self) -> bool {
+                true
+            }
+            async fn bind(&self, remote: &str, _: &Path) -> Result<BoundMetadata, RsyncError> {
+                self.0.lock().unwrap().push(remote.to_string());
+                Ok(BoundMetadata::default())
+            }
+        }
+        struct Writes(Paths);
+        #[async_trait::async_trait]
+        impl crate::delta_transport::DeltaBatch for Writes {
+            async fn upload(&mut self, _: &Path, remote: &str) -> Result<RsyncStats, RsyncError> {
+                self.0.lock().unwrap().push(remote.to_string());
+                Ok(RsyncStats::default())
+            }
+            async fn download(&mut self, remote: &str, _: &Path) -> Result<RsyncStats, RsyncError> {
+                self.0.lock().unwrap().push(remote.to_string());
+                Ok(RsyncStats::default())
+            }
+            fn cancel(&self) {}
+            async fn finalize(
+                self: Box<Self>,
+            ) -> Result<crate::delta_transport::BatchStats, RsyncError> {
+                Err(RsyncError::RemoteNotAvailable)
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let local = std::path::PathBuf::from(local_file(&dir, DEFAULT_MIN_FILE_SIZE as usize));
+        for (folder, name, full) in [
+            ("/home/u", "link.bin", "/home/u/link.bin"),
+            ("/", "~/link.bin", "/home/u/link.bin"),
+            ("/", "link.bin", "/link.bin"),
+            ("/srv", "new.bin", "/srv/new.bin"),
+            ("/srv", "-x.bin", "/srv/-x.bin"),
+            ("/srv", "/abs/new.bin", "/abs/new.bin"),
+        ] {
+            let label = format!("{name} in {folder}");
+            let looked_at = Paths::default();
+            let (client, server) = tokio::io::duplex(1 << 16);
+            russh_sftp::server::run(server, OneLink(looked_at.clone())).await;
+            let mut provider = provider_without_a_session();
+            provider.sftp = Some(SftpChannel::open(client).await.expect("sftp init"));
+            provider.current_dir = folder.to_string();
+            provider.home_dir = "/home/u".to_string();
+            assert_eq!(delta_path(&mut provider, name), full, "{label}");
+
+            let mut batch = Writes(Paths::default());
+            let stop = DeltaStop::OnDrop;
+            let sent =
+                try_delta_upload_with_batch(&mut provider, &mut batch, &local, name, stop).await;
+            assert_eq!(*looked_at.lock().unwrap(), [full], "{label}");
+            let written = std::mem::take(&mut *batch.0.lock().unwrap());
+            if full == "/home/u/link.bin" {
+                assert!(
+                    !sent.used_delta && written.is_empty(),
+                    "{label}: {written:?}"
+                );
+            } else {
+                assert!(sent.used_delta, "{label}");
+                assert_eq!(written, [full], "{label}");
+            }
+
+            let target = dir.path().join("down.bin");
+            try_delta_download_with_batch(&mut provider, &mut batch, &target, name, stop).await;
+            assert_eq!(*batch.0.lock().unwrap(), [full], "{label}, download");
+
+            // What an ordinary download owes is read from the same file.
+            let bound = Paths::default();
+            let owed: Arc<dyn ClassicFallbackMetadata> = Arc::new(Binds(bound.clone()));
+            let stage = ClassicFallbackStage::open_owed(&owed, &target)
+                .await
+                .expect("a stage");
+            std::fs::write(stage.path(), b"read").unwrap();
+            crate::sync::commit_sync_stage(&mut provider, stage, name)
+                .await
+                .expect("published");
+            assert_eq!(*bound.lock().unwrap(), [full], "{label}, metadata");
         }
     }
 

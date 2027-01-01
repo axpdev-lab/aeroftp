@@ -64,6 +64,33 @@ pub fn to_rsync_error(err: TransferError) -> RsyncError {
             message: error.detail,
             sent: true,
         },
+        // Never the ordinary upload, which follows the link, and no word about
+        // one. What a cancel and a refused login are stays as it is.
+        TransferError::Link { error }
+            if error.kind == AerorsyncErrorKind::Cancelled || error.kind.refuses_the_login() =>
+        {
+            map_native_error_to_rsync(error, true)
+        }
+        TransferError::Link { error } => RsyncError::HardRejection(format!(
+            "the symbolic link was not uploaded: {}",
+            error.detail
+        )),
+    }
+}
+
+/// [`to_rsync_error`] for an upload. A connection lost after data was sent is
+/// an end of the remote rsync too, whose outcome nobody saw: the caller must not
+/// write the whole file over the old one on its own. Before any data it stays a
+/// failure the ordinary upload may take over, and so does a download's.
+pub fn upload_error_to_rsync(err: TransferError) -> RsyncError {
+    let sent = err.data_was_sent();
+    match to_rsync_error(err) {
+        RsyncError::HardRejection(message)
+            if sent && crate::rsync_over_ssh::is_transient_native_envelope(&message) =>
+        {
+            RsyncError::RemoteEnded { message, sent }
+        }
+        other => other,
     }
 }
 
@@ -71,10 +98,8 @@ pub fn to_rsync_error(err: TransferError) -> RsyncError {
 /// by consulting the fallback policy matrix. The resulting variant drives
 /// downstream semantics through `delta_sync_rsync::transfer_with_delta`:
 ///
-/// - `FallbackVerdict::Cancel` → `RsyncError::Cancelled` →
-///   `DeltaSyncResult::fallback` (`transfer_with_delta` folds it into
-///   the generic-fallback catch-all; the sync loop surfaces it as a
-///   cancelled transfer).
+/// - `FallbackVerdict::Cancel` → `RsyncError::Cancelled` → a stopped
+///   transfer (`DeltaSyncResult::cancelled`), never a fallback.
 /// - `FallbackVerdict::AttemptClassicSftpFallback` →
 ///   `RsyncError::TransferFailed { exit: -1, stderr: ... }` →
 ///   `DeltaSyncResult::fallback` → classic SFTP transparently.
@@ -136,6 +161,114 @@ pub fn probe_to_capability(probe: TransportProbe) -> RsyncCapability {
 mod tests {
     use super::*;
     use crate::aerorsync::types::{AerorsyncErrorKind, SessionStats};
+
+    fn native(kind: AerorsyncErrorKind, committed: bool) -> TransferError {
+        TransferError::Native {
+            error: AerorsyncError::new(kind, "the connection was closed"),
+            committed,
+        }
+    }
+
+    /// A connection lost after data was sent ends an upload like a remote rsync
+    /// that failed: the caller learns that data was sent. Before any data, and
+    /// for a download, it is what it was. A refused login stays one.
+    #[test]
+    fn a_connection_lost_after_data_was_sent_is_told_to_the_caller() {
+        let lost = AerorsyncErrorKind::TransportFailure;
+        match upload_error_to_rsync(native(lost, true)) {
+            RsyncError::RemoteEnded {
+                message,
+                sent: true,
+            } => assert!(message.contains("the connection was closed"), "{message}"),
+            other => panic!("{other:?}"),
+        }
+        let before = upload_error_to_rsync(native(lost, false));
+        assert!(
+            matches!(before, RsyncError::TransferFailed { .. }),
+            "{before:?}"
+        );
+        let download = to_rsync_error(native(lost, true));
+        assert!(
+            matches!(download, RsyncError::HardRejection(_)),
+            "{download:?}"
+        );
+        let refused = upload_error_to_rsync(native(AerorsyncErrorKind::PinnedLoginRefused, true));
+        assert!(
+            matches!(&refused, RsyncError::HardRejection(words)
+                if crate::rsync_over_ssh::is_login_refusal(words)),
+            "{refused:?}"
+        );
+        let cancelled = upload_error_to_rsync(native(AerorsyncErrorKind::Cancelled, true));
+        assert!(matches!(cancelled, RsyncError::Cancelled), "{cancelled:?}");
+    }
+
+    /// The batch sends a file again after a lost connection. Whatever ends the
+    /// second attempt, the first one had sent data, and the caller learns it.
+    #[test]
+    fn a_second_attempt_does_not_hide_that_the_first_sent_data() {
+        let lost = AerorsyncErrorKind::TransportFailure;
+        let first = || native(lost, true);
+        assert!(first().data_was_sent() && !native(lost, false).data_was_sent());
+        for second in [
+            native(lost, false),
+            native(AerorsyncErrorKind::NegotiationFailed, false),
+            TransferError::Soft {
+                detail: "remote path unavailable".into(),
+            },
+            TransferError::Io(std::io::ErrorKind::NotFound.into()),
+            TransferError::TooSmall {
+                size: 1,
+                threshold: 2,
+            },
+        ] {
+            let label = format!("{second:?}");
+            let error = upload_error_to_rsync(second.after_first_attempt(first()));
+            let told = match &error {
+                RsyncError::RemoteEnded { sent, .. } => *sent,
+                RsyncError::HardRejection(_) => true,
+                _ => false,
+            };
+            assert!(told, "{label}: {error:?}");
+        }
+        // A link stays a link, whatever the second attempt found on the disk.
+        let link = |kind| TransferError::Link {
+            error: AerorsyncError::new(kind, "the connection was closed"),
+        };
+        for second in [
+            native(lost, false),
+            native(lost, true),
+            link(lost),
+            TransferError::Unconfirmed {
+                error: AerorsyncError::new(AerorsyncErrorKind::RemoteCommandFailed, "code 23"),
+            },
+            TransferError::Io(std::io::ErrorKind::NotFound.into()),
+            TransferError::TooSmall {
+                size: 1,
+                threshold: 2,
+            },
+        ] {
+            let label = format!("{second:?}");
+            let error = upload_error_to_rsync(second.after_first_attempt(link(lost)));
+            assert!(
+                matches!(&error, RsyncError::HardRejection(words)
+                    if words.starts_with("the symbolic link was not uploaded: ")),
+                "{label}: {error:?}"
+            );
+        }
+        // Nothing was sent at first: the second failure speaks for itself.
+        let second = native(lost, false).after_first_attempt(native(lost, false));
+        assert!(!second.data_was_sent());
+        for (second, kept) in [
+            (native(AerorsyncErrorKind::Cancelled, false), "cancelled"),
+            (
+                native(AerorsyncErrorKind::PinnedLoginRefused, false),
+                "PinnedLoginRefused",
+            ),
+        ] {
+            let error = upload_error_to_rsync(second.after_first_attempt(first())).to_string();
+            assert!(error.contains(kept), "{error}");
+        }
+    }
 
     #[test]
     fn map_cancel_maps_to_rsync_cancelled_regardless_of_committed() {

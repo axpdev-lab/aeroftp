@@ -518,6 +518,10 @@ pub enum TransferError {
     /// end well ([`AerorsyncErrorKind::RemoteCommandFailed`]) and did not
     /// confirm the file. It may be there or not.
     Unconfirmed { error: AerorsyncError },
+    /// An upload of a symbolic link that failed after its session was opened,
+    /// however far it got. Only this transport sends a link as a link: another
+    /// one would send the content of its target.
+    Link { error: AerorsyncError },
 }
 
 impl TransferError {
@@ -536,6 +540,7 @@ impl TransferError {
             TransferError::Io(_) => "Io",
             TransferError::TooSmall { .. } => "TooSmall",
             TransferError::Unconfirmed { .. } => "Unconfirmed",
+            TransferError::Link { .. } => "Link",
             TransferError::Native { error, .. } => match error.kind {
                 AerorsyncErrorKind::UnsupportedVersion => "Native(UnsupportedVersion)",
                 AerorsyncErrorKind::InvalidFrame => "Native(InvalidFrame)",
@@ -567,7 +572,48 @@ impl TransferError {
                 Some(classify_fallback(error, *committed))
             }
             TransferError::Unconfirmed { error } => Some(classify_fallback(error, false)),
+            TransferError::Link { error } => Some(classify_fallback(error, true)),
             _ => None,
+        }
+    }
+
+    /// Whether data of the file was sent before this failure.
+    pub(crate) fn data_was_sent(&self) -> bool {
+        matches!(
+            self,
+            TransferError::Native {
+                committed: true,
+                ..
+            }
+        )
+    }
+
+    /// This failure, of a second attempt at an upload whose first one failed
+    /// with `first`. What the first one was, a link or a file whose data was
+    /// sent, holds for both: a failure that cannot say it gives way to `first`.
+    pub(crate) fn after_first_attempt(self, first: TransferError) -> TransferError {
+        match (first, self) {
+            (
+                TransferError::Link { .. },
+                TransferError::Native { error, .. } | TransferError::Unconfirmed { error },
+            ) => TransferError::Link { error },
+            (
+                TransferError::Native {
+                    committed: true, ..
+                },
+                TransferError::Native { error, .. },
+            ) => TransferError::Native {
+                error,
+                committed: true,
+            },
+            (
+                first @ (TransferError::Link { .. }
+                | TransferError::Native {
+                    committed: true, ..
+                }),
+                TransferError::Soft { .. } | TransferError::Io(_) | TransferError::TooSmall { .. },
+            ) => first,
+            (_, second) => second,
         }
     }
 
@@ -594,7 +640,7 @@ impl TransferError {
                     | std::io::ErrorKind::TimedOut
                     | std::io::ErrorKind::WouldBlock
             ),
-            TransferError::Native { error, .. } => {
+            TransferError::Native { error, .. } | TransferError::Link { error } => {
                 if self.verdict() == Some(FallbackVerdict::Cancel) {
                     return false;
                 }
@@ -641,6 +687,7 @@ impl fmt::Display for TransferError {
                 write!(f, "native ({error}), committed={committed}")
             }
             TransferError::Unconfirmed { error } => write!(f, "unconfirmed ({error})"),
+            TransferError::Link { error } => write!(f, "symbolic link ({error})"),
         }
     }
 }

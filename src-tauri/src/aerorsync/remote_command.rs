@@ -376,6 +376,15 @@ impl RemoteCommandSpec {
         }
     }
 
+    /// The target as a path, with `./` in front of one that starts with a dash.
+    fn target_operand(&self) -> String {
+        if self.remote_target.starts_with('-') {
+            format!("./{}", self.remote_target)
+        } else {
+            self.remote_target.clone()
+        }
+    }
+
     pub(crate) fn requested_metadata_flags(&self) -> EffectiveMetadataFlags {
         match self.flag_profile {
             CompactFlagProfile::Product => {
@@ -424,7 +433,7 @@ impl RemoteCommandSpec {
                 }
                 args.extend(confirm_install.map(str::to_string));
                 args.push(REMOTE_WORKDIR_PLACEHOLDER.to_string());
-                args.push(self.remote_target.clone());
+                args.push(self.target_operand());
                 args
             }
             RemoteCommandFlavor::AerorsyncServe => {
@@ -435,7 +444,7 @@ impl RemoteCommandSpec {
                         SessionRole::Sender => "download".to_string(),
                     },
                     "--target".to_string(),
-                    self.remote_target.clone(),
+                    self.target_operand(),
                     "--protocol".to_string(),
                     "31".to_string(),
                 ];
@@ -468,6 +477,41 @@ impl RemoteCommandSpec {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The target is the last argument, as a path, and each role has the option
+    /// that belongs to it.
+    #[test]
+    fn a_target_is_given_as_a_path() {
+        for (target, operand) in [
+            ("-x", "./-x"),
+            ("-", "./-"),
+            ("-dir/", "./-dir/"),
+            ("/srv/-x", "/srv/-x"),
+            ("a-b", "a-b"),
+        ] {
+            for spec in [
+                RemoteCommandSpec::upload(target).with_install_confirmation(true),
+                RemoteCommandSpec::download(target).with_install_confirmation(true),
+            ] {
+                let args = spec.to_args();
+                assert_eq!(args[args.len() - 2..], [".", operand], "{args:?}");
+                let sends = spec.remote_role == SessionRole::Sender;
+                let count = |option: &str| args.iter().filter(|arg| *arg == option).count();
+                assert_eq!(count("--sender"), usize::from(sends), "{args:?}");
+                assert_eq!(
+                    count(CONFIRM_INSTALL_OPTION),
+                    usize::from(!sends),
+                    "{args:?}"
+                );
+            }
+            for spec in [
+                RemoteCommandSpec::aerorsync_upload(target),
+                RemoteCommandSpec::aerorsync_download(target),
+            ] {
+                assert!(spec.to_args().contains(&operand.to_string()), "{target}");
+            }
+        }
+    }
 
     /// A frozen stock argv from `capture/artifacts_real/frozen/legacy-peer`.
     fn stock_argv(dir: &str) -> Vec<String> {

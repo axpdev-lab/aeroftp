@@ -7218,7 +7218,10 @@ async fn download_file_for_ipc<R: tauri::Runtime>(
                 stop_token.is_cancelled() || dl_cancel.load(std::sync::atomic::Ordering::Relaxed)
             };
             let committed = match fallback_stage {
-                Some(stage) => stage.commit_until(&remote_path, stopped).await,
+                Some(stage) => {
+                    let path = crate::delta_sync_rsync::delta_path(provider.as_mut(), &remote_path);
+                    stage.commit_until(&path, stopped).await
+                }
                 None => Ok(Vec::new()),
             };
             match committed {

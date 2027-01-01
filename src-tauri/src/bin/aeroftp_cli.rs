@@ -12220,8 +12220,9 @@ async fn download_staged_on(
             "refused: {refused}"
         )));
     }
+    let path = ftp_client_gui_lib::delta_sync_rsync::delta_path(provider, &remote_path);
     let (warnings, carried) = stage
-        .commit_counted_until(&remote_path, || cancelled.load(Ordering::Relaxed))
+        .commit_counted_until(&path, || cancelled.load(Ordering::Relaxed))
         .await
         .map_err(TransferOnError::bind_failed)?;
     // The classic download counted what it read for --max-transfer; the
@@ -40299,8 +40300,10 @@ async fn cmd_get(
             // does during the classic download.
             let committed = match stage {
                 Some(stage) => {
+                    let path =
+                        ftp_client_gui_lib::delta_sync_rsync::delta_path(&mut *provider, remote);
                     stage
-                        .commit_until(remote, || cancelled.load(Ordering::Relaxed))
+                        .commit_until(&path, || cancelled.load(Ordering::Relaxed))
                         .await
                 }
                 None => Ok(Vec::new()),
@@ -65864,6 +65867,7 @@ async fn cmd_sync(
                         }
                         let res = with_download_policy(
                             try_delta_download_with_batch(
+                                provider.as_mut(),
                                 batch.as_mut(),
                                 local_path,
                                 &remote_path,

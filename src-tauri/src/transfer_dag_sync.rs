@@ -4558,7 +4558,11 @@ mod tests {
                 .await
                 .expect("open the stage");
             std::fs::write(stage.path(), b"new").expect("the classic download");
-            let error = crate::sync::commit_sync_stage(stage, "/root/photo.jpg")
+            let mut provider = crate::sync_core::scan::tests::WalkTreeProvider::new(
+                std::collections::HashMap::new(),
+                false,
+            );
+            let error = crate::sync::commit_sync_stage(&mut provider, stage, "/root/photo.jpg")
                 .await
                 .expect_err("a refused bind publishes nothing");
             let refusal = delta_login_refusal(&FileOutcome::Failed {

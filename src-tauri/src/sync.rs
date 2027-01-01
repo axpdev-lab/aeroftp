@@ -2975,6 +2975,7 @@ pub(crate) async fn perform_download(
             authorize_sync_io!(transfer.local_access, local_root, transfer.rel);
             let local_path_buf = std::path::PathBuf::from(&local_path);
             let result = crate::delta_sync_rsync::try_delta_download_with_batch(
+                &mut **provider,
                 batch,
                 &local_path_buf,
                 &remote_path,
@@ -3097,7 +3098,9 @@ pub(crate) async fn perform_download(
                         Ok(()) => {
                             authorize_sync_io!(transfer.local_access, local_root, transfer.rel);
                             if let Some(stage) = stage {
-                                if let Err(error) = commit_sync_stage(stage, &remote_path).await {
+                                if let Err(error) =
+                                    commit_sync_stage(&mut **provider, stage, &remote_path).await
+                                {
                                     return FileOutcome::Failed { error };
                                 }
                             }
@@ -3148,7 +3151,7 @@ pub(crate) async fn perform_download(
         Ok(()) => {
             authorize_sync_io!(transfer.local_access, local_root, transfer.rel);
             if let Some(stage) = stage {
-                if let Err(error) = commit_sync_stage(stage, &remote_path).await {
+                if let Err(error) = commit_sync_stage(&mut **provider, stage, &remote_path).await {
                     return FileOutcome::Failed { error };
                 }
             }
@@ -3207,10 +3210,12 @@ fn stage_write_path(
 /// refused delta login (`delta_login_refusal` in `transfer_dag_sync`): no
 /// later transfer, rename or delete runs on a server that refused the login.
 pub(crate) async fn commit_sync_stage(
+    provider: &mut dyn StorageProvider,
     stage: crate::delta_sync_rsync::ClassicFallbackStage,
     remote_path: &str,
 ) -> Result<(), String> {
-    let warnings = stage.commit(remote_path).await.map_err(|e| {
+    let path = crate::delta_sync_rsync::delta_path(provider, remote_path);
+    let warnings = stage.commit(&path).await.map_err(|e| {
         if crate::rsync_over_ssh::is_login_refusal(&e) {
             format!("delta hard rejection: {e}")
         } else {

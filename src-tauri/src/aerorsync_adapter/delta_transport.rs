@@ -25,6 +25,7 @@ use crate::aerorsync::delta_transport_impl::{
 };
 use crate::aerorsync_adapter::errors::{
     probe_error_to_rsync, probe_to_capability, report_to_rsync_stats, to_rsync_error,
+    upload_error_to_rsync,
 };
 use crate::delta_transport::{
     BatchStats, ClassicFallbackMetadata, DeltaBatch, DeltaTransport, ObservedDownload,
@@ -121,7 +122,7 @@ impl DeltaTransport for AerorsyncDeltaTransport {
         self.upload_inner(local_path, remote_path, None)
             .await
             .map(report_to_rsync_stats)
-            .map_err(to_rsync_error)
+            .map_err(upload_error_to_rsync)
     }
 
     async fn upload_with_progress(
@@ -133,7 +134,7 @@ impl DeltaTransport for AerorsyncDeltaTransport {
         self.upload_inner(local_path, remote_path, progress)
             .await
             .map(report_to_rsync_stats)
-            .map_err(to_rsync_error)
+            .map_err(upload_error_to_rsync)
     }
 
     /// Open a session-reuse batch. A failed handshake degrades to
@@ -179,7 +180,7 @@ impl DeltaBatch for AerorsyncBatch {
         self.upload_file(local_path, remote_path)
             .await
             .map(report_to_rsync_stats)
-            .map_err(to_rsync_error)
+            .map_err(upload_error_to_rsync)
     }
 
     async fn download(

@@ -63,10 +63,12 @@ fn local_error_to_rsync(err: TransferError) -> RsyncError {
             "local delta reported a native error ({:?}, committed={}): {}",
             error.kind, committed, error.detail
         )),
-        TransferError::Unconfirmed { error } => RsyncError::HardRejection(format!(
-            "local delta reported the end of a remote command: {}",
-            error.detail
-        )),
+        TransferError::Unconfirmed { error } | TransferError::Link { error } => {
+            RsyncError::HardRejection(format!(
+                "local delta reported the end of a remote command: {}",
+                error.detail
+            ))
+        }
     }
 }
 

@@ -768,9 +768,13 @@ where
             .await
         {
             driver.close_stream().await;
-            return Err(TransferError::Native {
-                error: e,
-                committed: driver.committed(),
+            return Err(if driver.any_session_opened() {
+                TransferError::Link { error: e }
+            } else {
+                TransferError::Native {
+                    error: e,
+                    committed: false,
+                }
             });
         }
         let finished = driver.finish_session(&mut collector).await;
@@ -787,7 +791,9 @@ where
         };
         let remark = remark.map(|remark| format!("the file arrived, but {remark}"));
         report.warnings.extend(remark);
-        finish_upload(finished, report, driver.committed())
+        finished
+            .map(|()| report)
+            .map_err(|error| TransferError::Link { error })
     }
 }
 
@@ -2052,7 +2058,8 @@ impl AerorsyncBatch {
                     self.preserve_xattrs,
                     self.preserve_acls,
                 )
-                .await?
+                .await
+                .map_err(|second| second.after_first_attempt(err))?
             }
             Err(err) => return Err(err),
         };
@@ -2965,10 +2972,12 @@ mod tests {
                 )
                 .await;
                 let case = format!("{}, at the end: {at_the_end}", source.display());
-                assert!(
-                    matches!(result, Err(TransferError::Native { .. })),
-                    "{case}: {result:?}"
-                );
+                let as_a_link = match &result {
+                    Err(TransferError::Native { .. }) => false,
+                    Err(TransferError::Link { .. }) => true,
+                    _ => panic!("{case}: {result:?}"),
+                };
+                assert_eq!(as_a_link, source.is_symlink(), "{case}: {result:?}");
                 let shutdown = shutdown.lock().unwrap();
                 let flag = shutdown.as_ref().expect("the stream was opened");
                 assert!(*flag.lock().unwrap(), "left open: {case}");
@@ -3032,8 +3041,10 @@ mod tests {
                     false,
                 )
                 .await;
-                let Err(TransferError::Unconfirmed { error }) = result else {
-                    panic!("{}, {words}: {result:?}", source.display());
+                let error = match result {
+                    Err(TransferError::Unconfirmed { error }) if !source.is_symlink() => error,
+                    Err(TransferError::Link { error }) if source.is_symlink() => error,
+                    _ => panic!("{}, {words}: {result:?}", source.display()),
                 };
                 assert_eq!(error.kind, AerorsyncErrorKind::RemoteCommandFailed);
                 assert_eq!(error.detail, words);
@@ -5060,6 +5071,91 @@ mod tests {
         );
     }
 
+    /// A link whose session was opened fails as a link, wherever the
+    /// connection ends and also when a second session could not be opened. With
+    /// no session it is the failure it was.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_that_fails_after_its_session_opened_says_it_is_a_link() {
+        use crate::aerorsync::mock::{
+            MockRemoteShellTransport, MockTransportConfig, OpenRawStreamBehavior,
+        };
+        use crate::aerorsync::transport::CommandOutcome;
+
+        let dir = fresh_tempdir();
+        let link = dir.path().join("up.lnk");
+        std::os::unix::fs::symlink("payload.bin", &link).unwrap();
+        let healthy = MockTransportConfig::healthy_upload;
+        let whole = symlink_upload_session_inbound();
+        let no_open = OpenRawStreamBehavior::Fail("connection reset".into());
+        let refused = OpenRawStreamBehavior::Ends {
+            inbound: Vec::new(),
+            outcome: CommandOutcome::exited(1),
+        };
+        for (label, config, is_link, transient) in [
+            (
+                "no byte came",
+                healthy().with_raw_inbound(Vec::new()),
+                true,
+                true,
+            ),
+            (
+                "after the greeting",
+                healthy().with_raw_inbound(upload_greeting()),
+                true,
+                true,
+            ),
+            (
+                "in the last markers",
+                healthy().with_raw_inbound(noop_upload_session_inbound(2)),
+                true,
+                true,
+            ),
+            (
+                "refused after it was sent",
+                healthy().with_raw_end(whole, CommandOutcome::exited(23)),
+                true,
+                false,
+            ),
+            (
+                "the second session did not open",
+                healthy().with_raw_open_script(vec![refused, no_open.clone()]),
+                true,
+                true,
+            ),
+            (
+                "no session opened",
+                healthy().with_raw_open_script(vec![no_open.clone(), no_open]),
+                false,
+                true,
+            ),
+        ] {
+            let error = do_upload(
+                MockRemoteShellTransport::new(config),
+                CancelHandle::inert(),
+                &link,
+                "/remote/up.lnk",
+                0,
+                PreambleProfile::default(),
+                None,
+                false,
+                false,
+            )
+            .await
+            .expect_err(label);
+            assert_eq!(
+                matches!(error, TransferError::Link { .. }),
+                is_link,
+                "{label}: {error:?}"
+            );
+            assert_eq!(
+                error.is_transient_channel_drop(),
+                transient,
+                "{label}: {error:?}"
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn do_upload_rejects_non_utf8_symlink_target_hard() {
@@ -5146,7 +5242,7 @@ mod tests {
         };
         let server = |command: String| lane3_ssh_testuser(&key_path, &command);
         let refused = |result: Result<TransferReport, TransferError>, words: &str| match result {
-            Err(TransferError::Unconfirmed { error }) => {
+            Err(TransferError::Unconfirmed { error } | TransferError::Link { error }) => {
                 assert!(error.detail.contains("exited with code 23"), "{error}");
                 assert!(error.detail.contains(words), "{error}");
             }

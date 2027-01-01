@@ -1429,6 +1429,8 @@ pub struct AerorsyncDriver<T: RawRemoteShellTransport> {
     /// answered as rsync does, which comes after it has read its options.
     session_opened: bool,
     peer_greeted: bool,
+    /// Whether any session of this driver was started.
+    any_session_opened: bool,
     /// Whether the command asks for confirmations of installed files.
     confirm_install: bool,
     /// The confirmations that came, two at most, each with whether the file
@@ -1625,6 +1627,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             legacy_peer_rejected_z: false,
             peer_protocol_refused: false,
             session_opened: false,
+            any_session_opened: false,
             peer_greeted: false,
             confirm_install: false,
             confirmations: Vec::new(),
@@ -1886,6 +1889,11 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     }
     pub fn committed(&self) -> bool {
         self.committed
+    }
+
+    /// Whether the remote command was started at least once.
+    pub(crate) fn any_session_opened(&self) -> bool {
+        self.any_session_opened
     }
     pub fn file_list(&self) -> &[FileListEntry] {
         &self.file_list
@@ -2621,6 +2629,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         self.confirm_install = command_spec.confirms_install();
         self.open_raw_stream_internal(command_spec).await?;
         self.session_opened = true;
+        self.any_session_opened = true;
         Ok(())
     }
 

@@ -304,27 +304,17 @@ impl DeltaSyncResult {
 
     /// The remote rsync did not end well ([`RsyncError::RemoteEnded`]). The one
     /// place that decides what comes next. An upload is an error once data was
-    /// sent: nothing says what the server did with it. So is a link, whatever
-    /// was sent: the ordinary upload would follow it. The rest may go the
-    /// ordinary way.
-    async fn remote_ended(
-        direction: SyncDirection,
-        local_path: &Path,
-        message: &str,
-        sent: bool,
-    ) -> Self {
+    /// sent: nothing says what the server did with it. The rest may go the
+    /// ordinary way. A link never comes here: its failure is a hard rejection
+    /// already, because the ordinary upload would follow it.
+    fn remote_ended(direction: SyncDirection, message: &str, sent: bool) -> Self {
         tracing::warn!("delta {direction:?}: {}", sanitize_rsync_message(message));
-        let what = match direction {
-            SyncDirection::Download => return Self::fallback(message),
-            SyncDirection::Upload => match tokio::fs::symlink_metadata(local_path).await {
-                Ok(meta) if meta.is_symlink() => "symbolic link",
-                _ if sent => "file",
-                _ => return Self::fallback(message),
-            },
-        };
+        if direction == SyncDirection::Download || !sent {
+            return Self::fallback(message);
+        }
         Self {
             delta_refused: true,
-            ..Self::hard_error(format!("the server did not take the {what}: {message}"))
+            ..Self::hard_error(format!("the server did not take the file: {message}"))
         }
     }
 }
@@ -430,6 +420,20 @@ pub fn download_binding_policy(
         .downcast_mut::<crate::providers::sftp::SftpProvider>()?
         .delta_transport()?
         .download_binding_policy()
+}
+
+/// `remote_path` as a native session must be given it: the absolute path that
+/// every SFTP request of `provider` uses for the same name. A native session
+/// starts in the login folder, which need not be the folder of the SFTP
+/// session, so a relative name could mean another file there.
+pub fn delta_path(
+    provider: &mut dyn crate::providers::StorageProvider,
+    remote_path: &str,
+) -> String {
+    match provider.as_any_mut().downcast_mut::<SftpProvider>() {
+        Some(sftp) => sftp.normalize_path(remote_path),
+        None => remote_path.to_string(),
+    }
 }
 
 /// Where a classic download that owes remote metadata writes its file, so
@@ -566,7 +570,8 @@ impl ClassicFallbackStage {
 
     /// Bind the owed metadata to the staged file, then rename it over the
     /// target. The bind ([`crate::delta_transport::ClassicFallbackMetadata::bind`])
-    /// is a fresh native session that reads `remote_path` again and replaces
+    /// is a fresh native session that reads `remote_path` ([`delta_path`])
+    /// again and replaces
     /// the staged file by the content, extended attributes and ACL of that
     /// one session, so no value an earlier session read is applied. When no
     /// session can bind them, or the bind fails recoverably, the metadata is lost: under
@@ -1064,7 +1069,7 @@ pub async fn transfer_with_delta(
         }
         Err(RsyncError::Cancelled) => Ok(DeltaSyncResult::stopped()),
         Err(RsyncError::RemoteEnded { message, sent }) => {
-            Ok(DeltaSyncResult::remote_ended(direction, local_path, &message, sent).await)
+            Ok(DeltaSyncResult::remote_ended(direction, &message, sent))
         }
         Err(e) => {
             // TransferFailed, SpawnFailed, Io, VersionTooOld, ProbeFailed →
@@ -1281,6 +1286,7 @@ async fn attempt_delta_transfer(
     let sftp = provider
         .as_any_mut()
         .downcast_mut::<crate::providers::sftp::SftpProvider>()?;
+    let remote_path = &sftp.normalize_path(remote_path);
 
     let transport = sftp.delta_transport()?;
 
@@ -1648,7 +1654,7 @@ async fn transfer_with_batch(
         Err(RsyncError::HardRejection(msg)) => hard_rejection_result(&msg),
         Err(RsyncError::Cancelled) => DeltaSyncResult::stopped(),
         Err(RsyncError::RemoteEnded { message, sent }) => {
-            DeltaSyncResult::remote_ended(direction, local_path, &message, sent).await
+            DeltaSyncResult::remote_ended(direction, &message, sent)
         }
         Err(e) => {
             let e = e.to_string();
@@ -1666,12 +1672,14 @@ async fn transfer_with_batch(
 /// Download one file through a batch. A stopped transfer leaves the session in
 /// the middle of a file, so it closes the batch for good.
 pub async fn try_delta_download_with_batch(
+    provider: &mut dyn crate::providers::StorageProvider,
     batch: &mut dyn crate::delta_transport::DeltaBatch,
     local_path: &Path,
     remote_path: &str,
     stop: DeltaStop<'_>,
 ) -> DeltaSyncResult {
     let direction = SyncDirection::Download;
+    let remote_path = &delta_path(provider, remote_path);
     let transfer = transfer_with_batch(batch, direction, local_path, remote_path);
     match until_stopped(stop, direction, local_path, transfer).await {
         Some(ended) => ended,
@@ -1693,6 +1701,7 @@ pub async fn try_delta_upload_with_batch(
     stop: DeltaStop<'_>,
 ) -> DeltaSyncResult {
     let direction = SyncDirection::Upload;
+    let remote_path = &delta_path(provider, remote_path);
     let transfer = async {
         if let Some(sftp) = provider.as_any_mut().downcast_mut::<SftpProvider>() {
             if let Some(instead) = kept_off_delta(sftp, local_path, remote_path).await {
@@ -4366,7 +4375,8 @@ mod tests {
             );
             let result = tokio::time::timeout(Duration::from_secs(20), async {
                 if download {
-                    try_delta_download_with_batch(&mut batch, &local, "/f.bin", stop).await
+                    try_delta_download_with_batch(&mut provider, &mut batch, &local, "/f.bin", stop)
+                        .await
                 } else {
                     try_delta_upload_with_batch(&mut provider, &mut batch, &local, "/f.bin", stop)
                         .await
@@ -4407,8 +4417,12 @@ mod tests {
             ends: false,
             closed: Default::default(),
         };
+        let mut provider = crate::sync_core::scan::tests::WalkTreeProvider::new(
+            std::collections::HashMap::new(),
+            false,
+        );
         tokio::select! {
-            _ = try_delta_download_with_batch(&mut batch, &local, "/f.bin", DeltaStop::OnDrop) => {
+            _ = try_delta_download_with_batch(&mut provider, &mut batch, &local, "/f.bin", DeltaStop::OnDrop) => {
                 panic!("it never ends")
             }
             () = started.notified() => {}
@@ -4474,6 +4488,173 @@ mod tests {
                 ("sync.rs", "STOP_BY_DROP", 4),
             ]
         );
+    }
+
+    /// Every caller that publishes an ordinary download which owes metadata
+    /// gives the native session [`delta_path`], not the name as it was typed.
+    #[test]
+    fn every_bind_reads_the_file_that_was_downloaded() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        for (name, call) in [
+            ("sync.rs", "stage.commit("),
+            ("provider_commands.rs", "stage.commit_until("),
+            ("bin/aeroftp_cli.rs", ".commit_until("),
+            ("bin/aeroftp_cli.rs", ".commit_counted_until("),
+        ] {
+            let text = std::fs::read_to_string(src.join(name)).unwrap();
+            let calls: Vec<_> = text.match_indices(call).collect();
+            assert_eq!(calls.len(), 1, "{name}: {call}");
+            let (before, from) = text.split_at(calls[0].0);
+            assert!(from[call.len()..].starts_with("&path"), "{name}: {call}");
+            let path = before.rfind("let path =").expect("a path of its own");
+            let path = &before[path..];
+            assert!(
+                path[..path.find(';').unwrap()].contains("delta_path("),
+                "{name}: {path}"
+            );
+        }
+    }
+
+    /// What an upload that failed becomes, alone and in a batch. A connection
+    /// lost before any data leaves the ordinary way open, one lost after is an
+    /// error, and so is every failure of a link. Only for a file may an upload
+    /// without delta be worth a try: it would send the content of a link's
+    /// target. The type is the one the upload began with: here the path is gone.
+    #[cfg(feature = "aerorsync")]
+    #[tokio::test]
+    async fn what_a_failed_upload_becomes() {
+        use crate::aerorsync::types::{AerorsyncError, AerorsyncErrorKind, TransferError};
+        use crate::aerorsync_adapter::errors::upload_error_to_rsync;
+
+        struct Fails(fn() -> TransferError);
+        #[async_trait::async_trait]
+        impl crate::delta_transport::DeltaBatch for Fails {
+            async fn upload(&mut self, _: &Path, _: &str) -> Result<RsyncStats, RsyncError> {
+                Err(upload_error_to_rsync(self.0()))
+            }
+            async fn download(&mut self, _: &str, _: &Path) -> Result<RsyncStats, RsyncError> {
+                Err(RsyncError::RemoteNotAvailable)
+            }
+            fn cancel(&self) {}
+            async fn finalize(
+                self: Box<Self>,
+            ) -> Result<crate::delta_transport::BatchStats, RsyncError> {
+                Err(RsyncError::RemoteNotAvailable)
+            }
+        }
+        #[async_trait::async_trait]
+        impl crate::delta_transport::DeltaTransport for Fails {
+            fn name(&self) -> &'static str {
+                "fails"
+            }
+            async fn probe_remote(&self) -> Result<RsyncCapability, RsyncError> {
+                Ok(RsyncCapability {
+                    version: "3.4.1".into(),
+                    protocol: 31,
+                })
+            }
+            async fn probe_local(&self) -> Result<(), RsyncError> {
+                Ok(())
+            }
+            async fn download(&self, _: &str, _: &Path) -> Result<RsyncStats, RsyncError> {
+                Err(RsyncError::RemoteNotAvailable)
+            }
+            async fn upload(&self, _: &Path, _: &str) -> Result<RsyncStats, RsyncError> {
+                Err(upload_error_to_rsync(self.0()))
+            }
+        }
+        fn error(kind: AerorsyncErrorKind) -> AerorsyncError {
+            AerorsyncError::new(kind, "the connection was closed")
+        }
+        use AerorsyncErrorKind::{Cancelled, InvalidFrame, RemoteCommandFailed, TransportFailure};
+
+        let _cache_guard = PROBE_CACHE_TEST_GUARD.lock().await;
+        let gone = tempfile::tempdir().unwrap().path().join("gone");
+        // (the failure, the ordinary upload follows, the user is told to try it)
+        type Case = (&'static str, fn() -> TransferError, bool, bool);
+        let cases: [Case; 7] = [
+            (
+                "file, lost before data",
+                || TransferError::Native {
+                    error: error(TransportFailure),
+                    committed: false,
+                },
+                true,
+                false,
+            ),
+            (
+                "file, lost after data",
+                || TransferError::Native {
+                    error: error(TransportFailure),
+                    committed: true,
+                },
+                false,
+                true,
+            ),
+            (
+                "file, not confirmed",
+                || TransferError::Unconfirmed {
+                    error: error(RemoteCommandFailed),
+                },
+                false,
+                true,
+            ),
+            (
+                "link, lost",
+                || TransferError::Link {
+                    error: error(TransportFailure),
+                },
+                false,
+                false,
+            ),
+            (
+                "link, refused",
+                || TransferError::Link {
+                    error: error(RemoteCommandFailed),
+                },
+                false,
+                false,
+            ),
+            (
+                "link, broken protocol",
+                || TransferError::Link {
+                    error: error(InvalidFrame),
+                },
+                false,
+                false,
+            ),
+            (
+                "link, cancelled",
+                || TransferError::Link {
+                    error: error(Cancelled),
+                },
+                false,
+                false,
+            ),
+        ];
+        for (label, fails, ordinary, hint) in cases {
+            let up = SyncDirection::Upload;
+            let mut batch = Fails(fails);
+            let single = Fails(fails);
+            let single = transfer_with_delta(&single, up, &gone, "/f", "test-failed-upload", None);
+            for result in [
+                single.await.expect("a typed result"),
+                transfer_with_batch(&mut batch, up, &gone, "/f").await,
+            ] {
+                assert_eq!(
+                    result.fallback_reason.is_some(),
+                    ordinary,
+                    "{label}: {result:?}"
+                );
+                assert_eq!(
+                    result.hard_error.is_some(),
+                    !ordinary,
+                    "{label}: {result:?}"
+                );
+                assert_eq!(result.delta_refused, hint, "{label}: {result:?}");
+                assert_eq!(result.cancelled, label.ends_with("cancelled"), "{label}");
+            }
+        }
     }
 
     /// A transport that says "cancelled" by itself is no reason to send the
