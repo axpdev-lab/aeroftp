@@ -157,6 +157,80 @@ pub struct DeltaSyncResult {
     /// With `hard_error` on an upload: the server refused what was sent to it
     /// by delta. An upload without delta may still go through.
     pub delta_refused: bool,
+    /// The user stopped the transfer ([`DeltaStop`]) before it ended. It comes
+    /// with a `hard_error`, so that a caller that does not look here cannot
+    /// take the ordinary path instead.
+    pub cancelled: bool,
+}
+
+/// What tells a delta transfer that the user pressed Stop. Every function that
+/// runs one asks for it, so no caller can leave it out without saying so.
+#[derive(Debug, Clone, Copy)]
+pub enum DeltaStop<'a> {
+    Token(&'a tokio_util::sync::CancellationToken),
+    Flag(&'a std::sync::atomic::AtomicBool),
+    /// The caller has no signal of its own. Dropping the call is what ends
+    /// the transfer.
+    OnDrop,
+}
+
+impl DeltaStop<'_> {
+    async fn pressed(self) {
+        match self {
+            Self::Token(token) => token.cancelled().await,
+            Self::Flag(flag) => {
+                while !flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+            Self::OnDrop => std::future::pending().await,
+        }
+    }
+}
+
+/// The temporary of a delta download. Its writer leaves the file there when it
+/// is dropped in mid transfer, and the next ordinary download would fail on
+/// it. This removes it, unless it was there before the transfer.
+struct StoppedDownload(Option<std::path::PathBuf>);
+
+impl StoppedDownload {
+    fn watch(direction: SyncDirection, local_path: &Path) -> Self {
+        let temp = (direction == SyncDirection::Download)
+            .then(|| crate::providers::multi_thread::aerotmp_path_for(local_path));
+        Self(temp.filter(|temp| !temp.exists()))
+    }
+}
+
+impl Drop for StoppedDownload {
+    fn drop(&mut self) {
+        if let Some(temp) = &self.0 {
+            // A download that has claimed the name since keeps it.
+            let _ = crate::providers::atomic_write::remove_temp_unless_live(temp);
+        }
+    }
+}
+
+/// Run a delta transfer until it ends, or until the user stops it (`None`). A
+/// transfer that has ended counts with its real result, also when Stop came in
+/// the same moment. One that has not is dropped here, and its SSH session ends
+/// with it.
+async fn until_stopped<T>(
+    stop: DeltaStop<'_>,
+    direction: SyncDirection,
+    local_path: &Path,
+    transfer: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    let mut left = StoppedDownload::watch(direction, local_path);
+    // `transfer` moves into the select: it is dropped before `left`, also when
+    // the caller drops this call.
+    tokio::select! {
+        biased;
+        ended = transfer => {
+            left.0 = None;
+            Some(ended)
+        }
+        () = stop.pressed() => None,
+    }
 }
 
 /// Verdict returned by the preventive eligibility gate.
@@ -184,6 +258,7 @@ impl DeltaSyncResult {
             hard_error: None,
             fallback_metadata: None,
             delta_refused: false,
+            cancelled: false,
         }
     }
 
@@ -197,6 +272,7 @@ impl DeltaSyncResult {
             hard_error: None,
             fallback_metadata: None,
             delta_refused: false,
+            cancelled: false,
         }
     }
 
@@ -209,6 +285,15 @@ impl DeltaSyncResult {
             hard_error: Some(sanitize_rsync_message(reason.as_ref())),
             fallback_metadata: None,
             delta_refused: false,
+            cancelled: false,
+        }
+    }
+
+    /// The user stopped the transfer.
+    fn stopped() -> Self {
+        Self {
+            cancelled: true,
+            ..Self::hard_error(RsyncError::Cancelled.to_string())
         }
     }
 
@@ -977,11 +1062,12 @@ pub async fn transfer_with_delta(
             // `hard_rejection_result`.
             Ok(hard_rejection_result(&msg))
         }
+        Err(RsyncError::Cancelled) => Ok(DeltaSyncResult::stopped()),
         Err(RsyncError::RemoteEnded { message, sent }) => {
             Ok(DeltaSyncResult::remote_ended(direction, local_path, &message, sent).await)
         }
         Err(e) => {
-            // TransferFailed, SpawnFailed, Io, Cancelled, VersionTooOld, ProbeFailed →
+            // TransferFailed, SpawnFailed, Io, VersionTooOld, ProbeFailed →
             // all map to fallback with the error message. Caller decides whether to
             // retry the classic transfer or surface the error.
             let e = e.to_string();
@@ -1135,8 +1221,9 @@ pub async fn try_delta_transfer(
     direction: SyncDirection,
     local_path: &Path,
     remote_path: &str,
+    stop: DeltaStop<'_>,
 ) -> Option<DeltaSyncResult> {
-    try_delta_transfer_with_progress(provider, direction, local_path, remote_path, None).await
+    try_delta_transfer_with_progress(provider, direction, local_path, remote_path, None, stop).await
 }
 
 /// Like [`try_delta_transfer`], but threads an optional GUI progress sink down
@@ -1144,6 +1231,20 @@ pub async fn try_delta_transfer(
 /// AeroSync, the CLI, and cross-profile keep calling [`try_delta_transfer`]
 /// (which passes `None`), so their behavior is unchanged.
 pub async fn try_delta_transfer_with_progress(
+    provider: &mut dyn crate::providers::StorageProvider,
+    direction: SyncDirection,
+    local_path: &Path,
+    remote_path: &str,
+    progress: Option<crate::delta_transport::DeltaProgressSink>,
+    stop: DeltaStop<'_>,
+) -> Option<DeltaSyncResult> {
+    let attempt = attempt_delta_transfer(provider, direction, local_path, remote_path, progress);
+    until_stopped(stop, direction, local_path, attempt)
+        .await
+        .unwrap_or_else(|| Some(DeltaSyncResult::stopped()))
+}
+
+async fn attempt_delta_transfer(
     provider: &mut dyn crate::providers::StorageProvider,
     direction: SyncDirection,
     local_path: &Path,
@@ -1545,6 +1646,7 @@ async fn transfer_with_batch(
             "file size {size} bytes is below delta threshold {threshold} bytes"
         )),
         Err(RsyncError::HardRejection(msg)) => hard_rejection_result(&msg),
+        Err(RsyncError::Cancelled) => DeltaSyncResult::stopped(),
         Err(RsyncError::RemoteEnded { message, sent }) => {
             DeltaSyncResult::remote_ended(direction, local_path, &message, sent).await
         }
@@ -1561,29 +1663,51 @@ async fn transfer_with_batch(
     attach_owed_metadata(result, owed_metadata)
 }
 
-/// Download one file through a batch.
+/// Download one file through a batch. A stopped transfer leaves the session in
+/// the middle of a file, so it closes the batch for good.
 pub async fn try_delta_download_with_batch(
     batch: &mut dyn crate::delta_transport::DeltaBatch,
     local_path: &Path,
     remote_path: &str,
+    stop: DeltaStop<'_>,
 ) -> DeltaSyncResult {
-    transfer_with_batch(batch, SyncDirection::Download, local_path, remote_path).await
+    let direction = SyncDirection::Download;
+    let transfer = transfer_with_batch(batch, direction, local_path, remote_path);
+    match until_stopped(stop, direction, local_path, transfer).await {
+        Some(ended) => ended,
+        None => {
+            batch.cancel();
+            DeltaSyncResult::stopped()
+        }
+    }
 }
 
 /// Upload one file through a batch opened on `provider`, where the destination
-/// allows it, as in [`try_delta_transfer`].
+/// allows it, as in [`try_delta_transfer`]. A stopped transfer closes the batch,
+/// as in [`try_delta_download_with_batch`].
 pub async fn try_delta_upload_with_batch(
     provider: &mut dyn crate::providers::StorageProvider,
     batch: &mut dyn crate::delta_transport::DeltaBatch,
     local_path: &Path,
     remote_path: &str,
+    stop: DeltaStop<'_>,
 ) -> DeltaSyncResult {
-    if let Some(sftp) = provider.as_any_mut().downcast_mut::<SftpProvider>() {
-        if let Some(instead) = kept_off_delta(sftp, local_path, remote_path).await {
-            return instead;
+    let direction = SyncDirection::Upload;
+    let transfer = async {
+        if let Some(sftp) = provider.as_any_mut().downcast_mut::<SftpProvider>() {
+            if let Some(instead) = kept_off_delta(sftp, local_path, remote_path).await {
+                return instead;
+            }
+        }
+        transfer_with_batch(&mut *batch, direction, local_path, remote_path).await
+    };
+    match until_stopped(stop, direction, local_path, transfer).await {
+        Some(ended) => ended,
+        None => {
+            batch.cancel();
+            DeltaSyncResult::stopped()
         }
     }
-    transfer_with_batch(batch, SyncDirection::Upload, local_path, remote_path).await
 }
 
 /// Clear the probe cache. Called on disconnect or explicit user action.
@@ -4154,5 +4278,263 @@ mod tests {
             assert!(hard.contains("[REDACTED]"), "remote {remote_fails}: {hard}");
         }
         clear_probe_cache().await;
+    }
+
+    /// A batch that is in the middle of a file when the user presses Stop.
+    struct MidFile<'a> {
+        /// The temporary its download has written by then.
+        temp: std::path::PathBuf,
+        press: &'a (dyn Fn() + Sync),
+        /// The file ends in the same moment, instead of never.
+        ends: bool,
+        closed: std::sync::atomic::AtomicUsize,
+    }
+
+    impl MidFile<'_> {
+        async fn run(&self, download: bool) -> Result<RsyncStats, RsyncError> {
+            if download {
+                std::fs::write(&self.temp, b"delta").unwrap();
+            }
+            (self.press)();
+            if !self.ends {
+                std::future::pending::<()>().await;
+            }
+            Ok(RsyncStats::default())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::delta_transport::DeltaBatch for MidFile<'_> {
+        async fn upload(&mut self, _: &Path, _: &str) -> Result<RsyncStats, RsyncError> {
+            self.run(false).await
+        }
+        async fn download(&mut self, _: &str, _: &Path) -> Result<RsyncStats, RsyncError> {
+            self.run(true).await
+        }
+        fn cancel(&self) {
+            self.closed
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        async fn finalize(
+            self: Box<Self>,
+        ) -> Result<crate::delta_transport::BatchStats, RsyncError> {
+            Err(RsyncError::Cancelled)
+        }
+    }
+
+    /// Stop ends a transfer that would never end by itself: it is reported as
+    /// cancelled, never as one to send again the ordinary way, and its session
+    /// is closed. One that ended in the same moment keeps its real result. The
+    /// temporary of a stopped download goes (the next ordinary download of the
+    /// file would fail on it), unless it was there before (the part a
+    /// `--partial` download kept).
+    #[tokio::test]
+    async fn stop_ends_a_transfer_in_mid_file() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        for case in 0..16 {
+            let [with_flag, ends, download, temp_was_there] =
+                [1, 2, 4, 8].map(|bit| case & bit != 0);
+            let label = format!(
+                "flag {with_flag}, ends {ends}, download {download}, part before {temp_was_there}"
+            );
+            let dir = tempfile::tempdir().unwrap();
+            let local = dir.path().join("f.bin");
+            let temp = crate::providers::multi_thread::aerotmp_path_for(&local);
+            if temp_was_there {
+                std::fs::write(&temp, b"first part").unwrap();
+            }
+            let token = tokio_util::sync::CancellationToken::new();
+            let flag = AtomicBool::new(false);
+            let press = || {
+                token.cancel();
+                flag.store(true, Ordering::Relaxed);
+            };
+            let stop = if with_flag {
+                DeltaStop::Flag(&flag)
+            } else {
+                DeltaStop::Token(&token)
+            };
+            let mut batch = MidFile {
+                temp: temp.clone(),
+                press: &press,
+                ends,
+                closed: AtomicUsize::new(0),
+            };
+            let mut provider = crate::sync_core::scan::tests::WalkTreeProvider::new(
+                std::collections::HashMap::new(),
+                false,
+            );
+            let result = tokio::time::timeout(Duration::from_secs(20), async {
+                if download {
+                    try_delta_download_with_batch(&mut batch, &local, "/f.bin", stop).await
+                } else {
+                    try_delta_upload_with_batch(&mut provider, &mut batch, &local, "/f.bin", stop)
+                        .await
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{label}: still running after Stop"));
+            assert_eq!(
+                (result.cancelled, result.used_delta),
+                (!ends, ends),
+                "{label}"
+            );
+            assert_eq!(result.hard_error.is_some(), !ends, "{label}");
+            assert!(result.fallback_reason.is_none(), "{label}");
+            let closed = batch.closed.load(Ordering::SeqCst);
+            assert_eq!(closed, usize::from(!ends), "{label}");
+            if !ends {
+                assert_eq!(temp.exists(), temp_was_there, "{label}");
+            }
+        }
+    }
+
+    /// A caller that is itself dropped (the MCP server on a cancelled call)
+    /// leaves no temporary either.
+    #[tokio::test]
+    async fn a_dropped_download_leaves_no_temporary() {
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("f.bin");
+        let temp = crate::providers::multi_thread::aerotmp_path_for(&local);
+        let started = tokio::sync::Notify::new();
+        let press = || {
+            assert!(temp.exists());
+            started.notify_one();
+        };
+        let mut batch = MidFile {
+            temp: temp.clone(),
+            press: &press,
+            ends: false,
+            closed: Default::default(),
+        };
+        tokio::select! {
+            _ = try_delta_download_with_batch(&mut batch, &local, "/f.bin", DeltaStop::OnDrop) => {
+                panic!("it never ends")
+            }
+            () = started.notified() => {}
+        }
+        assert!(!temp.exists());
+    }
+
+    /// Every caller passes its own Stop. The two without one are named here:
+    /// the editor's save has no Stop, and the sync engine is dropped as a whole.
+    #[test]
+    fn every_caller_passes_its_stop() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut found = std::collections::BTreeMap::new();
+        for entry in walkdir::WalkDir::new(&src) {
+            let entry = entry.unwrap();
+            let name = entry.path().strip_prefix(&src).unwrap();
+            let name = name.to_string_lossy().replace('\\', "/");
+            // This file defines them; the other two call them from tests only.
+            let skipped = ["delta_sync_rsync.rs", "providers/sftp.rs"];
+            if !name.ends_with(".rs")
+                || name.ends_with("_tests.rs")
+                || skipped.contains(&name.as_str())
+            {
+                continue;
+            }
+            let text = std::fs::read_to_string(entry.path()).unwrap();
+            for call in [
+                "try_delta_transfer(",
+                "try_delta_transfer_with_progress(",
+                "try_delta_upload_with_batch(",
+                "try_delta_download_with_batch(",
+            ] {
+                for (at, _) in text.match_indices(call) {
+                    let args = &text[at..];
+                    let args = &args[..args.find(".await").expect("an awaited call")];
+                    let stop = [
+                        "STOP_BY_DROP",
+                        "DeltaStop::Flag(&cancelled)",
+                        "DeltaStop::Flag(&cancel_flag_upload)",
+                        "DeltaStop::Token(&cancel_token)",
+                        "DeltaStop::OnDrop",
+                        "dest_path, stop)",
+                    ]
+                    .into_iter()
+                    .find(|stop| args.contains(stop))
+                    .unwrap_or_else(|| panic!("{name}: a call without its Stop: {args}"));
+                    *found.entry((name.clone(), stop)).or_insert(0) += 1;
+                }
+            }
+        }
+        let found: Vec<_> = found
+            .iter()
+            .map(|((name, stop), calls)| (name.as_str(), *stop, *calls))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                ("bin/aeroftp_cli.rs", "DeltaStop::Flag(&cancelled)", 4),
+                ("cross_profile_transfer.rs", "dest_path, stop)", 1),
+                ("lib.rs", "DeltaStop::Flag(&cancel_flag_upload)", 1),
+                ("lib.rs", "DeltaStop::OnDrop", 1),
+                ("provider_commands.rs", "DeltaStop::Token(&cancel_token)", 2),
+                ("sync.rs", "STOP_BY_DROP", 4),
+            ]
+        );
+    }
+
+    /// A transport that says "cancelled" by itself is no reason to send the
+    /// file the ordinary way.
+    #[tokio::test]
+    async fn a_cancelled_transport_never_falls_back() {
+        struct Cancels;
+        #[async_trait::async_trait]
+        impl crate::delta_transport::DeltaBatch for Cancels {
+            async fn upload(&mut self, _: &Path, _: &str) -> Result<RsyncStats, RsyncError> {
+                Err(RsyncError::Cancelled)
+            }
+            async fn download(&mut self, _: &str, _: &Path) -> Result<RsyncStats, RsyncError> {
+                Err(RsyncError::Cancelled)
+            }
+            fn cancel(&self) {}
+            async fn finalize(
+                self: Box<Self>,
+            ) -> Result<crate::delta_transport::BatchStats, RsyncError> {
+                Err(RsyncError::Cancelled)
+            }
+        }
+        #[async_trait::async_trait]
+        impl crate::delta_transport::DeltaTransport for Cancels {
+            fn name(&self) -> &'static str {
+                "cancels"
+            }
+            async fn probe_remote(&self) -> Result<RsyncCapability, RsyncError> {
+                Ok(RsyncCapability {
+                    version: "3.4.1".into(),
+                    protocol: 31,
+                })
+            }
+            async fn probe_local(&self) -> Result<(), RsyncError> {
+                Ok(())
+            }
+            async fn download(&self, _: &str, _: &Path) -> Result<RsyncStats, RsyncError> {
+                Err(RsyncError::Cancelled)
+            }
+            async fn upload(&self, _: &Path, _: &str) -> Result<RsyncStats, RsyncError> {
+                Err(RsyncError::Cancelled)
+            }
+        }
+        let _cache_guard = PROBE_CACHE_TEST_GUARD.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let local = dir.path().join("f.bin");
+        for direction in [SyncDirection::Upload, SyncDirection::Download] {
+            let key = "test-cancelled-transport";
+            let single = transfer_with_delta(&Cancels, direction, &local, "/f.bin", key, None);
+            let mut cancels = Cancels;
+            let batch = transfer_with_batch(&mut cancels, direction, &local, "/f.bin");
+            for result in [single.await.expect("a typed result"), batch.await] {
+                assert!(
+                    result.cancelled && result.hard_error.is_some(),
+                    "{direction:?}: {result:?}"
+                );
+                assert!(
+                    result.fallback_reason.is_none(),
+                    "{direction:?}: {result:?}"
+                );
+            }
+        }
     }
 }

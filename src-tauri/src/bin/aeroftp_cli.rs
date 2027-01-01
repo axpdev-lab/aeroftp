@@ -11842,28 +11842,6 @@ impl TuiDownloadParts {
     }
 }
 
-/// Run a `--delta` attempt until it ends or Ctrl-C stops it (`None`). The
-/// delta writer keeps its `<target>.aerotmp` when it is dropped (its
-/// abandon paths remove it by hand), and a temporary left there makes the
-/// next plain download of the file fail on it: an interrupted attempt
-/// removes the one it created, and never one that was there before it (the
-/// part a `--partial` download keeps for its resume).
-async fn delta_until_interrupted<T>(
-    cancelled: &AtomicBool,
-    local_path: &str,
-    attempt: impl std::future::Future<Output = T>,
-) -> Option<T> {
-    let temp = ftp_client_gui_lib::providers::multi_thread::aerotmp_path_for(Path::new(local_path));
-    let temp_was_there = temp.exists();
-    let outcome = run_until_interrupted(cancelled, attempt).await;
-    if outcome.is_none() && !temp_was_there {
-        // The writer is gone with the attempt; a download that has claimed the
-        // name since keeps it.
-        let _ = ftp_client_gui_lib::providers::atomic_write::remove_temp_unless_live(&temp);
-    }
-    outcome
-}
-
 /// The engine `--transfer-engine` forces, if any.
 fn cli_transfer_engine_override(cli: &Cli) -> ftp_client_gui_lib::transfer_router::Override {
     match cli.transfer_engine.as_str() {
@@ -40141,23 +40119,23 @@ async fn cmd_get(
     // the classic download the remote xattrs and ACL (`fallback_metadata`).
     let mut owed_metadata = None;
     if delta {
-        let attempt = delta_until_interrupted(
-            &cancelled,
-            local_path,
-            ftp_client_gui_lib::delta_sync_rsync::try_delta_transfer(
-                &mut *provider,
-                ftp_client_gui_lib::delta_sync_rsync::SyncDirection::Download,
-                Path::new(local_path),
-                remote,
-            ),
+        let delta_outcome = ftp_client_gui_lib::delta_sync_rsync::try_delta_transfer(
+            &mut *provider,
+            ftp_client_gui_lib::delta_sync_rsync::SyncDirection::Download,
+            Path::new(local_path),
+            remote,
+            ftp_client_gui_lib::delta_sync_rsync::DeltaStop::Flag(&cancelled),
         )
         .await;
-        let Some(delta_outcome) = attempt else {
+        if delta_outcome
+            .as_ref()
+            .is_some_and(|result| result.cancelled)
+        {
             if let Some(pb) = pb {
                 pb.finish_and_clear();
             }
             return interrupted_exit(Some(&mut *provider), format, NOT_FINISHED).await;
-        };
+        }
         if let Some(result) = delta_outcome {
             if let Some(hard) = result.hard_error {
                 print_error(format, &format!("delta download hard error: {hard}"), 4);
@@ -42909,22 +42887,23 @@ async fn cmd_put(
     // operator must see.
     let not_finished = format!("the upload did not finish, {remote_path} may be incomplete");
     if delta && !(no_clobber && !cli.immutable && provider.supports_upload_if_absent()) {
-        let attempt = run_until_interrupted(
-            &cancelled,
-            ftp_client_gui_lib::delta_sync_rsync::try_delta_transfer(
-                &mut *provider,
-                ftp_client_gui_lib::delta_sync_rsync::SyncDirection::Upload,
-                Path::new(local),
-                remote_path,
-            ),
+        let delta_outcome = ftp_client_gui_lib::delta_sync_rsync::try_delta_transfer(
+            &mut *provider,
+            ftp_client_gui_lib::delta_sync_rsync::SyncDirection::Upload,
+            Path::new(local),
+            remote_path,
+            ftp_client_gui_lib::delta_sync_rsync::DeltaStop::Flag(&cancelled),
         )
         .await;
-        let Some(delta_outcome) = attempt else {
+        if delta_outcome
+            .as_ref()
+            .is_some_and(|result| result.cancelled)
+        {
             if let Some(pb) = pb {
                 pb.finish_and_clear();
             }
             return interrupted_exit(Some(&mut *provider), format, &not_finished).await;
-        };
+        }
         if let Some(result) = delta_outcome {
             if let Some(hard) = result.hard_error {
                 let hint = without_delta_hint(result.delta_refused);
@@ -65372,7 +65351,9 @@ async fn cmd_sync(
     let mut leftover_upload_jobs: Vec<(String, String, String, u64)> = upload_jobs.clone();
     #[cfg(feature = "aerorsync")]
     if use_aerorsync_batch && !error_correction_enabled && !leftover_upload_jobs.is_empty() {
-        use ftp_client_gui_lib::delta_sync_rsync::{open_delta_batch, try_delta_upload_with_batch};
+        use ftp_client_gui_lib::delta_sync_rsync::{
+            open_delta_batch, try_delta_upload_with_batch, DeltaStop,
+        };
         let opened = match preflight_batch.take() {
             Some(batch) => Ok(batch),
             None => open_delta_batch(provider.as_mut()).await,
@@ -65401,9 +65382,14 @@ async fn cmd_sync(
                         batch.as_mut(),
                         local_path,
                         &remote_path,
+                        DeltaStop::Flag(&cancelled),
                     )
                     .await;
-                    if res.used_delta {
+                    if res.cancelled {
+                        // The batch is closed, and the flag ends the loop's
+                        // remaining files above.
+                        errors.push(format!("upload {rel}: cancelled"));
+                    } else if res.used_delta {
                         uploaded += 1;
                         let told = res.warnings().into_iter();
                         warnings.extend(told.map(|warning| format!("upload {rel}: {warning}")));
@@ -65791,10 +65777,14 @@ async fn cmd_sync(
         std::sync::Arc<dyn ftp_client_gui_lib::delta_transport::ClassicFallbackMetadata>,
     > = HashMap::new();
     #[cfg(feature = "aerorsync")]
-    if use_aerorsync_batch && !error_correction_enabled && !leftover_download_jobs.is_empty() {
+    if use_aerorsync_batch
+        && !error_correction_enabled
+        && !leftover_download_jobs.is_empty()
+        && !cancelled.load(Ordering::Relaxed)
+    {
         use ftp_client_gui_lib::delta_sync_rsync::{
             download_metadata_policy, open_delta_batch, owed_without_delta,
-            try_delta_download_with_batch, with_download_policy,
+            try_delta_download_with_batch, with_download_policy, DeltaStop,
         };
         let policy = download_metadata_policy(provider.as_mut());
         let needs_base = policy.is_none();
@@ -65873,11 +65863,18 @@ async fn cmd_sync(
                             continue;
                         }
                         let res = with_download_policy(
-                            try_delta_download_with_batch(batch.as_mut(), local_path, &remote_path)
-                                .await,
+                            try_delta_download_with_batch(
+                                batch.as_mut(),
+                                local_path,
+                                &remote_path,
+                                DeltaStop::Flag(&cancelled),
+                            )
+                            .await,
                             policy.as_ref(),
                         );
-                        if res.used_delta {
+                        if res.cancelled {
+                            errors.push(format!("download {rel}: cancelled"));
+                        } else if res.used_delta {
                             downloaded += 1;
                             let told = res.warnings().into_iter();
                             warnings
@@ -114129,38 +114126,6 @@ mod tests {
                 .await
             });
             assert_eq!(kept, expected);
-        }
-    }
-
-    /// m2 (review of #951): a `--delta` attempt stopped by Ctrl-C removes
-    /// the `.aerotmp` its writer created (the writer keeps it when dropped,
-    /// and the next plain download of the file would fail on it), and never
-    /// one that was there before (a `--partial` download's part).
-    #[test]
-    fn an_interrupted_delta_attempt_removes_only_the_temporary_it_created() {
-        for temp_was_there in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let local = dir.path().join("f.bin").to_string_lossy().into_owned();
-            let temp = format!("{local}.aerotmp");
-            if temp_was_there {
-                std::fs::write(&temp, b"first part").unwrap();
-            }
-            let cancelled = AtomicBool::new(true);
-            let attempt = async {
-                std::fs::write(&temp, b"delta").unwrap();
-                std::future::pending::<()>().await
-            };
-            let outcome = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(delta_until_interrupted(&cancelled, &local, attempt));
-            assert!(outcome.is_none());
-            assert_eq!(
-                Path::new(&temp).exists(),
-                temp_was_there,
-                "temporary there before: {temp_was_there}"
-            );
         }
     }
 

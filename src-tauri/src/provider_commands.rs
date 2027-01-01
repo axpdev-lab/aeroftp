@@ -6777,7 +6777,7 @@ async fn download_file_for_ipc<R: tauri::Runtime>(
             // intact) and return a cancellation error WITHOUT falling through to
             // the classic path (which would restart the transfer).
             let cancel_token = state.current_cancel_token().await;
-            let delta_fut = crate::delta_sync_rsync::try_delta_transfer_with_progress(
+            let delta_outcome = crate::delta_sync_rsync::try_delta_transfer_with_progress(
                 provider.as_mut(),
                 crate::delta_sync_rsync::SyncDirection::Download,
                 &local_path_buf,
@@ -6788,20 +6788,13 @@ async fn download_file_for_ipc<R: tauri::Runtime>(
                     filename.clone(),
                     "download",
                 )),
-            );
-            let delta_cancelled;
-            let delta_outcome = tokio::select! {
-                biased;
-                _ = cancel_token.cancelled() => {
-                    delta_cancelled = true;
-                    None
-                }
-                r = delta_fut => {
-                    delta_cancelled = false;
-                    r
-                }
-            };
-            if delta_cancelled {
+                crate::delta_sync_rsync::DeltaStop::Token(&cancel_token),
+            )
+            .await;
+            if delta_outcome
+                .as_ref()
+                .is_some_and(|result| result.cancelled)
+            {
                 crate::provider_commands::emit_runner_error_event(
                     "provider_download_file",
                     &app,
@@ -9662,7 +9655,7 @@ async fn upload_file_for_ipc<R: tauri::Runtime>(
             // Stop during a delta upload ran to completion. On cancel we drop the
             // future and return, without falling through to the classic path.
             let cancel_token = state.current_cancel_token().await;
-            let delta_fut = crate::delta_sync_rsync::try_delta_transfer_with_progress(
+            let delta_outcome = crate::delta_sync_rsync::try_delta_transfer_with_progress(
                 provider.as_mut(),
                 crate::delta_sync_rsync::SyncDirection::Upload,
                 &local_path_buf,
@@ -9673,20 +9666,13 @@ async fn upload_file_for_ipc<R: tauri::Runtime>(
                     filename.clone(),
                     "upload",
                 )),
-            );
-            let delta_cancelled;
-            let delta_outcome = tokio::select! {
-                biased;
-                _ = cancel_token.cancelled() => {
-                    delta_cancelled = true;
-                    None
-                }
-                r = delta_fut => {
-                    delta_cancelled = false;
-                    r
-                }
-            };
-            if delta_cancelled {
+                crate::delta_sync_rsync::DeltaStop::Token(&cancel_token),
+            )
+            .await;
+            if delta_outcome
+                .as_ref()
+                .is_some_and(|result| result.cancelled)
+            {
                 crate::provider_commands::emit_runner_error_event(
                     "provider_upload_file",
                     &app,

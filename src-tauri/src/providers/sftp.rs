@@ -9700,7 +9700,7 @@ mod tests {
     /// ordinary upload would send the content of its target.
     #[tokio::test]
     async fn what_is_at_the_destination_decides_how_an_upload_goes() {
-        use crate::delta_sync_rsync::{try_delta_upload_with_batch, DeltaSyncResult};
+        use crate::delta_sync_rsync::{try_delta_upload_with_batch, DeltaStop, DeltaSyncResult};
         use crate::rsync_over_ssh::{RsyncError, RsyncStats, DEFAULT_MIN_FILE_SIZE};
 
         #[derive(Debug, Clone, Copy, PartialEq)]
@@ -9755,8 +9755,14 @@ mod tests {
             let mut provider = provider_without_a_session();
             provider.sftp = Some(SftpChannel::open(client).await.expect("sftp init"));
             let mut batch = Refuses { sent, uploads: 0 };
-            let result =
-                try_delta_upload_with_batch(&mut provider, &mut batch, local, "/dest.bin").await;
+            let result = try_delta_upload_with_batch(
+                &mut provider,
+                &mut batch,
+                local,
+                "/dest.bin",
+                DeltaStop::OnDrop,
+            )
+            .await;
             (batch.uploads, result)
         }
 

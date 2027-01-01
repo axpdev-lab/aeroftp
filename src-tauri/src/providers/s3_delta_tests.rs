@@ -1,6 +1,6 @@
 //! Adapter/DAG doors exercised over a local HTTP server, never a live account.
 use super::*;
-use crate::delta_sync_rsync::{try_delta_transfer, SyncDirection};
+use crate::delta_sync_rsync::{try_delta_transfer, DeltaStop, SyncDirection};
 use tokio::io::AsyncReadExt;
 
 const SIZE: u64 = 201 * 1024 * 1024;
@@ -28,6 +28,9 @@ struct Fault {
     /// Park the first plain PUT and announce it, so a test can drop the whole
     /// transfer future while a part is genuinely in flight.
     hold_first_put: bool,
+    /// Let the object be read. No delta may do that, so a GET is an error
+    /// unless the mock is the source of a copy.
+    readable: bool,
     /// Write the completed object, then fail the HTTP response.
     lose_complete_response: bool,
     /// A gateway answers Complete with 504, and the object is not replaced.
@@ -103,6 +106,12 @@ async fn mock() -> Mock {
                 let mut response = axum::response::Response::builder().header("content-length",meta.len()).header("etag",if fault.stale {"\"theirs\""} else {&current_etag});
                 if fault.archived { response = response.header("x-amz-storage-class","DEEP_ARCHIVE"); }
                 return response.body(axum::body::Body::empty()).unwrap();
+            }
+            if method == Method::GET && fault.readable {
+                let object = tokio::fs::File::open(&remote).await.unwrap();
+                let size = object.metadata().await.unwrap().len();
+                let body = axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(object));
+                return axum::response::Response::builder().header("content-length",size).header("etag",&current_etag).body(body).unwrap();
             }
             if method == Method::GET { state.gets.fetch_add(1,Ordering::SeqCst); return xml_error(400,"ForbiddenBaselineRead"); }
             if method == Method::POST && query.starts_with("uploads") {
@@ -350,10 +359,15 @@ async fn s3_adapter_middle_append_and_successive_delta_have_independent_wire_rat
         }
         mock.seen.wire.store(0, Ordering::SeqCst);
         mock.seen.copy_headers.lock().unwrap().clear();
-        let result =
-            try_delta_transfer(&mut mock.provider, SyncDirection::Upload, &local, "object")
-                .await
-                .unwrap();
+        let result = try_delta_transfer(
+            &mut mock.provider,
+            SyncDirection::Upload,
+            &local,
+            "object",
+            DeltaStop::OnDrop,
+        )
+        .await
+        .unwrap();
         assert!(result.used_delta, "{result:?}");
         let size = std::fs::metadata(&local).unwrap().len();
         let received = mock.seen.wire.load(Ordering::SeqCst);
@@ -396,9 +410,15 @@ async fn s3_adapter_an_unconfirmed_delta_stays_unconfirmed_between_profiles() {
     mock.seen.fault.lock().unwrap().late_complete = true;
     let creates = mock.seen.creates.load(Ordering::SeqCst);
     let aborts = mock.seen.aborts.load(Ordering::SeqCst);
-    let result = try_delta_transfer(&mut mock.provider, SyncDirection::Upload, &local, "object")
-        .await
-        .unwrap();
+    let result = try_delta_transfer(
+        &mut mock.provider,
+        SyncDirection::Upload,
+        &local,
+        "object",
+        DeltaStop::OnDrop,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         mock.seen.creates.load(Ordering::SeqCst),
         creates + 1,
@@ -494,10 +514,15 @@ async fn s3_adapter_http_failures_fallback_except_auth_and_never_poison_412_capa
         *mock.seen.fault.lock().unwrap() = fault;
         let before = mock.seen.creates.load(Ordering::SeqCst);
         let aborts = mock.seen.aborts.load(Ordering::SeqCst);
-        let result =
-            try_delta_transfer(&mut mock.provider, SyncDirection::Upload, &local, "object")
-                .await
-                .unwrap();
+        let result = try_delta_transfer(
+            &mut mock.provider,
+            SyncDirection::Upload,
+            &local,
+            "object",
+            DeltaStop::OnDrop,
+        )
+        .await
+        .unwrap();
         assert!(!result.used_delta);
         assert_eq!(result.hard_error.is_some(), hard, "{result:?}");
         if !hard {
@@ -526,6 +551,7 @@ async fn s3_adapter_http_failures_fallback_except_auth_and_never_poison_412_capa
         SyncDirection::Upload,
         &local,
         "other-file",
+        DeltaStop::OnDrop,
     )
     .await
     .unwrap();
@@ -559,10 +585,15 @@ async fn s3_adapter_refusal_doors_never_create_multipart() {
         ),
     ] {
         *mock.seen.fault.lock().unwrap() = fault;
-        let result =
-            try_delta_transfer(&mut mock.provider, SyncDirection::Upload, &local, "object")
-                .await
-                .unwrap();
+        let result = try_delta_transfer(
+            &mut mock.provider,
+            SyncDirection::Upload,
+            &local,
+            "object",
+            DeltaStop::OnDrop,
+        )
+        .await
+        .unwrap();
         assert_eq!(result.fallback_reason.as_deref(), Some(reason));
         assert!(!result.used_delta);
         assert!(result.hard_error.is_none());
@@ -573,14 +604,21 @@ async fn s3_adapter_refusal_doors_never_create_multipart() {
         &mut mock.provider,
         SyncDirection::Download,
         &local,
-        "object"
+        "object",
+        DeltaStop::OnDrop
     )
     .await
     .is_none());
     std::fs::File::create(&local).unwrap().set_len(1).unwrap();
-    let result = try_delta_transfer(&mut mock.provider, SyncDirection::Upload, &local, "object")
-        .await
-        .unwrap();
+    let result = try_delta_transfer(
+        &mut mock.provider,
+        SyncDirection::Upload,
+        &local,
+        "object",
+        DeltaStop::OnDrop,
+    )
+    .await
+    .unwrap();
     assert_eq!(result.fallback_reason.as_deref(), Some("file_too_small"));
     assert_eq!(mock.seen.heads.load(Ordering::SeqCst), heads);
 }
@@ -1282,9 +1320,15 @@ async fn assert_delta_refuses_the_saved_row(
     let copies_before = seen.copy_headers.lock().unwrap().len();
     let creates_before = seen.creates.load(Ordering::SeqCst);
     let heads_before = seen.heads.load(Ordering::SeqCst);
-    let delta = try_delta_transfer(provider, SyncDirection::Upload, local, "object")
-        .await
-        .expect("the S3 delta door did not run");
+    let delta = try_delta_transfer(
+        provider,
+        SyncDirection::Upload,
+        local,
+        "object",
+        DeltaStop::OnDrop,
+    )
+    .await
+    .expect("the S3 delta door did not run");
     assert!(!delta.used_delta);
     assert_eq!(delta.fallback_reason.as_deref(), Some("no_baseline"));
     assert!(delta.hard_error.is_none());
@@ -1503,9 +1547,15 @@ async fn s3_adapter_second_provider_sees_a_blocked_key_until_a_later_save() {
         .expect("the later invalidate failed");
     other.note_delta_baseline_settled(&key);
     let heads_before = mock.seen.heads.load(Ordering::SeqCst);
-    let opened = try_delta_transfer(&mut other, SyncDirection::Upload, &stream_local, "object")
-        .await
-        .expect("the second provider did not reach the delta door after invalidate");
+    let opened = try_delta_transfer(
+        &mut other,
+        SyncDirection::Upload,
+        &stream_local,
+        "object",
+        DeltaStop::OnDrop,
+    )
+    .await
+    .expect("the second provider did not reach the delta door after invalidate");
     assert!(!opened.used_delta, "{opened:?}");
     assert!(opened.hard_error.is_none(), "{opened:?}");
     assert!(
@@ -1523,9 +1573,15 @@ async fn s3_adapter_second_provider_sees_a_blocked_key_until_a_later_save() {
         .await
         .expect("the later upload that clears the mark failed");
     pin_source_mtime(&stream_local);
-    let delta = try_delta_transfer(&mut other, SyncDirection::Upload, &stream_local, "object")
-        .await
-        .expect("the second provider did not reach the delta door");
+    let delta = try_delta_transfer(
+        &mut other,
+        SyncDirection::Upload,
+        &stream_local,
+        "object",
+        DeltaStop::OnDrop,
+    )
+    .await
+    .expect("the second provider did not reach the delta door");
     assert!(
         delta.used_delta,
         "a later save must make the delta possible again, {delta:?}"
@@ -1641,9 +1697,15 @@ async fn s3_adapter_refuses_to_complete_when_the_source_changes_mid_upload() {
     );
     mock.seen.fault.lock().unwrap().mutate_local_on_first_put = true;
 
-    let result = try_delta_transfer(&mut mock.provider, SyncDirection::Upload, &local, "object")
-        .await
-        .unwrap();
+    let result = try_delta_transfer(
+        &mut mock.provider,
+        SyncDirection::Upload,
+        &local,
+        "object",
+        DeltaStop::OnDrop,
+    )
+    .await
+    .unwrap();
 
     assert!(!result.used_delta, "{result:?}");
     assert_eq!(
@@ -1689,8 +1751,70 @@ async fn s3_adapter_refuses_to_complete_when_the_source_changes_mid_upload() {
     );
 }
 
+/// A middle edit, so the plan carries a plain PUT the mock can park on.
+async fn edit_the_middle(local: &std::path::Path) {
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(local)
+        .await
+        .unwrap();
+    file.seek(std::io::SeekFrom::Start(10 * GRID + 123))
+        .await
+        .unwrap();
+    file.write_all(b"edit").await.unwrap();
+    file.flush().await.unwrap();
+}
+
+/// A copy between two profiles stopped while its upload by delta is on the
+/// way: it ends as stopped, and the object is not sent whole in its place.
+#[tokio::test]
+async fn a_stopped_copy_drops_its_delta_upload_and_sends_nothing_else() {
+    use crate::cross_profile_transfer::{copy_one_file_with_options, CrossProfileCopyOptions};
+    let mut dest = mock().await;
+    let local = seed(&mut dest).await;
+    edit_the_middle(&local).await;
+    let mut source = mock().await;
+    tokio::fs::copy(&local, source.dir.path().join("remote.bin"))
+        .await
+        .unwrap();
+    source.seen.fault.lock().unwrap().readable = true;
+    let before = file_digest(&dest.dir.path().join("remote.bin")).await;
+    let seen = Arc::clone(&dest.seen);
+    let completes = seen.completes.load(Ordering::SeqCst);
+    seen.fault.lock().unwrap().hold_first_put = true;
+
+    let options = CrossProfileCopyOptions::default();
+    let token = options.cancel_token.clone();
+    let copy = copy_one_file_with_options(
+        &mut source.provider,
+        &mut dest.provider,
+        "object",
+        "object",
+        None,
+        options,
+    );
+    tokio::pin!(copy);
+    tokio::select! {
+        ended = &mut copy => panic!("the copy ended before its delta upload: {ended:?}"),
+        () = seen.put_started.notified() => token.cancel(),
+    }
+    // Less than the server holds the part for.
+    let error = tokio::time::timeout(std::time::Duration::from_secs(20), copy)
+        .await
+        .expect("the copy went on after Stop")
+        .expect_err("a stopped copy is not a copy")
+        .to_string();
+    assert!(error.contains("cancelled by user"), "{error}");
+    assert_eq!(seen.completes.load(Ordering::SeqCst), completes);
+    assert_eq!(
+        file_digest(&dest.dir.path().join("remote.bin")).await,
+        before,
+        "the object must be left as it was"
+    );
+}
+
 /// The cancellation door. Cancelling from the GUI drops the transfer future
-/// (`provider_commands.rs` races it against the cancel token), and dropping a
+/// (`delta_sync_rsync` races it against the cancel token), and dropping a
 /// future runs no error branch at all, so every explicit abort in the executor
 /// was unreachable from the one path users actually take. The parts already
 /// uploaded then sat under the upload id until the bucket lifecycle rule
@@ -1704,18 +1828,7 @@ async fn s3_adapter_refuses_to_complete_when_the_source_changes_mid_upload() {
 async fn s3_adapter_dropping_a_delta_upload_aborts_the_multipart() {
     let mut mock = mock().await;
     let local = seed(&mut mock).await;
-    // A middle edit, so the plan carries a plain PUT the mock can park on.
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .open(&local)
-        .await
-        .unwrap();
-    file.seek(std::io::SeekFrom::Start(10 * GRID + 123))
-        .await
-        .unwrap();
-    file.write_all(b"edit").await.unwrap();
-    file.flush().await.unwrap();
-    drop(file);
+    edit_the_middle(&local).await;
 
     let seen = Arc::clone(&mock.seen);
     let completes = seen.completes.load(Ordering::SeqCst);
@@ -1726,8 +1839,13 @@ async fn s3_adapter_dropping_a_delta_upload_aborts_the_multipart() {
     seen.fault.lock().unwrap().hold_first_put = true;
 
     {
-        let transfer =
-            try_delta_transfer(&mut mock.provider, SyncDirection::Upload, &local, "object");
+        let transfer = try_delta_transfer(
+            &mut mock.provider,
+            SyncDirection::Upload,
+            &local,
+            "object",
+            DeltaStop::OnDrop,
+        );
         tokio::pin!(transfer);
         tokio::select! {
             biased;

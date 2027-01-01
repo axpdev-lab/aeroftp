@@ -947,6 +947,12 @@ struct SyncFileMeta<'a> {
     hash: Option<&'a str>,
 }
 
+/// The sync engine has no stop signal of its own: its caller, the MCP server,
+/// drops the whole run when the client cancels the call, and a delta transfer
+/// in flight ends with it.
+const STOP_BY_DROP: crate::delta_sync_rsync::DeltaStop<'static> =
+    crate::delta_sync_rsync::DeltaStop::OnDrop;
+
 #[derive(Clone, Copy)]
 pub(crate) struct SyncTransferSpec<'a> {
     pub(crate) local_access: Option<&'a crate::sync_core::access::LocalAccessScope>,
@@ -2691,6 +2697,7 @@ pub(crate) async fn perform_upload(
                 batch,
                 &local_path_buf,
                 &remote_path,
+                STOP_BY_DROP,
             )
             .await;
             if result.used_delta {
@@ -2746,6 +2753,7 @@ pub(crate) async fn perform_upload(
             crate::delta_sync_rsync::SyncDirection::Upload,
             &local_path_buf,
             &remote_path,
+            STOP_BY_DROP,
         )
         .await
         {
@@ -2970,6 +2978,7 @@ pub(crate) async fn perform_download(
                 batch,
                 &local_path_buf,
                 &remote_path,
+                STOP_BY_DROP,
             )
             .await;
             if result.used_delta {
@@ -3018,6 +3027,7 @@ pub(crate) async fn perform_download(
             crate::delta_sync_rsync::SyncDirection::Download,
             &local_path_buf,
             &remote_path,
+            STOP_BY_DROP,
         )
         .await
         {

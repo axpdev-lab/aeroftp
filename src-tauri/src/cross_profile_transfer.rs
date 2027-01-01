@@ -6,7 +6,7 @@
 //! Copies files between two remote profiles using a local temp-file bridge.
 //! No destructive operations (no delete, no move, no sync).
 
-use crate::delta_sync_rsync::{try_delta_transfer, SyncDirection};
+use crate::delta_sync_rsync::{try_delta_transfer, DeltaStop, SyncDirection};
 use crate::providers::{ProviderError, StorageProvider};
 use crate::sync_core::{refused_transfer, walk_path_key, WalkScope, WalkStep};
 use filetime::FileTime;
@@ -197,9 +197,13 @@ pub async fn copy_one_file_with_options(
     // destinations or when downcast/probe declines: in both cases we proceed
     // to the classic upload below.
     check_copy_cancel(&options.cancel_token)?;
+    let stop = DeltaStop::Token(&options.cancel_token);
     if let Some(result) =
-        try_delta_transfer(dest, SyncDirection::Upload, tmp.as_ref(), dest_path).await
+        try_delta_transfer(dest, SyncDirection::Upload, tmp.as_ref(), dest_path, stop).await
     {
+        if result.cancelled {
+            return Err(stopped_by_user());
+        }
         if result.used_delta {
             // Delta path completed the transfer; confirm the file is there.
             return confirm_destination_has_file(dest, dest_path)
@@ -234,12 +238,14 @@ pub(crate) fn delta_refusal(err: &str) -> ProviderError {
     ProviderError::TransferFailed(format!("delta transfer rejected: {err}"))
 }
 
+fn stopped_by_user() -> ProviderError {
+    ProviderError::TransferFailed("Transfer cancelled by user".to_string())
+}
+
 /// Refuse to start a new destination operation after Stop.
 fn check_copy_cancel(cancel: &CancellationToken) -> Result<(), ProviderError> {
     if cancel.is_cancelled() {
-        Err(ProviderError::TransferFailed(
-            "Transfer cancelled by user".to_string(),
-        ))
+        Err(stopped_by_user())
     } else {
         Ok(())
     }
