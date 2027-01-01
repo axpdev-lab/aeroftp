@@ -12643,27 +12643,36 @@ fn compare_inventory_rows(
     Ok(rows)
 }
 
-/// Classify the rows of a provider compare, once the local files whose remote
-/// checksum is not SHA-256 are hashed the way the provider does.
-async fn classify_provider_compare(
-    mut local_files: HashMap<String, crate::sync::FileInfo>,
-    remote_files: HashMap<String, crate::sync::FileInfo>,
+/// The last steps of a provider compare that wait: the local files whose remote
+/// checksum is not SHA-256 are hashed the way the provider does, and the target
+/// is read again. In this order, since reading the files again can take long:
+/// the rows are refused when the target moved at any time since the scan began.
+///
+/// The same identity AND the same epoch: an A, B, A reconnect during the
+/// compare has equal identities and a moved epoch, and is refused. Answers the
+/// folder binding of that same connection.
+async fn hash_then_confirm_target(
+    state: &ProviderState,
+    scanned_target: &(String, u64),
+    local_files: &mut HashMap<String, crate::sync::FileInfo>,
+    remote_files: &HashMap<String, crate::sync::FileInfo>,
     options: &crate::sync::CompareOptions,
-    index: Option<&crate::sync::SyncIndex>,
     cancel: &AtomicBool,
-) -> Result<crate::sync::CompareReport, String> {
+) -> Result<crate::cloud_provider_factory::GuiDavFolder, String> {
     if options.compare_checksum {
-        crate::hash_local_like_remote(&mut local_files, &remote_files, cancel).await;
+        crate::hash_local_like_remote(local_files, remote_files, cancel).await;
         if cancel.load(Ordering::Relaxed) {
             return Err(crate::COMPARE_CANCELLED.to_string());
         }
     }
-    Ok(crate::sync::classify_with_summary(
-        local_files,
-        remote_files,
-        options,
-        index,
-    ))
+    let (target, epoch, dav_folder) = state
+        .gui_history_snapshot(true)
+        .await
+        .map_err(|_| compare_target_refusal())?;
+    if (target.as_str(), epoch) != (scanned_target.0.as_str(), scanned_target.1) {
+        return Err(compare_target_refusal());
+    }
+    Ok(dav_folder)
 }
 
 /// Resolve the keys a crypt-aware compare must normalize the RAW remote listing
@@ -12867,7 +12876,7 @@ pub async fn provider_compare_directories(
     profile_id: Option<String>,
     expected_gui_target: Option<u64>,
 ) -> Result<crate::sync::CompareReport, String> {
-    use crate::sync::FileInfo;
+    use crate::sync::{classify_with_summary, FileInfo};
 
     let mut options = options.unwrap_or_default();
     crate::sync::apply_error_correction_excludes(&mut options);
@@ -13214,38 +13223,31 @@ pub async fn provider_compare_directories(
         }),
     );
 
+    let dav_folder = hash_then_confirm_target(
+        &state,
+        &scanned_target,
+        &mut local_files,
+        &remote_files,
+        &options,
+        cancel.flag(),
+    )
+    .await?;
     // Another profile's index is no baseline here (see `sync::history_serves`),
     // nor another target's (see `sync::bind_index_to_target`). The target is
-    // the one scanned: a reconnect during the scan refuses the compare.
-    // The same identity AND the same epoch: an A, B, A reconnect during the
-    // scan has equal identities and a moved epoch, and is refused.
+    // the one scanned: a reconnect since the scan began refuses the compare.
     // With the folder binding of the same connection: a history made in the
     // other Jianguoyun folder is no baseline (`sync::load_gui_sync_index`).
-    let (target, epoch, dav_folder) = state
-        .gui_history_snapshot(true)
-        .await
-        .map_err(|_| compare_target_refusal())?;
-    if (target.as_str(), epoch) != (scanned_target.0.as_str(), scanned_target.1) {
-        return Err(compare_target_refusal());
-    }
     let index = crate::sync::load_gui_sync_index(
         &local_path,
         &remote_path,
         profile_id.as_deref(),
-        &target,
+        &scanned_target.0,
         dav_folder_for_compare(&dav_folder)?,
     )
     .ok()
     .flatten();
-    let report = classify_provider_compare(
-        local_files,
-        remote_files,
-        &options,
-        index.as_ref(),
-        cancel.flag(),
-    )
-    .await?
-    .with_left_out(bound.left_out(&local_seen), &options);
+    let report = classify_with_summary(local_files, remote_files, &options, index.as_ref())
+        .with_left_out(bound.left_out(&local_seen), &options);
     info!(
         "Provider compare complete: {} differences out of {} examined (index: {})",
         // A row for a folder on both sides is not a difference to the window.
@@ -40378,29 +40380,86 @@ mod connect_install_cancel_tests {
         }
     }
 
+    /// One `a.txt` of a compared side.
+    fn row(path: &str, size: u64, alg: &str, hex: &str) -> HashMap<String, crate::sync::FileInfo> {
+        HashMap::from([(
+            "a.txt".to_string(),
+            crate::sync::FileInfo {
+                name: "a.txt".to_string(),
+                path: path.to_string(),
+                size,
+                modified: None,
+                is_dir: false,
+                checksum: Some(hex.to_string()),
+                checksum_alg: Some(alg.to_string()),
+            },
+        )])
+    }
+
+    /// A connection, and the target a compare of it scans.
+    async fn compared_connection() -> (ProviderState, (String, u64)) {
+        let state = ProviderState::new();
+        let (provider, _) = tagged("A");
+        install_connected_provider(&state, Box::new(provider), Some("A".into()), None)
+            .await
+            .unwrap();
+        let target = state.gui_target_snapshot_of(true, None).await.unwrap();
+        (state, target)
+    }
+
     /// Walks a folder whose `a.txt` holds `content` and compares it with
     /// `remote`, as the command does.
     async fn compare_local_content(
         content: &str,
         remote: &HashMap<String, crate::sync::FileInfo>,
-        cancelled: bool,
-    ) -> Result<crate::sync::CompareReport, String> {
+    ) -> crate::sync::CompareReport {
         let folder = tempfile::tempdir().unwrap();
         std::fs::write(folder.path().join("a.txt"), content).unwrap();
         let root = folder.path().to_str().unwrap();
-        let (local, _, _) =
+        let (mut local, _, _) =
             crate::get_local_files_recursive_checked(root, root, &[], true, None, None, None)
                 .await
                 .unwrap();
         assert_eq!(local["a.txt"].checksum_alg.as_deref(), Some("sha256"));
-        classify_provider_compare(
-            local,
-            remote.clone(),
-            &backup_options(),
-            None,
-            &AtomicBool::new(cancelled),
-        )
-        .await
+        let (state, target) = compared_connection().await;
+        let options = backup_options();
+        let cancel = AtomicBool::new(false);
+        hash_then_confirm_target(&state, &target, &mut local, remote, &options, &cancel)
+            .await
+            .unwrap();
+        crate::sync::classify_with_summary(local, remote.clone(), &options, None)
+    }
+
+    /// Starts to hash a local file again for an MD5 remote, calls `meanwhile`
+    /// while the file is being read, and answers how the compare ended with
+    /// the algorithm the local row was left with.
+    async fn interrupted_hashing(
+        meanwhile: impl FnOnce(&ProviderState, &AtomicBool),
+    ) -> (Result<(), String>, Option<String>) {
+        // Far more reads than one poll of the future can complete.
+        const SIZE: u64 = 16 * 1024 * 1024;
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("a.txt");
+        std::fs::File::create(&path).unwrap().set_len(SIZE).unwrap();
+        let mut local = row(path.to_str().unwrap(), SIZE, "sha256", &"ab".repeat(32));
+        let remote = row("/a.txt", SIZE, "md5", &"ab".repeat(16));
+        let (state, target) = compared_connection().await;
+        let options = backup_options();
+        let cancel = AtomicBool::new(false);
+        let ended = {
+            let mut hashing = Box::pin(hash_then_confirm_target(
+                &state, &target, &mut local, &remote, &options, &cancel,
+            ));
+            assert!(
+                futures_util::poll!(&mut hashing).is_pending(),
+                "the file was read whole before anything could happen meanwhile"
+            );
+            meanwhile(&state, &cancel);
+            tokio::time::timeout(Duration::from_secs(60), hashing)
+                .await
+                .expect("the hashing did not end")
+        };
+        (ended.map(|_| ()), local["a.txt"].checksum_alg.clone())
     }
 
     /// The remote digest decides the pair whatever its algorithm: the same
@@ -40415,27 +40474,12 @@ mod connect_install_cancel_tests {
                 "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
             ),
         ] {
-            let remote = HashMap::from([(
-                "a.txt".to_string(),
-                crate::sync::FileInfo {
-                    name: "a.txt".to_string(),
-                    path: "/a.txt".to_string(),
-                    size: 5,
-                    modified: None,
-                    is_dir: false,
-                    checksum: Some(hello.to_string()),
-                    checksum_alg: Some(alg.to_string()),
-                },
-            )]);
-            let same = compare_local_content("hello", &remote, false)
-                .await
-                .unwrap();
+            let remote = row("/a.txt", 5, alg, hello);
+            let same = compare_local_content("hello", &remote).await;
             assert!(same.differences.is_empty(), "{alg}: {:?}", same.differences);
             assert_eq!(same.summary.identical_count, 1, "{alg}");
 
-            let edited = compare_local_content("world", &remote, false)
-                .await
-                .unwrap();
+            let edited = compare_local_content("world", &remote).await;
             assert_eq!(edited.summary.identical_count, 0, "{alg}");
             assert_eq!(edited.differences.len(), 1, "{alg}");
             assert_eq!(
@@ -40453,24 +40497,30 @@ mod connect_install_cancel_tests {
         }
     }
 
-    /// A cancel while the local files are hashed again ends the compare: the
-    /// pairs not reached yet must not come back as a finished plan.
+    /// A cancel while a local file is hashed again stops the read and ends the
+    /// compare: no plan comes back from the pairs not reached yet.
     #[tokio::test]
     async fn a_cancel_while_hashing_again_ends_the_compare() {
-        let remote = HashMap::from([(
-            "a.txt".to_string(),
-            crate::sync::FileInfo {
-                name: "a.txt".to_string(),
-                path: "/a.txt".to_string(),
-                size: 5,
-                modified: None,
-                is_dir: false,
-                checksum: Some("5d41402abc4b2a76b9719d911017c592".to_string()),
-                checksum_alg: Some("md5".to_string()),
-            },
-        )]);
-        let refused = compare_local_content("hello", &remote, true).await;
-        assert_eq!(refused.unwrap_err(), crate::COMPARE_CANCELLED);
+        let (ended, left_with) =
+            interrupted_hashing(|_, cancel| cancel.store(true, Ordering::Relaxed)).await;
+        assert_eq!(ended, Err(crate::COMPARE_CANCELLED.to_string()));
+        assert_eq!(
+            left_with.as_deref(),
+            Some("sha256"),
+            "the file was read to its end after the cancel"
+        );
+    }
+
+    /// The rows were read from the target scanned: one that moves while the
+    /// local files are hashed again refuses them, as one that moves during the
+    /// scan does.
+    #[tokio::test]
+    async fn a_target_that_moves_while_hashing_again_refuses_the_compare() {
+        let (ended, _) = interrupted_hashing(|state, _| state.advance_gui_target()).await;
+        assert_eq!(ended, Err(compare_target_refusal()));
+        let (undisturbed, left_with) = interrupted_hashing(|_, _| {}).await;
+        assert_eq!(undisturbed, Ok(()));
+        assert_eq!(left_with.as_deref(), Some("md5"));
     }
 
     /// S3 answers the MD5 of a single-part object and the local walk hashes
@@ -40538,13 +40588,11 @@ mod connect_install_cancel_tests {
         let remote = compare_inventory_rows("/", inventory.files, inventory.directories).unwrap();
         assert_eq!(remote["a.txt"].checksum_alg.as_deref(), Some("md5"));
 
-        let same = compare_local_content("hello", &remote, false).await;
-        let edited = compare_local_content("world", &remote, false).await;
         server.abort();
-        let same = same.unwrap();
+        let same = compare_local_content("hello", &remote).await;
+        let edited = compare_local_content("world", &remote).await;
         assert!(same.differences.is_empty(), "{:?}", same.differences);
         assert_eq!(same.summary.identical_count, 1);
-        let edited = edited.unwrap();
         assert_eq!(edited.summary.identical_count, 0);
         assert_eq!(
             edited.differences[0].status,
