@@ -119,6 +119,28 @@ fn flush(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Put the names in `folder` on the disk. The versions can be on another disk
+/// than the file, and a crash could then lose the name of the copy and not the
+/// removal of the file. A disk that cannot do it still has the copy.
+fn flush_names(folder: &Path) {
+    #[cfg(unix)]
+    if let Ok(folder) = std::fs::File::open(folder) {
+        let _ = folder.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = folder;
+}
+
+/// Create `folder` and what is missing above it, with their names on the disk.
+fn create_folder(folder: &Path) -> std::io::Result<()> {
+    let missing: Vec<_> = folder.ancestors().take_while(|at| !at.exists()).collect();
+    std::fs::create_dir_all(folder)?;
+    for parent in missing.iter().filter_map(|made| made.parent()) {
+        flush_names(parent);
+    }
+    Ok(())
+}
+
 /// Copy `from` whole, in a folder of its own in `folder`, which goes with what
 /// is left in it. A copy that fails, or is stopped, never has a name a finished
 /// one has.
@@ -265,7 +287,9 @@ impl SyncVersioning {
         let (usual, by_name) = self.folders_of(relative);
         let stamped = format!("{stem}~{ts}");
         let mut number = 0;
-        let saved = if stamped.len() + ext.len() > LONGEST_NAME {
+        // So that only folders, never copies, go right below `.long`.
+        let in_long = relative.starts_with(LONG_NAMES);
+        let saved = if in_long || stamped.len() + ext.len() > LONGEST_NAME {
             Self::save_copy(file_path, &by_name, ts, "", &mut number)
         } else {
             match Self::save_copy(file_path, &usual, &stamped, &ext, &mut number) {
@@ -308,7 +332,7 @@ impl SyncVersioning {
         ext: &str,
         number: &mut u16,
     ) -> std::io::Result<PathBuf> {
-        std::fs::create_dir_all(folder)?;
+        create_folder(folder)?;
         let mut staged = None;
         for next in *number..=u16::MAX {
             *number = next;
@@ -327,6 +351,7 @@ impl SyncVersioning {
                 None => staged.insert(copy_aside(file, folder)?),
             };
             if publish(copy, &path, &Destination::Absent)? {
+                flush_names(folder);
                 return Ok(path);
             }
         }
@@ -476,7 +501,9 @@ impl SyncVersioning {
                 freed_bytes: 0,
             }),
             VersioningStrategy::TrashCan { max_age_days } => self.cleanup_by_age(*max_age_days),
-            VersioningStrategy::Simple { max_copies } => self.cleanup_by_count(*max_copies),
+            VersioningStrategy::Simple { max_copies } => {
+                self.cleanup_by_count(*max_copies, Utc::now())
+            }
             VersioningStrategy::Staggered => self.cleanup_staggered(),
         }
     }
@@ -511,8 +538,13 @@ impl SyncVersioning {
         Ok(stats)
     }
 
-    /// Keep only the newest max_copies versions per original file.
-    fn cleanup_by_count(&self, max_copies: u32) -> Result<CleanupStats, String> {
+    /// Keep only the newest max_copies versions per original file, and those
+    /// made right `now`.
+    fn cleanup_by_count(
+        &self,
+        max_copies: u32,
+        now: DateTime<Utc>,
+    ) -> Result<CleanupStats, String> {
         let mut stats = CleanupStats {
             deleted_count: 0,
             freed_bytes: 0,
@@ -537,7 +569,13 @@ impl SyncVersioning {
             // Newest first, by the time in the name: the copies of one file can
             // be in two folders.
             versions.sort_by_key(|(made, _, _)| std::cmp::Reverse(*made));
-            for (_, path, size) in versions.into_iter().skip(max_copies as usize) {
+            for ((made, _), path, size) in versions.into_iter().skip(max_copies as usize) {
+                // While its second lasts, and one more, another copy can come,
+                // and would take the number this one frees: it would then sort
+                // before an older copy. The next cleanup deletes it.
+                if made.timestamp().abs_diff(now.timestamp()) <= 1 {
+                    continue;
+                }
                 if std::fs::remove_file(&path).is_ok() {
                     stats.deleted_count += 1;
                     stats.freed_bytes += size;
@@ -785,7 +823,7 @@ mod tests {
         }
 
         let versioning = SyncVersioning::new(root, VersioningStrategy::Simple { max_copies: 3 });
-        versioning.cleanup_by_count(3).unwrap();
+        versioning.cleanup_by_count(3, Utc::now()).unwrap();
 
         // report.txt keeps exactly 3; report.log's independent budget keeps its 2.
         assert_eq!(versioning.list_versions("report.txt").unwrap().len(), 3);
@@ -912,7 +950,9 @@ mod tests {
             let _ = versioning.archive(&root.join(name));
             let _ = versioning.archive(&root.join(name));
         }
-        versioning.cleanup().unwrap();
+        // Once their second is over.
+        let later = Utc::now() + chrono::Duration::hours(1);
+        versioning.cleanup_by_count(1, later).unwrap();
         let wrong: Vec<_> = names
             .iter()
             .filter_map(|name| {
@@ -1134,6 +1174,62 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A cleanup between two copies of the same second frees no number for the
+    /// next one, which would then sort before an older copy and be the one the
+    /// following cleanup deletes.
+    #[test]
+    fn a_cleanup_within_the_second_keeps_the_next_copy_the_newest() {
+        let second = "20260101-120000";
+        let now = made_at(second).unwrap().0;
+        for length in [20, 239, 255] {
+            let tmp = tempdir().unwrap();
+            let root = tmp.path();
+            let name = "n".repeat(length);
+            let versioning =
+                SyncVersioning::new(root, VersioningStrategy::Simple { max_copies: 1 });
+            let archive = |text: &str| {
+                write_file(&root.join(&name), text);
+                versioning.archive_at(&root.join(&name), second).unwrap();
+            };
+            archive("first");
+            archive("second");
+            versioning.cleanup_by_count(1, now).unwrap();
+            archive("third");
+            // The same second is long gone.
+            let later = now + chrono::Duration::hours(1);
+            versioning.cleanup_by_count(1, later).unwrap();
+            let left: Vec<_> = versioning
+                .list_versions(&name)
+                .unwrap()
+                .iter()
+                .map(|v| std::fs::read_to_string(&v.archive_path).unwrap())
+                .collect();
+            assert_eq!(left, ["third"], "{length} letters");
+        }
+    }
+
+    /// A folder of the user's can be called `.long` too: the copies of its files
+    /// never take the place of the folder another file needs.
+    #[test]
+    fn a_folder_called_long_takes_no_other_files_place() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let versioning =
+            SyncVersioning::new(root, VersioningStrategy::TrashCan { max_age_days: 30 });
+        let second = "20260101-120000";
+        let stem = "n".repeat(239);
+        let names = [format!(".long/{stem}"), format!("{stem}~{second}")];
+        for name in &names {
+            write_file(&root.join(name), name);
+            versioning.archive_at(&root.join(name), second).unwrap();
+        }
+        for name in &names {
+            let listed = versioning.list_versions(name).unwrap();
+            let read = |v: &VersionEntry| std::fs::read_to_string(&v.archive_path).unwrap();
+            assert_eq!(listed.iter().map(read).collect::<Vec<_>>(), [name.as_str()]);
+        }
     }
 
     /// The copy of one file can be where the folder of another's would go: the

@@ -83,15 +83,17 @@ export const VersionBrowser: React.FC<VersionBrowserProps> = ({ filePath, onClos
 
     const handleRestore = async (version: VersionEntry) => {
         setPendingOps(c => c + 1);
-        setRestoreError(null);
+        // A failure stays in view until its own file is restored or tried again.
+        const clearOwnFailure = () =>
+            setRestoreError(failed => failed?.file === version.original_relative ? null : failed);
+        clearOwnFailure();
         try {
             await invoke('restore_file_version', {
                 archivePath: version.archive_path,
                 originalRelative: version.original_relative,
             });
-            // Restores overlap: an earlier one of the same file can have failed
-            // since this one began. Of another file, it still has to be seen.
-            setRestoreError(failed => failed?.file === version.original_relative ? null : failed);
+            // Again: an earlier restore of it can have failed since this one began.
+            clearOwnFailure();
             loadVersions();
         } catch (e) {
             setRestoreError({ file: version.original_relative, reason: e instanceof Error ? e.message : String(e) });

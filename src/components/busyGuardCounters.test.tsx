@@ -406,6 +406,37 @@ it('VersionBrowser: a restore that works clears the failure of an earlier one of
     }
 });
 
+it('VersionBrowser: a restore of another file leaves the failure in view', async () => {
+    const pending = new Map<string, ReturnType<typeof deferred>>();
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+        if (cmd === 'list_all_file_versions') return [
+            { archive_path: '/a1', original_relative: 'docs/f.txt', archived_at: '', size: 1 },
+            { archive_path: '/a2', original_relative: 'docs/g.txt', archived_at: '', size: 1 },
+        ];
+        if (cmd === 'versions_disk_usage') return 0;
+        if (cmd !== 'restore_file_version') throw new Error(`unexpected command: ${cmd}`);
+        const d = deferred<unknown>(); pending.set((args as { archivePath: string }).archivePath, d);
+        return d.promise;
+    });
+    await render(createElement(VersionBrowser));
+    await flush();
+    const alert = () => host.querySelector('[role="alert"]')?.textContent ?? '';
+    const restores = [...host.querySelectorAll<HTMLButtonElement>('button[title*="estore"]')];
+    await click(restores[0]);
+    await act(async () => { pending.get('/a1')!.reject(new Error('disk full')); });
+    await flush();
+    expect(alert()).toContain('docs/f.txt: disk full');
+    // The other file is restored after the failure.
+    await click(restores[1]);
+    expect(alert(), 'while it runs').toContain('docs/f.txt: disk full');
+    await act(async () => { pending.get('/a2')!.resolve(null); });
+    await flush();
+    expect(alert(), 'when it is done').toContain('docs/f.txt: disk full');
+    // The same file again: its failure goes as soon as the new try begins.
+    await click([...host.querySelectorAll<HTMLButtonElement>('button[title*="estore"]')][0]);
+    expect(alert()).toBe('');
+});
+
 it('FileCommentsDialog: the guard stays busy until every delete finishes', async () => {
     const pending = new Map<string, ReturnType<typeof deferred>>();
     vi.mocked(invoke).mockImplementation(async (cmd, args) => {
