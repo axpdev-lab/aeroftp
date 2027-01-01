@@ -198,6 +198,18 @@ fn claim_temp_with(
             Err(std::fs::TryLockError::Error(_)) => {}
         }
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Restrict the claimed fd to owner-only before truncation or writing,
+        // even when reusing a leftover temporary created with wider permissions.
+        if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+            if locked {
+                let _ = file.unlock();
+            }
+            return Err(e);
+        }
+    }
     if let Err(e) = file.set_len(0) {
         if locked {
             let _ = file.unlock();
@@ -304,7 +316,10 @@ fn open_temp(temp: &Path) -> io::Result<std::fs::File> {
         let mut options = std::fs::OpenOptions::new();
         options.create(true).write(true).truncate(false);
         #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+        {
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NOFOLLOW);
+        }
         #[cfg(windows)]
         {
             // Open the reparse point itself. A normal Windows open follows
@@ -657,16 +672,21 @@ pub enum WriteAtomicError {
 /// Atomic-ish write of `data` to `local_path`:
 ///
 /// 1. Open `<local_path>.aerotmp.<pid>.<counter>.<nanos>` with
-///    `create_new` (U-14 uniqueness). If it already exists (stale from
-///    a prior crash), remove it once and retry.
+///    `create_new` (U-14 uniqueness) and mode `0o600` on Unix so in-flight
+///    content is never readable by other local users. If it already exists
+///    (stale from a prior crash), remove it once and retry.
 /// 2. Write `data` in chunks of `chunk_size` bytes; optionally sleep
 ///    `inter_chunk_delay` between chunks (test-only knob used to
 ///    reproduce a stable mid-write drop window).
 /// 3. `sync_all()` the temp file: durability commit on the temp before
 ///    the rename that makes the new data visible under `local_path`.
-/// 4. If `preserve_mode` is provided, apply it to the temp before
-///    rename (U-09) so the final inode keeps the caller-specified
-///    perms. Skipped silently on non-unix.
+/// 4. If `preserve_mode` is `Some(mode)`, apply `mode & 0o0777` to the temp
+///    before rename (U-09) so the final inode keeps the caller-specified
+///    perms without setuid/setgid/sticky bits. When `preserve_mode` is
+///    `None`, the published file intentionally keeps mode `0o600` on Unix
+///    rather than mutating or querying the process-wide `umask`; callers
+///    that want group or world permissions must pass an explicit mode.
+///    Skipped silently on non-unix.
 /// 5. If `preserve_mtime` is provided, apply it to the temp before
 ///    rename so the final inode reflects the remote file-list metadata.
 /// 6. `rename` onto `local_path`. Atomic within the same filesystem; an
@@ -754,26 +774,40 @@ async fn write_atomic_chunked_core(
     // rename) and retry. A second `AlreadyExists` is a real conflict -
     // another process is writing concurrently: and we bail with
     // `PreOpen` so the caller can pick a fallback.
-    let mut file = match OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&tmp_path)
-        .await
-    {
+    let mut open_opts = OpenOptions::new();
+    open_opts.create_new(true).write(true);
+    #[cfg(unix)]
+    open_opts.mode(0o600);
+    let mut file = match open_opts.open(&tmp_path).await {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             if let Err(remove_err) = fs::remove_file(&tmp_path).await {
                 return Err(WriteAtomicError::PreOpen(remove_err));
             }
-            OpenOptions::new()
-                .create_new(true)
-                .write(true)
+            open_opts
                 .open(&tmp_path)
                 .await
                 .map_err(WriteAtomicError::PreOpen)?
         }
         Err(e) => return Err(WriteAtomicError::PreOpen(e)),
     };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Enforce exact 0o600 on the opened fd so an owner-masking umask
+        // (e.g. 0277) cannot strip owner bits from the documented default.
+        if let Err(e) = file
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .await
+        {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path).await;
+            return Err(WriteAtomicError::PostOpen {
+                stage: "chmod",
+                source: e,
+            });
+        }
+    }
 
     let write_result = async {
         let mut offset = 0usize;
@@ -919,7 +953,9 @@ pub struct StreamingAtomicWriter {
 }
 
 impl StreamingAtomicWriter {
-    /// Open `<target>.aerotmp` for writing. If a stale `.aerotmp` from a
+    /// Open `<target>.aerotmp` for writing with mode `0o600` on Unix (a
+    /// reused stale temporary is tightened to `0o600` on the claimed fd
+    /// before truncation or writing). If a stale `.aerotmp` from a
     /// previous (crashed) session is in the way, it is truncated rather
     /// than erroring out: this is the idempotent recovery path the W2.3
     /// acceptance test 7 pins. One another writer is still writing is
@@ -990,10 +1026,26 @@ impl StreamingAtomicWriter {
                     .to_os_string();
                 let mut options = cap_std::fs::OpenOptions::new();
                 options.write(true).create_new(true);
+                #[cfg(unix)]
+                cap_std::fs::OpenOptionsExt::mode(&mut options, 0o600);
                 match held.open_with(&temp_name, &options) {
                     Ok(file) => {
+                        let std_file = file.into_std();
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            // Enforce exact 0o600 on the opened fd so an
+                            // owner-masking umask cannot strip owner bits.
+                            if let Err(e) =
+                                std_file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                            {
+                                drop(std_file);
+                                let _ = held.remove_file(&temp_name);
+                                return Err(e);
+                            }
+                        }
                         let claimed = ClaimedFile {
-                            file: Some(tokio::fs::File::from_std(file.into_std())),
+                            file: Some(tokio::fs::File::from_std(std_file)),
                             locked: false,
                             remove_on_drop: Some(TempRemoval {
                                 dir: std::sync::Arc::clone(&held),
@@ -1059,9 +1111,13 @@ impl StreamingAtomicWriter {
     /// Commit the temp file as `target`:
     ///
     ///   1. `flush` + `sync_all` on the open handle.
-    ///   2. apply `mode` with `fchmod` while the handle is still open
-    ///      (Unix only). ACL apply requires chmod first: a later chmod
-    ///      would rewrite the mask.
+    ///   2. if `mode` is `Some(mode)`, apply `mode & 0o0777` with `fchmod`
+    ///      while the handle is still open (Unix only). ACL apply requires
+    ///      chmod first: a later chmod would rewrite the mask. When `mode`
+    ///      is `None`, the published file intentionally keeps the
+    ///      temporary's `0o600` mode on Unix rather than querying the
+    ///      process-wide `umask`; callers that want wider permissions must
+    ///      pass an explicit mode.
     ///   3. apply the access ACL on the same file descriptor (Linux B2).
     ///   4. keep the handle, and with it the claim on the temp, through
     ///      the steps below, and on failure until the temp is removed.
@@ -2571,5 +2627,104 @@ mod tests {
         assert_eq!(removals, 1, "one removal, by the guard");
         assert_eq!(names_in(dir.path()), ["a.bin"]);
         assert_eq!(std::fs::read(&target).unwrap(), b"the committed file");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn download_temporaries_are_created_and_reused_as_0600_before_finalize() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        // Ensure the temp directory itself stays writable even when the test
+        // process runs under an owner-masking umask (e.g. 0277).
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let target = dir.path().join("secret.bin");
+
+        // Fresh StreamingAtomicWriter::new creates its temp with mode 0600.
+        let mut w = StreamingAtomicWriter::new(&target).await.unwrap();
+        let fresh_mode = std::fs::metadata(w.temp_path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(fresh_mode, 0o600, "fresh temp must be 0600 before writing");
+        w.write_all(b"secret").await.unwrap();
+        w.finalize(Some(0o640), None, None, None, false)
+            .await
+            .unwrap();
+        let final_mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+        assert_eq!(final_mode, 0o640, "finalize must restore requested mode");
+
+        // A pre-existing leftover temporary with wide permissions (0644) is
+        // tightened to 0600 on claim before truncation or writing.
+        let temp = temp_path_for_streaming(&target);
+        std::fs::write(&temp, b"stale").unwrap();
+        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let w2 = StreamingAtomicWriter::new(&target).await.unwrap();
+        let reused_mode = std::fs::metadata(&temp).unwrap().permissions().mode() & 0o777;
+        assert_eq!(reused_mode, 0o600, "reused temp must be tightened to 0600");
+        drop(w2);
+        let _ = std::fs::remove_file(&temp);
+
+        // Exclusive tree-download temporaries are created as 0600 as well.
+        let w3 = StreamingAtomicWriter::create_exclusive_in(held(dir.path()), &target)
+            .await
+            .unwrap();
+        let excl_mode = std::fs::metadata(w3.temp_path())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(excl_mode, 0o600, "exclusive temp must be 0600");
+        drop(w3);
+
+        // Streaming finalize(None, ...) intentionally keeps 0600 on Unix.
+        let target_no_mode = dir.path().join("stream_private.bin");
+        let mut w_priv = StreamingAtomicWriter::new(&target_no_mode).await.unwrap();
+        w_priv.write_all(b"private-stream").await.unwrap();
+        w_priv
+            .finalize(None, None, None, None, false)
+            .await
+            .unwrap();
+        let stream_no_mode = std::fs::metadata(&target_no_mode)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            stream_no_mode, 0o600,
+            "streaming finalize(None, ...) must keep declared 0600 mode"
+        );
+
+        // Bulk write_atomic_chunked path: with preserve_mode = None the
+        // published file intentionally keeps the temporary's 0600 mode, and
+        // with preserve_mode = Some(0640) the final file gets 0640.
+        let bulk_no_mode = dir.path().join("bulk_private.bin");
+        write_atomic_chunked(&bulk_no_mode, b"private", 4096, None, None, None)
+            .await
+            .unwrap();
+        let bulk_temp_mode = std::fs::metadata(&bulk_no_mode)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            bulk_temp_mode, 0o600,
+            "bulk write temp must be created with 0600"
+        );
+
+        let bulk_with_mode = dir.path().join("bulk_0640.bin");
+        write_atomic_chunked(&bulk_with_mode, b"shared", 4096, None, Some(0o640), None)
+            .await
+            .unwrap();
+        let bulk_final_mode = std::fs::metadata(&bulk_with_mode)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            bulk_final_mode, 0o640,
+            "bulk write must apply requested final mode 0640"
+        );
     }
 }

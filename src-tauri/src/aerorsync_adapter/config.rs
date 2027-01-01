@@ -51,7 +51,12 @@ pub fn transport_from_rsync_config(
         port: cfg.ssh_port.unwrap_or(22),
         username: cfg.ssh_user.clone(),
         private_key_path: key_path,
-        connect_timeout_ms: 10_000,
+        // Covers TCP connect plus SSH key exchange on the russh leg. Matches
+        // `io_timeout_ms` and `SftpConfig::timeout_secs` (30 s) so slow or
+        // legacy servers negotiating larger DH groups (re-enabled in v4.3.1)
+        // are not cut off by a tighter delta-only limit while blackholed peers
+        // still time out promptly.
+        connect_timeout_ms: 30_000,
         io_timeout_ms: 30_000,
         worker_idle_poll_ms: 250,
         max_frame_size: 1 << 20,
@@ -130,6 +135,7 @@ mod tests {
             .expect("from_rsync_config should accept SshKey method with both materials");
         assert_eq!(transport.ssh_config().host, "example.invalid");
         assert_eq!(transport.ssh_config().port, 2222);
+        assert_eq!(transport.ssh_config().connect_timeout_ms, 30_000);
         assert_eq!(transport.ssh_config().private_key_path, key_path);
         let propagated = transport
             .ssh_config()

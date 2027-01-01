@@ -29,6 +29,7 @@ use std::path::Path;
 use std::time::Instant;
 
 use tokio::fs;
+use tokio::io::AsyncReadExt;
 
 use crate::aerorsync::delta_engine;
 use crate::aerorsync::streaming_writer::{write_atomic_chunked, write_atomic_chunked_sparse};
@@ -102,14 +103,31 @@ impl LocalDeltaTransport {
             });
         }
 
-        // Baseline: existing destination, empty if absent.
-        let baseline = match fs::read(dst).await {
-            Ok(bytes) => bytes,
+        // Check baseline size before allocating, and bound both reads so growth
+        // after metadata() cannot bypass the memory cap.
+        let baseline = match fs::metadata(dst).await {
+            Ok(dst_meta) => {
+                let dst_size = dst_meta.len();
+                if dst_size > LOCAL_DELTA_MAX_IN_MEMORY_BYTES {
+                    return Err(TransferError::Soft {
+                        detail: format!(
+                            "local delta baseline size {dst_size} exceeds in-memory cap {LOCAL_DELTA_MAX_IN_MEMORY_BYTES}; fallback to classic copy"
+                        ),
+                    });
+                }
+                match read_bounded(dst, LOCAL_DELTA_MAX_IN_MEMORY_BYTES, "baseline").await {
+                    Ok(bytes) => bytes,
+                    Err(TransferError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
+                        Vec::new()
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(TransferError::Io(e)),
         };
 
-        let source = fs::read(src).await.map_err(TransferError::Io)?;
+        let source = read_bounded(src, LOCAL_DELTA_MAX_IN_MEMORY_BYTES, "source").await?;
 
         // Compute delta against baseline using the same engine the SSH path
         // uses; this keeps the local fast path bit-for-bit consistent with
@@ -206,6 +224,26 @@ impl LocalDeltaTransport {
             warnings: Vec::new(),
         })
     }
+}
+
+/// Read up to `max_bytes` from `path`. Reading at most `max_bytes + 1` bytes
+/// guarantees a file that grows after `metadata()` cannot exhaust memory; a
+/// file exceeding the cap surfaces as a soft fallback error.
+async fn read_bounded(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>, TransferError> {
+    let file = fs::File::open(path).await.map_err(TransferError::Io)?;
+    let mut out = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut out)
+        .await
+        .map_err(TransferError::Io)?;
+    if out.len() as u64 > max_bytes {
+        return Err(TransferError::Soft {
+            detail: format!(
+                "local delta {label} size exceeds in-memory cap {max_bytes}; fallback to classic copy"
+            ),
+        });
+    }
+    Ok(out)
 }
 
 /// Name this transport reports. The application adapter copies it into
@@ -424,12 +462,34 @@ mod tests {
             tokio::fs::read(&dense_dst).await.unwrap(),
             tokio::fs::read(&sparse_dst).await.unwrap()
         );
+        // Probe whether this filesystem creates seek-based sparse holes at all
+        // (e.g. Linux ext4/tmpfs do, whereas macOS APFS virtualized runners can
+        // allocate all 4096 blocks even for a raw seek+write). On filesystems
+        // where raw seek creates a hole, enforce the strict block-count win.
+        let probe = dir.path().join("seek_probe.bin");
+        let raw_supports_holes = {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut f = std::fs::File::create(&probe).unwrap();
+            f.write_all(&[0x55u8; 16]).unwrap();
+            f.seek(SeekFrom::Start((payload.len() - 16) as u64))
+                .unwrap();
+            f.write_all(&[0x66u8; 16]).unwrap();
+            f.sync_all().unwrap();
+            std::fs::metadata(&probe).unwrap().blocks()
+                < std::fs::metadata(&dense_dst).unwrap().blocks()
+        };
         let dense_blocks = std::fs::metadata(&dense_dst).unwrap().blocks();
         let sparse_blocks = std::fs::metadata(&sparse_dst).unwrap().blocks();
-        assert!(
-            sparse_blocks < dense_blocks,
-            "sparse transport must allocate fewer blocks: sparse={sparse_blocks} dense={dense_blocks}"
-        );
+        if raw_supports_holes {
+            assert!(
+                sparse_blocks < dense_blocks,
+                "sparse transport must allocate fewer blocks: sparse={sparse_blocks} dense={dense_blocks}"
+            );
+        } else {
+            eprintln!(
+                "skipping sparse block-count assertion: filesystem allocated all blocks for raw seek+write (sparse={sparse_blocks} dense={dense_blocks})"
+            );
+        }
     }
 
     #[cfg(unix)]
@@ -453,5 +513,55 @@ mod tests {
 
         let dst_mode = std::fs::metadata(&dst).unwrap().permissions().mode() & 0o777;
         assert_eq!(dst_mode, 0o640);
+    }
+
+    #[tokio::test]
+    async fn oversized_baseline_falls_back_to_classic() {
+        let dir = tmp_dir();
+        let src = dir.path().join("small_src.bin");
+        let dst = dir.path().join("huge_dst.bin");
+        tokio::fs::write(&src, vec![0xABu8; 2048]).await.unwrap();
+        let f = std::fs::File::create(&dst).unwrap();
+        f.set_len(LOCAL_DELTA_MAX_IN_MEMORY_BYTES + 1).unwrap();
+        drop(f);
+
+        let transport = LocalDeltaTransport::new(1024);
+        let err = transport
+            .transfer(src.as_path(), dst.as_path())
+            .await
+            .expect_err("oversized baseline must return Soft fallback");
+        assert!(
+            matches!(err, TransferError::Soft { .. }),
+            "expected Soft fallback for oversized baseline, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_bounded_enforces_exact_cap_for_source_and_baseline() {
+        let dir = tmp_dir();
+        let exact = dir.path().join("exact.bin");
+        let over = dir.path().join("over.bin");
+        tokio::fs::write(&exact, vec![0x11u8; 16]).await.unwrap();
+        tokio::fs::write(&over, vec![0x22u8; 17]).await.unwrap();
+
+        for label in ["source", "baseline"] {
+            let bytes = read_bounded(&exact, 16, label)
+                .await
+                .expect("exact max_bytes must succeed");
+            assert_eq!(bytes.len(), 16);
+
+            let err = read_bounded(&over, 16, label)
+                .await
+                .expect_err("max_bytes + 1 must fail with Soft");
+            match err {
+                TransferError::Soft { detail } => {
+                    assert!(
+                        detail.contains(label),
+                        "detail should name {label}: {detail}"
+                    );
+                }
+                other => panic!("expected Soft for {label}, got {other:?}"),
+            }
+        }
     }
 }

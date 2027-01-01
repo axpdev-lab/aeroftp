@@ -3437,6 +3437,14 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             let payload = self.next_data_frame(bridge).await?;
             buf.extend_from_slice(&payload);
         }
+        // Preserve any trailing bytes (for example a coalesced NDX_DONE phase
+        // marker arriving in the same MSG_DATA payload as the signatures, or
+        // right after a zero-block SumHead) so the sender phase loop reads them.
+        if !buf.is_empty() {
+            let mut combined = buf;
+            combined.append(&mut self.summary_seed);
+            self.summary_seed = combined;
+        }
         Ok(out)
     }
 
@@ -15689,5 +15697,76 @@ mod tests {
         let other = check_sum_head_echo("tree file", 3, 700, &echo(3, 1400)).unwrap_err();
         assert_eq!(other.kind, AerorsyncErrorKind::InvalidFrame);
         assert!(other.to_string().contains("block length 1400"), "{other}");
+    }
+
+    #[tokio::test]
+    async fn coalesced_ndx_done_after_signatures_is_preserved_for_finish_session() {
+        use crate::aerorsync::real_wire::{
+            encode_ndx, encode_sum_block, encode_sum_head, encode_varint, NdxState, SumBlock,
+            SumHead, NDX_DONE,
+        };
+        use crate::aerorsync::transport::RemoteExecRequest;
+
+        for block_count in [0i32, 1i32] {
+            let mut ndx_state = NdxState::new();
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&encode_ndx(0, &mut ndx_state));
+            payload.extend_from_slice(&ITEM_TRANSFER.to_le_bytes());
+            payload.extend_from_slice(&encode_sum_head(&SumHead {
+                count: block_count,
+                block_length: if block_count > 0 { 512 } else { 0 },
+                checksum_length: if block_count > 0 { 4 } else { 0 },
+                remainder_length: 0,
+            }));
+            if block_count > 0 {
+                payload.extend_from_slice(&encode_sum_block(&SumBlock {
+                    rolling: 0x1122_3344,
+                    strong: vec![0xAA, 0xBB, 0xCC, 0xDD],
+                }));
+            }
+            // First NDX_DONE coalesced in the exact same MSG_DATA frame.
+            payload.extend_from_slice(&encode_ndx(NDX_DONE, &mut ndx_state));
+            let mut raw = mux_frame(MuxTag::Data, &payload);
+            // Remaining two phase-loop triggers (3 total for proto 31) plus the
+            // two read_final_goodbye_marker triggers (4 more frames; 5 total).
+            // Dropping the coalesced first byte would leave only 4 and fail here.
+            for _ in 0..4 {
+                let marker = encode_varint(0);
+                raw.extend_from_slice(&mux_frame(MuxTag::Data, &marker));
+            }
+
+            let mut d = make_driver(mock_transport_with_raw_inbound(raw));
+            d.stream = Some(
+                d.transport
+                    .open_raw_stream(RemoteExecRequest {
+                        program: "rsync".into(),
+                        args: vec![],
+                        environment: vec![],
+                    })
+                    .await
+                    .unwrap(),
+            );
+            d.session_role = Some(SessionRole::Sender);
+            d.protocol_version = 31;
+            d.phase = AerorsyncSessionPhase::FileListSent;
+
+            let mut sink = CollectingSink::default();
+            d.receive_signature_phase_single_file(&mut sink)
+                .await
+                .expect("signature phase with coalesced NDX_DONE must succeed");
+            assert_eq!(d.received_signatures.len(), block_count as usize);
+            assert_eq!(
+                d.summary_seed,
+                vec![0x00],
+                "coalesced NDX_DONE must be preserved in summary_seed (count={block_count})"
+            );
+
+            // Simulate delta sent and finish the sender session: both markers
+            // (the preserved one plus the second frame) must be consumed cleanly.
+            d.phase = AerorsyncSessionPhase::DeltaSent;
+            d.finish_session(&mut sink)
+                .await
+                .expect("finish_session must consume the preserved NDX_DONE");
+        }
     }
 }

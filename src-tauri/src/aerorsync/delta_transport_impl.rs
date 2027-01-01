@@ -2281,7 +2281,7 @@ fn lookup_user_name(uid: u32) -> String {
     // SAFETY: libc::passwd is plain C data, so zeroed() is valid before getpwuid_r fills it; buf outlives the call and pw_name is read only when rc is 0 and non-null.
     unsafe {
         let mut pwd: libc::passwd = std::mem::zeroed();
-        let mut buf = [0i8; 1024];
+        let mut buf = [0 as libc::c_char; 1024];
         let mut result: *mut libc::passwd = std::ptr::null_mut();
         let rc = libc::getpwuid_r(
             uid as libc::uid_t,
@@ -2308,7 +2308,7 @@ fn lookup_group_name(gid: u32) -> String {
     // SAFETY: libc::group is plain C data, so zeroed() is valid before getgrgid_r fills it; buf outlives the call and gr_name is read only when rc is 0 and non-null.
     unsafe {
         let mut grp: libc::group = std::mem::zeroed();
-        let mut buf = [0i8; 1024];
+        let mut buf = [0 as libc::c_char; 1024];
         let mut result: *mut libc::group = std::ptr::null_mut();
         let rc = libc::getgrgid_r(
             gid as libc::gid_t,
@@ -6546,10 +6546,30 @@ PY"#
 
         let dense_blocks = std::fs::metadata(&dense).unwrap().blocks();
         let sparse_blocks = std::fs::metadata(&sparse).unwrap().blocks();
-        assert!(
-            sparse_blocks < dense_blocks,
-            "sparse must allocate fewer blocks: sparse={sparse_blocks} dense={dense_blocks}"
-        );
+        // Probe whether this filesystem allocates fewer blocks for a raw
+        // seek+write hole (Linux ext4/tmpfs do; macOS APFS virtualized runners
+        // can allocate all blocks even for a raw seek). Keep the assertion
+        // strict whenever the filesystem supports seek-based holes.
+        let probe = dir.path().join("seek_probe.bin");
+        let raw_supports_holes = {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut f = std::fs::File::create(&probe).unwrap();
+            f.write_all(&[0x11u8; 16]).unwrap();
+            f.seek(SeekFrom::Start((data.len() - 16) as u64)).unwrap();
+            f.write_all(&[0x22u8; 16]).unwrap();
+            f.sync_all().unwrap();
+            std::fs::metadata(&probe).unwrap().blocks() < dense_blocks
+        };
+        if raw_supports_holes {
+            assert!(
+                sparse_blocks < dense_blocks,
+                "sparse must allocate fewer blocks: sparse={sparse_blocks} dense={dense_blocks}"
+            );
+        } else {
+            eprintln!(
+                "skipping sparse block-count assertion: filesystem allocated all blocks for raw seek+write (sparse={sparse_blocks} dense={dense_blocks})"
+            );
+        }
     }
 
     #[tokio::test]
