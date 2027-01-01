@@ -10,25 +10,107 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
+use crate::cloud_service::download_stage::{publish, Destination};
+use crate::providers::atomic_write::is_download_staging_name;
 use serde::{Deserialize, Serialize};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use tracing::info;
 
-/// Retention group key for an archived version file.
-///
-/// Archive names are `<stem>~<timestamp>.<ext>` (see [`SyncVersioning::archive`]),
-/// so grouping by the stem alone (`&name[..tilde_pos]`) would pool two distinct
-/// originals that share a stem (`report.txt` and `report.log`) into ONE retention
-/// budget, letting count/staggered cleanup prune one file's history below
-/// `max_copies` because a sibling consumed the quota. Key by the reconstructed
-/// original filename (stem + extension) instead. CLAUDE-AV-B3-07.
-fn retention_group_key(parent: &Path, archive_name: &str, tilde_pos: usize) -> String {
-    let stem = &archive_name[..tilde_pos];
-    let ext = Path::new(archive_name)
-        .extension()
-        .map(|e| format!(".{}", e.to_string_lossy()))
-        .unwrap_or_default();
-    format!("{}/{}{}", parent.display(), stem, ext)
+/// The folder in `.aeroversions` for the copies of a file whose name leaves no
+/// room for the time of the copy: `.long/<folder>/<name>/<time>`.
+const LONG_NAMES: &str = ".long";
+
+/// The longest name of a file, in bytes, on the disks AeroFTP runs on.
+const LONGEST_NAME: usize = 255;
+
+/// The start of the folder a copy is made in, next to where it goes. Scans and
+/// watchers skip it ([`is_download_staging_name`]).
+const STAGE_PREFIX: &str = ".aeroftp-version-";
+
+/// How long the folder of a copy is left alone by the cleanup: after that,
+/// whoever made it was stopped.
+const STAGE_KEPT_FOR: std::time::Duration = std::time::Duration::from_secs(86400);
+
+/// The length of the time `text` begins with, as [`SyncVersioning::archive`]
+/// writes it: `YYYYMMDD-HHMMSS`, then `-<number>` for another copy of the same
+/// second.
+fn stamp_len(text: &str) -> Option<usize> {
+    const STAMP: usize = 15;
+    let bytes = text.as_bytes();
+    let stamped = bytes.len() >= STAMP
+        && bytes[..STAMP].iter().enumerate().all(|(i, b)| match i {
+            8 => *b == b'-',
+            _ => b.is_ascii_digit(),
+        });
+    if !stamped {
+        return None;
+    }
+    let number = text[STAMP..].strip_prefix('-').map_or(0, |rest| {
+        rest.bytes().take_while(u8::is_ascii_digit).count()
+    });
+    Some(if number == 0 {
+        STAMP
+    } else {
+        STAMP + 1 + number
+    })
+}
+
+/// The name of the file `archive_name` is a copy of, and when it was made, from
+/// `<stem>~<time><extension>`. A file name can hold a `~` of its own, even
+/// followed by a time, so the one that counts is the first with a time and
+/// nothing but an extension after it.
+fn parse_archive_name(archive_name: &str) -> Option<(String, &str)> {
+    archive_name.match_indices('~').find_map(|(tilde, _)| {
+        let after = &archive_name[tilde + 1..];
+        let (stamp, extension) = after.split_at(stamp_len(after)?);
+        let only_an_extension =
+            extension.is_empty() || extension.starts_with('.') && !extension[1..].contains('.');
+        only_an_extension.then(|| (format!("{}{extension}", &archive_name[..tilde]), stamp))
+    })
+}
+
+/// A relative path as the sync writes it, with `/` on every platform.
+fn slashed(path: &Path) -> String {
+    let parts: Vec<_> = path
+        .components()
+        .map(|part| part.as_os_str().to_string_lossy())
+        .collect();
+    parts.join("/")
+}
+
+/// Put what `path` holds on the disk: the file it is a copy of is about to go.
+fn flush(path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let opened = std::fs::File::options().write(true).open(path);
+    #[cfg(not(windows))]
+    let opened = std::fs::File::open(path);
+    match opened.and_then(|file| file.sync_all()) {
+        // The copy of a read-only file on Windows, and a disk that cannot be
+        // asked. Neither says the copy is not whole.
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::PermissionDenied | ErrorKind::Unsupported | ErrorKind::InvalidInput
+            ) =>
+        {
+            Ok(())
+        }
+        done => done,
+    }
+}
+
+/// Copy `from` whole, in a folder of its own in `folder`, which goes with what
+/// is left in it. A copy that fails, or is stopped, never has a name a finished
+/// one has.
+fn copy_aside(from: &Path, folder: &Path) -> std::io::Result<(tempfile::TempDir, PathBuf)> {
+    let stage = tempfile::Builder::new()
+        .prefix(STAGE_PREFIX)
+        .tempdir_in(folder)?;
+    let copy = stage.path().join("copy");
+    std::fs::copy(from, &copy)?;
+    flush(&copy)?;
+    Ok((stage, copy))
 }
 
 /// Versioning strategy for archived files.
@@ -123,8 +205,8 @@ impl SyncVersioning {
             .strip_prefix(&self.sync_root)
             .map_err(|_| "File is not inside sync root".to_string())?;
 
-        // Build archive path: .aeroversions/<relative_dir>/<stem>~<timestamp>.<ext>
-        let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+        // .aeroversions/<relative_dir>/<stem>~<timestamp>.<ext>
+        let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S").to_string();
         let stem = relative
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
@@ -133,24 +215,20 @@ impl SyncVersioning {
             .extension()
             .map(|e| format!(".{}", e.to_string_lossy()))
             .unwrap_or_default();
-        let archive_name = format!("{}~{}{}", stem, ts, ext);
-
-        let archive_dir = if let Some(parent) = relative.parent() {
-            if parent.as_os_str().is_empty() {
-                self.versions_dir.clone()
-            } else {
-                self.versions_dir.join(parent)
-            }
+        let (usual, by_name) = self.folders_of(relative);
+        let stamped = format!("{stem}~{ts}");
+        let saved = if stamped.len() + ext.len() > LONGEST_NAME {
+            Self::save_copy(file_path, &by_name, &ts, "")
         } else {
-            self.versions_dir.clone()
+            match Self::save_copy(file_path, &usual, &stamped, &ext) {
+                // Some disks take shorter names only.
+                Err(e) if e.kind() == ErrorKind::InvalidFilename => {
+                    Self::save_copy(file_path, &by_name, &ts, "")
+                }
+                saved => saved,
+            }
         };
-
-        std::fs::create_dir_all(&archive_dir)
-            .map_err(|e| format!("Failed to create versions dir: {}", e))?;
-
-        let archive_path = self.unique_archive_path(&archive_dir, &archive_name);
-        std::fs::copy(file_path, &archive_path)
-            .map_err(|e| format!("Failed to archive file: {}", e))?;
+        let archive_path = saved.map_err(|e| format!("Failed to archive file: {}", e))?;
 
         info!(
             "[Versioning] Archived {} -> {}",
@@ -161,78 +239,88 @@ impl SyncVersioning {
         Ok(archive_path)
     }
 
-    fn unique_archive_path(&self, archive_dir: &Path, archive_name: &str) -> PathBuf {
-        let candidate = archive_dir.join(archive_name);
-        if !candidate.exists() {
-            return candidate;
-        }
+    /// The folders that can hold the copies of the file `relative`: the usual
+    /// one, and the one for a long name.
+    fn folders_of(&self, relative: &Path) -> (PathBuf, PathBuf) {
+        let parent = relative.parent().unwrap_or(Path::new(""));
+        (
+            self.versions_dir.join(parent),
+            self.versions_dir.join(LONG_NAMES).join(relative),
+        )
+    }
 
-        let path = Path::new(archive_name);
-        let stem = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| archive_name.to_string());
-        let ext = path
-            .extension()
-            .map(|e| format!(".{}", e.to_string_lossy()))
-            .unwrap_or_default();
-
-        for suffix in 1..=u16::MAX {
-            let alternative = archive_dir.join(format!("{}-{}{}", stem, suffix, ext));
-            if !alternative.exists() {
-                return alternative;
+    /// Copy `file` to `<folder>/<name><ext>`, or to `<name>-<number><ext>` where
+    /// that is taken. The copy gets the name when it is whole, never before.
+    fn save_copy(file: &Path, folder: &Path, name: &str, ext: &str) -> std::io::Result<PathBuf> {
+        std::fs::create_dir_all(folder)?;
+        let mut staged = None;
+        for number in 0..=u16::MAX {
+            let path = folder.join(match number {
+                0 => format!("{name}{ext}"),
+                _ => format!("{name}-{number}{ext}"),
+            });
+            match std::fs::symlink_metadata(&path) {
+                Ok(_) => continue,
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                // Also a name too long for this disk, before the copy is made.
+                Err(e) => return Err(e),
+            }
+            let (_stage, copy) = match &staged {
+                Some(staged) => staged,
+                None => staged.insert(copy_aside(file, folder)?),
+            };
+            if publish(copy, &path, &Destination::Absent)? {
+                return Ok(path);
             }
         }
+        Err(ErrorKind::AlreadyExists.into())
+    }
 
-        archive_dir.join(format!("{}-overflow{}", stem, ext))
+    /// The file `archive_path` is a copy of, relative to the sync root, and when
+    /// the copy was made. `None` for a file [`Self::archive`] did not put there.
+    fn read_archive_path(&self, archive_path: &Path) -> Option<(String, String)> {
+        let relative = archive_path.strip_prefix(&self.versions_dir).ok()?;
+        let name = relative.file_name()?.to_string_lossy();
+        let folder = relative.parent()?;
+        if let Ok(original) = folder.strip_prefix(LONG_NAMES) {
+            if stamp_len(&name) == Some(name.len()) && original.file_name().is_some() {
+                return Some((slashed(original), name.into_owned()));
+            }
+        }
+        let (original, stamp) = parse_archive_name(&name)?;
+        Some((slashed(&folder.join(original)), stamp.to_string()))
     }
 
     /// List all archived versions of a specific file.
     pub fn list_versions(&self, relative_path: &str) -> Result<Vec<VersionEntry>, String> {
-        let path = Path::new(relative_path);
-        let stem = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default();
-        let ext = path
-            .extension()
-            .map(|e| format!(".{}", e.to_string_lossy()))
-            .unwrap_or_default();
-        let prefix = format!("{}~", stem);
-
-        let archive_dir = if let Some(parent) = path.parent() {
-            if parent.as_os_str().is_empty() {
-                self.versions_dir.clone()
-            } else {
-                self.versions_dir.join(parent)
-            }
-        } else {
-            self.versions_dir.clone()
-        };
-
-        if !archive_dir.exists() {
-            return Ok(Vec::new());
-        }
-
+        let relative = Path::new(relative_path);
+        let wanted = slashed(relative);
+        let (usual, by_name) = self.folders_of(relative);
         let mut versions = Vec::new();
-        let entries = std::fs::read_dir(&archive_dir)
-            .map_err(|e| format!("Failed to read versions dir: {}", e))?;
-
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with(&prefix) && name.ends_with(&ext) {
-                let meta = entry.metadata().ok();
-                let ts_part = name
-                    .strip_prefix(&prefix)
-                    .and_then(|rest| rest.strip_suffix(&ext))
-                    .unwrap_or("");
-
-                versions.push(VersionEntry {
-                    archive_path: entry.path(),
-                    original_relative: relative_path.to_string(),
-                    archived_at: ts_part.to_string(),
-                    size: meta.map(|m| m.len()).unwrap_or(0),
-                });
+        for folder in [usual, by_name] {
+            let entries = match std::fs::read_dir(&folder) {
+                Ok(entries) => entries,
+                // No copy there, or a disk that takes no name as long as this.
+                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidFilename) => {
+                    continue
+                }
+                Err(e) => return Err(format!("Failed to read versions dir: {}", e)),
+            };
+            for entry in entries.flatten() {
+                let Ok(meta) = entry.metadata() else {
+                    continue;
+                };
+                match self.read_archive_path(&entry.path()) {
+                    Some((original, stamp)) if meta.is_file() && original == wanted => {
+                        versions.push(VersionEntry {
+                            archive_path: entry.path(),
+                            original_relative: relative_path.to_string(),
+                            archived_at: stamp,
+                            size: meta.len(),
+                        });
+                    }
+                    _ => {}
+                }
             }
         }
 
@@ -248,47 +336,17 @@ impl SyncVersioning {
         }
         self.walk_versions(|path, meta| {
             if meta.is_file() {
-                let rel = path
-                    .strip_prefix(&self.versions_dir)
-                    .map(|p| p.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                // Parse "stem~timestamp.ext" → extract original_relative and archived_at
-                let filename = path
-                    .file_name()
-                    .map(|f| f.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                if let Some(tilde_pos) = filename.find('~') {
-                    let parent_dir = path
-                        .parent()
-                        .and_then(|p| p.strip_prefix(&self.versions_dir).ok())
-                        .map(|p| p.to_string_lossy().to_string())
-                        .unwrap_or_default();
-                    let stem = &filename[..tilde_pos];
-                    let after_tilde = &filename[tilde_pos + 1..];
-                    // after_tilde = "20260327-143022.ext" or "20260327-143022"
-                    let (ts, ext) = match after_tilde.rfind('.') {
-                        Some(dot) => (&after_tilde[..dot], &after_tilde[dot..]),
-                        None => (after_tilde, ""),
-                    };
-                    let original = if parent_dir.is_empty() {
-                        format!("{}{}", stem, ext)
-                    } else {
-                        format!("{}/{}{}", parent_dir, stem, ext)
-                    };
-                    all.push(VersionEntry {
-                        archive_path: path.to_path_buf(),
-                        original_relative: original,
-                        archived_at: ts.to_string(),
-                        size: meta.len(),
+                let (original_relative, archived_at) =
+                    self.read_archive_path(path).unwrap_or_else(|| {
+                        let here = path.strip_prefix(&self.versions_dir).unwrap_or(path);
+                        (slashed(here), String::new())
                     });
-                } else {
-                    all.push(VersionEntry {
-                        archive_path: path.to_path_buf(),
-                        original_relative: rel,
-                        archived_at: String::new(),
-                        size: meta.len(),
-                    });
-                }
+                all.push(VersionEntry {
+                    archive_path: path.to_path_buf(),
+                    original_relative,
+                    archived_at,
+                    size: meta.len(),
+                });
             }
         })?;
         all.sort_by(|a, b| b.archived_at.cmp(&a.archived_at));
@@ -296,24 +354,36 @@ impl SyncVersioning {
     }
 
     /// Restore an archived version to its original location.
-    /// Archives the current file first (if it exists) to prevent data loss.
+    ///
+    /// The file there now is archived first, and stays as it is if it cannot
+    /// be, if the version cannot be copied whole, or if it is saved meanwhile.
     pub fn restore(&self, version: &VersionEntry) -> Result<(), String> {
         let target = self.sync_root.join(&version.original_relative);
+        let failed = |e: std::io::Error| format!("Failed to restore file: {}", e);
 
-        // Archive current file before overwriting (prevent data loss)
-        if target.exists() && self.is_enabled() {
-            if let Err(e) = self.archive(&target) {
-                tracing::warn!("Failed to archive current file before restore: {}", e);
+        let parent = target.parent().unwrap_or(&self.sync_root);
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create target dir: {}", e))?;
+        let before = Destination::read(&target).map_err(failed)?;
+        let (_stage, copy) = copy_aside(&version.archive_path, parent).map_err(failed)?;
+
+        let kept = match &before {
+            Destination::Held(_) if self.is_enabled() => Some(
+                self.archive(&target)
+                    .map_err(|e| format!("The current file was kept: {e}"))?,
+            ),
+            _ => None,
+        };
+        let placed = publish(&copy, &target, &before);
+        if !matches!(placed, Ok(true)) {
+            // The same file is still there: its copy would only pile up.
+            if let Some(kept) = kept.filter(|_| before.is_still_at(&target)) {
+                let _ = std::fs::remove_file(kept);
             }
         }
-
-        if let Some(parent) = target.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to create target dir: {}", e))?;
+        if !placed.map_err(failed)? {
+            return Err("The file changed during the restore and was kept".to_string());
         }
-
-        std::fs::copy(&version.archive_path, &target)
-            .map_err(|e| format!("Failed to restore file: {}", e))?;
 
         info!(
             "[Versioning] Restored {} from {}",
@@ -342,6 +412,12 @@ impl SyncVersioning {
             VersioningStrategy::Simple { max_copies } => self.cleanup_by_count(*max_copies),
             VersioningStrategy::Staggered => self.cleanup_staggered(),
         }
+    }
+
+    /// The key that puts the copies of one file together, and no others.
+    /// CLAUDE-AV-B3-07.
+    fn retention_group(&self, path: &Path) -> Option<String> {
+        self.read_archive_path(path).map(|(original, _)| original)
     }
 
     /// Delete versions older than max_age_days.
@@ -375,20 +451,16 @@ impl SyncVersioning {
             freed_bytes: 0,
         };
 
-        // Group by original file (stem before ~)
+        // Group by original file
         let mut groups: std::collections::HashMap<String, Vec<(PathBuf, u64)>> =
             std::collections::HashMap::new();
 
         self.walk_versions(|path, meta| {
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if let Some(tilde_pos) = name.find('~') {
-                    let parent = path.parent().unwrap_or(Path::new(""));
-                    let key = retention_group_key(parent, name, tilde_pos);
-                    groups
-                        .entry(key)
-                        .or_default()
-                        .push((path.to_path_buf(), meta.len()));
-                }
+            if let Some(key) = self.retention_group(path) {
+                groups
+                    .entry(key)
+                    .or_default()
+                    .push((path.to_path_buf(), meta.len()));
             }
         })?;
 
@@ -421,17 +493,11 @@ impl SyncVersioning {
         > = std::collections::HashMap::new();
 
         self.walk_versions(|path, meta| {
-            if let (Some(name), Ok(modified)) =
-                (path.file_name().and_then(|n| n.to_str()), meta.modified())
-            {
-                if let Some(tilde_pos) = name.find('~') {
-                    let parent = path.parent().unwrap_or(Path::new(""));
-                    let key = retention_group_key(parent, name, tilde_pos);
-                    groups
-                        .entry(key)
-                        .or_default()
-                        .push((path.to_path_buf(), modified, meta.len()));
-                }
+            if let (Some(key), Ok(modified)) = (self.retention_group(path), meta.modified()) {
+                groups
+                    .entry(key)
+                    .or_default()
+                    .push((path.to_path_buf(), modified, meta.len()));
             }
         })?;
 
@@ -501,7 +567,10 @@ impl SyncVersioning {
                     continue;
                 }
                 if meta.is_dir() {
-                    walk(&path, cb)?;
+                    // A copy being made, or one that was stopped.
+                    if !is_download_staging_name(&entry.file_name()) {
+                        walk(&path, cb)?;
+                    }
                 } else {
                     cb(&path, meta);
                 }
@@ -511,7 +580,8 @@ impl SyncVersioning {
         walk(&self.versions_dir, &mut callback)
     }
 
-    /// Remove empty directories inside .aeroversions/.
+    /// Remove empty directories inside .aeroversions/, and what a copy that was
+    /// stopped left.
     fn cleanup_empty_dirs(&self) -> Result<(), String> {
         fn remove_empty(dir: &Path) -> Result<bool, String> {
             if !dir.exists() {
@@ -521,7 +591,15 @@ impl SyncVersioning {
             let mut all_empty = true;
             for entry in entries.into_iter().flatten() {
                 let path = entry.path();
-                if path.is_dir() {
+                if is_download_staging_name(&entry.file_name()) {
+                    let stopped = entry
+                        .metadata()
+                        .and_then(|meta| meta.modified())
+                        .is_ok_and(|made| made.elapsed().is_ok_and(|age| age > STAGE_KEPT_FOR));
+                    if !stopped || std::fs::remove_dir_all(&path).is_err() {
+                        all_empty = false;
+                    }
+                } else if path.is_dir() {
                     if !remove_empty(&path)? {
                         all_empty = false;
                     }
@@ -673,5 +751,152 @@ mod tests {
             visited
         );
         assert!(victim.exists());
+    }
+
+    /// Names whose copies were read back as another file, or not made at all.
+    /// The copy adds 16 bytes to the name, and a name holds 255.
+    fn awkward_names() -> Vec<String> {
+        let mut names: Vec<String> = [
+            "a.txt",
+            "a~b.txt",
+            "a~c.txt",
+            "note.txt~",
+            "~lock",
+            "README",
+            ".env",
+            "x.a~b",
+            "a~20260101-120000.txt",
+            "x.a~20260101-120000",
+            "docs/a~b.txt",
+        ]
+        .map(String::from)
+        .into();
+        names.push(format!("{}.txt", "l".repeat(251)));
+        names.push(format!("docs/{}.txt", "l".repeat(251)));
+        names.push(format!("docs/{}", "m".repeat(255)));
+        names
+    }
+
+    /// Every file comes back under its own name and over no other, whatever
+    /// its name holds, from the list of one file and from the list of all.
+    #[test]
+    fn every_name_is_listed_and_restored_as_itself() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let versioning =
+            SyncVersioning::new(root, VersioningStrategy::TrashCan { max_age_days: 30 });
+        let names = awkward_names();
+        let mut wrong = Vec::new();
+        for name in &names {
+            write_file(&root.join(name), &format!("old {name}"));
+            if let Err(e) = versioning.archive(&root.join(name)) {
+                wrong.push(format!("{name}: not archived: {e}"));
+            }
+            write_file(&root.join(name), &format!("new {name}"));
+        }
+        let all = versioning.list_all_versions().unwrap();
+        for name in &names {
+            let here = versioning.list_versions(name).unwrap();
+            let listed: Vec<_> = here.iter().map(|v| &v.archive_path).collect();
+            let in_all: Vec<_> = all
+                .iter()
+                .filter(|v| v.original_relative.replace('\\', "/") == *name)
+                .map(|v| &v.archive_path)
+                .collect();
+            let held = here.iter().all(|v| {
+                std::fs::read_to_string(&v.archive_path).unwrap() == format!("old {name}")
+            });
+            if listed.len() != 1 || in_all != listed || !held {
+                wrong.push(format!("{name}: listed {listed:?}, among all {in_all:?}"));
+            }
+            if here.iter().any(|v| !is_stamp(&v.archived_at)) {
+                wrong.push(format!("{name}: {:?}", here[0].archived_at));
+            }
+        }
+        for version in &all {
+            versioning.restore(version).unwrap();
+        }
+        for name in &names {
+            let now = std::fs::read_to_string(root.join(name)).unwrap();
+            if now != format!("old {name}") {
+                wrong.push(format!("{name}: holds {now:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// The cleanup by count gives each file its own copies to keep.
+    #[test]
+    fn the_cleanup_by_count_tells_the_names_apart() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let versioning = SyncVersioning::new(root, VersioningStrategy::Simple { max_copies: 1 });
+        let names = awkward_names();
+        for name in &names {
+            write_file(&root.join(name), name);
+            let _ = versioning.archive(&root.join(name));
+            let _ = versioning.archive(&root.join(name));
+        }
+        versioning.cleanup().unwrap();
+        let wrong: Vec<_> = names
+            .iter()
+            .filter_map(|name| {
+                let left = versioning
+                    .list_all_versions()
+                    .unwrap()
+                    .iter()
+                    .filter(|v| std::fs::read_to_string(&v.archive_path).unwrap() == *name)
+                    .count();
+                (left != 1).then(|| format!("{name}: {left} copies left"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A restore that cannot keep the file it would replace leaves it alone.
+    #[test]
+    fn a_restore_that_cannot_keep_the_current_file_leaves_it() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        write_file(&root.join("docs/a.txt"), "current");
+        let version = root.join(".aeroversions/a~20260101-120000.txt");
+        write_file(&version, "old");
+        // A file where the folder of its copies goes.
+        write_file(&root.join(".aeroversions/docs"), "in the way");
+        let versioning =
+            SyncVersioning::new(root, VersioningStrategy::TrashCan { max_age_days: 30 });
+        let done = versioning.restore(&VersionEntry {
+            archive_path: version,
+            original_relative: "docs/a.txt".into(),
+            archived_at: String::new(),
+            size: 3,
+        });
+        let now = std::fs::read_to_string(root.join("docs/a.txt")).unwrap();
+        assert_eq!((done.is_err(), now.as_str()), (true, "current"));
+    }
+
+    /// A copy that is being made is no version, and the one a sudden stop left
+    /// goes with a cleanup a day later.
+    #[test]
+    fn a_copy_that_was_not_finished_is_no_version() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let versioning = SyncVersioning::new(root, VersioningStrategy::Simple { max_copies: 5 });
+        let stage = root.join(".aeroversions/docs/.aeroftp-version-Ab12");
+        write_file(&stage.join("copy"), "only its begin");
+        assert!(versioning.list_all_versions().unwrap().is_empty());
+        assert_eq!(versioning.disk_usage(), 0);
+        versioning.cleanup().unwrap();
+        assert!(stage.exists(), "it may be in use");
+        let two_days_ago = std::time::SystemTime::now() - 2 * STAGE_KEPT_FOR;
+        filetime::set_file_mtime(&stage, two_days_ago.into()).unwrap();
+        versioning.cleanup().unwrap();
+        assert!(!root.join(".aeroversions").exists());
+    }
+
+    fn is_stamp(text: &str) -> bool {
+        let digits = |part: &str, n| part.len() == n && part.bytes().all(|b| b.is_ascii_digit());
+        let mut parts = text.splitn(3, '-');
+        parts.next().is_some_and(|p| digits(p, 8)) && parts.next().is_some_and(|p| digits(p, 6))
     }
 }

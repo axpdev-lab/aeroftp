@@ -18,9 +18,12 @@ import { SharePermissionsDialog } from './SharePermissionsDialog';
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
 vi.mock('@tauri-apps/api/event', () => ({ listen: vi.fn(async () => () => undefined) }));
 vi.mock('../i18n', () => ({
-    useTranslation: () => (key: string) => key.split('.').reduce<unknown>(
-        (value, part) => (value as Record<string, unknown>)?.[part], english.translations,
-    ) as string,
+    useTranslation: () => (key: string, params: Record<string, string | number> = {}) => Object.entries(params).reduce(
+        (text, [name, value]) => text?.replace(`{${name}}`, String(value)),
+        key.split('.').reduce<unknown>(
+            (value, part) => (value as Record<string, unknown>)?.[part], english.translations,
+        ) as string,
+    ),
 }));
 vi.mock('../hooks/useDraggableModal', () => ({
     useDraggableModal: () => ({ panelProps: {}, dragHandleProps: {} }),
@@ -346,6 +349,30 @@ it('VersionBrowser: a rejected restore does not leave the guard stuck busy', asy
     await flush();
     await click(backdrop());
     expect(onClose).toHaveBeenCalledTimes(1);
+});
+
+it('VersionBrowser: a restore that fails says so, and the next one that works clears it', async () => {
+    let refuse = true;
+    vi.mocked(invoke).mockImplementation(async (cmd) => {
+        if (cmd === 'list_all_file_versions') return [
+            { archive_path: '/a1', original_relative: 'docs/f.txt', archived_at: '', size: 1 },
+        ];
+        if (cmd === 'versions_disk_usage') return 0;
+        if (refuse) throw 'The current file was kept: disk full';
+        return null;
+    });
+    await render(createElement(VersionBrowser, {}));
+    await flush();
+    const restore = () => host.querySelector<HTMLButtonElement>('button[title*="estore"]')!;
+    await click(restore());
+    await flush();
+    const text = english.translations.syncPanel.rollbackRestoreFailed
+        .replace('{error}', 'docs/f.txt: The current file was kept: disk full');
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe(text);
+    refuse = false;
+    await click(restore());
+    await flush();
+    expect(host.querySelector('[role="alert"]')).toBeNull();
 });
 
 it('FileCommentsDialog: the guard stays busy until every delete finishes', async () => {

@@ -36,7 +36,7 @@ use tauri::{AppHandle, Emitter};
 use tokio::sync::{mpsc, Mutex, RwLock};
 
 mod bulk;
-mod download_stage;
+pub(crate) mod download_stage;
 mod incremental;
 mod root_identity;
 pub use incremental::{
@@ -152,38 +152,25 @@ fn set_aside_as_conflict(local_path: &Path) -> std::io::Result<PathBuf> {
     Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
-/// Archive to `.aeroversions/` the file a finished download is about to replace,
-/// and return the copy. Best-effort: a failed archive is logged, not fatal.
-fn archive_before_replacing(config: &CloudConfig, local_path: &Path) -> Option<PathBuf> {
+/// Archive to `.aeroversions/` the file a cycle is about to replace or delete,
+/// and return the copy: `None` with versions off, or where there is no file. On
+/// an error the file must stay: it would be the only copy. The next cycle tries
+/// again. CLAUDE-AV-B3-08.
+fn archive_before_losing(
+    config: &CloudConfig,
+    local_path: &Path,
+) -> Result<Option<PathBuf>, String> {
     let versioning = crate::sync_versioning::SyncVersioning::new(
         &config.local_folder,
         config.versioning_strategy.clone(),
     );
-    if !versioning.is_enabled() || !local_path.exists() {
-        return None;
+    if !versioning.is_enabled() || local_path.try_exists().is_ok_and(|there| !there) {
+        return Ok(None);
     }
-    versioning
-        .archive(local_path)
-        .inspect_err(|e| tracing::warn!("Versioning archive failed: {}", e))
-        .ok()
-}
-
-/// Archive a local file to `.aeroversions/` before a sync deletes it, mirroring
-/// the archive-before-overwrite path. Without this, a delete propagated from a
-/// remote-side disappearance (`SyncAction::DeleteLocal`) was permanent, while an
-/// overwrite of the same file WAS recoverable — an inconsistent gap. Best-effort:
-/// a failed archive is logged, not fatal, matching the overwrite path.
-/// CLAUDE-AV-B3-08.
-fn archive_before_propagated_delete(config: &CloudConfig, local_path: &Path) {
-    let versioning = crate::sync_versioning::SyncVersioning::new(
-        &config.local_folder,
-        config.versioning_strategy.clone(),
-    );
-    if versioning.is_enabled() {
-        if let Err(e) = versioning.archive(local_path) {
-            tracing::warn!("Versioning archive before delete failed: {}", e);
-        }
-    }
+    versioning.archive(local_path).map(Some).map_err(|e| {
+        tracing::warn!("{}: {e}", local_path.display());
+        format!("The previous version could not be saved, so the local file was kept for the next cycle: {e}")
+    })
 }
 
 /// Result of a sync operation
@@ -730,7 +717,7 @@ struct Landed {
 /// `CloudService::local_file_state`). Two of them are compared by
 /// [`Self::is_kept_by`] alone.
 #[derive(Debug, Clone, Copy)]
-struct LocalFileState {
+pub(crate) struct LocalFileState {
     len: u64,
     modified: Option<DateTime<Utc>>,
     /// Its number, where the disk keeps it (`crate::file_identity`).
@@ -2147,7 +2134,8 @@ impl CloudService {
     /// review, as for any destination changed after the scan.
     ///
     /// The file replaced is archived here, once the download has succeeded: one
-    /// that fails in every cycle would leave a whole copy each time. Archiving a
+    /// that fails in every cycle would leave a whole copy each time. One that
+    /// cannot be archived is kept, and the row withheld. Archiving a
     /// large file takes time, so the move looks at the destination after it.
     fn place_download(
         &self,
@@ -2164,7 +2152,13 @@ impl CloudService {
         let only_its_beginning = Self::server_won_as_newer(config, row)
             && crate::providers::seen_local::is_only_its_beginning(staged, local_path);
         let archived = if !only_its_beginning && before.is_still_at(local_path) {
-            archive_before_replacing(config, local_path)
+            match archive_before_losing(config, local_path) {
+                Ok(archived) => archived,
+                Err(why) => {
+                    let _ = std::fs::remove_file(staged);
+                    return Ok(self.withhold_update(row, &why));
+                }
+            }
         } else {
             None
         };
@@ -6983,6 +6977,21 @@ impl CloudService {
                             return Ok(SyncAction::Skip);
                         }
                         let replacing_existing = expected_pre.is_some();
+                        // The transactional sibling is discarded on success. Keep the
+                        // user-selected history separately, and before the fence: a
+                        // file that cannot be archived stays, with its baseline.
+                        let archived = if replacing_existing && before.is_still_at(&local_path) {
+                            match archive_before_losing(config, &local_path) {
+                                Ok(archived) => archived,
+                                Err(why) => {
+                                    let _ = std::fs::remove_file(&staged);
+                                    self.withhold_update(comparison, &why);
+                                    return Ok(SyncAction::Skip);
+                                }
+                            }
+                        } else {
+                            None
+                        };
                         let backup_path = replacing_existing.then(|| {
                             local_path.with_file_name(format!(
                                 ".aeroftp_bak_{}.aerotmp",
@@ -7002,6 +7011,11 @@ impl CloudService {
                                 backup_path.as_deref(),
                             ) {
                                 let _ = std::fs::remove_file(&staged);
+                                if let Some(copy) =
+                                    archived.filter(|_| before.is_still_at(&local_path))
+                                {
+                                    let _ = std::fs::remove_file(copy);
+                                }
                                 self.note_pending_reconciliation();
                                 self.note_retry_full_scan();
                                 return Err(format!(
@@ -7009,13 +7023,6 @@ impl CloudService {
                                 ));
                             }
                         }
-                        // The transactional sibling is discarded on success. Keep the
-                        // user-selected history separately, after staging and the fence.
-                        let archived = if replacing_existing && before.is_still_at(&local_path) {
-                            archive_before_replacing(config, &local_path)
-                        } else {
-                            None
-                        };
                         let install_result = {
                             #[cfg(all(test, not(windows)))]
                             {
@@ -7605,7 +7612,10 @@ impl CloudService {
                     .try_exists()
                     .map_err(|e| unchecked(format!("cannot check the local path: {e}")))?
                 {
-                    archive_before_propagated_delete(config, &local_path);
+                    if let Err(why) = archive_before_losing(config, &local_path) {
+                        self.withhold_update(comparison, &why);
+                        return Ok(SyncAction::Skip);
+                    }
                     #[cfg(test)]
                     if let Some(hook) = &self.after_local_archive {
                         hook();
@@ -22530,6 +22540,86 @@ pub(crate) mod baseline_tests {
                     }
                 }
             }
+        });
+    }
+
+    /// With versions on, a file whose copy cannot be saved in `.aeroversions`
+    /// is neither deleted nor replaced: it would be the only copy. With
+    /// versions off there is no copy to wait for.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_whose_version_cannot_be_saved_is_kept() {
+        with_scratch_index(async {
+            let mut wrong = Vec::new();
+            for (deletes, packaged) in [(true, false), (false, false), (false, true)] {
+                for versions_on in [true, false] {
+                    let case =
+                        format!("deletes: {deletes}, Store: {packaged}, versions: {versions_on}");
+                    let _store = packaged.then(StoreProofs::hold);
+                    let local = tempfile::tempdir().unwrap();
+                    let mut provider = MemoryProvider::default();
+                    let names = ["keep.txt", "note.txt"];
+                    synced_in_setup(&mut provider, local.path(), Some("one"), &names).await;
+                    let mut config = setup_config(local.path(), Some("one"));
+                    if !versions_on {
+                        config.versioning_strategy =
+                            crate::sync_versioning::VersioningStrategy::Disabled;
+                    }
+                    // A file where the folder of the versions goes: no copy
+                    // can be saved.
+                    let versions = local.path().join(".aeroversions");
+                    std::fs::write(&versions, b"in the way").unwrap();
+                    let here = local.path().join("note.txt");
+                    let there = format!("{GONE_REMOTE}/note.txt");
+                    if deletes {
+                        provider.stored.remove(&there).unwrap();
+                    } else {
+                        let later = Utc::now() + chrono::Duration::hours(1);
+                        provider.put_at(&there, b"changed on the server", later);
+                    }
+
+                    let cycle = full_cycle_as(&mut provider, config.clone(), packaged).await;
+                    let now = std::fs::read(&here).ok();
+                    let expected: Option<&[u8]> = match (versions_on, deletes) {
+                        (true, _) => Some(b"note.txt"),
+                        (false, true) => None,
+                        (false, false) => Some(b"changed on the server"),
+                    };
+                    if now.as_deref() != expected {
+                        wrong.push(format!(
+                            "{case}: {:?}, deleted {}, downloaded {}, errors {:?}",
+                            now.map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+                            cycle.deleted,
+                            cycle.downloaded,
+                            cycle.errors
+                        ));
+                        continue;
+                    }
+                    assert!(cycle.errors.is_empty(), "{case}: {:?}", cycle.errors);
+                    if !versions_on {
+                        continue;
+                    }
+                    // The user is told, and the next cycle that can save the
+                    // copy does what this one could not.
+                    let told = cycle.skipped_details.iter().any(|row| {
+                        row.path == "note.txt"
+                            && row.deferred
+                            && row.reason.contains("could not be saved")
+                    });
+                    assert!(told, "{case}: {:?}", cycle.skipped_details);
+                    std::fs::remove_file(&versions).unwrap();
+                    let next = full_cycle_as(&mut provider, config, packaged).await;
+                    assert!(next.errors.is_empty(), "{case}: {:?}", next.errors);
+                    let after: Option<&[u8]> = (!deletes).then_some(b"changed on the server");
+                    assert_eq!(std::fs::read(&here).ok().as_deref(), after, "{case}");
+                    let saved: Vec<_> = std::fs::read_dir(&versions)
+                        .unwrap()
+                        .map(|entry| std::fs::read(entry.unwrap().path()).unwrap())
+                        .collect();
+                    assert_eq!(saved, [b"note.txt"], "{case}");
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
         });
     }
 
