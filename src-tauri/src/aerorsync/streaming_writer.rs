@@ -76,6 +76,12 @@ use tokio::io::{AsyncSeekExt, AsyncWrite, AsyncWriteExt};
 /// write paths keep one suffix.
 pub(crate) const TEMP_SUFFIX: &str = ".aerotmp";
 
+/// Suffix of the temporary of a [`StreamingAtomicWriter`]. It is not the one of
+/// AeroFTP's other downloads: the file there can be a part that one of them
+/// means to go on from. It ends as theirs does, so what skips or cleans those
+/// does the same with this one.
+const STREAMING_TEMP_SUFFIX: &str = ".aerodelta.aerotmp";
+
 /// Counter used to salt the per-instance temp suffix so two concurrent
 /// AeroFTP processes (or two threads in the same app) downloading to the
 /// same path do not contend on the same `.aerotmp` filename.
@@ -156,9 +162,8 @@ async fn publish_through_gate_and_close(
 
 /// Open the temporary at `temp` for this writer, claimed, and empty it.
 ///
-/// AeroFTP's other download writers use the same `<target>.aerotmp` and
-/// the same rules; this module keeps its own copy because it may not name
-/// the application's code. The writer holds an exclusive lock on the file for
+/// The rules are those of AeroFTP's other download writers; this module keeps its
+/// own copy because it may not name the application's code. The writer holds an exclusive lock on the file for
 /// as long as it writes (it goes with the handle): one whose lock is held is
 /// a live writer's, and is refused with `AlreadyExists` instead of being
 /// truncated under it; one whose lock is free is stale, and is reused. The
@@ -217,7 +222,7 @@ fn claim_temp_with(
         return Err(e);
     }
     Ok(ClaimedFile {
-        remove_on_drop: None,
+        remove_on_drop: Some(TempRemoval::Claimed(temp.to_path_buf())),
         file: Some(tokio::fs::File::from_std(file)),
         locked,
     })
@@ -239,27 +244,28 @@ struct ClaimedFile {
     /// Always present: taken only by `Drop`.
     file: Option<tokio::fs::File>,
     locked: bool,
-    /// A temporary this writer created under a name of its own
-    /// ([`StreamingAtomicWriter::create_exclusive_in`]), removed when the file
-    /// is dropped unless `finalize` disarmed it. A dropped future (a
-    /// cancelled tree download) runs no cleanup code of its own, so without
-    /// this its in-flight temporary stayed behind. The name is unique to
-    /// this writer, so a second removal after `finalize` or a discard finds
-    /// nothing and cannot reach another writer's file. `None` for the
-    /// shared `<target>.aerotmp` name, which another writer may claim once
-    /// this one is done with it.
+    /// The temporary, removed when the file is dropped unless the rename
+    /// disarmed it. A dropped future (a cancelled download) runs no cleanup
+    /// code of its own, and this is the one owner of the file from the moment
+    /// it is claimed or created, inside the blocking task: nobody else has to
+    /// find out by its name whose it is.
     remove_on_drop: Option<TempRemoval>,
 }
 
-/// How a writer's own temporary is removed by its guard: by its name in
-/// the directory it was made in
-/// ([`StreamingAtomicWriter::create_exclusive_in`]), whatever path names
-/// that directory now. `shown` is the path it had, for tests.
-struct TempRemoval {
-    dir: std::sync::Arc<cap_std::fs::Dir>,
-    name: std::ffi::OsString,
-    #[cfg_attr(not(test), allow(dead_code))]
-    shown: PathBuf,
+/// How a writer's own temporary is removed by its guard.
+enum TempRemoval {
+    /// By its path, while it is still claimed: released first, another writer
+    /// of the target could take it and lose it here.
+    Claimed(PathBuf),
+    /// By its name in the directory it was made in
+    /// ([`StreamingAtomicWriter::create_exclusive_in`]), whatever path names
+    /// that directory now. `shown` is the path it had, for tests.
+    Exclusive {
+        dir: std::sync::Arc<cap_std::fs::Dir>,
+        name: std::ffi::OsString,
+        #[cfg_attr(not(test), allow(dead_code))]
+        shown: PathBuf,
+    },
 }
 
 /// The directory a writer of [`StreamingAtomicWriter::create_exclusive_in`]
@@ -287,6 +293,10 @@ impl std::ops::DerefMut for ClaimedFile {
 impl Drop for ClaimedFile {
     fn drop(&mut self) {
         let file = self.file.take();
+        #[cfg(unix)]
+        if let Some(TempRemoval::Claimed(temp)) = &self.remove_on_drop {
+            let _ = std::fs::remove_file(temp);
+        }
         if let Some(file) = file.filter(|_| self.locked) {
             // `try_into_std` fails exactly while an operation holds the file.
             if let Ok(file) = file.try_into_std() {
@@ -294,11 +304,18 @@ impl Drop for ClaimedFile {
             }
         }
         // Closed first: Windows refuses to delete a file still open here.
-        if let Some(TempRemoval { dir, name, shown }) = self.remove_on_drop.take() {
-            #[cfg(test)]
-            tests::count_guard_removal(&shown);
-            let _ = shown;
-            let _ = dir.remove_file(name);
+        match self.remove_on_drop.take() {
+            #[cfg(not(unix))]
+            Some(TempRemoval::Claimed(temp)) => {
+                let _ = std::fs::remove_file(temp);
+            }
+            Some(TempRemoval::Exclusive { dir, name, shown }) => {
+                #[cfg(test)]
+                tests::count_guard_removal(&shown);
+                let _ = shown;
+                let _ = dir.remove_file(name);
+            }
+            _ => {}
         }
     }
 }
@@ -577,10 +594,10 @@ fn locks_usable(_path: &Path) -> bool {
     false
 }
 
-/// Append `TEMP_SUFFIX` to `target` preserving the original extension.
-/// `data.tar.gz` becomes `data.tar.gz.aerotmp`, not `data.tar.aerotmp`.
-fn temp_path_for_streaming(target: &Path) -> PathBuf {
-    temp_sibling(target, TEMP_SUFFIX)
+/// The temporary of a [`StreamingAtomicWriter`] for `target`, which keeps the
+/// original extension: `data.tar.gz` becomes `data.tar.gz.aerodelta.aerotmp`.
+pub(crate) fn temp_path_for_streaming(target: &Path) -> PathBuf {
+    temp_sibling(target, STREAMING_TEMP_SUFFIX)
 }
 
 /// The longest name file systems take, in bytes.
@@ -953,22 +970,28 @@ pub struct StreamingAtomicWriter {
 }
 
 impl StreamingAtomicWriter {
-    /// Open `<target>.aerotmp` for writing with mode `0o600` on Unix (a
-    /// reused stale temporary is tightened to `0o600` on the claimed fd
-    /// before truncation or writing). If a stale `.aerotmp` from a
-    /// previous (crashed) session is in the way, it is truncated rather
-    /// than erroring out: this is the idempotent recovery path the W2.3
-    /// acceptance test 7 pins. One another writer is still writing is
-    /// refused, not truncated (see [`claim_temp`]).
+    /// Open `<target>.aerodelta.aerotmp` for writing with mode `0o600` on
+    /// Unix (a reused stale temporary is tightened to `0o600` on the claimed
+    /// fd before truncation or writing). One a killed session left is
+    /// truncated rather than erroring out: this is the idempotent recovery
+    /// path the W2.3 acceptance test 7 pins. One another writer is still
+    /// writing is refused, not truncated (see `claim_temp`). It is removed
+    /// when the writer is dropped, also when this call is dropped before it
+    /// answers.
     ///
     /// The original `target` is **not** opened, modified, or even
     /// stat'd by `new`.
     pub async fn new(target: &Path) -> io::Result<Self> {
         let temp = temp_path_for_streaming(target);
         let claimed = temp.clone();
-        let file = tokio::task::spawn_blocking(move || claim_temp(&claimed))
-            .await
-            .map_err(io::Error::other)??;
+        let file = tokio::task::spawn_blocking(move || {
+            let file = claim_temp(&claimed);
+            #[cfg(test)]
+            tests::created_hook(&claimed);
+            file
+        })
+        .await
+        .map_err(io::Error::other)??;
         Ok(Self {
             target: target.to_path_buf(),
             temp,
@@ -982,7 +1005,7 @@ impl StreamingAtomicWriter {
     /// Open a temporary of `target` that this writer creates itself, for a
     /// caller whose peer chooses the final names of many files in one
     /// folder (the tree download). [`StreamingAtomicWriter::new`] takes
-    /// `<target>.aerotmp` and reuses a file already there as a stale
+    /// one name for each target and reuses a file already there as a stale
     /// temporary; in a tree that name can be another entry of the same
     /// download, or a file of the user's, and reusing it empties it. Here
     /// the name carries the process id, a counter and the clock
@@ -1047,7 +1070,7 @@ impl StreamingAtomicWriter {
                         let claimed = ClaimedFile {
                             file: Some(tokio::fs::File::from_std(std_file)),
                             locked: false,
-                            remove_on_drop: Some(TempRemoval {
+                            remove_on_drop: Some(TempRemoval::Exclusive {
                                 dir: std::sync::Arc::clone(&held),
                                 name: temp_name.clone(),
                                 shown: temp.clone(),
@@ -1079,13 +1102,8 @@ impl StreamingAtomicWriter {
         })
     }
 
-    /// Drop the temporary without committing it, removed exactly once: by
-    /// its guard for a temporary of [`StreamingAtomicWriter::create_exclusive_in`],
-    /// here, while it is still claimed, for the shared `<target>.aerotmp`.
+    /// Drop the temporary without committing it.
     pub(crate) async fn discard(self) {
-        if self.file.remove_on_drop.is_none() {
-            let _ = fs::remove_file(&self.temp).await;
-        }
         drop(self);
     }
 
@@ -1170,16 +1188,8 @@ impl StreamingAtomicWriter {
             &mut committed,
         )
         .await;
-        // Renamed over the target, the file is closed already. A bound temporary
-        // is removed by its guard, through its directory, when `file` is dropped.
-        if let (Some(file), None) = (&mut file, &bound) {
-            // Best-effort cleanup; we are already on the failure path. The
-            // claim is still held: released first, another writer of the
-            // target could take the temp in between and have it removed
-            // here.
-            let _ = fs::remove_file(&temp).await;
-            file.remove_on_drop = None;
-        }
+        // Renamed over the target, the file is closed already. Otherwise its guard
+        // removes the temporary here.
         drop(file);
         result
     }
@@ -1360,7 +1370,7 @@ async fn finalize_after_acl(
 
     // The file is closed when its last handle is.
     drop(handle);
-    // Refused or failed, the temporary is `finalize`'s to remove.
+    // Refused or failed, the temporary goes with its writer.
     *committed = true;
     match bound {
         Some(bound) => {
@@ -1697,10 +1707,10 @@ mod tests {
         assert_eq!(bytes, b"NEW PAYLOAD");
     }
 
-    /// Test 3: kill-9 invariant: drop without finalize must leave the
-    /// original target untouched and the `.aerotmp` orphan on disk.
+    /// Test 3: drop without finalize must leave the original target untouched
+    /// and nothing else.
     #[tokio::test]
-    async fn streaming_atomic_writer_kill9_invariant_keeps_target() {
+    async fn streaming_atomic_writer_dropped_keeps_target() {
         let dir = fresh_tempdir();
         let target = dir.path().join("important.bin");
         tokio::fs::write(&target, b"ORIGINAL_DO_NOT_LOSE")
@@ -1711,9 +1721,8 @@ mod tests {
         {
             let mut w = StreamingAtomicWriter::new(&target).await.expect("new");
             w.write_all(b"PARTIAL_NEW_BYTES").await.expect("write");
-            // Force the in-flight bytes to disk so the orphan assertion
-            // below sees the "drop mid-write after partial flush" shape.
             w.flush().await.expect("flush");
+            assert!(temp.exists());
             // No finalize: drop the writer here.
         }
 
@@ -1722,10 +1731,7 @@ mod tests {
             bytes, b"ORIGINAL_DO_NOT_LOSE",
             "target must survive a drop without finalize"
         );
-        assert!(
-            temp.exists(),
-            ".aerotmp must remain as the orphan diagnostic"
-        );
+        assert!(!temp.exists(), "the temporary stayed behind");
     }
 
     /// Test 4: `finalize(Some(mode), Some(mtime))` reflects on the
@@ -1930,11 +1936,11 @@ mod tests {
     fn temp_path_appends_suffix_preserves_extension() {
         let target = PathBuf::from("/tmp/data.tar.gz");
         let temp = temp_path_for_streaming(&target);
-        assert_eq!(temp, PathBuf::from("/tmp/data.tar.gz.aerotmp"));
+        assert_eq!(temp, PathBuf::from("/tmp/data.tar.gz.aerodelta.aerotmp"));
 
         let target_no_ext = PathBuf::from("/tmp/binary");
         let temp_no_ext = temp_path_for_streaming(&target_no_ext);
-        assert_eq!(temp_no_ext, PathBuf::from("/tmp/binary.aerotmp"));
+        assert_eq!(temp_no_ext, PathBuf::from("/tmp/binary.aerodelta.aerotmp"));
     }
 
     /// Smoke pin against any future buffering regression on
@@ -2262,8 +2268,9 @@ mod tests {
             Some(io::ErrorKind::NotFound),
             "the open created the file the link points to"
         );
-        opened.expect("a dangling link at the temporary's name refused the writer");
+        let opened = opened.expect("a dangling link at the temporary's name refused the writer");
         assert!(std::fs::symlink_metadata(&temp).unwrap().is_file());
+        drop(opened);
     }
 
     /// Where the claim takes no lock (outside Linux, on NFS and SMB mounts,
@@ -2458,10 +2465,10 @@ mod tests {
             return;
         }
 
-        let claim = claim_temp(&claimed).map(drop);
+        let claim = claim_temp(&claimed);
         let removed = remove_temp_unless_live(&committed);
         readable(&folder);
-        assert_eq!(claim.map_err(|e| e.kind()), Ok(()));
+        assert_eq!(claim.as_ref().map(drop).map_err(|e| e.kind()), Ok(()));
         assert!(
             std::fs::symlink_metadata(&claimed).is_ok_and(|found| found.is_file()),
             "the claim did not make its temporary in place of the link"
@@ -2525,8 +2532,6 @@ mod tests {
     /// cleanup code, and the in-flight temporary stayed behind. A writer
     /// of [`StreamingAtomicWriter::create_exclusive_in`] removes it when
     /// dropped, and a finalized one leaves the target and nothing else.
-    /// The shared `<target>.aerotmp` of [`StreamingAtomicWriter::new`] is
-    /// left alone: once this writer is done another one may hold it.
     #[tokio::test]
     async fn an_exclusive_temporary_is_removed_when_its_writer_is_dropped() {
         use tokio::io::AsyncWriteExt;
@@ -2555,15 +2560,50 @@ mod tests {
             .unwrap();
         assert_eq!(names_in(dir.path()), ["a.bin"]);
         assert_eq!(std::fs::read(&target).unwrap(), b"a whole file");
+    }
 
-        let shared = dir.path().join("b.bin");
-        let writer = StreamingAtomicWriter::new(&shared).await.unwrap();
-        let temp = writer.temp_path().to_path_buf();
+    /// The same for the one temporary of a single download, also when the
+    /// download is dropped while the blocking task that claims it is out. The
+    /// part another download of the file left is never touched.
+    #[tokio::test]
+    async fn a_dropped_writer_removes_its_temporary_and_no_other_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("a.bin");
+        let part = temp_sibling(&target, TEMP_SUFFIX);
+        std::fs::write(&part, b"first part").unwrap();
+
+        let mut writer = StreamingAtomicWriter::new(&target).await.unwrap();
+        writer.write_all(b"half a file").await.unwrap();
+        assert_eq!(names_in(dir.path()).len(), 2);
         drop(writer);
-        assert!(
-            temp.exists(),
-            "the shared temporary is not this writer's to remove"
-        );
+        assert_eq!(names_in(dir.path()), ["a.bin.aerotmp"]);
+
+        let (reached_tx, reached_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        CREATED_HOOKS.lock().unwrap().push((
+            temp_path_for_streaming(&target),
+            Box::new(move || {
+                let _ = reached_tx.send(());
+                let _ = go_rx.recv();
+            }),
+        ));
+        let at = target.clone();
+        let task = tokio::spawn(async move { StreamingAtomicWriter::new(&at).await });
+        tokio::task::spawn_blocking(move || reached_rx.recv().unwrap())
+            .await
+            .unwrap();
+        task.abort();
+        assert!(matches!(task.await, Err(e) if e.is_cancelled()));
+        assert_eq!(names_in(dir.path()).len(), 2, "the temporary exists");
+        go_tx.send(()).unwrap();
+        for _ in 0..500 {
+            if names_in(dir.path()).len() == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(names_in(dir.path()), ["a.bin.aerotmp"]);
+        assert_eq!(std::fs::read(&part).unwrap(), b"first part");
     }
 
     /// Independent review of round 8 (c2): the temporary was owned by its

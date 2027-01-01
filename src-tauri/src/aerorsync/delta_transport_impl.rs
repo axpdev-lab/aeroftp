@@ -41,7 +41,7 @@
 //! - ~~R3: download decodes into a `Vec<u8>` that A4 buffers before the
 //!   temp-file write~~. Resolved in P3-T01 W2.5: `download_inner` opens a
 //!   `FileBaseline` for `CopyBlock` dispatch and streams reconstructed
-//!   bytes through a `StreamingAtomicWriter` (`<target>.aerotmp` →
+//!   bytes through a `StreamingAtomicWriter` (`<target>.aerodelta.aerotmp` →
 //!   atomic rename on `finalize`). The download-side
 //!   `AERORSYNC_MAX_IN_MEMORY_BYTES` guard was removed.
 //!
@@ -88,7 +88,8 @@ use crate::aerorsync::streaming_writer::{StreamingAtomicWriter, WriteAtomicError
 // makes its link under a name of its own.
 #[cfg(unix)]
 use crate::aerorsync::streaming_writer::{
-    publish_through_gate, remove_temp_unless_live, temp_path_for, temp_sibling, TEMP_SUFFIX,
+    publish_through_gate, remove_temp_unless_live, temp_path_for, temp_path_for_streaming,
+    temp_sibling, TEMP_SUFFIX,
 };
 use crate::aerorsync::transport::{
     CancelHandle, RawRemoteShellTransport, RemoteShellTransport, TransportProbe,
@@ -422,7 +423,6 @@ impl AerorsyncDeltaTransport {
         remote_path: &str,
         progress: Option<crate::aerorsync::progress::ProgressSink>,
     ) -> Result<TransferReport, TransferError> {
-        let cancel = CancelHandle::inert();
         let preamble_profile = PreambleProfile::for_host(&self.ssh_config.host);
         if self.ssh_config.prefers_russh_leg() {
             let transport = RusshSessionTransport::connect(self.ssh_config.clone())
@@ -433,7 +433,7 @@ impl AerorsyncDeltaTransport {
                 })?;
             do_upload(
                 transport,
-                cancel,
+                CancelHandle::inert(),
                 local_path,
                 remote_path,
                 self.min_file_size,
@@ -444,8 +444,13 @@ impl AerorsyncDeltaTransport {
             )
             .await
         } else {
+            // Its worker blocks in reads and writes, and sees a dropped transfer
+            // only between two of them.
             let transport = SshRemoteShellTransport::new(self.ssh_config.clone());
-            do_upload(
+            let cancel = transport.cancel_handle();
+            let stop = cancel.clone();
+            let dropped = EndIfDropped::new(move || stop.cancel());
+            let result = do_upload(
                 transport,
                 cancel,
                 local_path,
@@ -456,7 +461,31 @@ impl AerorsyncDeltaTransport {
                 self.preserve_xattrs,
                 self.preserve_acls,
             )
-            .await
+            .await;
+            dropped.ended();
+            result
+        }
+    }
+}
+
+/// Runs `end` when it is dropped before [`Self::ended`]. A transfer whose future
+/// is dropped runs no other code of its own.
+struct EndIfDropped<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> EndIfDropped<F> {
+    fn new(end: F) -> Self {
+        Self(Some(end))
+    }
+
+    fn ended(mut self) {
+        self.0 = None;
+    }
+}
+
+impl<F: FnOnce()> Drop for EndIfDropped<F> {
+    fn drop(&mut self) {
+        if let Some(end) = self.0.take() {
+            end();
         }
     }
 }
@@ -811,7 +840,6 @@ impl AerorsyncDeltaTransport {
         local_path: &Path,
         progress: Option<crate::aerorsync::progress::ProgressSink>,
     ) -> Result<TransferReport, TransferError> {
-        let cancel = CancelHandle::inert();
         let preamble_profile = PreambleProfile::for_host(&self.ssh_config.host);
         if self.ssh_config.prefers_russh_leg() {
             let transport = RusshSessionTransport::connect(self.ssh_config.clone())
@@ -822,7 +850,7 @@ impl AerorsyncDeltaTransport {
                 })?;
             do_download(
                 transport,
-                cancel,
+                CancelHandle::inert(),
                 remote_path,
                 local_path,
                 preamble_profile,
@@ -833,8 +861,13 @@ impl AerorsyncDeltaTransport {
             )
             .await
         } else {
+            // Its worker blocks in reads and writes, and sees a dropped transfer
+            // only between two of them.
             let transport = SshRemoteShellTransport::new(self.ssh_config.clone());
-            do_download(
+            let cancel = transport.cancel_handle();
+            let stop = cancel.clone();
+            let dropped = EndIfDropped::new(move || stop.cancel());
+            let result = do_download(
                 transport,
                 cancel,
                 remote_path,
@@ -845,7 +878,9 @@ impl AerorsyncDeltaTransport {
                 self.preserve_acls,
                 self.fail_on_metadata_loss,
             )
-            .await
+            .await;
+            dropped.ended();
+            result
         }
     }
 
@@ -901,23 +936,10 @@ impl AerorsyncDeltaTransport {
     }
 }
 
-/// Discard the streaming writer's in-flight `<target>.aerotmp` before
-/// bailing out of [`do_download`] down a fallback-eligible path.
-///
-/// The delta [`StreamingAtomicWriter`] and the classic SFTP `AtomicFile`
-/// fallback both target the SAME deterministic `<target>.aerotmp`, and the
-/// classic path opens it with `create_new(true)`. The writer's `Drop`
-/// intentionally keeps that shared temp (a temporary of
-/// `create_exclusive`, unique to its writer, is removed by its own guard
-/// instead, see [`StreamingAtomicWriter::discard`]), so any abandon path
-/// that wants the classic fallback to succeed must remove it explicitly: otherwise a transient
-/// delta failure degrades into a hard `AlreadyExists` on the retry. The
-/// original target file is never touched here (no rename happened on these
-/// paths; if a rename had committed, `remove_file` is a harmless no-op).
-///
-/// The temp is removed while the writer still holds its claim, and the
-/// writer is dropped after: released first, another download of the target
-/// could take the temp in between and have it removed here.
+/// Discard the temporary of a streaming writer before bailing out of
+/// [`do_download`] down a fallback-eligible path. The original target file is
+/// never touched here. The writer removes the file itself, while it still
+/// holds its claim.
 pub(crate) async fn discard_streaming_temp(writer: StreamingAtomicWriter) {
     writer.discard().await;
 }
@@ -1115,13 +1137,21 @@ where
                 ),
             });
         }
-        // The download's own `<local>.aerotmp` was discarded just above.
-        // One found there now is another download's: removed when stale,
-        // and the commit is refused while a live one holds it. Removed by
-        // name, it went from under that download, which then failed at its
-        // rename.
-        let claimed = temp_sibling(local_path, TEMP_SUFFIX);
-        tokio::task::spawn_blocking(move || remove_temp_unless_live(&claimed))
+        // The download's own temporary was discarded just above. One found
+        // now, of a delta or of another AeroFTP download, is another's:
+        // removed when stale, and the commit is refused while a live one
+        // holds it. Removed by name, it went from under that download, which
+        // then failed at its rename.
+        let others = [
+            temp_path_for_streaming(local_path),
+            temp_sibling(local_path, TEMP_SUFFIX),
+        ];
+        let removed = move || {
+            others
+                .iter()
+                .try_for_each(|temp| remove_temp_unless_live(temp))
+        };
+        tokio::task::spawn_blocking(removed)
             .await
             .map_err(std::io::Error::other)
             .and_then(|removed| removed)
@@ -1134,7 +1164,7 @@ where
                 ),
             })?;
         // The link is made under a name of its own, never at
-        // `<local>.aerotmp`: a writer that finds a link there removes it as
+        // a download's name: a writer that finds a link there removes it as
         // a leftover, and with this one removed between its creation and
         // its rename, the rename would publish that writer's temporary at
         // `local_path` in place of the link.
@@ -1489,7 +1519,7 @@ where
         }
     };
 
-    // Open the `<target>.aerotmp` sink before the SSH session so a
+    // Open the `<target>.aerodelta.aerotmp` sink before the SSH session so a
     // failure here surfaces as a pre-commit error (no wire bytes
     // exchanged, no `local_committed=true` invariant tripped).
     let mut writer =
@@ -1536,12 +1566,8 @@ where
     if let Err(e) = drive_res {
         // Abandon path. A delta failure here (transient transport error,
         // early channel close, etc.) maps to `DeltaSyncResult::fallback`
-        // and the caller re-runs the classic SFTP download. The
-        // `StreamingAtomicWriter` Drop deliberately keeps the orphan
-        // `<target>.aerotmp`, but the classic `AtomicFile` fallback opens
-        // that SAME deterministic path with `create_new(true)` and would
-        // fail with `AlreadyExists`. Discard the temp so the fallback can
-        // proceed; the original `local_path` is untouched (no rename).
+        // and the caller re-runs the classic SFTP download. The original
+        // `local_path` is untouched (no rename).
         let mapped = download_broke_off(e, driver.committed(), driver.downloaded_entry());
         driver.close_stream().await;
         discard_streaming_temp(writer).await;
@@ -1620,9 +1646,7 @@ where
     // successful delta download. Refuse to commit a short file: discard the
     // temp and return a transfer error so `transfer_with_delta` folds it into
     // `DeltaSyncResult::fallback` and the caller re-runs the classic SFTP
-    // download (proven correct on these servers). The temp must be removed
-    // here because the classic path opens the same `.aerotmp` with
-    // `create_new(true)` and would otherwise fail with EEXIST; the original
+    // download (proven correct on these servers). The original
     // target file is never touched (no rename happened).
     if let Some(ref entry) = remote_entry {
         // `file_size` is u64 (bytes written); rsync `entry.size` is i64.
@@ -1989,8 +2013,20 @@ impl AerorsyncBatch {
     /// Batch upload of one file, crate-owned outcome. The retry
     /// decision is the crate's own
     /// [`TransferError::is_transient_channel_drop`]; the application
-    /// adapter renders the result.
+    /// adapter renders the result. A file that is dropped in mid transfer
+    /// closes the batch: its session is not used again.
     pub(crate) async fn upload_file(
+        &self,
+        local_path: &Path,
+        remote_path: &str,
+    ) -> Result<TransferReport, TransferError> {
+        let dropped = EndIfDropped::new(|| self.cancel_batch());
+        let result = self.upload_with_retry(local_path, remote_path).await;
+        dropped.ended();
+        result
+    }
+
+    async fn upload_with_retry(
         &self,
         local_path: &Path,
         remote_path: &str,
@@ -2103,6 +2139,17 @@ impl AerorsyncBatch {
         remote_path: &str,
         local_path: &Path,
     ) -> Result<TransferReport, TransferError> {
+        let dropped = EndIfDropped::new(|| self.cancel_batch());
+        let result = self.download_with_retry(remote_path, local_path).await;
+        dropped.ended();
+        result
+    }
+
+    async fn download_with_retry(
+        &self,
+        remote_path: &str,
+        local_path: &Path,
+    ) -> Result<TransferReport, TransferError> {
         // Z.1.2 - symmetric retry budget on the download leg. Reconnect
         // semantics match the upload branch above; see the matching
         // comment for the classification rules.
@@ -2180,9 +2227,11 @@ impl AerorsyncBatch {
         // The cancel_flag inside the shared transport ensures any
         // in-flight read/write surfaces a typed Cancelled error.
         let transport = self.transport.share_session();
-        tokio::spawn(async move {
-            transport.cancel().await;
-        });
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                transport.cancel().await;
+            });
+        }
     }
 
     /// Close the shared session and report what the batch moved. The
@@ -3285,6 +3334,20 @@ mod tests {
         );
     }
 
+    /// The last 8 KiB of stderr are kept in all: what was set aside makes room for
+    /// what comes later.
+    #[test]
+    fn early_and_later_stderr_share_one_limit() {
+        let mut end = CommandOutcome::exited(23);
+        end.add_stderr(&[b'e'; 9000]);
+        end.set_stderr_aside();
+        assert_eq!(end.kept_stderr(), (8192, 0));
+        end.add_stderr(&[b'l'; 1000]);
+        assert_eq!(end.kept_stderr(), (7192, 1000));
+        end.add_stderr(&[b'l'; 9000]);
+        assert_eq!(end.kept_stderr(), (0, 8192));
+    }
+
     /// What a login shell prints on stderr on the way to rsync is no word about
     /// the transfer once rsync has answered. A complaint that comes later is.
     /// Where the command fails without one, the early words are told as such.
@@ -3693,17 +3756,14 @@ mod tests {
             !local_path.exists(),
             "target must be untouched: the temp is never renamed onto it"
         );
-        // StreamingAtomicWriter uses `<target>.aerotmp` (no salt); the
+        // StreamingAtomicWriter uses one name for a target (no salt); the
         // salted `temp_path_for` helper is for the bulk write path only.
         let streaming_temp = {
             let mut os = local_path.as_os_str().to_os_string();
-            os.push(".aerotmp");
+            os.push(".aerodelta.aerotmp");
             PathBuf::from(os)
         };
-        assert!(
-            !streaming_temp.exists(),
-            "temp must be discarded so the classic fallback can re-open it with create_new(true)"
-        );
+        assert!(!streaming_temp.exists(), "temp must be discarded");
     }
 
     /// MRSYNC01 condition 7: a malformed delta token arriving mid-stream
@@ -3809,7 +3869,7 @@ mod tests {
         );
         let streaming_temp = {
             let mut os = local_path.as_os_str().to_os_string();
-            os.push(".aerotmp");
+            os.push(".aerodelta.aerotmp");
             PathBuf::from(os)
         };
         assert!(
@@ -3886,13 +3946,10 @@ mod tests {
         assert!(!local_path.exists(), "nothing may reach the target path");
         let streaming_temp = {
             let mut os = local_path.as_os_str().to_os_string();
-            os.push(".aerotmp");
+            os.push(".aerodelta.aerotmp");
             PathBuf::from(os)
         };
-        assert!(
-            !streaming_temp.exists(),
-            "temp must be discarded so the classic fallback can reopen it"
-        );
+        assert!(!streaming_temp.exists(), "temp must be discarded");
     }
 
     /// Codex L2 reviews 3524 and 3526, finding 2, end to end: the remote
@@ -3987,7 +4044,7 @@ mod tests {
             }
             let streaming_temp = {
                 let mut os = local_path.as_os_str().to_os_string();
-                os.push(".aerotmp");
+                os.push(".aerodelta.aerotmp");
                 PathBuf::from(os)
             };
             if streaming_temp.exists() {
@@ -4325,13 +4382,10 @@ mod tests {
         );
         let streaming_temp = {
             let mut os = local_path.as_os_str().to_os_string();
-            os.push(".aerotmp");
+            os.push(".aerodelta.aerotmp");
             PathBuf::from(os)
         };
-        assert!(
-            !streaming_temp.exists(),
-            "temp must be discarded so the classic fallback can re-open it with create_new(true)"
-        );
+        assert!(!streaming_temp.exists(), "temp must be discarded");
     }
 
     /// CLAUDE-AV-B3-14: md5 peer + correct unseeded trailer commits.
@@ -4547,7 +4601,7 @@ mod tests {
                 "{algorithm} mismatch must leave the target untouched"
             );
             let mut temp_name = local_path.as_os_str().to_os_string();
-            temp_name.push(".aerotmp");
+            temp_name.push(".aerodelta.aerotmp");
             assert!(
                 !PathBuf::from(temp_name).exists(),
                 "{algorithm} mismatch must discard the streaming temp"
@@ -7878,63 +7932,27 @@ PY"#
         assert_eq!(totals.session_count, 2);
     }
 
-    /// Regression: WD MyCloud early-close and transient delta failures.
-    /// The delta `StreamingAtomicWriter` and the classic SFTP `AtomicFile`
-    /// fallback share the SAME deterministic `<target>.aerotmp`, which the
-    /// classic path opens with `create_new(true)`. If `do_download` bails
-    /// out of a fallback-eligible path without clearing that temp, the
-    /// fallback dies with `AlreadyExists` and a transient blip becomes a
-    /// hard error instead of a transparent classic retry. `discard_streaming_temp`
-    /// must remove the orphan while leaving the original target untouched.
+    /// A delta download that gives up leaves the name of the classic one free,
+    /// with the part that one may go on from, and the target as it was.
+    #[cfg(unix)]
     #[tokio::test]
-    async fn abandon_path_discards_orphan_temp_so_classic_fallback_can_open() {
+    async fn a_delta_that_gives_up_leaves_the_part_of_a_classic_download() {
         let dir = fresh_tempdir();
         let target = dir.path().join("payload.md");
-        // Pre-existing target content must survive: no rename happened on
-        // the abandon path.
-        std::fs::File::create(&target)
-            .unwrap()
-            .write_all(b"original-content")
+        std::fs::write(&target, b"original-content").unwrap();
+        let part = temp_sibling(&target, TEMP_SUFFIX);
+        std::fs::write(&part, b"first part").unwrap();
+
+        let mut writer = StreamingAtomicWriter::new(&target).await.unwrap();
+        tokio::io::AsyncWriteExt::write_all(&mut writer, b"delta")
+            .await
             .unwrap();
-
-        // Open the streaming writer the way `do_download` does. `new`
-        // creates `<target>.aerotmp` and never touches the target.
-        let writer = StreamingAtomicWriter::new(&target).await.unwrap();
         let temp = writer.temp_path().to_path_buf();
-        assert!(
-            temp.exists(),
-            "writer must create the deterministic .aerotmp"
-        );
-
-        // Without the fix the orphan blocks the classic fallback's open.
-        let blocked = tokio::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temp)
-            .await;
-        assert_eq!(
-            blocked.unwrap_err().kind(),
-            std::io::ErrorKind::AlreadyExists,
-            "an orphan temp blocks the classic AtomicFile create_new(true) open"
-        );
-
-        // The abandon path clears the orphan.
+        assert!(temp.exists());
         discard_streaming_temp(writer).await;
-        assert!(!temp.exists(), "orphan .aerotmp must be removed on abandon");
 
-        // The classic fallback's exact open mode now succeeds.
-        let reopened = tokio::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temp)
-            .await;
-        assert!(
-            reopened.is_ok(),
-            "classic create_new(true) must succeed once the orphan is gone"
-        );
-        drop(reopened);
-
-        // The original target was never touched (no rename on the abandon path).
+        assert!(!temp.exists());
+        assert_eq!(std::fs::read(&part).unwrap(), b"first part");
         assert_eq!(std::fs::read(&target).unwrap(), b"original-content");
     }
 

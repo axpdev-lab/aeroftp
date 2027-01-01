@@ -29,6 +29,7 @@
 #![allow(dead_code)]
 
 use crate::delta_transport::DeltaTransport;
+use crate::providers::seen_local::Recall;
 use crate::providers::sftp::{DeltaUploadTarget, SftpProvider};
 use crate::rsync_over_ssh::{RsyncCapability, RsyncError, RsyncStats, DEFAULT_MIN_FILE_SIZE};
 use regex::Regex;
@@ -188,49 +189,37 @@ impl DeltaStop<'_> {
     }
 }
 
-/// The temporary of a delta download. Its writer leaves the file there when it
-/// is dropped in mid transfer, and the next ordinary download would fail on
-/// it. This removes it, unless it was there before the transfer.
-struct StoppedDownload(Option<std::path::PathBuf>);
+/// Calls the download back when the call that runs it is itself dropped.
+struct CallBackOnDrop(Recall);
 
-impl StoppedDownload {
-    fn watch(direction: SyncDirection, local_path: &Path) -> Self {
-        let temp = (direction == SyncDirection::Download)
-            .then(|| crate::providers::multi_thread::aerotmp_path_for(local_path));
-        Self(temp.filter(|temp| !temp.exists()))
-    }
-}
-
-impl Drop for StoppedDownload {
+impl Drop for CallBackOnDrop {
     fn drop(&mut self) {
-        if let Some(temp) = &self.0 {
-            // A download that has claimed the name since keeps it.
-            let _ = crate::providers::atomic_write::remove_temp_unless_live(temp);
-        }
+        self.0.call_back();
     }
 }
 
 /// Run a delta transfer until it ends, or until the user stops it (`None`). A
 /// transfer that has ended counts with its real result, also when Stop came in
-/// the same moment. One that has not is dropped here, and its SSH session ends
-/// with it.
+/// the same moment, and so does a download that is taking the name of its file.
+/// Any other is dropped here: its SSH session and its temporary end with it.
+/// Callers box the transfer: its state would otherwise sit in every future above.
 async fn until_stopped<T>(
     stop: DeltaStop<'_>,
-    direction: SyncDirection,
-    local_path: &Path,
     transfer: impl std::future::Future<Output = T>,
 ) -> Option<T> {
-    let mut left = StoppedDownload::watch(direction, local_path);
-    // `transfer` moves into the select: it is dropped before `left`, also when
-    // the caller drops this call.
+    let recall = Recall::default();
+    let _dropped = CallBackOnDrop(recall.clone());
+    let transfer = recall.scope(transfer);
+    tokio::pin!(transfer);
     tokio::select! {
         biased;
-        ended = transfer => {
-            left.0 = None;
-            Some(ended)
-        }
-        () = stop.pressed() => None,
+        ended = &mut transfer => return Some(ended),
+        () = stop.pressed() => {}
     }
+    if recall.call_back() {
+        return None;
+    }
+    Some(transfer.await)
 }
 
 /// Verdict returned by the preventive eligibility gate.
@@ -930,15 +919,34 @@ async fn probe_capability_cached(
     report
 }
 
+/// The part an earlier ordinary download of `local_path` left is of no use once
+/// a delta download has brought the whole file. Until then it stays as it is: a
+/// delta that fails or is stopped has not touched it.
+fn drop_older_part(direction: SyncDirection, local_path: &Path) {
+    if direction == SyncDirection::Download {
+        let part = crate::providers::multi_thread::aerotmp_path_for(local_path);
+        if let Err(e) = crate::providers::atomic_write::remove_temp_unless_live(&part) {
+            tracing::debug!("{} is left where it is: {e}", part.display());
+        }
+    }
+}
+
+/// The name a delta download writes `local_path` under until it is whole.
+fn delta_temp_path_for(local_path: &Path) -> std::path::PathBuf {
+    #[cfg(feature = "aerorsync")]
+    return crate::aerorsync::streaming_writer::temp_path_for_streaming(local_path);
+    #[cfg(not(feature = "aerorsync"))]
+    crate::providers::multi_thread::aerotmp_path_for(local_path)
+}
+
 /// Reserve the temporary of a delta download of `local_path` until it ends.
-/// Its writer uses the name of the app's other download writers and cannot use
-/// their reservations: where its file takes no lock, one of them would take it
-/// for a leftover. `None` where the name cannot be reserved (its folder is not
-/// there yet).
+/// Its writer cannot use the app's reservations: where its file takes no lock,
+/// another delta download of the file would take it for a leftover. `None` where
+/// the name cannot be reserved (its folder is not there yet).
 fn reserve_download_temp(
     local_path: &Path,
 ) -> Result<Option<crate::providers::temp_reservation::Reservation>, RsyncError> {
-    let temp = crate::providers::multi_thread::aerotmp_path_for(local_path);
+    let temp = delta_temp_path_for(local_path);
     match crate::providers::atomic_write::temp_claim::reserve(&temp) {
         Ok(reserved) => Ok(Some(reserved)),
         Err(e)
@@ -1043,6 +1051,7 @@ pub async fn transfer_with_delta(
                 stats.speedup,
                 stats.duration_ms,
             );
+            drop_older_part(direction, local_path);
             Ok(DeltaSyncResult::used(stats))
         }
         Err(RsyncError::TooSmall { size, threshold }) => Ok(DeltaSyncResult::fallback(format!(
@@ -1244,7 +1253,7 @@ pub async fn try_delta_transfer_with_progress(
     stop: DeltaStop<'_>,
 ) -> Option<DeltaSyncResult> {
     let attempt = attempt_delta_transfer(provider, direction, local_path, remote_path, progress);
-    until_stopped(stop, direction, local_path, attempt)
+    until_stopped(stop, Box::pin(attempt))
         .await
         .unwrap_or_else(|| Some(DeltaSyncResult::stopped()))
 }
@@ -1646,6 +1655,7 @@ async fn transfer_with_batch(
                 stats.speedup,
                 stats.duration_ms,
             );
+            drop_older_part(direction, local_path);
             DeltaSyncResult::used(stats)
         }
         Err(RsyncError::TooSmall { size, threshold }) => DeltaSyncResult::fallback(format!(
@@ -1681,7 +1691,7 @@ pub async fn try_delta_download_with_batch(
     let direction = SyncDirection::Download;
     let remote_path = &delta_path(provider, remote_path);
     let transfer = transfer_with_batch(batch, direction, local_path, remote_path);
-    match until_stopped(stop, direction, local_path, transfer).await {
+    match until_stopped(stop, Box::pin(transfer)).await {
         Some(ended) => ended,
         None => {
             batch.cancel();
@@ -1710,7 +1720,7 @@ pub async fn try_delta_upload_with_batch(
         }
         transfer_with_batch(&mut *batch, direction, local_path, remote_path).await
     };
-    match until_stopped(stop, direction, local_path, transfer).await {
+    match until_stopped(stop, Box::pin(transfer)).await {
         Some(ended) => ended,
         None => {
             batch.cancel();
@@ -2708,19 +2718,16 @@ mod tests {
         );
     }
 
-    /// The delta writer uses the name of the app's other download writers, and
-    /// takes a lock on it only where that works: elsewhere one of them took its
-    /// temporary for a leftover. The name is reserved while it runs, and free
-    /// for the classic download that takes over.
+    /// The delta writer takes a lock on its temporary only where that works:
+    /// elsewhere another delta download of the file took it for a leftover. The
+    /// name is reserved while it runs, and free after.
     #[tokio::test]
     async fn a_delta_download_has_its_temporary_reserved_while_it_runs() {
         use crate::delta_transport::DeltaTransport;
         use crate::providers::atomic_write::temp_claim::reserve;
         use async_trait::async_trait;
 
-        fn temp_of(local: &Path) -> std::path::PathBuf {
-            crate::providers::multi_thread::aerotmp_path_for(local)
-        }
+        use super::delta_temp_path_for as temp_of;
 
         struct Looks;
 
@@ -2765,10 +2772,10 @@ mod tests {
         };
         let reason = download().await;
         assert!(reason.contains("the name is free: false"), "{reason}");
-        let classic = reserve(&temp_of(&local)).expect("still reserved after the attempt");
+        let other = reserve(&temp_of(&local)).expect("still reserved after the attempt");
         let reason = download().await;
         assert!(reason.contains("another download of this file"), "{reason}");
-        drop(classic);
+        drop(other);
     }
 
     #[tokio::test]
@@ -4290,35 +4297,51 @@ mod tests {
     }
 
     /// A batch that is in the middle of a file when the user presses Stop.
+    #[cfg(feature = "aerorsync")]
     struct MidFile<'a> {
-        /// The temporary its download has written by then.
-        temp: std::path::PathBuf,
         press: &'a (dyn Fn() + Sync),
         /// The file ends in the same moment, instead of never.
         ends: bool,
         closed: std::sync::atomic::AtomicUsize,
     }
 
+    #[cfg(feature = "aerorsync")]
     impl MidFile<'_> {
-        async fn run(&self, download: bool) -> Result<RsyncStats, RsyncError> {
-            if download {
-                std::fs::write(&self.temp, b"delta").unwrap();
+        async fn run(&self, download_to: Option<&Path>) -> Result<RsyncStats, RsyncError> {
+            use crate::aerorsync::streaming_writer::StreamingAtomicWriter;
+            use tokio::io::AsyncWriteExt;
+            let mut writer = None;
+            if let Some(local) = download_to {
+                let mut opened = StreamingAtomicWriter::new(local).await.unwrap();
+                opened.write_all(b"delta").await.unwrap();
+                opened.flush().await.unwrap();
+                assert!(opened.temp_path().exists());
+                writer = Some(opened);
             }
-            (self.press)();
             if !self.ends {
+                (self.press)();
                 std::future::pending::<()>().await;
             }
+            if let Some(writer) = writer {
+                let ended = writer.finalize(None, None, None, None, false).await;
+                ended.map_err(|e| RsyncError::TransferFailed {
+                    exit: 0,
+                    stderr: format!("{e:?}"),
+                })?;
+            }
+            (self.press)();
             Ok(RsyncStats::default())
         }
     }
 
+    #[cfg(feature = "aerorsync")]
     #[async_trait::async_trait]
     impl crate::delta_transport::DeltaBatch for MidFile<'_> {
         async fn upload(&mut self, _: &Path, _: &str) -> Result<RsyncStats, RsyncError> {
-            self.run(false).await
+            self.run(None).await
         }
-        async fn download(&mut self, _: &str, _: &Path) -> Result<RsyncStats, RsyncError> {
-            self.run(true).await
+        async fn download(&mut self, _: &str, local: &Path) -> Result<RsyncStats, RsyncError> {
+            self.run(Some(local)).await
         }
         fn cancel(&self) {
             self.closed
@@ -4331,12 +4354,43 @@ mod tests {
         }
     }
 
+    /// The names in `dir`, sorted, each with its content.
+    #[cfg(feature = "aerorsync")]
+    fn files_in(dir: &Path) -> Vec<(String, String)> {
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let content = std::fs::read(entry.path()).unwrap();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                (name, String::from_utf8(content).unwrap())
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    /// Stop that comes in the moment a transfer ends does not turn what is
+    /// already done into a cancelled transfer. One still at work is dropped.
+    #[tokio::test]
+    async fn a_transfer_that_has_ended_counts_also_when_stop_comes_with_it() {
+        let token = tokio_util::sync::CancellationToken::new();
+        token.cancel();
+        let flag = std::sync::atomic::AtomicBool::new(true);
+        for stop in [DeltaStop::Token(&token), DeltaStop::Flag(&flag)] {
+            assert_eq!(until_stopped(stop, async { 7 }).await, Some(7), "{stop:?}");
+            let at_work = std::future::pending::<i32>();
+            assert_eq!(until_stopped(stop, at_work).await, None, "{stop:?}");
+        }
+    }
+
     /// Stop ends a transfer that would never end by itself: it is reported as
     /// cancelled, never as one to send again the ordinary way, and its session
-    /// is closed. One that ended in the same moment keeps its real result. The
-    /// temporary of a stopped download goes (the next ordinary download of the
-    /// file would fail on it), unless it was there before (the part a
-    /// `--partial` download kept).
+    /// is closed. One that ended in the same moment keeps its real result. A
+    /// stopped download leaves no temporary, and the part an ordinary one left
+    /// before (`--partial`) with every byte. That part goes when the file has
+    /// arrived whole.
+    #[cfg(feature = "aerorsync")]
     #[tokio::test]
     async fn stop_ends_a_transfer_in_mid_file() {
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -4348,9 +4402,9 @@ mod tests {
             );
             let dir = tempfile::tempdir().unwrap();
             let local = dir.path().join("f.bin");
-            let temp = crate::providers::multi_thread::aerotmp_path_for(&local);
             if temp_was_there {
-                std::fs::write(&temp, b"first part").unwrap();
+                let part = crate::providers::multi_thread::aerotmp_path_for(&local);
+                std::fs::write(&part, b"first part").unwrap();
             }
             let token = tokio_util::sync::CancellationToken::new();
             let flag = AtomicBool::new(false);
@@ -4364,7 +4418,6 @@ mod tests {
                 DeltaStop::Token(&token)
             };
             let mut batch = MidFile {
-                temp: temp.clone(),
                 press: &press,
                 ends,
                 closed: AtomicUsize::new(0),
@@ -4393,26 +4446,99 @@ mod tests {
             assert!(result.fallback_reason.is_none(), "{label}");
             let closed = batch.closed.load(Ordering::SeqCst);
             assert_eq!(closed, usize::from(!ends), "{label}");
-            if !ends {
-                assert_eq!(temp.exists(), temp_was_there, "{label}");
+            let mut left = Vec::new();
+            if ends && download {
+                left.push(("f.bin".to_string(), "delta".to_string()));
+            } else if temp_was_there {
+                left.push(("f.bin.aerotmp".to_string(), "first part".to_string()));
             }
+            assert_eq!(files_in(dir.path()), left, "{label}");
+        }
+    }
+
+    /// The rename that ends a download runs on the blocking pool and cannot be
+    /// called back by a drop: a Stop that comes before it means no rename, and one
+    /// that comes after it has begun waits for it and reports the file as arrived.
+    #[cfg(feature = "aerorsync")]
+    #[tokio::test]
+    async fn stop_during_the_rename_says_what_became_of_the_file() {
+        use crate::providers::seen_local::{expect, published_hook, SeenLocal};
+        use published_hook::At;
+        for at in [At::Opening, At::Published] {
+            let renamed = at == At::Published;
+            let dir = tempfile::tempdir().unwrap();
+            let local = dir.path().join("f.bin");
+            std::fs::write(&local, b"old").unwrap();
+            let _held = expect(&local, SeenLocal::now(&local));
+            let token = tokio_util::sync::CancellationToken::new();
+            let (go, wait) = std::sync::mpsc::channel::<()>();
+            let hooked = if renamed {
+                local.clone()
+            } else {
+                delta_temp_path_for(&local)
+            };
+            let pressed = token.clone();
+            published_hook::set(at, &hooked, move || {
+                pressed.cancel();
+                let _ = wait.recv_timeout(Duration::from_secs(20));
+            });
+            let mut batch = MidFile {
+                press: &|| {},
+                ends: true,
+                closed: Default::default(),
+            };
+            let mut provider = crate::sync_core::scan::tests::WalkTreeProvider::new(
+                std::collections::HashMap::new(),
+                false,
+            );
+            let stop = DeltaStop::Token(&token);
+            let download =
+                try_delta_download_with_batch(&mut provider, &mut batch, &local, "/f.bin", stop);
+            tokio::pin!(download);
+            let early = async {
+                token.cancelled().await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            };
+            let result = tokio::select! {
+                result = &mut download => {
+                    assert!(!renamed, "reported while the rename was going on");
+                    go.send(()).unwrap();
+                    result
+                }
+                () = early => {
+                    go.send(()).unwrap();
+                    download.await
+                }
+            };
+            assert_eq!(
+                (result.cancelled, result.used_delta),
+                (!renamed, renamed),
+                "{at:?}"
+            );
+            let content = if renamed { "delta" } else { "old" };
+            let left = [("f.bin".to_string(), content.to_string())];
+            for _ in 0..500 {
+                if files_in(dir.path()) == left {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(files_in(dir.path()), left, "{at:?}");
         }
     }
 
     /// A caller that is itself dropped (the MCP server on a cancelled call)
-    /// leaves no temporary either.
+    /// leaves no temporary either, and the part that was there before.
+    #[cfg(feature = "aerorsync")]
     #[tokio::test]
     async fn a_dropped_download_leaves_no_temporary() {
         let dir = tempfile::tempdir().unwrap();
         let local = dir.path().join("f.bin");
-        let temp = crate::providers::multi_thread::aerotmp_path_for(&local);
+        let part = crate::providers::multi_thread::aerotmp_path_for(&local);
+        std::fs::write(&part, b"first part").unwrap();
         let started = tokio::sync::Notify::new();
-        let press = || {
-            assert!(temp.exists());
-            started.notify_one();
-        };
+        let press = || started.notify_one();
         let mut batch = MidFile {
-            temp: temp.clone(),
             press: &press,
             ends: false,
             closed: Default::default(),
@@ -4427,7 +4553,8 @@ mod tests {
             }
             () = started.notified() => {}
         }
-        assert!(!temp.exists());
+        let left = [("f.bin.aerotmp".to_string(), "first part".to_string())];
+        assert_eq!(files_in(dir.path()), left);
     }
 
     /// Every caller passes its own Stop. The two without one are named here:

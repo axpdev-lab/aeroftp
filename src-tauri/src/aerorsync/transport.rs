@@ -172,7 +172,8 @@ pub trait RawByteStream: Send {
     async fn set_stderr_aside(&mut self);
 }
 
-/// How much of a command's stderr is kept: its end, where the reason is.
+/// How much of a command's stderr is kept: its end, where the reason is. What
+/// was set aside makes room for what comes later.
 const STDERR_KEPT_BYTES: usize = 8 * 1024;
 
 /// How a remote command ended, as far as the server said.
@@ -202,11 +203,20 @@ impl CommandOutcome {
         let surplus = (self.stderr.len() + bytes.len()).saturating_sub(STDERR_KEPT_BYTES);
         self.stderr.drain(..surplus);
         self.stderr.extend_from_slice(bytes);
+        let room = STDERR_KEPT_BYTES - self.stderr.len();
+        let surplus = self.early_stderr.len().saturating_sub(room);
+        self.early_stderr.drain(..surplus);
     }
 
     /// See [`RawByteStream::set_stderr_aside`].
     pub(crate) fn set_stderr_aside(&mut self) {
         self.early_stderr = std::mem::take(&mut self.stderr);
+    }
+
+    /// How many bytes are kept of what was set aside and of what came later.
+    #[cfg(test)]
+    pub(crate) fn kept_stderr(&self) -> (usize, usize) {
+        (self.early_stderr.len(), self.stderr.len())
     }
 
     /// Whether the server said how the command ended.
