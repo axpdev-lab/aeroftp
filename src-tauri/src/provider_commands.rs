@@ -5112,9 +5112,11 @@ fn webdav_connect_target(
 /// override, so the scheme is the one each connect resolves, written in the
 /// host or not: `http` and `https` on one host and port are two transports
 /// (review R10 on #1712). The port is each URL's own, as the request uses it:
-/// the one written in the URL, else the scheme's default (the connect writes
-/// a configured port into the URL when it differs from the default and the
-/// authority names none).
+/// the one written in the URL, else the scheme's default. On a server URL
+/// with a scheme the port field is not written into the authority when it
+/// is `0`, when it is the scheme's default port, or when it is the other
+/// scheme's default port (`443` on `http`, `80` on `https`), and a port
+/// written in the authority always wins.
 fn same_webdav_target(expected: &url::Url, actual: &url::Url, compare_host: bool) -> bool {
     let path = |url: &url::Url| url.path().trim_end_matches('/').to_string();
     path(expected) == path(actual)

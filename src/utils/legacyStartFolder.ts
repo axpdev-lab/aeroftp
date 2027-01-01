@@ -293,7 +293,7 @@ export const webdavSchemeUrl = (
     port: number | null | undefined,
 ): string => {
     const defaultPort = scheme === 'http' ? 80 : 443;
-    const fieldPort = typeof port === 'number' && port > 0 && port <= 65535
+    const fieldPort = typeof port === 'number' && Number.isInteger(port) && port > 0 && port <= 65535
         && !(scheme === 'http' && port === 443)
         && !(scheme === 'https' && port === 80)
         ? port
@@ -422,9 +422,10 @@ export const endpointUrl = (endpoint: ConnectEndpoint): string | null => {
     if (endpoint.host === null) return null;
     const host = endpoint.host.trim();
     // The path loses its trailing slashes, as the WebDAV builder trims them
-    // (`/dav` and `/dav/` open one collection); a query or fragment stays.
-    const split = (rest: string): [string, string] => {
-        const found = rest.search(/[/?#\\]/);
+    // (`/dav` and `/dav/` open one collection); a query or fragment stays. `\`
+    // ends the authority only on a URL with a scheme, as `opened_url` splits.
+    const split = (rest: string, schemeUrl: boolean): [string, string] => {
+        const found = rest.search(schemeUrl ? /[/?#\\]/ : /[/?#]/);
         const end = found < 0 ? rest.length : found;
         const authority = rest.slice(0, end);
         const nameStart = authority.lastIndexOf('@') + 1;
@@ -443,10 +444,10 @@ export const endpointUrl = (endpoint: ConnectEndpoint): string | null => {
         if (['http', 'webdav', 'dav', 'https', 'webdavs', 'davs'].includes(written)) {
             const scheme = ['http', 'webdav', 'dav'].includes(written) ? 'http' : 'https';
             const withPort = webdavSchemeUrl(scheme, rest, endpoint.port);
-            const [authority, path] = split(withPort.slice(scheme.length + 3));
+            const [authority, path] = split(withPort.slice(scheme.length + 3), true);
             return `${scheme}://${withoutDefaultPort(authority, scheme)}${path}`;
         }
-        const [authority, path] = split(rest);
+        const [authority, path] = split(rest, true);
         return `${written}://${withoutDefaultPort(authority, written)}${path}`;
     }
     // A port written in the server field, after its host or closing its
@@ -455,7 +456,7 @@ export const endpointUrl = (endpoint: ConnectEndpoint): string | null => {
     // port, not two, and `host/dav:123` opens 123. A written or field port 0
     // is the default of the connect's preset, else 443.
     const [hostText, embeddedPort] = readServerField(host);
-    const [authority, writtenPath] = split(hostText);
+    const [authority, writtenPath] = split(hostText, false);
     // As `WebDavConfig::opened_url`: a port written in the field wins and a
     // written 0 is the default (the preset's, else 443); with none written
     // the port field applies, 0 or unset being the default too.

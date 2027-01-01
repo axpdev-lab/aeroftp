@@ -6,7 +6,7 @@ import localHostCases from '../shared/local-host-cases.json';
 import endpointCases from '../shared/endpoint-cases.json';
 import s3EndpointCases from '../shared/s3-endpoint-cases.json';
 import type { ServerProfile } from '../types';
-import { SETTLE_WAIT_LIMIT_MS, captureIsOf, connectEndpoint, destinationKey, endpointUrl, isLocalOrFilenHost, keepWrittenForConnect, profileKeepsWrittenStart, profileKeepsWrittenStartAt, profileScanRoot, profileStartAndScope, readServerField, resolveSavedKeepWritten, s3EffectiveEndpoint, sameDestination, scanCaptureAfterReconnect, scanCaptureOf, providerRootsAtInitialPath, sameEndpoint, startAndScope, webdavConnectUrl, webdavUserNameRefused, type SavedKeepWrittenDeps } from './legacyStartFolder';
+import { SETTLE_WAIT_LIMIT_MS, captureIsOf, connectEndpoint, destinationKey, endpointUrl, isLocalOrFilenHost, keepWrittenForConnect, profileKeepsWrittenStart, profileKeepsWrittenStartAt, profileScanRoot, profileStartAndScope, readServerField, resolveSavedKeepWritten, s3EffectiveEndpoint, sameDestination, scanCaptureAfterReconnect, scanCaptureOf, providerRootsAtInitialPath, sameEndpoint, startAndScope, webdavConnectUrl, webdavSchemeUrl, webdavUserNameRefused, type SavedKeepWrittenDeps } from './legacyStartFolder';
 import { tabConnectFolder } from './tabReopenFolder';
 import { usedScanRoot } from './protonPaths';
 import { SCAN_INCOMPLETE_MARKER, compareOutcome, describeScanIncompleteError, isScanIncompleteError } from './scanCompleteness';
@@ -656,6 +656,25 @@ describe('tab scan capture (review on #1712, M12)', () => {
         expect(recapture).toBeGreaterThan(0);
         expect(store).toBeGreaterThan(recapture);
         expect(quota).toBeGreaterThan(store);
+    });
+});
+
+describe('endpointUrl on schemeless fields with a backslash and webdavSchemeUrl port types', () => {
+    it('does not cut a schemeless server field at a backslash, as opened_url does', () => {
+        // `WebDavConfig::opened_url` finds no `/`, `?` or `#` separator, so
+        // it keeps the field whole and appends the port suffix after it.
+        expect(endpointUrl({ host: 'files.example\\dav', port: 8443, scheme: null, username: null }))
+            .toBe('https://files.example\\dav:8443');
+        expect(endpointUrl({ host: 'files.example\\dav', port: 443, scheme: null, username: null }))
+            .toBe('https://files.example\\dav');
+    });
+
+    it('omits a fractional port field rather than spelling it in the authority', () => {
+        expect(webdavSchemeUrl('https', 'host/dav', 8443.5)).toBe('https://host/dav');
+        expect(webdavSchemeUrl('http', 'host/dav', 5005.25)).toBe('http://host/dav');
+        expect(endpointUrl({ host: 'https://host/dav', port: 8443.5, scheme: null, username: null }))
+            .toBe('https://host/dav');
+        expect(webdavSchemeUrl('https', 'host/dav', 8443)).toBe('https://host:8443/dav');
     });
 });
 

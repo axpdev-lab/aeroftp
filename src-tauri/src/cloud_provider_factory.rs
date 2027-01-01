@@ -1498,15 +1498,35 @@ fn direct_provider_config(
             None => {
                 // A server URL with a scheme is kept whole by
                 // `server_field_with_port` and `parse_server_field_for`, so
-                // the port field did not travel in `embedded_port`: pass it
-                // to `WebDavConfig` as `opened_url` expects it. A port written
-                // in the URL or embedded in the server field still wins.
+                // the port field did not travel in `embedded_port`. Pass it
+                // to `WebDavConfig` ONLY when it moves the URL `WebDavConfig`
+                // opens compared to no port field: keeping `port: None` when
+                // the endpoint is unchanged preserves the pre-PR
+                // `resolved_target_identity` digest (cleanup receipts). The
+                // rule is the one `opened_url` uses (`webdav_scheme_url`), so
+                // this never introduces a second port rule. A port written in
+                // the URL authority still wins there either way.
                 let profile_port = profile
                     .as_ref()
                     .and_then(|p| p.get("port"))
                     .and_then(|v| v.as_u64())
                     .and_then(|n| u16::try_from(n).ok());
-                (host, embedded_port.or(profile_port))
+                let moving_port = profile_port.filter(|p| {
+                    if embedded_port.is_some() {
+                        return false;
+                    }
+                    let Some((written, rest)) = host.trim().split_once("://") else {
+                        return false;
+                    };
+                    let scheme = match written.to_ascii_lowercase().as_str() {
+                        "http" | "webdav" | "dav" => "http",
+                        "https" | "webdavs" | "davs" => "https",
+                        _ => return false,
+                    };
+                    crate::util::endpoint::webdav_scheme_url(scheme, rest, Some(*p))
+                        != crate::util::endpoint::webdav_scheme_url(scheme, rest, None)
+                });
+                (host, embedded_port.or(moving_port))
             }
         }
     } else {
@@ -2657,6 +2677,98 @@ mod tests {
         ] {
             assert_eq!(id(&same), earlier(&same), "{}", same.host);
         }
+    }
+
+    /// Through `direct_provider_config`: a scheme-URL WebDAV profile keeps
+    /// the pre-PR `config.port` (`None`) whenever the port field does not
+    /// move the URL `opened_url` builds, so `resolved_target_identity` (which
+    /// hashes `config.port`) keeps its pre-PR digest and cleanup receipts.
+    /// Only when the port field changes the opened URL is it passed on.
+    #[test]
+    fn an_aerocloud_scheme_url_keeps_its_port_config_unless_the_opened_url_moves() {
+        use crate::credential_store::CredentialStore;
+        use crate::user_partitions as partitions;
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "cloud_provider_factory::tests::an_aerocloud_scheme_url_keeps_its_port_config_unless_the_opened_url_moves",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = partitions::test_lock();
+        let temporary = tempfile::TempDir::new().expect("temporary config");
+        std::env::set_var("XDG_CONFIG_HOME", temporary.path());
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+        CredentialStore::clear_cache();
+        CredentialStore::bootstrap_master_password("factory-scheme-port-test-pass")
+            .expect("bootstrap vault");
+        CredentialStore::unlock_with_master("factory-scheme-port-test-pass", None)
+            .expect("unlock vault");
+        let store = CredentialStore::from_cache().expect("cached vault");
+        partitions::init_or_migrate_cli(&store).expect("init partitions");
+        let user = partitions::cli_get_active_user(&store)
+            .expect("active user")
+            .expect("the fixture account")
+            .id;
+        partitions::store_credential_for_user(&store, user, "server_srv_port", "server", "pw")
+            .expect("store the password");
+
+        let binding = serde_json::Value::Null;
+        let build = |host: &str, field_port: u16| {
+            let profile = serde_json::json!({
+                "id": "srv_port", "name": "Port", "protocol": "webdav",
+                "host": host, "port": field_port, "username": "u",
+                "options": { "webdavScheme": "auto" },
+            });
+            partitions::cli_replace_server_profiles_for_user(&store, user, &[profile])
+                .expect("store the profile");
+            let config = CloudConfig {
+                protocol_type: "webdav".into(),
+                server_profile: "Port".into(),
+                server_profile_id: Some("srv_port".into()),
+                ..CloudConfig::default()
+            };
+            let (_, provider_config) =
+                direct_provider_config(&store, &config, ProviderType::WebDav, Some(user))
+                    .expect("direct_provider_config builds");
+            provider_config
+        };
+        let identity = |provider_config: &ProviderConfig| {
+            resolved_target_identity(provider_config, &binding, Some("acct"))
+                .expect("an account is named")
+        };
+
+        for (host, field_port, opened_url) in [
+            ("https://h:8443/dav", 8443u16, "https://h:8443/dav"),
+            ("https://h:9443/dav", 8443, "https://h:9443/dav"),
+            ("https://h/dav", 80, "https://h/dav"),
+            ("https://h/dav", 443, "https://h/dav"),
+        ] {
+            let provider_config = build(host, field_port);
+            let mut pre_pr = provider_config.clone();
+            pre_pr.port = None;
+            assert_eq!(provider_config.port, None, "{host} on {field_port}");
+            assert_eq!(
+                crate::providers::types::WebDavConfig::opened_url(&provider_config).unwrap(),
+                opened_url,
+                "opened URL {host} on {field_port}"
+            );
+            assert_eq!(
+                identity(&provider_config),
+                identity(&pre_pr),
+                "pre-PR digest must be unchanged for {host} on {field_port}"
+            );
+        }
+
+        let moved = build("https://h/dav", 8443);
+        let mut pre_pr_moved = moved.clone();
+        pre_pr_moved.port = None;
+        assert_eq!(moved.port, Some(8443));
+        assert_eq!(
+            crate::providers::types::WebDavConfig::opened_url(&moved).unwrap(),
+            "https://h:8443/dav"
+        );
+        assert_ne!(identity(&moved), identity(&pre_pr_moved));
+        CredentialStore::clear_cache();
     }
 
     /// The target a GUI sync index records changes with every selector of the

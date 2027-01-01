@@ -216,6 +216,11 @@
       "server": "davs://files.example/dav",
       "port": 80,
       "url": "https://files.example/dav"
+    },
+    {
+      "server": "files.example\\dav",
+      "port": 8443,
+      "url": "https://files.example\\dav:8443"
     }
   ]
 }
