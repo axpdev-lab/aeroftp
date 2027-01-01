@@ -2382,8 +2382,8 @@ pub async fn delete_sync_error_correction_sidecar_after_remote_delete(
 async fn download_sync_ec_sidecar(
     provider: &mut dyn StorageProvider,
     sidecar_remote_path: &str,
-) -> Result<Option<tempfile::NamedTempFile>, String> {
-    let tmp = tempfile::NamedTempFile::new()
+) -> Result<Option<crate::util::scratch::PrivateTemp>, String> {
+    let tmp = crate::util::scratch::PrivateTemp::new("sidecar")
         .map_err(|e| format!("create AeroSync EC temp download: {e}"))?;
     let tmp_path = tmp.path().to_string_lossy().to_string();
     match provider
@@ -11469,6 +11469,32 @@ mod tests {
         let err = with_multi_path_config_mut_at(&path, |_| Ok(())).unwrap_err();
         assert!(err.contains("parse"), "{err}");
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    /// The sidecar a check downloads is the parity of the user's file: no
+    /// other user can read it while it is checked, and it goes with its holder.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_other_user_can_read_the_sidecar_a_check_stages() {
+        let sidecar = crate::providers::RemoteEntry::file("a".into(), "/r/a".into(), 4);
+        let mut provider = crate::sync_core::scan::tests::WalkTreeProvider::new(
+            std::collections::HashMap::from([("/r".to_string(), vec![sidecar])]),
+            false,
+        );
+        provider.publishes = true;
+        let staged = download_sync_ec_sidecar(&mut provider, "/r/a")
+            .await
+            .unwrap()
+            .expect("the sidecar is there");
+        let path = staged.path().to_path_buf();
+        assert_eq!(std::fs::read(&path).unwrap(), b"data");
+        assert!(
+            !crate::util::scratch::others_can_read(&path),
+            "another user could read {}",
+            path.display()
+        );
+        drop(staged);
+        assert!(!path.exists(), "{} was left", path.display());
     }
 
     /// An absent `multi_path.json` still takes the default-plus-save path.

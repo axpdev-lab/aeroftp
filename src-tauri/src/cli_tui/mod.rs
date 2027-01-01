@@ -192,19 +192,18 @@ fn drain_worker_events(
                 // cannot do this (it has no terminal), so it hands back EditReady.
                 Ok(WorkerEvent::EditReady {
                     remote_path,
-                    temp_path,
+                    staged,
                 }) => {
                     app.apply_worker_event(WorkerEvent::EditReady {
                         remote_path: remote_path.clone(),
-                        temp_path: temp_path.clone(),
+                        staged: staged.clone(),
                     });
-                    match run_external_editor(terminal, &temp_path) {
+                    match run_external_editor(terminal, &staged.path()) {
                         Ok(()) => follow_up.push(WorkerCommand::EditCommit {
                             remote_path,
-                            temp_path,
+                            staged,
                         }),
                         Err(err) => {
-                            let _ = std::fs::remove_file(&temp_path);
                             app.apply_worker_event(WorkerEvent::Failed {
                                 operation: TuiWorkerOperation::Edit,
                                 identity: None,
@@ -236,8 +235,8 @@ fn drain_worker_events(
 /// code is ignored (a non-zero exit still commits whatever was saved).
 fn run_external_editor(terminal: &mut CliTuiTerminal, path: &str) -> io::Result<()> {
     // If we cannot cleanly hand the terminal to the editor, do not spawn it; get
-    // back to a usable TUI state and surface the error (the caller still cleans up
-    // the staged temp file on this Err path).
+    // back to a usable TUI state and surface the error (the caller then drops the
+    // staged file, which removes it).
     if let Err(err) = restore_terminal(terminal) {
         let _ = reenter_terminal(terminal);
         return Err(err);

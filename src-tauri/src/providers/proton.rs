@@ -2027,34 +2027,25 @@ impl StorageProvider for ProtonCliProvider {
 
     async fn download_to_bytes(&mut self, remote_path: &str) -> Result<Vec<u8>, ProviderError> {
         let remote = self.resolve_path(remote_path);
-        let file_name = basename(&remote);
-        let temp_dir =
-            std::env::temp_dir().join(format!("aeroftp_proton_{}", uuid::Uuid::new_v4()));
-        tokio::fs::create_dir_all(&temp_dir)
+        let temp =
+            crate::util::scratch::PrivateTemp::new("object").map_err(ProviderError::IoError)?;
+        let temp_file = temp.path();
+        self.download(&remote, &temp_file.to_string_lossy(), None)
+            .await?;
+        let limit = super::MAX_DOWNLOAD_TO_BYTES;
+        let metadata = tokio::fs::metadata(temp_file)
             .await
             .map_err(ProviderError::IoError)?;
-        let result = async {
-            self.download(&remote, &temp_dir.to_string_lossy(), None)
-                .await?;
-            let temp_file = temp_dir.join(&file_name);
-            let limit = super::MAX_DOWNLOAD_TO_BYTES;
-            let metadata = tokio::fs::metadata(&temp_file)
-                .await
-                .map_err(ProviderError::IoError)?;
-            if metadata.len() > limit {
-                return Err(ProviderError::TransferFailed(format!(
+        if metadata.len() > limit {
+            return Err(ProviderError::TransferFailed(format!(
                     "File too large for in-memory download ({:.1} MB). Use streaming download for files over {:.0} MB.",
                     metadata.len() as f64 / 1_048_576.0,
                     limit as f64 / 1_048_576.0,
                 )));
-            }
-            tokio::fs::read(&temp_file)
-                .await
-                .map_err(ProviderError::IoError)
         }
-        .await;
-        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
-        result
+        tokio::fs::read(temp_file)
+            .await
+            .map_err(ProviderError::IoError)
     }
 
     async fn upload(
@@ -2620,6 +2611,32 @@ mod tests {
         );
         provider.connected = false;
         assert!(provider.durable_account_identity().is_none());
+    }
+
+    /// A read into memory goes through a folder no other user can enter.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_other_user_can_read_the_file_a_read_into_memory_stages() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("proton-drive");
+        crate::util::script_stub::install(
+            &script,
+            "#!/bin/sh\n\
+             for last; do :; done\n\
+             printf secret > \"$last/f.txt\"\n\
+             ls -ld \"$(dirname \"$last\")\" > \"$(dirname \"$0\")/folder.log\"\n",
+        );
+        let mut provider = ProtonCliProvider::new(ProtonConfig {
+            display_name: "t".into(),
+            binary_path: Some(script.to_string_lossy().into_owned()),
+            connection_mode: ProtonConnectionMode::Cli,
+            profile_id: None,
+            username: None,
+        });
+        let bytes = provider.download_to_bytes("/my-files/f.txt").await.unwrap();
+        assert_eq!(bytes, b"secret");
+        let folder = std::fs::read_to_string(dir.path().join("folder.log")).unwrap();
+        assert!(folder.starts_with("drwx------"), "{folder}");
     }
 
     #[cfg(unix)]

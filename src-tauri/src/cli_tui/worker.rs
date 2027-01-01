@@ -1,7 +1,33 @@
 use crate::cli_tui::session::TuiSessionIdentity;
+use ftp_client_gui_lib::util::scratch::PrivateTemp;
 use std::fmt;
+use std::sync::Arc;
 use tokio::sync::mpsc;
 use zeroize::Zeroize;
+
+/// The remote file an edit opens in `$EDITOR`. It goes with its last holder, so
+/// an editor that did not start and a message nobody received leave nothing.
+#[derive(Debug, Clone)]
+pub struct StagedEdit(Arc<PrivateTemp>);
+
+impl StagedEdit {
+    /// Where the remote file `name` is to be downloaded; not created yet.
+    pub fn new(name: &str) -> std::io::Result<Self> {
+        PrivateTemp::new(&format!("edit-{name}")).map(|temp| Self(Arc::new(temp)))
+    }
+
+    pub fn path(&self) -> String {
+        self.0.path().to_string_lossy().into_owned()
+    }
+}
+
+impl PartialEq for StagedEdit {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.path() == other.0.path()
+    }
+}
+
+impl Eq for StagedEdit {}
 
 /// A profile credential (password / token) carried from the DiscoveryHub form
 /// (B4) to the worker. The inner secret is zeroized on drop and redacted in
@@ -261,8 +287,8 @@ pub enum WorkerCommand {
         local: bool,
     },
     /// Edit step 1 (`o`): download a remote file to a temp path so the run loop
-    /// can open it in `$EDITOR`. Replies with `EditReady` (carrying the temp
-    /// path) or `Failed`.
+    /// can open it in `$EDITOR`. Replies with `EditReady` (carrying the
+    /// staged file) or `Failed`.
     EditFetch {
         remote_path: String,
     },
@@ -271,7 +297,7 @@ pub enum WorkerCommand {
     /// `Failed`.
     EditCommit {
         remote_path: String,
-        temp_path: String,
+        staged: StagedEdit,
     },
     /// Send a `SITE` command on the live FTP/FTPS session (palette `site`).
     /// The line was validated when the palette submitted it; its `Debug`
@@ -473,10 +499,10 @@ pub enum WorkerEvent {
         lower_bound: Option<String>,
     },
     /// Edit step 1 done ([`WorkerCommand::EditFetch`]): the remote file is staged
-    /// at `temp_path` and the run loop should open `$EDITOR` on it.
+    /// as `staged` and the run loop should open `$EDITOR` on it.
     EditReady {
         remote_path: String,
-        temp_path: String,
+        staged: StagedEdit,
     },
     /// Edit step 2 done ([`WorkerCommand::EditCommit`]): the edited file was
     /// re-uploaded. A remote listing refresh follows.

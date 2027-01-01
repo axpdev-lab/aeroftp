@@ -1352,13 +1352,15 @@ async fn relay_file_copy(
     relay: FileCopyRelay,
 ) -> Result<CopyDagOutcome, ProviderError> {
     let legs = TransferDagBuilder::shaped_copy(&TransferCapabilities::default());
-    let temp = copy_temp_path()?;
+    let staged =
+        crate::util::scratch::PrivateTemp::new("object").map_err(ProviderError::IoError)?;
+    let temp: Arc<str> = Arc::from(staged.path().to_string_lossy().as_ref());
     let result = run_copy_shape(
         &legs,
         provider,
         Arc::from(from.as_str()),
         Arc::from(to.as_str()),
-        Some(Arc::clone(&temp)),
+        Some(temp),
         Arc::default(),
         Arc::new(CopyDagObserver {
             inner: Arc::clone(&observer),
@@ -1366,10 +1368,10 @@ async fn relay_file_copy(
         }),
     )
     .await;
-    let local_bytes = std::fs::metadata(&*temp)
+    let local_bytes = std::fs::metadata(staged.path())
         .map(|meta| meta.len())
         .unwrap_or(0);
-    let _ = std::fs::remove_file(&*temp);
+    drop(staged);
     result?;
     let logical_bytes = relay.source_size.max(local_bytes);
     let metrics = TransferDagMetrics {
@@ -1397,17 +1399,6 @@ struct NativeCopyAnswer {
     refused: StdMutex<Option<CopyFallbackTrigger>>,
     /// The server accepted the copy as a job still to wait for.
     job: StdMutex<Option<Box<dyn ServerCopyJob>>>,
-}
-
-fn copy_temp_path() -> Result<Arc<str>, ProviderError> {
-    let temp = tempfile::Builder::new()
-        .prefix("aeroftp-copy-dag-")
-        .tempfile()
-        .map_err(ProviderError::IoError)?;
-    let (_, path) = temp
-        .keep()
-        .map_err(|error| ProviderError::IoError(error.error))?;
-    Ok(Arc::from(path.to_string_lossy().as_ref()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3730,6 +3721,9 @@ mod tests {
         refused_copies: StdMutex<Vec<String>>,
         /// A file another writer creates once the copy has made a folder.
         appears_on_mkdir: StdMutex<Option<(String, Vec<u8>)>>,
+        /// The staged files uploaded, and whether another user could read them.
+        #[cfg(unix)]
+        staged: StdMutex<Vec<(String, bool)>>,
     }
 
     impl CopyMockState {
@@ -3899,7 +3893,10 @@ mod tests {
                 .get(remote_path)
                 .cloned()
                 .ok_or_else(|| ProviderError::NotFound(remote_path.to_string()))?;
-            std::fs::write(local_path, data).map_err(ProviderError::IoError)
+            // As a real provider does: a temporary beside it, then a rename.
+            crate::providers::atomic_write::write_whole(local_path, &data)
+                .await
+                .map_err(ProviderError::IoError)
         }
 
         async fn download_to_bytes(&mut self, remote_path: &str) -> Result<Vec<u8>, ProviderError> {
@@ -3920,6 +3917,11 @@ mod tests {
         ) -> Result<(), ProviderError> {
             self.state.step("upload");
             self.state.upload_calls.fetch_add(1, Ordering::SeqCst);
+            #[cfg(unix)]
+            self.state.staged.lock().unwrap().push((
+                local_path.to_string(),
+                crate::util::scratch::others_can_read(std::path::Path::new(local_path)),
+            ));
             let data = std::fs::read(local_path).map_err(ProviderError::IoError)?;
             self.state
                 .files
@@ -4114,6 +4116,27 @@ mod tests {
             1
         );
         assert_eq!(observer.metrics(), outcome.metrics);
+    }
+
+    /// The bytes of a copy pass through a file no other user can read, which
+    /// goes with the copy.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_other_user_can_read_the_file_a_copy_relay_stages() {
+        let (provider, state) = DagCopyMockProvider::new(false, None, 13);
+        execute_copy_dag(
+            copy_handle(provider),
+            "/src.bin".to_string(),
+            "/dst.bin".to_string(),
+            Arc::new(CollectingDagObserver::default()) as Arc<dyn DagObserver>,
+        )
+        .await
+        .expect("relay copy");
+        let staged = state.staged.lock().unwrap().clone();
+        assert_eq!(staged.len(), 1);
+        let (path, readable) = &staged[0];
+        assert!(!readable, "another user could read {path}");
+        assert!(!std::path::Path::new(path).exists(), "{path} was left");
     }
 
     #[tokio::test]

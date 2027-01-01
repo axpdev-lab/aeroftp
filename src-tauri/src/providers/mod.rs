@@ -724,18 +724,30 @@ pub fn versions_after_the_file(
 /// A local temp path a version passes through (a MEGAcmd download, a Drive
 /// revision on its way back up), removed when the guard goes: after success,
 /// on an error, and when the operation is dropped (Stop).
-pub(crate) struct VersionTempFile(pub(crate) std::path::PathBuf);
+pub(crate) struct VersionTempFile(
+    pub(crate) std::path::PathBuf,
+    /// Its private folder in the temporary one; none beside a destination.
+    Option<crate::util::scratch::PrivateTemp>,
+);
 
 impl VersionTempFile {
-    /// A path under the temp folder that does not exist yet.
-    pub(crate) fn new(prefix: &str) -> Self {
-        Self(std::env::temp_dir().join(format!("{prefix}_{}", uuid::Uuid::new_v4())))
+    /// A path that does not exist yet, in a folder of the temporary one which
+    /// no other user can enter: MEGAcmd gives the file permissions of its own.
+    pub(crate) fn new(prefix: &str) -> std::io::Result<Self> {
+        let name = format!("{prefix}_{}", uuid::Uuid::new_v4());
+        let staged = crate::util::scratch::PrivateTemp::new(&name)?;
+        Ok(Self(staged.path().to_path_buf(), Some(staged)))
+    }
+
+    /// A staging `path` beside its destination.
+    pub(crate) fn beside(path: std::path::PathBuf) -> Self {
+        Self(path, None)
     }
 
     /// [`Self::new`], created empty and readable by its owner only (0600 on
     /// Unix) before any byte of the version is written to it.
     pub(crate) fn create_private(prefix: &str) -> std::io::Result<Self> {
-        let temp = Self::new(prefix);
+        let temp = Self::new(prefix)?;
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -762,6 +774,7 @@ thread_local! {
 impl Drop for VersionTempFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+        drop(self.1.take());
     }
 }
 

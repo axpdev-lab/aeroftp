@@ -24,6 +24,48 @@ pub fn staging_dir(bytes: u64) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// One file staged in the system's temporary folder between a download and
+/// what reads it next, in a folder of its own that no other user can enter.
+///
+/// The folder is what protects it: a finished download has the permissions of
+/// any new file, and an external tool (MEGAcmd, libmtp) chooses them itself,
+/// while the temporary folder is everybody's. The folder goes with all it holds
+/// when this is dropped: after success, an error or a stop.
+#[derive(Debug)]
+pub struct PrivateTemp {
+    path: PathBuf,
+    dir: tempfile::TempDir,
+}
+
+impl PrivateTemp {
+    /// A path named `name`, a file name, where nothing exists yet.
+    pub fn new(name: &str) -> std::io::Result<Self> {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("aeroftp-staged-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let dir = builder.tempdir()?;
+        Ok(Self {
+            path: dir.path().join(name),
+            dir,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Leave the folder on the disk, for a file that must outlive its holder.
+    /// Whoever asks removes both.
+    pub fn keep(self) -> PathBuf {
+        let _ = self.dir.keep();
+        self.path
+    }
+}
+
 /// Where [`staging_dir`] stages, resolved only: returns `Err` while portable
 /// mode detection is unresolved (`Pending`) so a portable copy never stages
 /// into the host user's cache folder.
@@ -430,9 +472,56 @@ pub fn sweep_staging_on_startup() {
     }
 }
 
+/// Whether another user of the computer could open `file`, which neither its
+/// own permissions nor those of its folder prevent.
+#[cfg(all(test, unix))]
+pub(crate) fn others_can_read(file: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    [file, file.parent().unwrap()].iter().all(|path| {
+        let mode = std::fs::metadata(path).unwrap().permissions().mode();
+        mode & 0o077 != 0
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The folder is its owner's alone, and goes after success, after an error
+    /// and with an operation that is dropped half way.
+    #[tokio::test]
+    async fn a_private_temp_is_its_owner_s_alone_and_goes_however_it_ends() {
+        async fn operation(
+            ends: &str,
+            seen: &std::sync::Mutex<Option<PathBuf>>,
+        ) -> std::io::Result<()> {
+            let staged = PrivateTemp::new("object")?;
+            assert!(!staged.path().exists());
+            std::fs::write(staged.path(), b"secret")?;
+            std::fs::write(staged.path().with_extension("part"), b"secret")?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let folder = staged.path().parent().unwrap();
+                let mode = std::fs::metadata(folder)?.permissions().mode();
+                assert_eq!(mode & 0o777, 0o700);
+            }
+            *seen.lock().unwrap() = Some(staged.path().to_path_buf());
+            match ends {
+                "error" => Err(std::io::Error::other("refused")),
+                "stop" => std::future::pending().await,
+                _ => Ok(()),
+            }
+        }
+        for ends in ["success", "error", "stop"] {
+            let seen = std::sync::Mutex::new(None);
+            let wait = std::time::Duration::from_millis(50);
+            let outcome = tokio::time::timeout(wait, operation(ends, &seen)).await;
+            assert_eq!(outcome.is_err(), ends == "stop");
+            let path = seen.lock().unwrap().clone().expect("it was staged");
+            assert!(!path.parent().unwrap().exists(), "{ends}: left behind");
+        }
+    }
 
     #[test]
     fn sweep_removes_the_remote_vault_directory_and_its_persistent_locks() {

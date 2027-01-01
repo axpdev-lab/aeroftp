@@ -24646,7 +24646,7 @@ async fn sync_ec_download_remote_bytes(
     remote_path: &str,
 ) -> Result<Option<Vec<u8>>, String> {
     if sync_ec_use_provider(provider_state, is_provider).await {
-        let tmp = tempfile::NamedTempFile::new()
+        let tmp = crate::util::scratch::PrivateTemp::new("sidecar")
             .map_err(|e| format!("create AeroSync EC temp download: {e}"))?;
         let tmp_path = tmp.path().to_string_lossy().to_string();
         let mut provider_lock = provider_state.provider.lock().await;

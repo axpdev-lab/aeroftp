@@ -347,7 +347,7 @@ async fn mega_fetch_version_to_temp(
     listed: &[FileVersion],
 ) -> Result<super::VersionTempFile, ProviderError> {
     let size = listed_version_size(listed, path, version_id)?;
-    let temp = super::VersionTempFile::new("aeroftp_megaver");
+    let temp = super::VersionTempFile::new("aeroftp_megaver").map_err(ProviderError::IoError)?;
     let temp_str = temp.0.to_string_lossy().to_string();
     // Cut on silence only: a slow version still arriving is not a stall.
     let output = run_mega_transfer("mega-get", &[version_id, &temp_str]).await?;

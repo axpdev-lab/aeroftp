@@ -518,6 +518,10 @@ pub struct FakeMtpBackend {
     /// waits here when it starts, before it writes, and when it is done.
     #[cfg(test)]
     pub(crate) written_by_a_worker: Option<Arc<std::sync::Barrier>>,
+    /// The files `get_object` was asked to write, each with its folder's
+    /// metadata then, in the order asked.
+    #[cfg(test)]
+    pub(crate) written_to: Arc<std::sync::Mutex<Vec<(PathBuf, std::fs::Metadata)>>>,
 }
 
 impl FakeMtpBackend {
@@ -562,6 +566,8 @@ impl FakeMtpBackend {
             unplugged_half_way: false,
             #[cfg(test)]
             written_by_a_worker: None,
+            #[cfg(test)]
+            written_to: Arc::default(),
         }
     }
 }
@@ -657,6 +663,11 @@ impl MtpBackend for FakeMtpBackend {
             return Err(ProviderError::InvalidPath(
                 "cannot download a folder as a file".into(),
             ));
+        }
+        #[cfg(test)]
+        if let Some(Ok(folder)) = dest.path().parent().map(std::fs::metadata) {
+            let written = (dest.path().to_path_buf(), folder);
+            self.written_to.lock().unwrap().push(written);
         }
         let data = b"JPEG";
         #[cfg(test)]

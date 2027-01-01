@@ -2852,7 +2852,8 @@ impl StorageProvider for GoogleDriveProvider {
                  of its own to put in place of another file's"
             )));
         }
-        let staged = tempfile::NamedTempFile::new().map_err(ProviderError::IoError)?;
+        let staged =
+            crate::util::scratch::PrivateTemp::new("object").map_err(ProviderError::IoError)?;
         let staged_path = staged.path().to_string_lossy().to_string();
         self.download(from, &staged_path, None).await?;
         // `upload` finds the file at `to` by name and sends the content as a

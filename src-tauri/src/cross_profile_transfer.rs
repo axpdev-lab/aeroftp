@@ -12,7 +12,6 @@ use crate::sync_core::{refused_transfer, walk_path_key, WalkScope, WalkStep};
 use filetime::FileTime;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
-use tempfile::NamedTempFile;
 use tokio_util::sync::CancellationToken;
 
 /// Maximum BFS scan depth: consistent with CLI's MAX_SCAN_DEPTH.
@@ -115,7 +114,7 @@ pub enum CopyFileOutcome {
 ///
 /// Flow: source.download() -> temp file -> dest.upload()
 ///
-/// The temp file is automatically cleaned up when `NamedTempFile` is dropped.
+/// The temp file is in a folder no other user can enter, removed on drop.
 /// Parent directories on the destination are created if missing.
 ///
 /// When `dest` is an SFTP provider with key-based auth and a remote rsync
@@ -159,17 +158,15 @@ pub async fn copy_one_file_with_options(
     source_modified: Option<&str>,
     options: CrossProfileCopyOptions,
 ) -> Result<CopyFileOutcome, ProviderError> {
-    // Create a temp path that auto-deletes on drop. `into_temp_path` closes
-    // the file handle first, so the segmented helper can atomically rename
-    // over the path on every platform that supports the provider path.
-    let tmp = NamedTempFile::new()
-        .map_err(|e| ProviderError::TransferFailed(format!("temp file creation failed: {e}")))?;
-    let tmp = tmp.into_temp_path();
+    // Dropped at the end of the copy, however it ends.
+    let staging = crate::util::scratch::PrivateTemp::new("object")
+        .map_err(|e| ProviderError::TransferFailed(format!("temp folder creation failed: {e}")))?;
+    let tmp = staging.path();
     let tmp_path = tmp.to_string_lossy().to_string();
 
     download_source_to_temp(source, source_path, &tmp_path, &options).await?;
 
-    preserve_temp_mtime(&tmp, source_modified);
+    preserve_temp_mtime(tmp, source_modified);
 
     // Ensure every ancestor exists. One mkdir of the immediate parent fails
     // when that parent is itself missing (SFTP, FTPS, Filen, Koofr).
@@ -197,9 +194,7 @@ pub async fn copy_one_file_with_options(
     // destinations or when downcast/probe declines: in both cases we proceed
     // to the classic upload below.
     check_copy_cancel(&options.cancel_token)?;
-    if let Some(result) =
-        try_delta_transfer(dest, SyncDirection::Upload, tmp.as_ref(), dest_path).await
-    {
+    if let Some(result) = try_delta_transfer(dest, SyncDirection::Upload, tmp, dest_path).await {
         if result.used_delta {
             // Delta path completed the transfer; confirm the file is there.
             return confirm_destination_has_file(dest, dest_path)
@@ -1806,6 +1801,10 @@ mod tests {
         upload_calls: usize,
         create_only_calls: usize,
         stat_calls: usize,
+        /// The staged files an upload was given, and whether another user of
+        /// the computer could read each.
+        #[cfg(unix)]
+        staged: Vec<(String, bool)>,
     }
 
     #[derive(Clone, Copy)]
@@ -1830,6 +1829,8 @@ mod tests {
                 upload_calls: 0,
                 create_only_calls: 0,
                 stat_calls: 0,
+                #[cfg(unix)]
+                staged: Vec::new(),
             }
         }
     }
@@ -1880,7 +1881,10 @@ mod tests {
                     "source 409 AlreadyExists during download_checked".into(),
                 ));
             }
-            std::fs::write(local_path, b"hello").map_err(ProviderError::IoError)
+            // As a real provider does: a temporary beside it, then a rename.
+            crate::providers::atomic_write::write_whole(local_path, b"hello")
+                .await
+                .map_err(ProviderError::IoError)
         }
         async fn download_checked(
             &mut self,
@@ -1899,10 +1903,17 @@ mod tests {
         }
         async fn upload(
             &mut self,
-            _local_path: &str,
+            local_path: &str,
             _remote_path: &str,
             _progress: Option<Box<dyn Fn(u64, u64) + Send>>,
         ) -> Result<(), ProviderError> {
+            #[cfg(unix)]
+            self.staged.push((
+                local_path.to_string(),
+                crate::util::scratch::others_can_read(Path::new(local_path)),
+            ));
+            #[cfg(not(unix))]
+            let _ = local_path;
             self.upload_calls += 1;
             Ok(())
         }
@@ -1980,6 +1991,23 @@ mod tests {
             modified: None,
             is_dir: false,
         }
+    }
+
+    /// The file a copy stages had the permissions of any new file once its
+    /// download took its name, in a temporary folder everybody can enter.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_other_user_can_read_the_file_a_copy_stages() {
+        let mut source = CreateOnlyMock::new(CreateOnlyStatMode::NotFound, false, false);
+        let mut dest = CreateOnlyMock::new(CreateOnlyStatMode::NotSupported, false, false);
+        copy_one_file(&mut source, &mut dest, "/src/f.bin", "/dst/f.bin", None)
+            .await
+            .expect("the copy succeeds");
+        let [(path, readable)] = dest.staged.as_slice() else {
+            panic!("one upload: {:?}", dest.staged);
+        };
+        assert!(!readable, "another user could read {path}");
+        assert!(!std::path::Path::new(path).exists(), "{path} was left");
     }
 
     #[tokio::test]

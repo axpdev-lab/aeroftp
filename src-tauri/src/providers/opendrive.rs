@@ -1200,22 +1200,13 @@ impl OpenDriveProvider {
         to_path: &str,
         overwrite: bool,
     ) -> Result<(), ProviderError> {
-        let unique_suffix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|duration| duration.as_nanos())
-            .unwrap_or_default();
-        let temp_path = std::env::temp_dir()
-            .join(format!(
-                "aeroftp-opendrive-move-{}-{}.tmp",
-                std::process::id(),
-                unique_suffix
-            ))
-            .to_string_lossy()
-            .into_owned();
+        let temp =
+            crate::util::scratch::PrivateTemp::new("object").map_err(ProviderError::IoError)?;
+        let temp_path = temp.path().to_string_lossy().into_owned();
 
         self.download(from_path, &temp_path, None).await?;
         let upload_result = self.upload_file(&temp_path, to_path, None, overwrite).await;
-        let _ = tokio::fs::remove_file(&temp_path).await;
+        drop(temp);
         upload_result?;
         self.delete(from_path).await
     }
