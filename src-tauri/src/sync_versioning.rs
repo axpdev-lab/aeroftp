@@ -1040,7 +1040,7 @@ mod tests {
 
     /// A restore that cannot copy the version, or that finds the file changed
     /// when it is about to replace it, leaves that file as it is. Neither leaves
-    /// an unfinished copy, in the folder of the file or among the versions.
+    /// an unfinished copy in the folder of the file.
     #[test]
     fn a_restore_that_stops_leaves_the_file_and_no_unfinished_copy() {
         let mut wrong = Vec::new();
