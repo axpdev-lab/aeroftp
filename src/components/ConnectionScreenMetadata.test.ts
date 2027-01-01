@@ -306,6 +306,36 @@ describe('4shared and Swift share the modern QuickConnect columns', () => {
         expect((container.textContent ?? '').split('statusBar.filesInClear').length - 1).toBe(shown);
     });
 
+    const GUIDE_URL = 'https://www.blomp.com/apps/aeroftp/';
+    const guideLink = () => container.querySelector<HTMLAnchorElement>(`a[href="${GUIDE_URL}"]`);
+
+    it.each([
+        ['its auth URL', 'https://authenticate.blomp.com'],
+        ['the auth URL left to the preset default', ''],
+        ['the versioned auth URL of an rclone import', 'https://authenticate.blomp.com/v2.0'],
+    ])('shows the Blomp guide link with a copy button for the same URL: %s', async (_name, host) => {
+        profiles = [{ id: 'edited', name: 'Blomp account', port: 443, username: 'user@blomp.com',
+            protocol: 'swift', providerId: 'blomp', host } as ServerProfile];
+        await renderEditor();
+        const link = guideLink();
+        expect(link).not.toBeNull();
+        expect(link!.textContent).toContain('connection.providerGuide');
+        const copy = link!.parentElement!.querySelector('button');
+        expect(copy).not.toBeNull();
+        expect(copy!.getAttribute('aria-label')).toBe(`common.copy: ${GUIDE_URL}`);
+    });
+
+    it.each([
+        ['generic OpenStack Swift', { host: 'https://keystone.example.test' }],
+        ['Blomp repointed to another auth URL', { providerId: 'blomp', host: 'https://keystone.example.test' }],
+        ['preset-less Swift on Blomp auth URL (header shows SWIFT)', { host: 'https://authenticate.blomp.com' }],
+    ])('does not show the Blomp guide link on %s', async (_name, extra) => {
+        profiles = [{ id: 'edited', name: 'Account', port: 443, username: 'user',
+            protocol: 'swift', ...extra } as ServerProfile];
+        await renderEditor();
+        expect(guideLink()).toBeNull();
+    });
+
     it('keeps the advice while the overlay is on without a kind: nothing is saved for it', async () => {
         profiles = [{ id: 'edited', name: 'Account', port: 443, username: 'user', password: 'fixture-password', options: {},
             protocol: 'swift', providerId: 'blomp', host: 'https://authenticate.blomp.com' } as ServerProfile];

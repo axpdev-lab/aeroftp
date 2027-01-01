@@ -152,6 +152,7 @@
             "cancelEditing": "Atcelt rediģēšanu",
             "createAccount": "Izveidot kontu",
             "docs": "Dokumentācija",
+            "providerGuide": "{provider} ceļvedis",
             "fourshared": {
                 "backToExistingAccount": "Atpakaļ pie esoša konta",
                 "connectTo4shared": "Savienoties ar 4shared",

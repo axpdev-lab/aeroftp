@@ -152,6 +152,7 @@
             "cancelEditing": "Cancelar edición",
             "createAccount": "Crear conta",
             "docs": "Documentación",
+            "providerGuide": "Guía de {provider}",
             "fourshared": {
                 "backToExistingAccount": "Volver á conta existente",
                 "connectTo4shared": "Conectar a 4shared",

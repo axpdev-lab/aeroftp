@@ -68,6 +68,11 @@ const ALLOWED: &[(&str, usize, &str)] = &[
         "producer: Jottacloud `<modified>` to `modified`",
     ),
     (
+        "providers/koofr.rs",
+        1,
+        "Koofr public link creation and expiry dates (created and validTo), not file times",
+    ),
+    (
         "providers/s3.rs",
         3,
         "the clock of the server, not a file time: the `Date` of an answer, to tell a new copy from an old one, and the `Date` or `<ServerTime>` of a clock-skew refusal, to correct the signing time",

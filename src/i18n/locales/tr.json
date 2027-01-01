@@ -152,6 +152,7 @@
             "cancelEditing": "Düzenlemeyi İptal Et",
             "createAccount": "Hesap Oluştur",
             "docs": "Belgeler",
+            "providerGuide": "{provider} kılavuzu",
             "fourshared": {
                 "backToExistingAccount": "Mevcut hesaba dön",
                 "connectTo4shared": "4shared'a bağlan",

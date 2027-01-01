@@ -958,6 +958,7 @@ async fn gtc_cross_profile_sftp_to_s3_parallel_byte_identity_speed_band() {
                     download_segments:
                         ftp_client_gui_lib::transfer_settings::DownloadSegmentsRequest::Explicit(4),
                     cancel_token: CancellationToken::new(),
+                    create_only: false,
                 },
             )
             .await

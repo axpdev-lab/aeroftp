@@ -152,6 +152,7 @@
             "cancelEditing": "បោះបង់ការកែសម្រួល",
             "createAccount": "បង្កើតគណនី",
             "docs": "ឯកសារ",
+            "providerGuide": "ការណែនាំរបស់ {provider}",
             "fourshared": {
                 "backToExistingAccount": "ត្រឡប់ទៅគណនីដែលមានស្រាប់",
                 "connectTo4shared": "ភ្ជាប់ទៅ 4shared",

@@ -152,6 +152,7 @@
             "cancelEditing": "Kanselahin ang Pag-edit",
             "createAccount": "Lumikha ng Account",
             "docs": "Mga Dokumento",
+            "providerGuide": "Gabay ng {provider}",
             "fourshared": {
                 "backToExistingAccount": "Bumalik sa umiiral na account",
                 "connectTo4shared": "Kumonekta sa 4shared",

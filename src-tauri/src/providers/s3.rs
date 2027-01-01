@@ -3546,6 +3546,14 @@ impl S3Provider {
         })
     }
 
+    /// Detect Altare U3 (`u3.altare.global`, `altare-u3` preset) through the
+    /// shared host table, on a domain boundary and never a substring.
+    fn is_altare_u3_endpoint(&self) -> bool {
+        self.config.endpoint.as_deref().is_some_and(|endpoint| {
+            crate::bridge_shared::map_s3_provider_from_endpoint(endpoint.trim()) == "altare-u3"
+        })
+    }
+
     /// The service behind the endpoint when it keeps no object versions, `None`
     /// for every other endpoint. [`Self::reject_missing_versioning`] and
     /// `supports_versions` both read this, so a service cannot lose its
@@ -3559,6 +3567,7 @@ impl S3Provider {
     ///   `GetBucketVersioning` (Tier 0, 2026-11-06).
     /// - Neon lists one `null` version for every object, also after an
     ///   overwrite (2026-12-22), which reads as a history.
+    /// - Altare U3 does not offer file versions (Requested #308).
     fn service_without_versions(&self) -> Option<&'static str> {
         if self.is_mega_s4_endpoint() {
             Some("MEGA S4")
@@ -3568,6 +3577,8 @@ impl S3Provider {
             Some("Fastly Object Storage")
         } else if self.is_neon_endpoint() {
             Some("Neon Object Storage")
+        } else if self.is_altare_u3_endpoint() {
+            Some("Altare U3")
         } else {
             None
         }
@@ -27859,6 +27870,9 @@ mod tests {
                 "Neon",
                 " HTTPS://BR-X.STORAGE.C-1.US-EAST-1.AWS.NEON.TECH:443/ ",
             ),
+            ("Altare U3", "https://u3.altare.global"),
+            ("Altare U3", "u3.altare.global"),
+            ("Altare U3", " HTTPS://U3.ALTARE.GLOBAL:443/ "),
         ] {
             let mut provider = make_provider(Some(endpoint));
             assert!(!provider.supports_versions(), "{endpoint}");
@@ -27896,6 +27910,8 @@ mod tests {
         for endpoint in [
             "https://aws.neon.tech.example.com",
             "https://notaws.neon.tech",
+            "https://u3.altare.global.example",
+            "https://notaltare.global",
             "https://s3.us-east-1.amazonaws.com",
             "https://minio.example.com",
         ] {
@@ -27906,6 +27922,65 @@ mod tests {
                 matches!(result, Err(ProviderError::NotConnected)),
                 "{endpoint}: {result:?}"
             );
+        }
+    }
+
+    /// Altare U3 (`altare-u3`, `https://u3.altare.global`) has no file versions:
+    /// the capability flags are off and every direct version call refuses with
+    /// the exact `NotSupported` message before any network or connection check.
+    #[tokio::test]
+    async fn altare_u3_does_not_offer_or_serve_file_versions() {
+        let config = S3Config::from_provider_config(&super::super::ProviderConfig {
+            name: "Altare U3".to_string(),
+            provider_type: ProviderType::S3,
+            host: "https://u3.altare.global".to_string(),
+            port: None,
+            username: Some("GK-access".to_string()),
+            password: Some("secret".to_string()),
+            initial_path: None,
+            extra: std::collections::HashMap::from([
+                ("bucket".to_string(), "test-bucket".to_string()),
+                (
+                    "endpoint".to_string(),
+                    "https://u3.altare.global".to_string(),
+                ),
+                ("provider_id".to_string(), "altare-u3".to_string()),
+            ]),
+        })
+        .expect("Altare U3 S3 config");
+        let preset_provider = S3Provider::new(config).expect("Altare U3 provider");
+        assert!(!preset_provider.supports_versions());
+        assert!(!preset_provider.supports_version_delete());
+        assert!(!preset_provider.supports_version_restore());
+
+        for endpoint in [
+            Some("https://u3.altare.global"),
+            Some("u3.altare.global"),
+            Some("https://bucket.u3.altare.global"),
+        ] {
+            let mut provider = make_provider(endpoint);
+            assert!(provider.is_altare_u3_endpoint(), "{endpoint:?}");
+            assert!(!provider.supports_versions(), "{endpoint:?}");
+            assert!(!provider.supports_version_delete(), "{endpoint:?}");
+            assert!(!provider.supports_version_restore(), "{endpoint:?}");
+            for result in [
+                provider.list_versions("/a.txt").await.map(|_| ()),
+                provider.restore_version("/a.txt", "v1").await,
+                provider.delete_version("/a.txt", "v1").await,
+                provider
+                    .download_version("/a.txt", "v1", "/nonexistent/never-written.bin")
+                    .await,
+                provider.list_object_versions("/", true).await.map(|_| ()),
+                provider
+                    .empty_object_versions("/", true, true)
+                    .await
+                    .map(|_| ()),
+            ] {
+                assert!(
+                    matches!(&result, Err(ProviderError::NotSupported(m)) if m == "Altare U3 does not support object versioning"),
+                    "{endpoint:?}: {result:?}"
+                );
+            }
         }
     }
 

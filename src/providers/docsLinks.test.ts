@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { PROVIDER_CATALOG, PROVIDER_GRID } from '../components/providerCatalog';
-import { getProviderDocsUrl } from './docsLinks';
+import { getProviderDocsUrl, getProviderGuideUrl, PROVIDER_ID_TO_GUIDE } from './docsLinks';
+import { getProviderById } from './registry';
 
 describe('Quick Connect docs links', () => {
     // Methods with a docs page of their own, apart from the company's page.
@@ -48,5 +49,28 @@ describe('Quick Connect docs links', () => {
         expect(getProviderDocsUrl('coritan', 's3')).toBe('https://docs.aeroftp.app/providers/coritan');
         const tile = PROVIDER_GRID.find(t => t.logoId === 'coritan');
         expect(tile?.docsPath).toBe('providers/coritan');
+    });
+});
+
+describe('Provider guide links', () => {
+    it('resolves Blomp to its own AeroFTP page', () => {
+        expect(getProviderGuideUrl('blomp')).toBe('https://www.blomp.com/apps/aeroftp/');
+    });
+
+    it('returns undefined for unknown, missing or inherited keys', () => {
+        expect(getProviderGuideUrl('swift')).toBeUndefined();
+        expect(getProviderGuideUrl('unknown-provider')).toBeUndefined();
+        expect(getProviderGuideUrl(undefined)).toBeUndefined();
+        expect(getProviderGuideUrl(null)).toBeUndefined();
+        expect(getProviderGuideUrl('constructor')).toBeUndefined();
+        expect(getProviderGuideUrl('toString')).toBeUndefined();
+    });
+
+    it('maps only real registry preset ids and https URLs', () => {
+        expect(Object.keys(PROVIDER_ID_TO_GUIDE).length).toBeGreaterThan(0);
+        for (const [id, url] of Object.entries(PROVIDER_ID_TO_GUIDE)) {
+            expect(getProviderById(id), `${id} is not a registry preset`).toBeDefined();
+            expect(url.startsWith('https://'), `${url} is not https`).toBe(true);
+        }
     });
 });

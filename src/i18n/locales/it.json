@@ -317,6 +317,7 @@
             "cancelEditing": "Annulla Modifica",
             "createAccount": "Crea Account",
             "docs": "Docs",
+            "providerGuide": "Guida di {provider}",
             "oauth": {
                 "quickConnectNextTime": "Connessione rapida la prossima volta",
                 "signInWith": "Accedi con {provider}",

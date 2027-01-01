@@ -316,6 +316,114 @@ pub(crate) async fn upload_one_file(
     Ok(())
 }
 
+async fn execute_cross_profile_entries_with(
+    source_provider: &mut dyn crate::providers::StorageProvider,
+    dest_provider: &mut dyn crate::providers::StorageProvider,
+    entries: &[crate::cross_profile_transfer::CrossProfileTransferEntry],
+    source_name: &str,
+    dest_name: &str,
+    skip_existing: bool,
+) -> Result<Value, String> {
+    use crate::cross_profile_transfer::{
+        copy_one_file, copy_one_file_if_absent, skip_existing_decision, CopyFileOutcome,
+        SkipExistingDecision,
+    };
+
+    let mut transferred = 0u64;
+    let mut skipped = 0u64;
+    let mut failed = 0u64;
+    let mut errors: Vec<String> = Vec::new();
+
+    for entry in entries {
+        let mut create_only = false;
+        if skip_existing {
+            match skip_existing_decision(
+                source_provider.mtime_precision(),
+                &mut *dest_provider,
+                &entry.dest_path,
+                entry,
+            )
+            .await
+            {
+                Ok(SkipExistingDecision::Skip) => {
+                    skipped += 1;
+                    continue;
+                }
+                Ok(SkipExistingDecision::Copy) => {}
+                Ok(SkipExistingDecision::CreateOnly) => {
+                    create_only = true;
+                }
+                Err(e) => {
+                    failed += 1;
+                    if errors.len() < 5 {
+                        errors.push(format!(
+                            "{}: {}",
+                            entry.display_name,
+                            crate::cross_profile_transfer::skip_existing_probe_message(
+                                &entry.dest_path,
+                                &e,
+                            )
+                        ));
+                    }
+                    continue;
+                }
+            }
+        }
+        if create_only {
+            match copy_one_file_if_absent(&mut *source_provider, &mut *dest_provider, entry).await {
+                Ok(CopyFileOutcome::Copied) => transferred += 1,
+                Ok(CopyFileOutcome::SkippedExisting) => skipped += 1,
+                Err(e) => {
+                    failed += 1;
+                    if errors.len() < 5 {
+                        errors.push(format!("{}: {}", entry.display_name, e));
+                    }
+                }
+            }
+            continue;
+        }
+        match copy_one_file(
+            &mut *source_provider,
+            &mut *dest_provider,
+            &entry.source_path,
+            &entry.dest_path,
+            entry.modified.as_deref(),
+        )
+        .await
+        {
+            Ok(()) => transferred += 1,
+            Err(e) => {
+                failed += 1;
+                if errors.len() < 5 {
+                    errors.push(format!("{}: {}", entry.display_name, e));
+                }
+            }
+        }
+    }
+
+    if let Err(err) = source_provider.disconnect().await {
+        eprintln!(
+            "ai_tools: failed to disconnect source provider after execute: {}",
+            err
+        );
+    }
+    if let Err(err) = dest_provider.disconnect().await {
+        eprintln!(
+            "ai_tools: failed to disconnect destination provider after execute: {}",
+            err
+        );
+    }
+
+    Ok(json!({
+        "source": source_name,
+        "destination": dest_name,
+        "transferred": transferred,
+        "skipped": skipped,
+        "failed": failed,
+        "errors": errors,
+    }))
+}
+
 pub async fn dispatch_gui_tool(
     ctx: &dyn crate::ai_core::tools::ToolCtx,
     tool_name: &str,
@@ -458,7 +566,7 @@ pub async fn dispatch_gui_tool(
         "cross_profile_transfer" => {
 
             use crate::cross_profile_transfer::{
-                copy_one_file, plan_transfer, should_skip_existing, CrossProfileTransferRequest,
+                plan_transfer, CrossProfileTransferRequest,
             };
 
             let source_server_query = get_str_s(args, "source_server")?;
@@ -548,11 +656,6 @@ pub async fn dispatch_gui_tool(
             }
 
             // Execute
-            let mut transferred = 0u64;
-            let mut skipped = 0u64;
-            let mut failed = 0u64;
-            let mut errors: Vec<String> = Vec::new();
-
             let directories_result = crate::cross_profile_transfer::ensure_planned_directories(
                 dest_provider.as_mut(), &plan.directories,
                 || ctx.cancel_token().is_some_and(|token| token.is_cancelled()),
@@ -562,55 +665,15 @@ pub async fn dispatch_gui_tool(
                 let _ = dest_provider.disconnect().await;
                 return Err(error.to_string());
             }
-            for entry in &plan.entries {
-                if skip_existing {
-                    if let Ok(true) =
-                        should_skip_existing(source_provider.mtime_precision(), dest_provider.as_mut(), &entry.dest_path, entry).await
-                    {
-                        skipped += 1;
-                        continue;
-                    }
-                }
-                match copy_one_file(
-                    source_provider.as_mut(),
-                    dest_provider.as_mut(),
-                    &entry.source_path,
-                    &entry.dest_path,
-                    entry.modified.as_deref(),
-                )
-                .await
-                {
-                    Ok(()) => transferred += 1,
-                    Err(e) => {
-                        failed += 1;
-                        if errors.len() < 5 {
-                            errors.push(format!("{}: {}", entry.display_name, e));
-                        }
-                    }
-                }
-            }
-
-            if let Err(err) = source_provider.disconnect().await {
-                eprintln!(
-                    "ai_tools: failed to disconnect source provider after execute: {}",
-                    err
-                );
-            }
-            if let Err(err) = dest_provider.disconnect().await {
-                eprintln!(
-                    "ai_tools: failed to disconnect destination provider after execute: {}",
-                    err
-                );
-            }
-
-            Ok(json!({
-                "source": source_server.name,
-                "destination": dest_server.name,
-                "transferred": transferred,
-                "skipped": skipped,
-                "failed": failed,
-                "errors": errors,
-            }))
+            execute_cross_profile_entries_with(
+                source_provider.as_mut(),
+                dest_provider.as_mut(),
+                &plan.entries,
+                &source_server.name,
+                &dest_server.name,
+                skip_existing,
+            )
+            .await
 
         }
         "preview_edit" => {
@@ -1885,6 +1948,304 @@ mod tests {
             "{text}"
         );
         assert_eq!(p.files.get("/t.txt").map(Vec::as_slice), Some(&b"old"[..]));
+    }
+
+    mod cross_profile_skip_tests {
+        use crate::cross_profile_transfer::CrossProfileTransferEntry;
+        use crate::providers::{ProviderError, RemoteEntry, StorageProvider};
+        use std::collections::HashMap;
+
+        struct GuiProbeProvider {
+            stat_errors: HashMap<String, fn() -> ProviderError>,
+            existing: HashMap<String, RemoteEntry>,
+            uploads: Vec<String>,
+            downloads: usize,
+            disconnected: bool,
+            supports_create_only: bool,
+            create_only_conflict: bool,
+            create_only_calls: usize,
+            fail_download_already_exists: bool,
+        }
+
+        impl GuiProbeProvider {
+            fn new() -> Self {
+                Self {
+                    stat_errors: HashMap::new(),
+                    existing: HashMap::new(),
+                    uploads: Vec::new(),
+                    downloads: 0,
+                    disconnected: false,
+                    supports_create_only: false,
+                    create_only_conflict: false,
+                    create_only_calls: 0,
+                    fail_download_already_exists: false,
+                }
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl StorageProvider for GuiProbeProvider {
+            fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+                self
+            }
+            fn provider_type(&self) -> crate::providers::ProviderType {
+                crate::providers::ProviderType::Sftp
+            }
+            fn display_name(&self) -> String {
+                "gui-probe".into()
+            }
+            async fn connect(&mut self) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn disconnect(&mut self) -> Result<(), ProviderError> {
+                self.disconnected = true;
+                Ok(())
+            }
+            fn is_connected(&self) -> bool {
+                !self.disconnected
+            }
+            async fn list(&mut self, _path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
+                Ok(Vec::new())
+            }
+            async fn pwd(&mut self) -> Result<String, ProviderError> {
+                Ok("/".into())
+            }
+            async fn cd(&mut self, _path: &str) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn cd_up(&mut self) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn download(
+                &mut self,
+                _remote_path: &str,
+                local_path: &str,
+                _progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+            ) -> Result<(), ProviderError> {
+                self.downloads += 1;
+                if self.fail_download_already_exists {
+                    return Err(ProviderError::AlreadyExists(
+                        "gui source 409 AlreadyExists".into(),
+                    ));
+                }
+                std::fs::write(local_path, b"hello").map_err(ProviderError::IoError)
+            }
+            async fn download_checked(
+                &mut self,
+                remote_path: &str,
+                local_path: &str,
+                _size_hint: Option<u64>,
+                on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+            ) -> Result<(), ProviderError> {
+                self.download(remote_path, local_path, on_progress).await
+            }
+            async fn download_to_bytes(
+                &mut self,
+                _remote_path: &str,
+            ) -> Result<Vec<u8>, ProviderError> {
+                Ok(b"hello".to_vec())
+            }
+            async fn upload(
+                &mut self,
+                _local_path: &str,
+                remote_path: &str,
+                _progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+            ) -> Result<(), ProviderError> {
+                self.uploads.push(remote_path.to_string());
+                Ok(())
+            }
+            fn supports_upload_if_absent(&self) -> bool {
+                self.supports_create_only
+            }
+            async fn upload_if_absent(
+                &mut self,
+                _local_path: &str,
+                remote_path: &str,
+                _progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+            ) -> Result<(), ProviderError> {
+                self.create_only_calls += 1;
+                if self.create_only_conflict {
+                    Err(ProviderError::AlreadyExists(remote_path.into()))
+                } else {
+                    Ok(())
+                }
+            }
+            async fn mkdir(&mut self, _path: &str) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn delete(&mut self, _path: &str) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn rmdir(&mut self, _path: &str) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn rmdir_recursive(&mut self, _path: &str) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn rename(&mut self, _from: &str, _to: &str) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn stat(&mut self, path: &str) -> Result<RemoteEntry, ProviderError> {
+                if let Some(make_err) = self.stat_errors.get(path) {
+                    return Err(make_err());
+                }
+                if let Some(existing) = self.existing.get(path) {
+                    return Ok(existing.clone());
+                }
+                if self.uploads.iter().any(|p| p == path) {
+                    return Ok(RemoteEntry::file("f".into(), path.into(), 5));
+                }
+                Err(ProviderError::NotFound(path.into()))
+            }
+            async fn size(&mut self, path: &str) -> Result<u64, ProviderError> {
+                Ok(self.stat(path).await?.size)
+            }
+            async fn exists(&mut self, _path: &str) -> Result<bool, ProviderError> {
+                Ok(true)
+            }
+            async fn keep_alive(&mut self) -> Result<(), ProviderError> {
+                Ok(())
+            }
+            async fn server_info(&mut self) -> Result<String, ProviderError> {
+                Ok("gui-probe".into())
+            }
+        }
+
+        fn entry(src: &str, dst: &str) -> CrossProfileTransferEntry {
+            CrossProfileTransferEntry {
+                source_path: src.into(),
+                dest_path: dst.into(),
+                display_name: dst.rsplit('/').next().unwrap_or(dst).to_string(),
+                size: 5,
+                modified: None,
+                is_dir: false,
+            }
+        }
+
+        #[tokio::test]
+        async fn gui_cross_profile_probe_error_fails_file_and_continues() {
+            let entries = vec![
+                entry("/src/a.txt", "/dst/a.txt"),
+                entry("/src/b.txt", "/dst/b.txt"),
+                entry("/src/c.txt", "/dst/c.txt"),
+                entry("/src/d.txt", "/dst/d.txt"),
+            ];
+            let mut src = GuiProbeProvider::new();
+            let mut dst = GuiProbeProvider::new();
+            dst.stat_errors.insert("/dst/a.txt".into(), || {
+                ProviderError::PermissionDenied("gui-acl-denied-exact".into())
+            });
+            dst.existing.insert(
+                "/dst/c.txt".into(),
+                RemoteEntry::file("c.txt".into(), "/dst/c.txt".into(), 5),
+            );
+            dst.stat_errors.insert("/dst/d.txt".into(), || {
+                ProviderError::ServerError("gui-server-500-exact".into())
+            });
+
+            let result = super::super::execute_cross_profile_entries_with(
+                &mut src, &mut dst, &entries, "src-name", "dst-name", true,
+            )
+            .await
+            .expect("per-file probe errors are reported in JSON");
+
+            assert_eq!(result["source"], serde_json::json!("src-name"));
+            assert_eq!(result["destination"], serde_json::json!("dst-name"));
+            assert_eq!(result["failed"], serde_json::json!(2));
+            assert_eq!(result["transferred"], serde_json::json!(1));
+            assert_eq!(result["skipped"], serde_json::json!(1));
+            let errors = result["errors"].as_array().expect("errors array");
+            assert_eq!(errors.len(), 2);
+            let e0 = errors[0].as_str().unwrap_or_default();
+            assert!(
+                e0.contains("a.txt") && e0.contains("gui-acl-denied-exact"),
+                "{e0}"
+            );
+            assert!(e0.contains("/dst/a.txt"), "{e0}");
+            let e1 = errors[1].as_str().unwrap_or_default();
+            assert!(
+                e1.contains("d.txt") && e1.contains("gui-server-500-exact"),
+                "{e1}"
+            );
+
+            assert_eq!(
+                dst.uploads,
+                vec!["/dst/b.txt".to_string()],
+                "failed probe files never upload; NotFound file does"
+            );
+            assert_eq!(src.downloads, 1);
+            assert!(src.disconnected && dst.disconnected);
+
+            // Control: skip_existing = false ignores probe failures and copies.
+            let mut src2 = GuiProbeProvider::new();
+            let mut dst2 = GuiProbeProvider::new();
+            let result2 = super::super::execute_cross_profile_entries_with(
+                &mut src2, &mut dst2, &entries, "src-name", "dst-name", false,
+            )
+            .await
+            .expect("skip_existing false copies without probing");
+            assert_eq!(result2["transferred"], serde_json::json!(4));
+            assert_eq!(result2["failed"], serde_json::json!(0));
+            assert_eq!(dst2.uploads.len(), 4);
+        }
+
+        #[tokio::test]
+        async fn gui_cross_profile_create_only_conflict_skips_without_overwrite() {
+            let entries = vec![
+                entry("/src/a.txt", "/dst/a.txt"),
+                entry("/src/b.txt", "/dst/b.txt"),
+            ];
+            let mut src = GuiProbeProvider::new();
+            let mut dst = GuiProbeProvider::new();
+            dst.stat_errors.insert("/dst/a.txt".into(), || {
+                ProviderError::NotSupported("cannot prove absence".into())
+            });
+            dst.supports_create_only = true;
+            dst.create_only_conflict = true;
+
+            let result = super::super::execute_cross_profile_entries_with(
+                &mut src, &mut dst, &entries, "src-name", "dst-name", true,
+            )
+            .await
+            .expect("create-only conflict is a skip");
+
+            assert_eq!(result["skipped"], serde_json::json!(1));
+            assert_eq!(result["transferred"], serde_json::json!(1));
+            assert_eq!(result["failed"], serde_json::json!(0));
+            assert_eq!(dst.create_only_calls, 1);
+            assert_eq!(
+                dst.uploads,
+                vec!["/dst/b.txt".to_string()],
+                "zero overwriting upload calls for the conflicted file"
+            );
+        }
+
+        #[tokio::test]
+        async fn gui_cross_profile_source_already_exists_fails_cleanly() {
+            let entries = vec![entry("/src/a.txt", "/dst/a.txt")];
+            let mut src = GuiProbeProvider::new();
+            src.fail_download_already_exists = true;
+            let mut dst = GuiProbeProvider::new();
+            dst.stat_errors.insert("/dst/a.txt".into(), || {
+                ProviderError::NotSupported("cannot prove absence".into())
+            });
+            dst.supports_create_only = true;
+
+            let result = super::super::execute_cross_profile_entries_with(
+                &mut src, &mut dst, &entries, "src-name", "dst-name", true,
+            )
+            .await
+            .expect("source failure recorded per file");
+
+            assert_eq!(result["failed"], serde_json::json!(1));
+            assert_eq!(result["skipped"], serde_json::json!(0));
+            assert_eq!(result["transferred"], serde_json::json!(0));
+            let errors = result["errors"].as_array().expect("errors array");
+            let msg = errors[0].as_str().unwrap_or_default();
+            assert!(msg.contains("gui source 409 AlreadyExists"), "{msg}");
+            assert!(dst.uploads.is_empty(), "upload never called");
+            assert_eq!(dst.create_only_calls, 0, "upload_if_absent never called");
+        }
     }
 }
 

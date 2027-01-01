@@ -24,6 +24,10 @@ describe('swift auth URL identity', () => {
         expect(isBlompAuthUrl(BLOMP_AUTH_URL)).toBe(true);
         expect(isBlompAuthUrl(`${BLOMP_AUTH_URL}/`)).toBe(true);
         expect(isBlompAuthUrl(` ${BLOMP_AUTH_URL.toUpperCase()} `)).toBe(true);
+        // rclone writes the Keystone version in the URL, and its import keeps it.
+        expect(isBlompAuthUrl(`${BLOMP_AUTH_URL}/v2.0`)).toBe(true);
+        expect(isBlompAuthUrl(`${BLOMP_AUTH_URL}/v2.0/`)).toBe(true);
+        expect(isBlompAuthUrl(`${BLOMP_AUTH_URL}/v2.0/tokens`)).toBe(true);
     });
 
     it('does not claim a private OpenStack is the preset', () => {
@@ -32,6 +36,14 @@ describe('swift auth URL identity', () => {
         expect(isBlompAuthUrl(undefined)).toBe(false);
         // A hostname that merely contains the preset's is a different service.
         expect(isBlompAuthUrl('https://authenticate.blomp.com.evil.test')).toBe(false);
+        expect(isBlompAuthUrl('https://authenticate.blomp.com.evil.test/v2.0')).toBe(false);
+        expect(isBlompAuthUrl('https://keystone.internal.example/v2.0')).toBe(false);
+        expect(isBlompAuthUrl(`${BLOMP_AUTH_URL}/other/v2.0`)).toBe(false);
+        // The backend (`keystone_v2_tokens_url` in swift.rs) strips the version only in
+        // this exact form, so any other spelling posts to a different token URL.
+        expect(isBlompAuthUrl(`${BLOMP_AUTH_URL}/V2.0`)).toBe(false);
+        expect(isBlompAuthUrl(`${BLOMP_AUTH_URL}/v2.0/Tokens`)).toBe(false);
+        expect(isBlompAuthUrl(`${BLOMP_AUTH_URL}//v2.0`)).toBe(false);
     });
 
     /** The tile carried no id, so picking Blomp from the protocol grid and

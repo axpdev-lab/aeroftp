@@ -152,6 +152,7 @@
             "cancelEditing": "取消编辑",
             "createAccount": "创建账户",
             "docs": "文档",
+            "providerGuide": "{provider} 指南",
             "fourshared": {
                 "backToExistingAccount": "返回已有账户",
                 "connectTo4shared": "连接到 4shared",

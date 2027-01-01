@@ -82,6 +82,18 @@ export function formatShareExpiry(expiresAt: string, locale: string): string {
   return new Date(expiresAt).toLocaleString(locale);
 }
 
+// Provider-supplied text must not become a WebView navigation target by default.
+// Keep the row and its revoke action even when the URL cannot be opened.
+function isWebShareUrl(value: string): boolean {
+  if (!/^https?:\/\//i.test(value)) return false;
+  try {
+    const { protocol } = new URL(value);
+    return protocol === 'https:' || protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
 export function ShareLinkModal({ path, isDir, fileName, providerName, providerIcon, onClose }: ShareLinkModalProps) {
   const t = useTranslation();
   const modalDrag = useDraggableModal();
@@ -389,15 +401,17 @@ export function ShareLinkModal({ path, isDir, fileName, providerName, providerIc
                         >
                           {manageCopiedId === link.id ? <Check size={12} /> : <Copy size={12} />}
                         </button>
-                        <a
-                          href={link.url}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="p-1.5 rounded hover:bg-gray-200 dark:hover:bg-gray-600 text-gray-500"
-                          title={t('common.open')}
-                        >
-                          <ExternalLink size={12} />
-                        </a>
+                        {isWebShareUrl(link.url) && (
+                          <a
+                            href={link.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="p-1.5 rounded hover:bg-gray-200 dark:hover:bg-gray-600 text-gray-500"
+                            title={t('common.open')}
+                          >
+                            <ExternalLink size={12} />
+                          </a>
+                        )}
                       </div>
 
                       {/* Metadata row */}

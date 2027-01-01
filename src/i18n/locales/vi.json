@@ -152,6 +152,7 @@
             "cancelEditing": "Hủy chỉnh sửa",
             "createAccount": "Tạo tài khoản",
             "docs": "Tài liệu",
+            "providerGuide": "Hướng dẫn của {provider}",
             "fourshared": {
                 "backToExistingAccount": "Quay lại tài khoản hiện có",
                 "connectTo4shared": "Kết nối đến 4shared",

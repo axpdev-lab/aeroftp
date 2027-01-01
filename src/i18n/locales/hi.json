@@ -152,6 +152,7 @@
             "cancelEditing": "संपादन रद्द करें",
             "createAccount": "खाता बनाएं",
             "docs": "दस्तावेज़",
+            "providerGuide": "{provider} की गाइड",
             "fourshared": {
                 "backToExistingAccount": "मौजूदा खाते पर वापस जाएँ",
                 "connectTo4shared": "4shared से कनेक्ट करें",

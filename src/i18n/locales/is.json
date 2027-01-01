@@ -152,6 +152,7 @@
             "cancelEditing": "Hætta við breytingar",
             "createAccount": "Búa til aðgang",
             "docs": "Skjöl",
+            "providerGuide": "Leiðbeiningar frá {provider}",
             "fourshared": {
                 "backToExistingAccount": "Til baka í fyrirliggjandi reikning",
                 "connectTo4shared": "Tengjast 4shared",

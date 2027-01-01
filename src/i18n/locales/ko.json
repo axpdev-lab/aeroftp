@@ -152,6 +152,7 @@
             "cancelEditing": "편집 취소",
             "createAccount": "계정 만들기",
             "docs": "문서",
+            "providerGuide": "{provider} 가이드",
             "fourshared": {
                 "backToExistingAccount": "기존 계정으로 돌아가기",
                 "connectTo4shared": "4shared에 연결",
