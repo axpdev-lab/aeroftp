@@ -6447,9 +6447,9 @@ pub fn export_rclone(
                 // marker, instead of constructing a DELETE for `<key>//`.
                 body.push_str("directory_markers = true\n");
                 notes.push_str(
-                    "# Keep directory_markers enabled so rclone can find and delete empty AeroFTP folders.\n\
-                     # It can slow uploads of many small files. For benchmarks without empty folders,\n\
-                     # set directory_markers = false only in a temporary copy of this file.\n",
+                    "# Keep directory_markers enabled so rclone can delete empty AeroFTP folders.\n\
+                     # This can add a request per uploaded file. If you do not need empty folders,\n\
+                     # use --s3-directory-markers=false on that rclone copy command only.\n",
                 );
                 // A stored alias (`fastly-object-storage`, `backblaze-b2`) exports
                 // as its preset, with the preset's region and addressing.
@@ -16224,6 +16224,45 @@ token = {\"access_token\":\"acc\",\"token_type\":\"Zoho-oauthtoken\",\"refresh_t
         );
     }
 
+    fn assert_s3_marker_advice(config: &str, names: &[&str]) {
+        let flag = "--s3-directory-markers=false";
+        let sections = parse_rclone_conf(config);
+        for &name in names {
+            let (notes, body) = notes_and_body(config, name);
+            assert!(body.contains(&"directory_markers = true"));
+            assert_eq!(sections[name]["directory_markers"], "true");
+            let note = notes.join("\n");
+            assert!(note.contains("Keep directory_markers enabled"));
+            assert!(note.contains("can add a request per uploaded file"));
+            assert!(
+                note.contains("use --s3-directory-markers=false on that rclone copy command only")
+            );
+        }
+        // Each flag is accounted for by a comment immediately above an S3 section.
+        assert_eq!(config.matches(flag).count(), names.len());
+        assert!(!config.contains("temporary copy"));
+        assert!(!config.contains("directory_markers = false"));
+    }
+
+    #[test]
+    fn test_export_directory_marker_advice_is_scoped_to_s3() {
+        let servers = [
+            export_server("first", "s3", None),
+            export_server("plain", "ftp", None),
+            export_server("second", "s3", None),
+        ];
+        let (_, config) = export_to_string(&servers, "mixed-markers");
+        assert_s3_marker_advice(&config, &["first", "second"]);
+        let sections = parse_rclone_conf(&config);
+        assert_eq!(sections["plain"]["type"], "ftp");
+        assert!(!sections["plain"].contains_key("directory_markers"));
+        let (notes, body) = notes_and_body(&config, "plain");
+        assert!(!notes
+            .iter()
+            .chain(&body)
+            .any(|line| line.contains("directory_markers")));
+    }
+
     #[test]
     fn test_export_backblaze_s3_uses_supported_rclone_provider() {
         let dir = tempfile::tempdir().unwrap();
@@ -16243,19 +16282,7 @@ token = {\"access_token\":\"acc\",\"token_type\":\"Zoho-oauthtoken\",\"refresh_t
             let config = std::fs::read_to_string(path).unwrap();
             assert!(config.contains("provider = Other\n"));
             assert!(!config.contains("provider = Backblaze"));
-            let (notes, body) = notes_and_body(&config, "b2-s3");
-            assert!(body.contains(&"directory_markers = true"));
-            let note = notes.join("\n");
-            assert!(note.contains("Keep directory_markers enabled"));
-            assert!(note.contains("slow uploads of many small files"));
-            assert!(note.contains("temporary copy"));
-            let sections = parse_rclone_conf(&config);
-            assert_eq!(
-                sections["b2-s3"]
-                    .get("directory_markers")
-                    .map(String::as_str),
-                Some("true")
-            );
+            assert_s3_marker_advice(&config, &["b2-s3"]);
             assert!(config.contains("s3.eu-central-003.backblazeb2.com"));
         }
     }

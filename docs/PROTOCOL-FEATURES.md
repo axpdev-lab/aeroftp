@@ -231,9 +231,19 @@ invisible to HEAD, so an upload into its name still answers 500. That 500 is
 the upload itself. Delete the stale file in Filen, and clear it from the
 Filen Desktop cache, before trying again.
 
-S3 profiles exported to rclone enable `directory_markers = true`. For older
-exports or independently configured remotes, enable that setting in the S3
-backend section or pass `--s3-directory-markers`:
+AeroFTP exports S3 profiles with `directory_markers = true`. The extra
+requests rclone can make to check for markers may slow down uploads of
+many small files. If you do not need to preserve empty folders, you can
+skip these checks for a single upload.
+
+```sh
+rclone copy ./files "remote:bucket/uploads" --s3-directory-markers=false
+```
+
+The flag applies only to this command and leaves the exported file unchanged.
+Keep markers enabled for `rclone purge` so it can remove the folder itself.
+For older exports or independently configured remotes, enable the setting
+in the S3 backend section or pass `--s3-directory-markers` as shown below.
 
 ```sh
 rclone purge "remote:bucket/scratch-folder" --s3-directory-markers
