@@ -152,6 +152,7 @@
             "cancelEditing": "Prekliči urejanje",
             "createAccount": "Ustvari račun",
             "docs": "Dokumentacija",
+            "providerGuide": "Vodnik: {provider}",
             "fourshared": {
                 "backToExistingAccount": "Nazaj na obstoječi račun",
                 "connectTo4shared": "Poveži se na 4shared",

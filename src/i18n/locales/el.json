@@ -152,6 +152,7 @@
             "cancelEditing": "Ακύρωση Επεξεργασίας",
             "createAccount": "Δημιουργία λογαριασμού",
             "docs": "Τεκμηρίωση",
+            "providerGuide": "Οδηγός του {provider}",
             "fourshared": {
                 "backToExistingAccount": "Επιστροφή στον υπάρχοντα λογαριασμό",
                 "connectTo4shared": "Σύνδεση στο 4shared",

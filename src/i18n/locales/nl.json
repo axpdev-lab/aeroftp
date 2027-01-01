@@ -152,6 +152,7 @@
             "cancelEditing": "Bewerken annuleren",
             "createAccount": "Account aanmaken",
             "docs": "Documentatie",
+            "providerGuide": "Handleiding van {provider}",
             "fourshared": {
                 "backToExistingAccount": "Terug naar bestaand account",
                 "connectTo4shared": "Verbinden met 4shared",

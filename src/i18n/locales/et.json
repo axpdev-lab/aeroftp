@@ -152,6 +152,7 @@
             "cancelEditing": "Tühista muutmine",
             "createAccount": "Loo konto",
             "docs": "Dokumendid",
+            "providerGuide": "{provider} juhend",
             "fourshared": {
                 "backToExistingAccount": "Tagasi olemasoleva konto juurde",
                 "connectTo4shared": "Ühenda 4shared-ga",

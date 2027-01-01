@@ -152,6 +152,7 @@
             "cancelEditing": "Bearbeitung abbrechen",
             "createAccount": "Konto erstellen",
             "docs": "Dokumentation",
+            "providerGuide": "Anleitung von {provider}",
             "fourshared": {
                 "backToExistingAccount": "Zurück zum bestehenden Konto",
                 "connectTo4shared": "Mit 4shared verbinden",

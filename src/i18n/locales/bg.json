@@ -152,6 +152,7 @@
             "cancelEditing": "Отказ от редактиране",
             "createAccount": "Създай акаунт",
             "docs": "Документация",
+            "providerGuide": "Ръководство на {provider}",
             "fourshared": {
                 "backToExistingAccount": "Обратно към съществуващ акаунт",
                 "connectTo4shared": "Свързване с 4shared",

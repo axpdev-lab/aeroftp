@@ -152,6 +152,7 @@
             "cancelEditing": "編集をキャンセル",
             "createAccount": "アカウントを作成",
             "docs": "ドキュメント",
+            "providerGuide": "{provider} のガイド",
             "fourshared": {
                 "backToExistingAccount": "既存のアカウントに戻る",
                 "connectTo4shared": "4shared に接続",

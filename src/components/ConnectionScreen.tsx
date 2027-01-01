@@ -61,9 +61,9 @@ import { AlertDialog } from './Dialogs';
 import { IconPickerDialog } from './IconPickerDialog';
 import { optionsAcrossSshSwitch, presetFitsProtocol, storedPresetForSave, SWITCHABLE_PROTOCOLS } from '../utils/protocolSwitch';
 import { getProviderById, resolveS3Endpoint, resolveProfileS3Location, presetDefaultS3Region, parseS3EndpointParams, s3PresetCredentialLabel, ProviderConfig } from '../providers';
-import { isBlompAuthUrl, swiftOptionsForAuthUrl } from './swiftAuthUrl';
+import { isBlompAuthUrl, swiftOptionsForAuthUrl, swiftServerOrPresetDefault } from './swiftAuthUrl';
 import { credentialShapePresetId } from './credentialShapePreset';
-import { getProviderDocsUrl, PROVIDER_DOCS_INDEX } from '../providers/docsLinks';
+import { getProviderDocsUrl, getProviderGuideUrl, PROVIDER_DOCS_INDEX } from '../providers/docsLinks';
 import { resolvePresetText } from '../providers/presetText';
 import { supportedServerVersion } from '../providers/serverVersions';
 import { fieldPatternIssue } from '../providers/fieldValidation';
@@ -4071,7 +4071,15 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
         const docsUrl = getProviderDocsUrl(modeHeader?.providerId || selectedProviderId || pid, protocol)
             || headerProv?.helpUrl
             || PROVIDER_DOCS_INDEX;
-        return { LogoComponent, providerName, shortDesc, cardDesc, showCardBadge, docsUrl, serverVersion: supportedServerVersion(logoId) };
+        // The provider's own page about AeroFTP, when it publishes one.
+        // Blomp's guide belongs to its auth URL: a Blomp form repointed to
+        // another Keystone keeps its preset id until save, and must not link it.
+        const guideProviderId = modeHeader?.providerId || selectedProviderId || pid;
+        const guideUrl = guideProviderId === 'blomp'
+            && !isBlompAuthUrl(swiftServerOrPresetDefault(connectionParams.server, guideProviderId))
+            ? undefined
+            : getProviderGuideUrl(guideProviderId);
+        return { LogoComponent, providerName, shortDesc, cardDesc, showCardBadge, docsUrl, guideUrl, serverVersion: supportedServerVersion(logoId) };
     })();
 
     return (
@@ -4100,7 +4108,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                 })()}
                             </div>
                             {(() => {
-                                const { LogoComponent, providerName, docsUrl } = qcHeader;
+                                const { LogoComponent, providerName, docsUrl, guideUrl } = qcHeader;
                                 if (!LogoComponent && !providerName) return null;
                                 return (
                                     <div className="flex flex-col items-end gap-0.5">
@@ -4121,6 +4129,20 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                                 </a>
                                                 <CopyLinkButton url={docsUrl} />
                                             </span>
+                                            {guideUrl && (
+                                                <span className="inline-flex items-center shrink-0">
+                                                    <a
+                                                        href={guideUrl}
+                                                        target="_blank"
+                                                        rel="noopener noreferrer"
+                                                        className="inline-flex items-center gap-1 text-xs text-blue-500 hover:text-blue-600 dark:text-blue-400 dark:hover:text-blue-300"
+                                                    >
+                                                        <ExternalLink size={10} />
+                                                        {t('connection.providerGuide', { provider: providerName })}
+                                                    </a>
+                                                    <CopyLinkButton url={guideUrl} />
+                                                </span>
+                                            )}
                                             {LogoComponent && <LogoComponent size={20} />}
                                             <span className="font-medium">{providerName}</span>
                                             {qcHeader.serverVersion && (

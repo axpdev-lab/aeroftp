@@ -152,6 +152,7 @@
             "cancelEditing": "Szerkesztés megszakítása",
             "createAccount": "Fiók létrehozása",
             "docs": "Dokumentáció",
+            "providerGuide": "{provider} útmutató",
             "fourshared": {
                 "backToExistingAccount": "Vissza a meglévő fiókhoz",
                 "connectTo4shared": "Csatlakozás a 4shared-hoz",

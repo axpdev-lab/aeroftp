@@ -152,6 +152,7 @@
             "cancelEditing": "সম্পাদনা বাতিল করুন",
             "createAccount": "অ্যাকাউন্ট তৈরি করুন",
             "docs": "ডকুমেন্টস",
+            "providerGuide": "{provider}-এর নির্দেশিকা",
             "fourshared": {
                 "backToExistingAccount": "বিদ্যমান অ্যাকাউন্টে ফিরে যান",
                 "connectTo4shared": "4shared-এ সংযোগ করুন",

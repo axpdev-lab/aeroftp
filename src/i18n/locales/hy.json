@@ -152,6 +152,7 @@
             "cancelEditing": "Չեղարկել խմբագրումը",
             "createAccount": "Ստեղծել հաշիվ",
             "docs": "Փաստաթղթեր",
+            "providerGuide": "{provider}-ի ուղեցույց",
             "fourshared": {
                 "backToExistingAccount": "Վերադառնալ գոյություն ունեցող հաշիվ",
                 "connectTo4shared": "Միանալ 4shared-ին",
