@@ -39842,7 +39842,7 @@ mod password_change_tests {
 #[cfg(test)]
 mod connect_install_cancel_tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     /// The commands whose provider goes into the slot through
     /// `install_connected_provider_with_owner`. The frontend counts each of
@@ -40430,36 +40430,45 @@ mod connect_install_cancel_tests {
         crate::sync::classify_with_summary(local, remote.clone(), &options, None)
     }
 
-    /// Starts to hash a local file again for an MD5 remote, calls `meanwhile`
-    /// while the file is being read, and answers how the compare ended with
-    /// the algorithm the local row was left with.
+    /// Hashes a local file again for an MD5 remote and calls `meanwhile` right
+    /// after the first read of it. Answers how the compare ended, the algorithm
+    /// the local row was left with, and how many reads returned data.
     async fn interrupted_hashing(
-        meanwhile: impl FnOnce(&ProviderState, &AtomicBool),
-    ) -> (Result<(), String>, Option<String>) {
-        // Far more reads than one poll of the future can complete.
-        const SIZE: u64 = 16 * 1024 * 1024;
+        meanwhile: impl Fn(&ProviderState, &AtomicBool) + 'static,
+    ) -> (Result<(), String>, Option<String>, usize) {
+        // Several reads of the 64 KiB buffer.
+        const SIZE: u64 = 4 * 64 * 1024;
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("a.txt");
         std::fs::File::create(&path).unwrap().set_len(SIZE).unwrap();
         let mut local = row(path.to_str().unwrap(), SIZE, "sha256", &"ab".repeat(32));
         let remote = row("/a.txt", SIZE, "md5", &"ab".repeat(16));
         let (state, target) = compared_connection().await;
+        let state = Arc::new(state);
         let options = backup_options();
-        let cancel = AtomicBool::new(false);
-        let ended = {
-            let mut hashing = Box::pin(hash_then_confirm_target(
-                &state, &target, &mut local, &remote, &options, &cancel,
-            ));
-            assert!(
-                futures_util::poll!(&mut hashing).is_pending(),
-                "the file was read whole before anything could happen meanwhile"
-            );
-            meanwhile(&state, &cancel);
-            tokio::time::timeout(Duration::from_secs(60), hashing)
-                .await
-                .expect("the hashing did not end")
+        let cancel = Arc::new(AtomicBool::new(false));
+        let reads = Arc::new(AtomicUsize::new(0));
+        let after_read = {
+            let (state, cancel, reads) = (state.clone(), cancel.clone(), reads.clone());
+            move || {
+                if reads.fetch_add(1, Ordering::Relaxed) == 0 {
+                    meanwhile(&state, &cancel);
+                }
+            }
         };
-        (ended.map(|_| ()), local["a.txt"].checksum_alg.clone())
+        let hashing =
+            hash_then_confirm_target(&state, &target, &mut local, &remote, &options, &cancel);
+        let ended = tokio::time::timeout(
+            Duration::from_secs(60),
+            crate::AFTER_DIGEST_READ.scope(Box::new(after_read), hashing),
+        )
+        .await
+        .expect("the hashing did not end");
+        (
+            ended.map(|_| ()),
+            local["a.txt"].checksum_alg.clone(),
+            reads.load(Ordering::Relaxed),
+        )
     }
 
     /// The remote digest decides the pair whatever its algorithm: the same
@@ -40497,18 +40506,16 @@ mod connect_install_cancel_tests {
         }
     }
 
-    /// A cancel while a local file is hashed again stops the read and ends the
-    /// compare: no plan comes back from the pairs not reached yet.
+    /// A cancel that lands between two reads of a local file hashed again stops
+    /// at the next one and ends the compare: no plan comes back from the pairs
+    /// not reached yet.
     #[tokio::test]
     async fn a_cancel_while_hashing_again_ends_the_compare() {
-        let (ended, left_with) =
+        let (ended, left_with, reads) =
             interrupted_hashing(|_, cancel| cancel.store(true, Ordering::Relaxed)).await;
         assert_eq!(ended, Err(crate::COMPARE_CANCELLED.to_string()));
-        assert_eq!(
-            left_with.as_deref(),
-            Some("sha256"),
-            "the file was read to its end after the cancel"
-        );
+        assert_eq!(reads, 1, "the file was read on after the cancel");
+        assert_eq!(left_with.as_deref(), Some("sha256"));
     }
 
     /// The rows were read from the target scanned: one that moves while the
@@ -40516,11 +40523,12 @@ mod connect_install_cancel_tests {
     /// scan does.
     #[tokio::test]
     async fn a_target_that_moves_while_hashing_again_refuses_the_compare() {
-        let (ended, _) = interrupted_hashing(|state, _| state.advance_gui_target()).await;
+        let (ended, _, _) = interrupted_hashing(|state, _| state.advance_gui_target()).await;
         assert_eq!(ended, Err(compare_target_refusal()));
-        let (undisturbed, left_with) = interrupted_hashing(|_, _| {}).await;
+        let (undisturbed, left_with, reads) = interrupted_hashing(|_, _| {}).await;
         assert_eq!(undisturbed, Ok(()));
         assert_eq!(left_with.as_deref(), Some("md5"));
+        assert!(reads > 1, "one read was the whole file");
     }
 
     /// S3 answers the MD5 of a single-part object and the local walk hashes

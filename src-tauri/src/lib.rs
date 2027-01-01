@@ -25291,6 +25291,12 @@ async fn compute_sha256(path: &std::path::Path) -> Option<String> {
     compute_digest::<sha2::Sha256>(path, None).await
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Called by [`compute_digest`] after each read that returned data.
+    pub(crate) static AFTER_DIGEST_READ: Box<dyn Fn()>;
+}
+
 /// The hex digest of the regular file at `path`. `None` when it cannot be read,
 /// or when `stop` was raised.
 async fn compute_digest<D: sha2::Digest>(
@@ -25317,6 +25323,8 @@ async fn compute_digest<D: sha2::Digest>(
             break;
         }
         hasher.update(&buf[..n]);
+        #[cfg(test)]
+        let _ = AFTER_DIGEST_READ.try_with(|after_read| after_read());
     }
     Some(hex::encode(hasher.finalize()))
 }
