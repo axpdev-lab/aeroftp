@@ -9,7 +9,7 @@ import { Shield, Copy, Check, X, AlertCircle } from 'lucide-react';
 import { useDraggableModal } from '../hooks/useDraggableModal';
 import { useGuardedClose } from '../hooks/useGuardedClose';
 import { GuardedCloseConfirm } from './GuardedCloseConfirm';
-import { copyText } from '../utils/clipboard';
+import { copySecret } from '../utils/clipboard';
 
 interface TotpSetupProps {
     isOpen: boolean;
@@ -80,7 +80,7 @@ export const TotpSetup: React.FC<TotpSetupProps> = ({ isOpen, onClose, onEnabled
     // Clipboard with error handling (FE-004)
     const handleCopy = useCallback(async () => {
         try {
-            await copyText(secret);
+            await copySecret(secret);
             setCopied(true);
             clearTimeout(copyTimerRef.current);
             copyTimerRef.current = setTimeout(() => setCopied(false), 2000);

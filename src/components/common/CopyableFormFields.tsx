@@ -28,10 +28,33 @@ export function CopyableFormFields({ enabled, children, className }: {
     const [field, setField] = useState<TextField | null>(null);
     const [position, setPosition] = useState({ left: 0, top: 0 });
     const [copiedField, setCopiedField] = useState<TextField | null>(null);
+    // Fields recorded while hidden (`type="password"` or explicit secret
+    // marker), even after a shared eye toggle changes DOM type to "text" on
+    // several inputs at once: copying them routes to the 30s secret auto-clear.
+    const [secretFields] = useState(() => new WeakSet<Element>());
     const { copy, copied } = useClipboardCopy();
     const visible = enabled && canCopy(field);
 
     useEffect(() => { if (!enabled) setField(null); }, [enabled]);
+
+    // Runs synchronously after every commit, before paint, so every password
+    // input is registered from its initial hidden commit before any reveal
+    // button can turn it (and sibling fields sharing its state) into text.
+    useLayoutEffect(() => {
+        root.current?.querySelectorAll('input[type="password"], [data-clipboard-secret="true"]')
+            .forEach(el => secretFields.add(el));
+    });
+
+    useEffect(() => {
+        const node = root.current;
+        if (!node || typeof MutationObserver === 'undefined') return;
+        const observer = new MutationObserver(() => {
+            node.querySelectorAll('input[type="password"], [data-clipboard-secret="true"]')
+                .forEach(el => secretFields.add(el));
+        });
+        observer.observe(node, { childList: true, subtree: true, attributes: true, attributeFilter: ['type'] });
+        return () => observer.disconnect();
+    }, [secretFields]);
 
     useLayoutEffect(() => {
         if (!visible || !field || !root.current) return;
@@ -73,7 +96,8 @@ export function CopyableFormFields({ enabled, children, className }: {
     }, [visible, field, children]);
 
     const enter = (target: EventTarget) => {
-        if (!enabled || !(target instanceof Element) || button.current?.contains(target)) return;
+        if (!enabled || !(target instanceof Element)) return;
+        if (button.current?.contains(target)) return;
         // Existing explicit copy controls (e.g. revealed Crypt secrets) already
         // cover their input, so do not place a second button over those fields.
         const existingCopy = target.parentElement?.querySelector('button[aria-label]');
@@ -107,7 +131,14 @@ export function CopyableFormFields({ enabled, children, className }: {
                     onClick={async event => {
                         event.preventDefault();
                         event.stopPropagation();
-                        if (enabled && canCopy(field) && await copy(field.value)) setCopiedField(field);
+                        if (enabled && canCopy(field)
+                            && await copy(field.value, {
+                                secret: secretFields.has(field)
+                                    || field.type === 'password'
+                                    || field.getAttribute('data-clipboard-secret') === 'true',
+                            })) {
+                            setCopiedField(field);
+                        }
                     }}
                 >
                     {copied && copiedField === field ? <Check size={14} className="text-green-500" /> : <Copy size={14} />}

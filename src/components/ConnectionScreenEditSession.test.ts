@@ -39,6 +39,28 @@ describe('ConnectionScreen edit sessions', () => {
         }
     });
 
+    it('resets password reveal toggles on profile and protocol switches and marks secret inputs', () => {
+        // CopyableFormFields only shows a hover button for type="text" inputs;
+        // a reveal left true across a profile/protocol switch mounts the next
+        // secret input already as text. Reset in every switch path and mark
+        // password inputs explicitly with data-clipboard-secret.
+        for (const fn of ['resetOverlayForm', 'handleEdit', 'handleProtocolChange']) {
+            const body = bodyOf(fn);
+            expect(body, `${fn} resets showPassword`).toContain('setShowPassword(false)');
+            expect(body, `${fn} resets showFilenApiKey`).toContain('setShowFilenApiKey(false)');
+        }
+        const proto = bodyOf('handleProtocolChange');
+        expect(proto.indexOf('setShowPassword(false)')).toBeLessThan(proto.indexOf('return;'));
+        const passwordInputs = source.match(/type=\{showPassword \? 'text' : 'password'\}\n[ \t]*data-clipboard-secret="true"/g) ?? [];
+        expect(passwordInputs.length).toBeGreaterThanOrEqual(15);
+        expect(source).toMatch(/type=\{showFilenApiKey \? 'text' : 'password'\}\n\s*data-clipboard-secret="true"/);
+        expect(source.match(/type=\{showAeroCryptPassword \? 'text' : 'password'\}\n\s*data-clipboard-secret="true"/g) ?? []).toHaveLength(2);
+        expect(source).toMatch(/type=\{showAeroCryptSalt \? 'text' : 'password'\}\n\s*data-clipboard-secret="true"/);
+        // The InfiniCloud API key has no reveal toggle: it is always text, so
+        // only the marker tells a copy of it from a copy of plain text.
+        expect(source).toMatch(/type="text"\n\s*data-clipboard-secret="true"\n\s*value=\{connectionParams\.options\?\.apiKey \|\| ''\}/);
+    });
+
     it('hands every sign-in that swapped the backend to App or reports it', () => {
         // OAuthConnect and FourSharedConnect swap the backend before their
         // onConnected runs: each goes through afterBackendSwap, whose finally
