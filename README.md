@@ -92,7 +92,7 @@ AeroFTP organizes integrations on three tiers. The figures below are generated i
   <tr>
     <td align="center"><a href="https://docs.aeroftp.app/providers/4shared"><img src="public/icons/providers/grid/4shared.png" width="108" height="36" alt="4shared" /></a><br><sub>4shared</sub></td>
     <td align="center"><a href="https://docs.aeroftp.app/providers/backblaze-b2"><img src="public/icons/providers/grid/backblaze.png" width="108" height="36" alt="Backblaze B2" /></a><br><sub>Backblaze B2</sub></td>
-    <td align="center"><a href="https://docs.aeroftp.app/providers/blomp"><img src="public/icons/providers/grid/blomp.png" width="108" height="36" alt="Blomp" /></a><br><sub>Blomp</sub></td>
+    <td align="center"><a href="https://docs.aeroftp.app/providers/blomp"><img src="public/icons/providers/grid/blomp.png" width="108" height="36" alt="Blomp" /></a><br><sub>Blomp · <a href="https://www.blomp.com/apps/aeroftp/" title="AeroFTP on the Blomp website">guide</a></sub></td>
     <td align="center"><a href="https://docs.aeroftp.app/providers/aws-s3" title="Amazon Web Services (AWS)"><picture><source media="(prefers-color-scheme: dark)" srcset="public/icons/providers/grid/Amazon_Web_Services.png"><img src="public/icons/providers/grid/Amazon_Web_Services-light.png" width="108" height="36" alt="AWS S3" /></picture></a><br><sub>AWS S3</sub></td>
     <td align="center"><a href="https://docs.aeroftp.app/providers/google-cloud-storage"><img src="public/icons/providers/grid/googlecloud.png" width="108" height="36" alt="Google Cloud Storage" /></a><br><sub>Google Cloud Storage</sub></td>
     <td align="center"><a href="https://docs.aeroftp.app/protocols/azure" title="Microsoft Azure Blob"><img src="public/icons/providers/grid/azure.png" width="108" height="36" alt="Azure Blob" /></a><br><sub>Azure Blob</sub></td>
@@ -106,7 +106,7 @@ AeroFTP organizes integrations on three tiers. The figures below are generated i
     <td align="center"><a href="https://docs.aeroftp.app/providers/oracle-cloud"><img src="public/icons/providers/grid/oracle_cloud.png" width="108" height="36" alt="Oracle Cloud" /></a><br><sub>Oracle Cloud</sub></td>
   </tr>
   <tr>
-    <td align="center"><a href="https://docs.aeroftp.app/providers/storj"><img src="public/icons/providers/grid/storj.png" width="108" height="36" alt="Storj" /></a><br><sub>Storj</sub></td>
+    <td align="center"><a href="https://docs.aeroftp.app/providers/storj"><img src="public/icons/providers/grid/storj.png" width="108" height="36" alt="Storj" /></a><br><sub>Storj · <a href="https://storj.dev/dcs/third-party-tools/aeroftp" title="AeroFTP on the Storj website">guide</a></sub></td>
     <td align="center"><a href="https://docs.aeroftp.app/providers/idrive-e2"><img src="public/icons/providers/grid/idrive_e2.png" width="108" height="36" alt="IDrive e2" /></a><br><sub>IDrive e2</sub></td>
     <td align="center"><a href="https://docs.aeroftp.app/providers/filebase"><img src="public/icons/providers/grid/filebase.png" width="108" height="36" alt="Filebase" /></a><br><sub>Filebase</sub></td>
     <td align="center"><a href="https://docs.aeroftp.app/providers/tigris"><img src="public/icons/providers/grid/tigris.png" width="108" height="36" alt="Tigris Data" /></a><br><sub>Tigris Data</sub></td>
@@ -169,7 +169,7 @@ AeroFTP organizes integrations on three tiers. The figures below are generated i
   <sub>+ FTP, FTPS, SFTP, SCP, WebDAV, Swift protocols</sub><br>
   <sub>We reached out directly to providers to ensure quality integration.</sub><br>
   <sub>Special thanks to MEGA, Koofr, FileLu, Felicloud, Storj, pCloud, IDrive, Jottacloud, InfiniCLOUD, Blomp, and SourceForge for their responsive technical support.</sub><br>
-  <sub>AeroFTP is listed among the <a href="https://www.blomp.com/apps/aeroftp/">apps that work with Blomp</a>.</sub>
+  <sub>AeroFTP is listed among the <a href="https://www.blomp.com/apps/aeroftp/">apps that work with Blomp</a> and in the <a href="https://storj.dev/dcs/third-party-tools/aeroftp">third-party tools documented by Storj</a>.</sub>
 </p>
 
 <!-- The grid above is curated for layout; the table below is generated from
