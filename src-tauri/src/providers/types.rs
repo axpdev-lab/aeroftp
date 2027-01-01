@@ -802,7 +802,8 @@ impl WebDavConfig {
         // the port the URL reaches and wins over the separate field, so it
         // is the port the scheme is resolved from. A host with an explicit
         // HTTP/WebDAV scheme keeps its scheme, and a port field other than
-        // 0 and the scheme default is written into its authority when the
+        // 0, the scheme default and the other scheme's default (443 on http,
+        // 80 on https) is written into its authority when the
         // authority names no port (`util::endpoint::webdav_scheme_url`).
         // A schemeless field is read by the
         // one rule every reader of a server field shares
@@ -1126,8 +1127,14 @@ mod webdav_config_tests {
             // on the untouched field still opens plain HTTP on 80.
             ("http://nas.local/dav", Some(443), "http://nas.local/dav"),
             ("webdav://nas.local/dav", Some(443), "http://nas.local/dav"),
-            // Non-default ports stay spelled out, even across schemes.
-            ("https://host/dav", Some(80), "https://host:80/dav"),
+            // Symmetric leftover port rule: 80 on an https URL is the other
+            // scheme's default port field and is omitted. A port 80 written
+            // in the URL authority still wins and stays spelled out.
+            ("https://host/dav", Some(80), "https://host/dav"),
+            ("webdavs://host/dav", Some(80), "https://host/dav"),
+            ("davs://host/dav", Some(80), "https://host/dav"),
+            ("https://host:80/dav", Some(80), "https://host:80/dav"),
+            ("http://host:443/dav", Some(443), "http://host:443/dav"),
             // Authority shapes and the rest of the URL survive intact.
             ("https://[::1]/dav", Some(8443), "https://[::1]:8443/dav"),
             (

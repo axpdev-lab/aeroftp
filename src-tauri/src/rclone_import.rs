@@ -12036,6 +12036,30 @@ user = t
     }
 
     #[test]
+    fn test_export_rclone_https_url_omits_leftover_port_80_but_keeps_written_port() {
+        let mk = |id: &str, host: &str, port: u32| RcloneExportServer {
+            id: id.to_string(),
+            name: id.to_string(),
+            host: host.to_string(),
+            port,
+            username: "u".to_string(),
+            protocol: Some("webdav".to_string()),
+            options: None,
+            provider_id: None,
+        };
+        let servers = vec![
+            mk("h1", "https://h.test/dav", 80),
+            mk("h2", "https://h.test:80/dav", 80),
+        ];
+        let tmp = std::env::temp_dir().join("aeroftp-test-export-https-leftover-80.conf");
+        export_rclone(&servers, &HashMap::new(), &tmp).expect("should export");
+        let conf = std::fs::read_to_string(&tmp).expect("read conf");
+        std::fs::remove_file(&tmp).ok();
+        assert!(conf.contains("url = https://h.test/dav\n"), "{conf}");
+        assert!(conf.contains("url = https://h.test:80/dav\n"), "{conf}");
+    }
+
+    #[test]
     fn test_export_rclone_webdav_alias_urls_export_as_http_urls_with_the_port() {
         let mk = |id: &str, host: &str, port: u32| RcloneExportServer {
             id: id.to_string(),

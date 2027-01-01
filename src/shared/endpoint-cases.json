@@ -196,6 +196,26 @@
       "server": "https://files.example\\DAV",
       "port": 8443,
       "url": "https://files.example:8443\\DAV"
+    },
+    {
+      "server": "https://files.example/dav",
+      "port": 80,
+      "url": "https://files.example/dav"
+    },
+    {
+      "server": "https://files.example:80/dav",
+      "port": 80,
+      "url": "https://files.example:80/dav"
+    },
+    {
+      "server": "webdavs://files.example/dav",
+      "port": 80,
+      "url": "https://files.example/dav"
+    },
+    {
+      "server": "davs://files.example/dav",
+      "port": 80,
+      "url": "https://files.example/dav"
     }
   ]
 }

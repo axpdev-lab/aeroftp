@@ -281,10 +281,11 @@ const authorityHasPort = (authority: string): boolean => {
  * The URL for a WebDAV server field that carries an HTTP or WebDAV scheme:
  * `scheme://rest` with the port field honored. A port in the URL's authority
  * wins; else a port other than `0` and the scheme default is written into the
- * authority, with `443` on `http` also read as the WebDAV form default (so
- * `http://nas/dav` on the untouched 443 field still opens port 80). Path,
- * query, fragment, user info and `{username}` stay as written. Mirrors
- * `util::endpoint::webdav_scheme_url` in Rust.
+ * authority, with `443` on `http` also read as the WebDAV form default and
+ * `80` on `https` as a leftover default port field (so `http://nas/dav` on
+ * the untouched 443 field opens 80 and `https://host/dav` on a leftover 80
+ * field opens 443). Path, query, fragment, user info and `{username}` stay as
+ * written. Mirrors `util::endpoint::webdav_scheme_url` in Rust.
  */
 export const webdavSchemeUrl = (
     scheme: 'http' | 'https',
@@ -294,6 +295,7 @@ export const webdavSchemeUrl = (
     const defaultPort = scheme === 'http' ? 80 : 443;
     const fieldPort = typeof port === 'number' && port > 0 && port <= 65535
         && !(scheme === 'http' && port === 443)
+        && !(scheme === 'https' && port === 80)
         ? port
         : null;
     const found = rest.search(/[/?#\\]/);

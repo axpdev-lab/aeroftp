@@ -2520,6 +2520,46 @@ mod tests {
     /// (`u16::try_from(field_port).ok()` in `direct_provider_config`): a port
     /// field over 65535 never reaches `WebDavConfig` and falls back to the
     /// scheme's default. Held equal to the TS `aeroCloudWebDavPort`.
+    /// The port field `80` on an `https` (or `webdavs`/`davs`) URL with no
+    /// port in its authority is a leftover default, omitted as `443` on an
+    /// `http` URL is: the key is the default 443 key. A `:80` written in the
+    /// URL authority still wins and keys on port 80.
+    #[test]
+    fn an_https_url_with_a_leftover_port_80_keys_on_the_default_port() {
+        let key = |host: &str, port: u64| {
+            dedup_key(&p(
+                "h",
+                "webdav",
+                Some("nextcloud"),
+                host,
+                port,
+                "alice",
+                None,
+                None,
+            ))
+        };
+        assert_eq!(
+            key("https://nas.example", 80),
+            "webdav:nextcloud:nas.example:alice"
+        );
+        assert_eq!(
+            key("https://nas.example", 80),
+            key("https://nas.example", 443)
+        );
+        assert_eq!(
+            key("webdavs://nas.example", 80),
+            key("https://nas.example", 443)
+        );
+        assert_eq!(
+            key("davs://nas.example", 80),
+            key("https://nas.example", 443)
+        );
+        assert_eq!(
+            key("https://nas.example:80", 80),
+            "webdav:nextcloud:nas.example:80:alice"
+        );
+    }
+
     #[test]
     fn aerocloud_webdav_port_falls_back_for_a_field_port_over_u16() {
         let extra = SurfaceExtra::new();

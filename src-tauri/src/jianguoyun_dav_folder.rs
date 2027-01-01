@@ -225,8 +225,9 @@ fn without_default_port(authority: &str, scheme: &str) -> String {
 /// scheme names its own scheme (`webdav`/`dav` read as `http`,
 /// `webdavs`/`davs` as `https`) and keeps a port in its authority; with no
 /// port in its authority it takes the port argument by the same rule as
-/// `WebDavConfig` (`util::endpoint::webdav_scheme_url`: default port or 443
-/// on http omitted, 0 and missing being the scheme default); a URL without
+/// `WebDavConfig` (`util::endpoint::webdav_scheme_url`: default port, 443 on
+/// http and 80 on https omitted, 0 and missing being the scheme default); a
+/// URL without
 /// a scheme takes the scheme `scheme` names (`http` or `https`), else the
 /// default for the port (`https` for 443, `http` for 80),
 /// else the scheme the WebDAV provider resolves for `auto` from the host

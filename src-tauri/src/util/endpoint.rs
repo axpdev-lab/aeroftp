@@ -207,15 +207,19 @@ fn authority_has_port(authority: &str) -> bool {
 /// `rest` is the text after the written `://`: `scheme://rest` with the port
 /// field honored. A port in the URL's own authority wins. Otherwise a port
 /// field other than `0` is written into the authority unless it is the
-/// scheme's default port, or `443` on an `http` URL (the WebDAV port field's
-/// default, which the GUI form leaves on 443 unless the user edits it, so
-/// `http://nas/dav` on the untouched field still opens port 80). `None`,
-/// `Some(0)` and a default port write no suffix; paths, queries, fragments,
-/// user info and `{username}` placeholders in `rest` stay byte for byte.
+/// scheme's default port or the other scheme's default (`443` on an `http`
+/// URL: the WebDAV port field's form default, so `http://nas/dav` on the
+/// untouched field still opens port 80; `80` on an `https` URL: a common
+/// leftover from a profile switched from `http` to `https`, so it still
+/// opens port 443). `None`, `Some(0)` and either omitted default write no
+/// suffix; paths, queries, fragments, user info and `{username}` placeholders
+/// in `rest` stay byte for byte.
 /// `webDavSchemeUrl` in `src/utils/legacyStartFolder.ts` is its TS twin.
 pub(crate) fn webdav_scheme_url(scheme: &str, rest: &str, field_port: Option<u16>) -> String {
     let default_port: u16 = if scheme == "http" { 80 } else { 443 };
-    let field_port = field_port.filter(|port| *port != 0 && !(scheme == "http" && *port == 443));
+    let field_port = field_port.filter(|port| {
+        *port != 0 && !(scheme == "http" && *port == 443) && !(scheme == "https" && *port == 80)
+    });
     let end = rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len());
     let (authority, tail) = rest.split_at(end);
     if let Some(port) = field_port.filter(|port| *port != default_port) {
@@ -316,7 +320,8 @@ mod tests {
             ("https", "host/dav", Some(443), "https://host/dav"),
             ("https", "host/dav", None, "https://host/dav"),
             ("https", "host/dav", Some(0), "https://host/dav"),
-            ("https", "host/dav", Some(80), "https://host:80/dav"),
+            ("https", "host/dav", Some(80), "https://host/dav"),
+            ("https", "host:80/dav", Some(80), "https://host:80/dav"),
             (
                 "https",
                 "host:9443/dav",

@@ -37924,6 +37924,8 @@ mod restored_transfer_owner_tests {
             ),
             ("https://[::1]/dav", Some(8443), "https://[::1]:8443/dav"),
             ("https://h.test/dav", Some(443), "https://h.test/dav"),
+            ("https://h.test/dav", Some(80), "https://h.test/dav"),
+            ("https://h.test:80/dav", Some(80), "https://h.test:80/dav"),
             ("https://h.test/dav", None, "https://h.test/dav"),
             ("https://h.test/dav", Some(0), "https://h.test/dav"),
             ("http://h.test/dav", Some(80), "http://h.test/dav"),
