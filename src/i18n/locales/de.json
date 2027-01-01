@@ -4526,7 +4526,7 @@
                     "lossy": "Verlustbehaftet",
                     "losslessHint": "Umkehrbar: Pixel bleiben exakt erhalten, wenn in einem verlustfreien Format gespeichert wird",
                     "lossyHint": "Verändert Pixel: Die Änderung kann nicht exakt rückgängig gemacht werden",
-                    "formatLosslessNote": "Verlustfreies Format: Pixel werden exakt gespeichert. Verlustbehaftete Bearbeitungen oben verandern das Bild dennoch.",
+                    "formatLosslessNote": "Verlustfreies Format: Pixel werden exakt gespeichert. Verlustbehaftete Bearbeitungen oben verändern das Bild dennoch.",
                     "formatLossyNote": "Verlustbehaftetes Format: Beim erneuten Kodieren gehen einige Bilddaten verloren, auch verlustfreie Bearbeitungen.",
                     "reencodeWarnTitle": "Umwandlung von verlustbehaftet zu verlustbehaftet",
                     "reencodeWarnNote": "Das Umwandeln eines verlustbehafteten Formats in ein anderes kodiert das Bild neu und fügt einen zweiten, dauerhaften Qualitätsverlust hinzu. Wird das Originalformat beibehalten, wird dies vermieden.",

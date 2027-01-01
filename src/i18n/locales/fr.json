@@ -4524,7 +4524,7 @@
                     "saveFailed": "Échec de l'enregistrement de l'image",
                     "lossless": "Sans perte",
                     "lossy": "Avec perte",
-                    "losslessHint": "Reversible : les pixels sont preserves exactement lors de l'enregistrement dans un format sans perte",
+                    "losslessHint": "Réversible : les pixels sont préservés exactement lors de l'enregistrement dans un format sans perte",
                     "lossyHint": "Modifie les pixels : la modification ne peut pas être annulée parfaitement",
                     "formatLosslessNote": "Format sans perte : les pixels sont stockés exactement. Les modifications avec perte ci-dessus changent quand même l'image.",
                     "formatLossyNote": "Format avec perte : le réencodage supprime certaines données de l'image, y compris les modifications sans perte.",

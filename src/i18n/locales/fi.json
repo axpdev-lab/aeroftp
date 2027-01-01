@@ -4522,11 +4522,11 @@
                     "saveSaving": "Tallennetaan...",
                     "saveSaved": "Kuva tallennettu onnistuneesti",
                     "saveFailed": "Kuvan tallentaminen epäonnistui",
-                    "lossless": "Haviodon",
-                    "lossy": "Haviollinen",
+                    "lossless": "Häviötön",
+                    "lossy": "Häviöllinen",
                     "losslessHint": "Palautuva: pikselit säilyvät tarkalleen, kun tallennetaan häviöttömään muotoon",
-                    "lossyHint": "Muuttaa pikseleita: muutosta ei voi perua tarkalleen",
-                    "formatLosslessNote": "Haviotonmuoto: pikselit tallennetaan tarkalleen. Yllaolevat haviolliset muokkaukset muuttavat silti kuvaa.",
+                    "lossyHint": "Muuttaa pikseleitä: muutosta ei voi perua tarkalleen",
+                    "formatLosslessNote": "Häviötön muoto: pikselit tallennetaan tarkalleen. Yllä olevat häviölliset muokkaukset muuttavat silti kuvaa.",
                     "formatLossyNote": "Häviöllinen muoto: uudelleenkoodaus hylkää osan kuvatiedoista, myös häviöttömät muokkaukset.",
                     "reencodeWarnTitle": "Muunnos häviöllisestä häviölliseen",
                     "reencodeWarnNote": "Yhden häviöllisen muodon muuntaminen toiseksi koodaa kuvan uudelleen ja lisää toisen, pysyvän laatuhäviöiden sukupolven. Alkuperäisen muodon säilyttäminen välttää sen.",
@@ -4541,7 +4541,7 @@
                     "cropRatioOriginal": "Alkuperäinen",
                     "rotateCcw90Short": "90° vastapäivään",
                     "rotateCw90Short": "90° myötäpäivään",
-                    "webpLimit": "Häviöllinen WebP tukee enintään 16 383 pikseliä sivultaan. Valitse Haviodon tai muuta kuvan kokoa."
+                    "webpLimit": "Häviöllinen WebP tukee enintään 16 383 pikseliä sivultaan. Valitse Häviötön tai muuta kuvan kokoa."
                 },
                 "toggleTransparencyBg": "Läpinäkyvyyden tausta (vaihda)"
             },

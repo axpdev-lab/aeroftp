@@ -4522,7 +4522,7 @@
                     "saveSaving": "Ukladanie...",
                     "saveSaved": "Obrázok bol úspešne uložený",
                     "saveFailed": "Nepodarilo sa uložiť obrázok",
-                    "lossless": "Bezstratovy",
+                    "lossless": "Bezstratový",
                     "lossy": "Stratový",
                     "losslessHint": "Vratné: pixely zostanú presne zachované pri uložení do bezstratového formátu",
                     "lossyHint": "Mení pixely: zmenu nemožno presne vrátiť",
@@ -4541,7 +4541,7 @@
                     "cropRatioOriginal": "Pôvodný",
                     "rotateCcw90Short": "90° doľava",
                     "rotateCw90Short": "90° doprava",
-                    "webpLimit": "WebP so stratou podporuje až 16 383 pixelov na stranu. Vyberte Bezstratovy alebo zmeňte veľkosť obrázka."
+                    "webpLimit": "WebP so stratou podporuje až 16 383 pixelov na stranu. Vyberte Bezstratový alebo zmeňte veľkosť obrázka."
                 },
                 "toggleTransparencyBg": "Pozadie priehľadnosti (prepnúť)"
             },
