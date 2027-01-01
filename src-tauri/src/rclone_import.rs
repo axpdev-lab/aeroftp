@@ -11038,6 +11038,23 @@ region =
             "{section}"
         );
         assert_eq!(section.matches("region = ").count(), 1, "{section}");
+        // An Akamai profile 4.3.1 imported without a region holds `us-east-1`
+        // (Newark) next to its real endpoint: the endpoint's region is written.
+        let conf = export(
+            "linode-object-storage",
+            serde_json::json!({
+                "bucket": "photos",
+                "region": "us-east-1",
+                "endpoint": "https://de-fra-1.linodeobjects.com",
+            }),
+        );
+        let section = section_of(&conf, "linode-object-storage");
+        assert!(section.contains("region = de-fra-1\n"), "{section}");
+        assert!(
+            section.contains("endpoint = https://de-fra-1.linodeobjects.com\n"),
+            "{section}"
+        );
+        assert_eq!(section.matches("region = ").count(), 1, "{section}");
         // A blank stored region is no region: the preset's value is written.
         let conf = export(
             "telnyx",

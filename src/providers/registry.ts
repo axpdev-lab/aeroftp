@@ -12,6 +12,7 @@
  */
 
 import type { ProviderConfig, ProviderCategory, BaseProtocol, ProviderRegistry } from './types';
+import type { ProviderOptions } from '../types';
 import { getConnectionPreset } from './connectionManifest';
 import { s3ProviderForEndpoint } from './s3HostMap';
 
@@ -3087,4 +3088,52 @@ export const resolveProfileS3Location = (
     if (isExplicitS3Host(host)) return explicit(host!.trim());
     const region = storedRegion || presetDefaultS3Region(providerId);
     return { endpoint: resolveS3Endpoint(providerId, region, s3TemplateParams(options)), region, signingRegion: signing(region) };
+};
+
+/**
+ * A saved S3 profile's options as the edit form loads them: the template
+ * parameters and the endpoint the profile is missing are filled in.
+ */
+export const s3OptionsForEdit = (
+    providerId: string,
+    saved: ProviderOptions,
+    host?: string | null,
+): ProviderOptions => {
+    const provider = getProviderById(providerId);
+    if (!provider) return saved;
+    let options = saved;
+    // Recover template parameters from an endpoint saved before the
+    // corresponding field existed (Cloudflare R2 account id, and the
+    // jurisdiction added later). Only fields the profile is missing
+    // are filled in: what the profile already states wins.
+    if (provider.defaults?.endpointTemplate?.includes('{accountId}') && options.endpoint) {
+        const recovered = parseS3EndpointParams(provider.id, options.endpoint);
+        if (recovered.accountId && !options.accountId) {
+            options = { ...options, accountId: recovered.accountId };
+        }
+        if (recovered.jurisdiction && !options.jurisdiction) {
+            options = { ...options, jurisdiction: recovered.jurisdiction };
+        }
+    }
+    // Resolve endpoint if missing, with the rule the connect path
+    // uses: an endpoint carried only in the host (Cyberduck /
+    // restic imports) is kept, not replaced by the template.
+    if (!options.endpoint) {
+        const location = resolveProfileS3Location(provider.id, options, host);
+        if (location.endpoint) {
+            options = { ...options, endpoint: location.endpoint };
+            if (location.region && !options.region) {
+                options = { ...options, region: location.region };
+            }
+        }
+    }
+    // 4.3.1 imported an rclone Linode remote without a region as `us-east-1`
+    // next to its real endpoint. The preset's menu lists that value as Newark,
+    // so the form takes the region the endpoint names, the one the profile
+    // signs with (resolveProfileS3Location).
+    if (provider.id === 'linode-object-storage' && options.endpoint) {
+        const named = s3RegionFromPresetHost(options.endpoint);
+        if (named && named !== options.region) options = { ...options, region: named };
+    }
+    return options;
 };

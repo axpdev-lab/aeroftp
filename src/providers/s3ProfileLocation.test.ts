@@ -3,7 +3,7 @@
 
 import { describe, it, expect } from 'vitest';
 import { getConnectionPreset } from './connectionManifest';
-import { getProviderById, presetDefaultS3Region, resolveProfileS3Location } from './registry';
+import { getProviderById, presetDefaultS3Region, resolveProfileS3Location, resolveS3Endpoint, s3OptionsForEdit } from './registry';
 
 // One rule for every GUI path that turns a saved S3 profile into an address
 // (connect, speed test, edit): stored endpoint, then an explicit host, then
@@ -296,6 +296,7 @@ describe('MEGA S4 preset', () => {
         ['wasabi', 'https://s3.eu-central-1.wasabisys.com', undefined, 'eu-central-1'],
         ['ibm-cos', 'https://s3.us-south.cloud-object-storage.appdomain.cloud', 'eu-de', 'us-south'],
         ['digitalocean-spaces', 'https://fra1.digitaloceanspaces.com', 'us-east-1', 'fra1'],
+        ['linode-object-storage', 'https://de-fra-1.linodeobjects.com', 'us-east-1', 'de-fra-1'],
         ['wasabi', 'https://storage.example.com', 'us-west-1', 'us-west-1'],
         ['wasabi', 'https://storage.example.com', ' us-west-1 ', 'us-west-1'],
         ['alibaba-oss', 'https://oss-cn-hangzhou-internal.aliyuncs.com', 'cn-hangzhou', 'cn-hangzhou'],
@@ -315,5 +316,34 @@ describe('presetDefaultS3Region', () => {
         expect(presetDefaultS3Region('mega-s4')).toBe('eu-amsterdam-1');
         expect(presetDefaultS3Region('amazon-s3')).toBeUndefined();
         expect(presetDefaultS3Region(undefined)).toBeUndefined();
+    });
+});
+
+// 4.3.1 imported an rclone Linode remote without a region as `us-east-1`,
+// which the preset's menu lists as Newark, next to the real endpoint.
+describe('s3OptionsForEdit on an Akamai profile imported by 4.3.1', () => {
+    const endpoint = 'https://de-fra-1.linodeobjects.com';
+    const saved = { bucket: 'b', region: 'us-east-1', endpoint, pathStyle: true };
+
+    it('shows the region of the endpoint and keeps the endpoint', () => {
+        const shown = s3OptionsForEdit('linode-object-storage', saved, 'de-fra-1.linodeobjects.com');
+        expect(shown).toEqual({ ...saved, region: 'de-fra-1' });
+        const menu = getProviderById('linode-object-storage')?.fields?.find(f => f.key === 'region')?.options;
+        expect(menu?.some(o => o.value === shown.region)).toBe(true);
+        // What the menu shows and what the profile reaches are one address.
+        expect(resolveS3Endpoint('linode-object-storage', shown.region)).toBe(endpoint);
+    });
+
+    it('does the same when only the host carries the endpoint', () => {
+        const shown = s3OptionsForEdit('linode-object-storage', { region: 'us-east-1' }, 'de-fra-1.linodeobjects.com');
+        expect(shown.region).toBe('de-fra-1');
+        expect(shown.endpoint).toBe('de-fra-1.linodeobjects.com');
+    });
+
+    it('keeps a stored region the endpoint confirms or does not name', () => {
+        const newark = { region: 'us-east-1', endpoint: 'https://us-east-1.linodeobjects.com' };
+        expect(s3OptionsForEdit('linode-object-storage', newark, '')).toEqual(newark);
+        const proxy = { region: 'us-east-1', endpoint: 'https://s3.example.com' };
+        expect(s3OptionsForEdit('linode-object-storage', proxy, '')).toEqual(proxy);
     });
 });

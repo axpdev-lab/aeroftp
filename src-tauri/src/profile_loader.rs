@@ -2057,6 +2057,32 @@ mod tests {
     }
 
     #[test]
+    fn akamai_profile_imported_by_4_3_1_signs_with_its_endpoint_region() {
+        // 4.3.1 stored an rclone Linode remote without a region as
+        // `us-east-1`, which is a real Akamai endpoint id (Newark).
+        let mut extra = HashMap::new();
+        extra.insert("region".to_string(), "us-east-1".to_string());
+        extra.insert(
+            "endpoint".to_string(),
+            "https://de-fra-1.linodeobjects.com".to_string(),
+        );
+        let endpoint = apply_s3_profile_defaults(
+            &mut extra,
+            Some("linode-object-storage"),
+            "de-fra-1.linodeobjects.com",
+        );
+        assert_eq!(
+            endpoint.as_deref(),
+            Some("https://de-fra-1.linodeobjects.com")
+        );
+        assert_eq!(extra.get("region").map(String::as_str), Some("de-fra-1"));
+        assert_eq!(
+            extra.get(S3_REGION_SOURCE_META_KEY).map(String::as_str),
+            Some("endpoint")
+        );
+    }
+
+    #[test]
     fn dosya_preset_resolves_static_endpoint_region_and_path_style() {
         // Dosya: one static endpoint `https://api.dosya.dev/s3`, region
         // us-east-1, path-style. No template, so no region is read back

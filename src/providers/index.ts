@@ -27,6 +27,7 @@ export {
     resolveS3Endpoint,
     s3RegionFromPresetHost,
     resolveProfileS3Location,
+    s3OptionsForEdit,
     presetDefaultS3Region,
     presetNeedsUserEndpoint,
     jurisdictionSegment,
