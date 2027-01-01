@@ -843,7 +843,9 @@ async fn stream_openai_responses(
     };
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = crate::ai::read_response_text_bounded(response, crate::ai::MAX_ERROR_BODY_BYTES)
+            .await
+            .unwrap_or_else(|e| e.to_string());
         let detail = serde_json::from_str::<serde_json::Value>(&body)
             .ok()
             .and_then(|value| {
@@ -856,6 +858,8 @@ async fn stream_openai_responses(
         return Err(format!("HTTP {}: {}", status, detail).into());
     }
 
+    let mut budget =
+        crate::ai::StreamReplyBudget::from_response(&response, crate::ai::MAX_STREAM_BODY_BYTES)?;
     let mut stream = response.bytes_stream();
     let mut buffer = String::new();
     let mut raw_buffer = Vec::new();
@@ -873,6 +877,7 @@ async fn stream_openai_responses(
         };
         let Some(chunk) = chunk else { break };
         let bytes = chunk?;
+        budget.add(bytes.len())?;
         raw_buffer.extend_from_slice(&bytes);
         match String::from_utf8(std::mem::take(&mut raw_buffer)) {
             Ok(text) => buffer.push_str(&text),
@@ -1569,6 +1574,8 @@ async fn stream_openai(
             return Err(format!("HTTP {}: {}", status, error).into());
         }
     };
+    let mut budget =
+        crate::ai::StreamReplyBudget::from_response(&response, crate::ai::MAX_STREAM_BODY_BYTES)?;
     let mut stream = response.bytes_stream();
     let mut buffer = String::new();
     let mut raw_buffer: Vec<u8> = Vec::new();
@@ -1591,6 +1598,7 @@ async fn stream_openai(
             break;
         };
         let bytes = chunk?;
+        budget.add(bytes.len())?;
         raw_buffer.extend_from_slice(&bytes);
         match String::from_utf8(std::mem::take(&mut raw_buffer)) {
             Ok(s) => buffer.push_str(&s),
@@ -1906,10 +1914,14 @@ async fn stream_anthropic(
 
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = crate::ai::read_response_text_bounded(response, crate::ai::MAX_ERROR_BODY_BYTES)
+            .await
+            .unwrap_or_else(|e| e.to_string());
         let error = provider_error_text(&body, Some(api_key), 500);
         return Err(format!("HTTP {}: {}", status, error).into());
     }
+    let mut budget =
+        crate::ai::StreamReplyBudget::from_response(&response, crate::ai::MAX_STREAM_BODY_BYTES)?;
     let mut stream = response.bytes_stream();
     let mut buffer = String::new();
     let mut raw_buffer: Vec<u8> = Vec::new();
@@ -1938,6 +1950,7 @@ async fn stream_anthropic(
             break;
         };
         let bytes = chunk?;
+        budget.add(bytes.len())?;
         raw_buffer.extend_from_slice(&bytes);
         match String::from_utf8(std::mem::take(&mut raw_buffer)) {
             Ok(s) => buffer.push_str(&s),
@@ -2311,10 +2324,15 @@ async fn stream_gemini(
     let response = response?;
     if !response.status().is_success() {
         let status = response.status();
-        let err_body = response.text().await.unwrap_or_default();
+        let err_body =
+            crate::ai::read_response_text_bounded(response, crate::ai::MAX_ERROR_BODY_BYTES)
+                .await
+                .unwrap_or_else(|e| e.to_string());
         let error = provider_error_text(&err_body, Some(api_key), 500);
         return Err(format!("HTTP {}: {}", status, error).into());
     }
+    let mut budget =
+        crate::ai::StreamReplyBudget::from_response(&response, crate::ai::MAX_STREAM_BODY_BYTES)?;
     let mut stream = response.bytes_stream();
     let mut buffer = String::new();
     let mut raw_buffer: Vec<u8> = Vec::new();
@@ -2335,6 +2353,7 @@ async fn stream_gemini(
             break;
         };
         let bytes = chunk?;
+        budget.add(bytes.len())?;
         raw_buffer.extend_from_slice(&bytes);
         match String::from_utf8(std::mem::take(&mut raw_buffer)) {
             Ok(s) => buffer.push_str(&s),
@@ -2666,6 +2685,8 @@ async fn stream_ollama(
         sink.emit_app_control(TOOLS_REFUSED, &serde_json::json!({"model": request.model}));
     }
     let mut turn = crate::ai_native::OllamaTurn::default();
+    let mut budget =
+        crate::ai::StreamReplyBudget::from_response(&response, crate::ai::MAX_STREAM_BODY_BYTES)?;
     let mut stream = response.bytes_stream();
     let mut buffer = String::new();
     let mut raw_buffer: Vec<u8> = Vec::new();
@@ -2681,6 +2702,7 @@ async fn stream_ollama(
             break;
         };
         let bytes = chunk?;
+        budget.add(bytes.len())?;
         raw_buffer.extend_from_slice(&bytes);
         match String::from_utf8(std::mem::take(&mut raw_buffer)) {
             Ok(s) => buffer.push_str(&s),
@@ -2750,4 +2772,314 @@ struct PartialToolCall {
     id: String,
     name: String,
     arguments: String,
+}
+
+#[cfg(test)]
+mod reply_size_limit_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[derive(Default)]
+    struct Errors(Mutex<Vec<String>>);
+
+    impl EventSink for Errors {
+        fn emit_stream_chunk(&self, _: &str, chunk: &StreamChunk) {
+            if chunk.done {
+                self.0.lock().unwrap().push(chunk.content.clone());
+            }
+        }
+        fn emit_tool_progress(&self, _: &crate::ai_core::ToolProgress) {}
+        fn emit_app_control(&self, _: &str, _: &serde_json::Value) {}
+    }
+
+    async fn read_request(socket: &mut tokio::net::TcpStream) -> Option<String> {
+        let mut raw = Vec::new();
+        let mut part = [0u8; 8192];
+        let header_end = loop {
+            if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break end + 4;
+            }
+            let read = socket.read(&mut part).await.unwrap_or(0);
+            if read == 0 {
+                return None;
+            }
+            raw.extend_from_slice(&part[..read]);
+        };
+        let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
+        let length: usize = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                if name.eq_ignore_ascii_case("content-length") {
+                    value.trim().parse().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        while raw.len() < header_end + length {
+            let read = socket.read(&mut part).await.unwrap_or(0);
+            if read == 0 {
+                break;
+            }
+            raw.extend_from_slice(&part[..read]);
+        }
+        Some(head)
+    }
+
+    /// Streams `piece` in a loop after the 200 response headers, stopping only
+    /// when the client closes the connection. Ollama's context probes get a
+    /// small `{}` answer first. Returns (body bytes sent, closed by client).
+    async fn endless_body_server(
+        head: String,
+        piece: Vec<u8>,
+    ) -> (String, tokio::task::JoinHandle<(usize, bool)>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let Some(request) = read_request(&mut socket).await else {
+                    continue;
+                };
+                if request.starts_with("POST /api/show ")
+                    || request.starts_with("GET /api/ps ")
+                    || request.starts_with("POST /api/ps ")
+                {
+                    let ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = socket.write_all(ok.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                    continue;
+                }
+                if socket.write_all(head.as_bytes()).await.is_err() {
+                    return (0, true);
+                }
+                let mut sent = 0usize;
+                let mut closed_by_client = false;
+                {
+                    let send_loop = async {
+                        loop {
+                            if socket.write_all(&piece).await.is_err() {
+                                closed_by_client = true;
+                                break;
+                            }
+                            sent += piece.len();
+                            if sent > 512 * 1024 * 1024 {
+                                break;
+                            }
+                        }
+                    };
+                    let _ =
+                        tokio::time::timeout(std::time::Duration::from_secs(15), send_loop).await;
+                }
+                let _ = socket.shutdown().await;
+                return (sent, closed_by_client);
+            }
+        });
+        (format!("http://{address}"), server)
+    }
+
+    fn stream_request(
+        provider: &str,
+        model: &str,
+        base_url: String,
+        use_responses_api: bool,
+    ) -> AIRequest {
+        serde_json::from_value(serde_json::json!({
+            "provider_type": provider, "model": model, "base_url": base_url,
+            "api_key": "fixture-key",
+            "messages": [{"role": "user", "content": "hello"}],
+            "use_responses_api": use_responses_api
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_endless_sse_line_without_newline_is_refused_while_arriving() {
+        let piece = vec![b'a'; 32 * 1024];
+        let head =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+                .to_string();
+        let (base, server) = endless_body_server(head, piece).await;
+        let sink = Errors::default();
+        let request = stream_request("custom", "m", base, false);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(15),
+            ai_chat_stream_with_sink(&sink, request, "limit-no-newline"),
+        )
+        .await
+        .expect("line cap must stop an endless line without waiting for EOF");
+        let error = result.expect_err("endless line must fail");
+        assert!(error.contains("exceeded 50MB limit"), "{error}");
+        let (sent, closed_by_client) = server.await.unwrap();
+        assert!(
+            closed_by_client,
+            "client kept reading the endless line ({sent} bytes)"
+        );
+    }
+
+    #[tokio::test]
+    async fn endless_short_sse_and_ndjson_lines_are_refused_at_the_total_reply_cap() {
+        // Non-data SSE comments and non-JSON NDJSON lines are skipped without
+        // touching turn accumulators, so only the total wire cap stops them.
+        let line = format!(": keepalive {}\n\n", "k".repeat(2048));
+        let mut piece = Vec::new();
+        while piece.len() < 32 * 1024 {
+            piece.extend_from_slice(line.as_bytes());
+        }
+        let head =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+                .to_string();
+        let cases = [
+            ("custom", "m", false),
+            ("openai", "gpt-4o", true),
+            ("anthropic", "fixture", false),
+            ("google", "fixture", false),
+            ("ollama", "m", false),
+            ("openrouter", "fixture", false),
+        ];
+        for (provider, model, responses) in cases {
+            let (base, server) = endless_body_server(head.clone(), piece.clone()).await;
+            let sink = Errors::default();
+            let request = stream_request(provider, model, base, responses);
+            let id = format!("limit-total-{provider}");
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                ai_chat_stream_with_sink(&sink, request, &id),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("{provider}: total stream cap never fired"))
+            .expect_err("endless stream must fail");
+            assert!(
+                result.contains("exceeded the maximum allowed size"),
+                "{provider}: {result}"
+            );
+            let (sent, closed_by_client) = server.await.unwrap();
+            assert!(
+                closed_by_client && sent >= crate::ai::MAX_STREAM_BODY_BYTES,
+                "{provider}: sent={sent} closed_by_client={closed_by_client}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_streaming_error_body_over_the_cap_reports_the_size_limit() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let head = format!(
+            "HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            crate::ai::MAX_ERROR_BODY_BYTES + 1
+        );
+        // Headers only: never write body bytes, close when the client gives up.
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let _ = read_request(&mut socket).await;
+            socket.write_all(head.as_bytes()).await.unwrap();
+            let mut buf = [0u8; 256];
+            tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                while matches!(socket.read(&mut buf).await, Ok(n) if n > 0) {}
+            })
+            .await
+            .expect("peer closed the connection before the fixture close deadline");
+        });
+
+        let sink = Errors::default();
+        let request = stream_request("custom", "m", format!("http://{address}"), false);
+        let result = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            ai_chat_stream_with_sink(&sink, request, "limit-error-body"),
+        )
+        .await
+        .expect("oversized error body must be refused without reading it")
+        .expect_err("oversized error body must fail the stream");
+        assert!(
+            result.contains("exceeded the maximum allowed size"),
+            "{result}"
+        );
+        assert!(result.contains("502"), "{result}");
+        tokio::time::timeout(std::time::Duration::from_secs(10), server)
+            .await
+            .expect("server task finished before the outer join deadline")
+            .unwrap();
+        let done = sink.0.into_inner().unwrap();
+        assert_eq!(done.len(), 1, "{done:?}");
+        assert!(
+            done[0].contains("exceeded the maximum allowed size"),
+            "{done:?}"
+        );
+    }
+
+    /// Advertises an over-cap successful stream `Content-Length` and never
+    /// writes body bytes, holding the socket open until the client closes.
+    async fn oversized_declared_stream_server(
+        declared_length: usize,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let Some(request) = read_request(&mut socket).await else {
+                    continue;
+                };
+                if request.starts_with("POST /api/show ") || request.starts_with("GET /api/ps ") {
+                    let ok = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = socket.write_all(ok.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                    continue;
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {declared_length}\r\nConnection: close\r\n\r\n"
+                );
+                if socket.write_all(head.as_bytes()).await.is_err() {
+                    return;
+                }
+                let mut buf = [0u8; 256];
+                tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                    while matches!(socket.read(&mut buf).await, Ok(n) if n > 0) {}
+                })
+                .await
+                .expect("peer closed the connection before the fixture close deadline");
+                return;
+            }
+        });
+        (format!("http://{address}"), server)
+    }
+
+    #[tokio::test]
+    async fn an_over_cap_declared_stream_length_is_refused_from_headers_before_reading() {
+        let cases = [
+            ("custom", "m", false),
+            ("openai", "gpt-4o", true),
+            ("anthropic", "fixture", false),
+            ("google", "fixture", false),
+            ("ollama", "m", false),
+            ("openrouter", "fixture", false),
+        ];
+        for (provider, model, responses) in cases {
+            let (base, server) =
+                oversized_declared_stream_server(crate::ai::MAX_STREAM_BODY_BYTES + 1).await;
+            let sink = Errors::default();
+            let request = stream_request(provider, model, base, responses);
+            let id = format!("limit-head-{provider}");
+            let result = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                ai_chat_stream_with_sink(&sink, request, &id),
+            )
+            .await
+            .unwrap_or_else(|_| {
+                panic!("{provider}: oversized Content-Length was not refused from headers")
+            })
+            .expect_err("oversized declared stream must fail");
+            assert!(
+                result.contains("exceeded the maximum allowed size"),
+                "{provider}: {result}"
+            );
+            // Outer join deadline 10s exceeds the fixture close deadline 3s.
+            tokio::time::timeout(std::time::Duration::from_secs(10), server)
+                .await
+                .expect("server finished within outer join deadline")
+                .unwrap();
+        }
+    }
 }
