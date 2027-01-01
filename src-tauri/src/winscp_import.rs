@@ -908,11 +908,23 @@ pub fn export_winscp(
         };
 
         let initial_path = server.initial_path.as_deref().filter(|p| !p.is_empty());
-        let region = (protocol == "s3")
-            .then_some(server.options.as_ref())
-            .flatten()
-            .and_then(|o| o.get("region"))
-            .and_then(|v| v.as_str());
+        let region = if protocol == "s3" {
+            crate::bridge_shared::s3_export_region(
+                &server.host,
+                server.options.as_ref(),
+                server.provider_id.as_deref(),
+            )
+            .or_else(|| {
+                server
+                    .options
+                    .as_ref()
+                    .and_then(|o| o.get("region"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            })
+        } else {
+            None
+        };
         // Every value is checked before any of it is written: a line break in
         // one would add keys of its own to the session (or a section after
         // it). They are refused, not stripped: a value with its break removed
@@ -922,7 +934,7 @@ pub fn export_winscp(
         let unwritable = line("host", &export_host)
             .and_then(|()| line("user name", &server.username))
             .and_then(|()| line("initial folder", initial_path.unwrap_or("")))
-            .and_then(|()| line("region", region.unwrap_or("")));
+            .and_then(|()| line("region", region.as_deref().unwrap_or("")));
         if let Err(reason) = unwritable {
             outcome.skip(&server.name, reason);
             continue;
@@ -951,7 +963,7 @@ pub fn export_winscp(
 
         // S3-specific options
         if protocol == "s3" {
-            if let Some(region) = region {
+            if let Some(ref region) = region {
                 ini.push_str(&format!("S3DefaultRegion={}\n", region));
             }
             if let Some(ref opts) = server.options {
@@ -2168,6 +2180,47 @@ FSProtocol=1
                     .any(|s| s.name == name && s.reason.contains("loopback")),
                 "expected loopback skip for {name}"
             );
+        }
+    }
+
+    #[test]
+    fn wasabi_export_writes_the_endpoint_region_and_keeps_custom_host_region() {
+        for (stored, endpoint, expected_region) in [
+            (
+                "us-east-1",
+                "https://s3.eu-central-1.wasabisys.com",
+                "eu-central-1",
+            ),
+            (
+                "us-west-1",
+                "https://s3.custom-proxy.example.test",
+                "us-west-1",
+            ),
+        ] {
+            let server: WinScpExportServer = serde_json::from_value(serde_json::json!({
+                "id": "w", "name": "wasabi", "host": "", "port": 443,
+                "username": "AKW", "protocol": "s3", "providerId": "wasabi",
+                "options": { "bucket": "b", "region": stored, "endpoint": endpoint }
+            }))
+            .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("WinSCP.ini");
+            let outcome = export_winscp(&[server], &HashMap::new(), &path).unwrap();
+            assert!(outcome.skipped.is_empty(), "{:?}", outcome.skipped);
+            let ini = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(ini.matches("S3DefaultRegion=").count(), 1, "{ini}");
+            assert!(
+                ini.contains(&format!("S3DefaultRegion={expected_region}\n")),
+                "{ini}"
+            );
+            let host = endpoint.trim_start_matches("https://");
+            assert!(ini.contains(&format!("HostName={host}\n")), "{ini}");
+            if expected_region != stored {
+                assert!(
+                    !ini.contains(&format!("S3DefaultRegion={stored}\n")),
+                    "{ini}"
+                );
+            }
         }
     }
 }

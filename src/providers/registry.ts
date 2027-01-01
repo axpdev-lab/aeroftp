@@ -3092,7 +3092,8 @@ export const resolveProfileS3Location = (
 
 /**
  * A saved S3 profile's options as the edit form loads them: the template
- * parameters and the endpoint the profile is missing are filled in.
+ * parameters and the endpoint the profile is missing are filled in, and the
+ * region and R2 parameters follow the endpoint the profile connects with.
  */
 export const s3OptionsForEdit = (
     providerId: string,
@@ -3102,17 +3103,20 @@ export const s3OptionsForEdit = (
     const provider = getProviderById(providerId);
     if (!provider) return saved;
     let options = saved;
-    // Recover template parameters from an endpoint saved before the
-    // corresponding field existed (Cloudflare R2 account id, and the
-    // jurisdiction added later). Only fields the profile is missing
-    // are filled in: what the profile already states wins.
+    // Recover template parameters from the endpoint (Cloudflare R2 account id
+    // and jurisdiction). An endpoint the R2 template parses wins over stored
+    // values that contradict it, because the connection uses the endpoint:
+    // no jurisdiction segment names the default placement, so a stored one is
+    // dropped. A host the template does not parse (custom host) keeps stored
+    // values.
     if (provider.defaults?.endpointTemplate?.includes('{accountId}') && options.endpoint) {
         const recovered = parseS3EndpointParams(provider.id, options.endpoint);
-        if (recovered.accountId && !options.accountId) {
-            options = { ...options, accountId: recovered.accountId };
-        }
-        if (recovered.jurisdiction && !options.jurisdiction) {
-            options = { ...options, jurisdiction: recovered.jurisdiction };
+        if (recovered.accountId) {
+            options = {
+                ...options,
+                accountId: recovered.accountId,
+                jurisdiction: recovered.jurisdiction,
+            };
         }
     }
     // Resolve endpoint if missing, with the rule the connect path
@@ -3127,13 +3131,36 @@ export const s3OptionsForEdit = (
             }
         }
     }
-    // 4.3.1 imported an rclone Linode remote without a region as `us-east-1`
-    // next to its real endpoint. The preset's menu lists that value as Newark,
-    // so the form takes the region the endpoint names, the one the profile
-    // signs with (resolveProfileS3Location).
-    if (provider.id === 'linode-object-storage' && options.endpoint) {
+    // The region the endpoint names wins on every preset, as it does on the
+    // connection (resolveProfileS3Location): an importer's `us-east-1` (4.3.1
+    // imported rclone Linode remotes with it next to their real endpoint)
+    // otherwise shows one region in the menu while signing with another. An
+    // endpoint that names no region keeps the stored region.
+    if (options.endpoint) {
         const named = regionFromS3Endpoint(provider.id, options.endpoint);
         if (named && named !== options.region) options = { ...options, region: named };
     }
     return options;
+};
+
+/**
+ * Options after the user types an endpoint by hand: the typed endpoint, plus
+ * the region it names when that region is one of the preset menu's options.
+ * Otherwise (a half-typed host or custom host that names no region, or a label
+ * the menu does not offer) only the endpoint is written, as before.
+ */
+export const s3OptionsWithTypedEndpoint = (
+    providerId: string | undefined,
+    options: ProviderOptions,
+    endpoint: string,
+): ProviderOptions => {
+    const updated = { ...options, endpoint };
+    const canonicalId = providerId ? getConnectionPreset(providerId)?.id ?? providerId : undefined;
+    const named = endpoint.trim() ? regionFromS3Endpoint(canonicalId, endpoint) : undefined;
+    if (!named) return updated;
+    const regionField = canonicalId
+        ? getProviderById(canonicalId)?.fields.find(f => f.key === 'region')
+        : undefined;
+    const menu = regionField?.type === 'select' ? regionField.options : undefined;
+    return menu?.some(o => o.value === named) ? { ...updated, region: named } : updated;
 };

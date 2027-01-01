@@ -1592,6 +1592,47 @@ pub fn resolve_export_endpoint_with_path_style(
     }
 }
 
+/// The region an S3 export writes beside the endpoint [`resolve_export_endpoint`]
+/// resolves: the region the endpoint the profile connects to names, else the
+/// stored non-blank region (trimmed), else `None` (never a preset default).
+///
+/// The endpoint is read as `apply_s3_profile_defaults` reads it (stored
+/// `endpoint` option, then a non-AWS `host`) and its region is read by
+/// `s3_region_from_endpoint` through `canonical_preset_id`, so an importer's
+/// blind `us-east-1` beside a regional endpoint never reaches the exported
+/// config. AWS itself names no region through its template and keeps the stored
+/// region. Callers keep their own fallback for `None` so a blank or absent
+/// region exports the bytes it always has.
+pub fn s3_export_region(
+    host: &str,
+    options: Option<&serde_json::Value>,
+    provider_id: Option<&str>,
+) -> Option<String> {
+    let provider_id =
+        crate::connection_manifest::canonical_preset_id(provider_id.unwrap_or("").trim());
+    let explicit_endpoint = options
+        .and_then(|o| o.get("endpoint"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            let host = host.trim();
+            (map_s3_provider_from_endpoint(host) != "amazon-s3").then(|| host.to_string())
+        });
+    explicit_endpoint
+        .as_deref()
+        .and_then(|endpoint| crate::profile_loader::s3_region_from_endpoint(provider_id, endpoint))
+        .or_else(|| {
+            options
+                .and_then(|o| o.get("region"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+}
+
 /// The start folder (or an rclone-crypt scope) a bridge export writes, with
 /// the `{username}` placeholder filled the way the connect fills it
 /// ([`crate::connection_manifest::expand_username_in_path`]): the exported
@@ -2308,6 +2349,97 @@ pub fn telnyx_export_credentials(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn s3_export_region_names_the_endpoint_region_else_stored_non_blank() {
+        use serde_json::json;
+
+        let opts = json!({
+            "region": "us-east-1",
+            "endpoint": "https://s3.eu-central-1.wasabisys.com"
+        });
+        assert_eq!(
+            s3_export_region("", Some(&opts), Some("wasabi")),
+            Some("eu-central-1".to_string())
+        );
+        // The stored endpoint option wins over a non-AWS host, as on connect.
+        assert_eq!(
+            s3_export_region("s3.us-west-1.wasabisys.com", Some(&opts), Some("wasabi")),
+            Some("eu-central-1".to_string())
+        );
+        // Host-only endpoint (no stored endpoint option) names the region too.
+        let host_only = json!({ "region": "us-east-1" });
+        assert_eq!(
+            s3_export_region(
+                "s3.eu-central-2.wasabisys.com",
+                Some(&host_only),
+                Some("wasabi")
+            ),
+            Some("eu-central-2".to_string())
+        );
+        // Provider alias resolves through canonical_preset_id.
+        let akamai = json!({
+            "region": "us-east-1",
+            "endpoint": "https://de-fra-1.linodeobjects.com"
+        });
+        assert_eq!(
+            s3_export_region("", Some(&akamai), Some(" akamai ")),
+            Some("de-fra-1".to_string())
+        );
+        // Custom host names none: the trimmed stored non-blank region stays.
+        let custom = json!({ "region": " us-west-1 ", "endpoint": "https://s3.example.test" });
+        assert_eq!(
+            s3_export_region("", Some(&custom), Some("wasabi")),
+            Some("us-west-1".to_string())
+        );
+        // Blank or absent stored region and a custom host: None, no preset default.
+        for opts in [
+            json!({ "region": "", "endpoint": "https://s3.example.test" }),
+            json!({ "region": "   ", "endpoint": "https://s3.example.test" }),
+            json!({ "endpoint": "https://s3.example.test" }),
+        ] {
+            assert_eq!(s3_export_region("", Some(&opts), Some("wasabi")), None);
+        }
+        // No region in a preset's endpoint with none stored: still None.
+        let no_region = json!({ "endpoint": "https://s3.wasabisys.com" });
+        assert_eq!(s3_export_region("", Some(&no_region), Some("wasabi")), None);
+        assert_eq!(s3_export_region("", None, None), None);
+        // AWS itself keeps the stored region even on a regional AWS URL.
+        let aws = json!({
+            "region": "eu-west-1",
+            "endpoint": "https://s3.us-east-1.amazonaws.com"
+        });
+        assert_eq!(
+            s3_export_region("", Some(&aws), Some("amazon-s3")),
+            Some("eu-west-1".to_string())
+        );
+        let aws_host = json!({ "region": "eu-central-1" });
+        assert_eq!(
+            s3_export_region(
+                "s3.eu-north-1.amazonaws.com",
+                Some(&aws_host),
+                Some("amazon-s3")
+            ),
+            Some("eu-central-1".to_string())
+        );
+        // Alibaba -internal names its region; oss-accelerate names none.
+        let internal = json!({
+            "region": "us-east-1",
+            "endpoint": "https://oss-cn-hangzhou-internal.aliyuncs.com"
+        });
+        assert_eq!(
+            s3_export_region("", Some(&internal), Some("alibaba-oss")),
+            Some("cn-hangzhou".to_string())
+        );
+        let accel = json!({
+            "region": "us-east-1",
+            "endpoint": "https://oss-accelerate.aliyuncs.com"
+        });
+        assert_eq!(
+            s3_export_region("", Some(&accel), Some("alibaba-oss")),
+            Some("us-east-1".to_string())
+        );
+    }
 
     /// The rclone export's warnings reach both surfaces: dropped here, the
     /// GUI and `export bridge` reported an omitted start folder as a clean

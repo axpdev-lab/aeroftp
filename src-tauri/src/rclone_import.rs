@@ -6517,18 +6517,35 @@ pub fn export_rclone(
                 let mut verify_cert_off = false;
                 let mut region_written = false;
                 let mut path_style_option: Option<bool> = None;
+                // The region the endpoint names wins over a stored one on every
+                // preset but Tigris, Fastly and the bundle presets, which choose
+                // theirs below. `None` (blank or absent everywhere) keeps the
+                // stored write below so those profiles export as before.
+                let export_region = (provider_id != "tigris"
+                    && provider_id != "fastly"
+                    && !signs_with_preset_region(provider_id))
+                .then(|| {
+                    crate::bridge_shared::s3_export_region(&server.host, options, Some(provider_id))
+                })
+                .flatten();
+                if let Some(region) = export_region {
+                    body.push_str(&format!("region = {}\n", ini_value(&region)));
+                    region_written = true;
+                }
                 if let Some(opts) = options {
-                    if let Some(region) = opts.get("region").and_then(|v| v.as_str()) {
-                        // A blank region on a preset whose default it is not
-                        // is no region: it gets the preset's value written
-                        // below. Fastly and the bundle presets choose their
-                        // region below, where the endpoint's label wins.
-                        if provider_id != "fastly"
-                            && !signs_with_preset_region(provider_id)
-                            && !(provider_id == "tigris" && region.trim().is_empty())
-                        {
-                            body.push_str(&format!("region = {}\n", region));
-                            region_written = true;
+                    if !region_written {
+                        if let Some(region) = opts.get("region").and_then(|v| v.as_str()) {
+                            // A blank region on a preset whose default it is not
+                            // is no region: it gets the preset's value written
+                            // below. Fastly and the bundle presets choose their
+                            // region below, where the endpoint's label wins.
+                            if provider_id != "fastly"
+                                && !signs_with_preset_region(provider_id)
+                                && !(provider_id == "tigris" && region.trim().is_empty())
+                            {
+                                body.push_str(&format!("region = {}\n", region));
+                                region_written = true;
+                            }
                         }
                     }
                     // The GUI stores a bool; a normalised profile may carry the
@@ -20943,6 +20960,54 @@ url = https://dav.example.test/files
         assert!(
             !preview_json.contains("OrphanSecret99"),
             "orphan diagnostic leaked URL password in serialized preview:\n{preview_json}"
+        );
+    }
+
+    #[test]
+    fn wasabi_export_writes_the_endpoint_region_and_keeps_custom_host_region() {
+        let server = |name: &str, region: &str, endpoint: &str| RcloneExportServer {
+            id: name.to_string(),
+            name: name.to_string(),
+            host: String::new(),
+            port: 443,
+            username: "AK".into(),
+            protocol: Some("s3".into()),
+            options: Some(serde_json::json!({
+                "region": region,
+                "endpoint": endpoint,
+            })),
+            provider_id: Some("wasabi".into()),
+        };
+        let servers = [
+            server("eu", "us-east-1", "https://s3.eu-central-1.wasabisys.com"),
+            server(
+                "custom",
+                "us-west-1",
+                "https://s3.custom-proxy.example.test",
+            ),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rclone.conf");
+        let outcome = export_rclone(&servers, &HashMap::new(), &path).unwrap();
+        assert!(outcome.skipped.is_empty(), "{:?}", outcome.skipped);
+        assert_eq!(outcome.exported, 2);
+        let conf = std::fs::read_to_string(&path).unwrap();
+
+        let eu = section_of(&conf, "eu");
+        assert_eq!(eu.matches("region = ").count(), 1, "{eu}");
+        assert!(eu.contains("region = eu-central-1\n"), "{eu}");
+        assert!(!eu.contains("us-east-1"), "{eu}");
+        assert!(
+            eu.contains("endpoint = https://s3.eu-central-1.wasabisys.com\n"),
+            "{eu}"
+        );
+
+        let custom = section_of(&conf, "custom");
+        assert_eq!(custom.matches("region = ").count(), 1, "{custom}");
+        assert!(custom.contains("region = us-west-1\n"), "{custom}");
+        assert!(
+            custom.contains("endpoint = https://s3.custom-proxy.example.test\n"),
+            "{custom}"
         );
     }
 }

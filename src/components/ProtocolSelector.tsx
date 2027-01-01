@@ -30,7 +30,7 @@ import {
 import { ProviderType, FtpTlsMode, isSshProtocol } from '../types';
 import { scpFallbackAllowed, withScpFallback } from '../utils/scpFallback';
 import { useTranslation } from '../i18n';
-import { getProviderById, resolveS3Endpoint, s3RegionFromPresetHost, jurisdictionSegment, s3TemplateParams, endpointNeedsCleartextConsent, presetNeedsUserEndpoint } from '../providers';
+import { getProviderById, resolveS3Endpoint, s3RegionFromPresetHost, s3OptionsWithTypedEndpoint, jurisdictionSegment, s3TemplateParams, endpointNeedsCleartextConsent, presetNeedsUserEndpoint } from '../providers';
 import { resolvePresetText } from '../providers/presetText';
 import { fieldPatternIssue } from '../providers/fieldValidation';
 import { CopyLinkButton } from './common/CopyLinkButton';
@@ -1478,7 +1478,7 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
                                     <input
                                         type="text"
                                         value={s3EndpointShown}
-                                        onChange={(e) => onChange({ ...options, endpoint: e.target.value })}
+                                        onChange={(e) => onChange(s3OptionsWithTypedEndpoint(selectedProviderId ?? undefined, options, e.target.value))}
                                         disabled={disabled || advancedLocked}
                                         className={`w-full px-3 py-2 border rounded-lg text-sm ${advancedLocked ? 'bg-gray-100 dark:bg-gray-800 border-gray-200 dark:border-gray-700 text-gray-400 dark:text-gray-500 cursor-not-allowed' : 'bg-gray-50 dark:bg-gray-700 border-gray-300 dark:border-gray-600'}`}
                                         placeholder={endpointPlaceholder}

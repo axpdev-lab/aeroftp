@@ -770,13 +770,23 @@ pub fn export_cyberduck(
             }
         };
 
-        let region = server
+        let stored_region = server
             .options
             .as_ref()
             .and_then(|v| v.get("region"))
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
             .map(|s| s.to_string());
+        let region = if duck_proto == "s3" {
+            crate::bridge_shared::s3_export_region(
+                &server.host,
+                server.options.as_ref(),
+                server.provider_id.as_deref(),
+            )
+            .or(stored_region)
+        } else {
+            stored_region
+        };
 
         let mut body = String::new();
         body.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
@@ -1789,5 +1799,44 @@ mod tests {
         assert_eq!(server.host, " nas.example.test");
         assert_eq!(server.username, "alice ");
         assert_eq!(server.port, 2222);
+    }
+
+    #[test]
+    fn wasabi_export_writes_the_endpoint_region_and_keeps_custom_host_region() {
+        for (stored, endpoint, expected_region) in [
+            (
+                "us-east-1",
+                "https://s3.eu-central-1.wasabisys.com",
+                "eu-central-1",
+            ),
+            (
+                "us-west-1",
+                "https://s3.custom-proxy.example.test",
+                "us-west-1",
+            ),
+        ] {
+            let server: CyberduckExportServer = serde_json::from_value(serde_json::json!({
+                "id": "w", "name": "wasabi", "host": "", "port": 443,
+                "username": "AKW", "protocol": "s3", "providerId": "wasabi",
+                "options": { "bucket": "b", "region": stored, "endpoint": endpoint }
+            }))
+            .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let outcome = export_cyberduck(&[server], &HashMap::new(), dir.path()).unwrap();
+            assert!(outcome.skipped.is_empty(), "{:?}", outcome.skipped);
+            let xml = std::fs::read_to_string(dir.path().join("wasabi.duck")).unwrap();
+            assert_eq!(xml.matches("<key>Region</key>").count(), 1, "{xml}");
+            assert!(
+                xml.contains(&format!(
+                    "<key>Region</key>\n\t<string>{expected_region}</string>\n"
+                )),
+                "{xml}"
+            );
+            let host = endpoint.trim_start_matches("https://");
+            assert!(xml.contains(&format!("<string>{host}</string>\n")), "{xml}");
+            if expected_region != stored {
+                assert!(!xml.contains(stored), "{xml}");
+            }
+        }
     }
 }

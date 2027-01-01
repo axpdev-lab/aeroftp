@@ -2,8 +2,9 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { describe, it, expect } from 'vitest';
+import type { ProviderOptions } from '../types';
 import { getConnectionPreset } from './connectionManifest';
-import { getProviderById, presetDefaultS3Region, resolveProfileS3Location, resolveS3Endpoint, s3OptionsForEdit } from './registry';
+import { getAllProviders, getProviderById, presetDefaultS3Region, resolveProfileS3Location, resolveS3Endpoint, s3OptionsForEdit, s3OptionsWithTypedEndpoint } from './registry';
 
 // One rule for every GUI path that turns a saved S3 profile into an address
 // (connect, speed test, edit): stored endpoint, then an explicit host, then
@@ -362,9 +363,138 @@ describe('s3OptionsForEdit on an imported Cloudflare R2 profile', () => {
         expect(shown).toMatchObject({ bucket: 'b', accountId: 'abc', jurisdiction: 'eu', endpoint });
         expect(s3OptionsForEdit('cloudflare-r2', shown, '')).toEqual(shown);
     });
+});
 
-    it('does not replace an account id or a jurisdiction the profile states', () => {
-        const saved = { accountId: 'mine', jurisdiction: 'fedramp', endpoint: 'https://abc.eu.r2.cloudflarestorage.com' };
-        expect(s3OptionsForEdit('cloudflare-r2', saved, '')).toMatchObject(saved);
+describe('s3OptionsForEdit: the region the endpoint names wins on every preset', () => {
+    const templateMenuPresets = getAllProviders().filter(p => {
+        const regionField = p.fields.find(f => f.key === 'region');
+        return p.defaults?.endpointTemplate?.includes('{region}')
+            && regionField?.type === 'select'
+            && (regionField.options?.length ?? 0) > 0;
+    });
+
+    it('finds the {region} template presets with a region menu', () => {
+        expect(templateMenuPresets.map(p => p.id).sort()).toEqual([
+            'alibaba-oss',
+            'coritan',
+            'digitalocean-spaces',
+            'fastly',
+            'ibm-cos',
+            'linode-object-storage',
+            'mega-s4',
+            'scaleway',
+            'strg',
+            'telnyx',
+            'tencent-cos',
+            'wasabi',
+        ]);
+    });
+
+    it.each(templateMenuPresets.map(p => p.id))('%s shows each menu region its endpoint names', (id) => {
+        const regionField = getProviderById(id)?.fields.find(f => f.key === 'region');
+        const menu = regionField?.type === 'select' ? regionField.options : undefined;
+        expect(menu?.length).toBeTruthy();
+        for (const opt of menu ?? []) {
+            const endpoint = resolveS3Endpoint(id, opt.value);
+            expect(endpoint).toBeTruthy();
+            const shown = s3OptionsForEdit(id, { bucket: 'b', region: 'us-east-1', endpoint: endpoint! }, '');
+            expect(shown.region).toBe(opt.value);
+            expect(shown.endpoint).toBe(endpoint);
+            expect(resolveProfileS3Location(id, shown, '').region).toBe(opt.value);
+        }
+    });
+
+    it('reads legacy MEGA, STRG .com and internal Alibaba hosts, and keeps hosts that name no region', () => {
+        const cases: Array<[string, string, string, string]> = [
+            // preset, endpoint, stored region, expected region
+            ['mega-s4', 'https://s3.eu-central-2.s4.mega.io', 'us-east-1', 'eu-central-2'],
+            ['mega-s4', 's3.eu-central-1.s4.mega.io', 'eu-west-1', 'eu-central-1'],
+            ['strg', 'https://s3.eu-central-1.strg.com', 'us-east-1', 'eu-central-1'],
+            ['strg', 'https://s3.us-east-1.strg.com', 'eu-central-1', 'us-east-1'],
+            ['wasabi', 'https://s3.example.com:8443', 'us-west-1', 'us-west-1'],
+            ['wasabi', 'https://my-bucket.s3.eu-central-1.wasabisys.com', 'us-west-1', 'us-west-1'],
+            ['alibaba-oss', 'https://oss-accelerate.aliyuncs.com', 'cn-shanghai', 'cn-shanghai'],
+            ['alibaba-oss', 'https://oss-accelerate-overseas.aliyuncs.com', 'cn-shanghai', 'cn-shanghai'],
+            ['alibaba-oss', 'https://oss-cn-hangzhou-internal.aliyuncs.com', 'us-east-1', 'cn-hangzhou'],
+            ['alibaba-oss', 'https://oss-eu-central-1.aliyuncs.com', 'us-east-1', 'eu-central-1'],
+        ];
+        for (const [preset, endpoint, storedRegion, expected] of cases) {
+            const saved = { bucket: 'b', region: storedRegion, endpoint };
+            const shown = s3OptionsForEdit(preset, saved, '');
+            expect(shown.region).toBe(expected);
+            expect(shown.endpoint).toBe(endpoint);
+            expect(resolveProfileS3Location(preset, shown, '').region).toBe(expected);
+        }
+    });
+
+    it('applies the endpoint region when only the host carries it on a non-Linode preset', () => {
+        const shown = s3OptionsForEdit('wasabi', { region: 'us-east-1' }, 's3.eu-central-2.wasabisys.com');
+        expect(shown.region).toBe('eu-central-2');
+        expect(shown.endpoint).toBe('s3.eu-central-2.wasabisys.com');
+        expect(resolveProfileS3Location('wasabi', shown, 's3.eu-central-2.wasabisys.com').region).toBe('eu-central-2');
+    });
+});
+
+describe('s3OptionsForEdit never changes what a profile connects with', () => {
+    const s3Presets = getAllProviders().filter(p => p.protocol === 's3');
+
+    it.each(s3Presets.map(p => p.id))('%s connects to the same endpoint and region after an edit', (id) => {
+        const field = getProviderById(id)?.fields.find(f => f.key === 'region');
+        const menu = field?.type === 'select' ? (field.options ?? []).map(o => o.value) : [];
+        const named = menu.map(r => resolveS3Endpoint(id, r)).filter((e): e is string => !!e);
+        const hosts = ['', 'https://s3.example.com:8443', 'https://s3.wasabisys.com', 'https://s3.eu-central-1.wasabisys.com', ...named];
+        let compared = 0;
+        for (const region of [undefined, '', 'us-east-1', ...menu]) {
+            for (const address of hosts) {
+                const shapes: Array<[ProviderOptions, string]> = [
+                    [{ bucket: 'b', region, endpoint: address }, ''],
+                    [{ bucket: 'b', region }, address],
+                ];
+                for (const [saved, host] of shapes) {
+                    const before = resolveProfileS3Location(id, saved, host);
+                    const after = resolveProfileS3Location(id, s3OptionsForEdit(id, saved, host), host);
+                    expect({ endpoint: after.endpoint, signingRegion: after.signingRegion }, `${region} ${address} ${host}`)
+                        .toEqual({ endpoint: before.endpoint, signingRegion: before.signingRegion });
+                    compared++;
+                }
+            }
+        }
+        expect(compared).toBeGreaterThanOrEqual(24);
+    });
+});
+
+describe('s3OptionsWithTypedEndpoint', () => {
+    it('sets a region the typed endpoint names when the menu offers it', () => {
+        expect(s3OptionsWithTypedEndpoint('wasabi', { bucket: 'b', region: 'us-east-1' }, 'https://s3.eu-central-2.wasabisys.com'))
+            .toEqual({ bucket: 'b', region: 'eu-central-2', endpoint: 'https://s3.eu-central-2.wasabisys.com' });
+        expect(s3OptionsWithTypedEndpoint('linode-object-storage', { region: 'us-east-1' }, 'de-fra-1.linodeobjects.com'))
+            .toEqual({ region: 'de-fra-1', endpoint: 'de-fra-1.linodeobjects.com' });
+    });
+
+    it('writes only the endpoint for a half-typed label', () => {
+        const typed = 'https://s3.eu-central-2.wasabisys.co';
+        expect(s3OptionsWithTypedEndpoint('wasabi', { region: 'us-east-1' }, typed))
+            .toEqual({ region: 'us-east-1', endpoint: typed });
+        const partial = 'https://s3.eu-central-';
+        expect(s3OptionsWithTypedEndpoint('wasabi', { region: 'us-east-1' }, partial))
+            .toEqual({ region: 'us-east-1', endpoint: partial });
+    });
+
+    it('writes only the endpoint for a cleared field or a custom host', () => {
+        expect(s3OptionsWithTypedEndpoint('wasabi', { region: 'eu-central-2' }, ''))
+            .toEqual({ region: 'eu-central-2', endpoint: '' });
+        const custom = 'https://s3.custom-proxy.example.test:9000';
+        expect(s3OptionsWithTypedEndpoint('wasabi', { region: 'eu-west-1' }, custom))
+            .toEqual({ region: 'eu-west-1', endpoint: custom });
+    });
+
+    it('writes only the endpoint when the named region is not a menu option', () => {
+        // MEGA legacy host names eu-central-1, which the current MEGA menu dropped.
+        const legacy = 'https://s3.eu-central-1.s4.mega.io';
+        expect(s3OptionsWithTypedEndpoint('mega-s4', { region: 'eu-amsterdam-1' }, legacy))
+            .toEqual({ region: 'eu-amsterdam-1', endpoint: legacy });
+        // Cloudflare R2 has no {region} template.
+        expect(s3OptionsWithTypedEndpoint('cloudflare-r2', { region: 'auto' }, 'https://acc.r2.cloudflarestorage.com'))
+            .toEqual({ region: 'auto', endpoint: 'https://acc.r2.cloudflarestorage.com' });
     });
 });

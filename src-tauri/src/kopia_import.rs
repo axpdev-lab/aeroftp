@@ -449,12 +449,18 @@ fn storage_block(
                 }
                 None => ("s3.amazonaws.com".to_string(), false),
             };
+            let region = crate::bridge_shared::s3_export_region(
+                &server.host,
+                server.options.as_ref(),
+                server.provider_id.as_deref(),
+            )
+            .unwrap_or_else(|| get("region"));
             let mut config = serde_json::json!({
                 "bucket": get("bucket"),
                 "endpoint": endpoint,
                 "accessKeyID": server.username,
                 "secretAccessKey": secret.unwrap_or(""),
-                "region": get("region"),
+                "region": region,
                 "prefix": get("prefix"),
             });
             if no_tls {
@@ -1197,5 +1203,56 @@ mod tests {
             "refused explicit endpoint must not be imported with empty host"
         );
         assert_eq!(refused_res.skipped.len(), 1);
+    }
+
+    #[test]
+    fn wasabi_export_writes_the_endpoint_region_and_keeps_custom_host_region() {
+        for (stored, endpoint, expected_region, expected_authority) in [
+            (
+                "us-east-1",
+                "https://s3.eu-central-1.wasabisys.com",
+                "eu-central-1",
+                "s3.eu-central-1.wasabisys.com",
+            ),
+            (
+                "us-west-1",
+                "https://s3.custom-proxy.example.test",
+                "us-west-1",
+                "s3.custom-proxy.example.test",
+            ),
+        ] {
+            let server = KopiaExportServer {
+                id: "w".to_string(),
+                name: "wasabi".to_string(),
+                host: String::new(),
+                port: 443,
+                username: "AKW".to_string(),
+                protocol: Some("s3".to_string()),
+                options: Some(serde_json::json!({
+                    "bucket": "b", "region": stored, "endpoint": endpoint
+                })),
+                provider_id: Some("wasabi".to_string()),
+                initial_path: None,
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let out = dir.path().join("repository.config");
+            let outcome = export_kopia(
+                &[server],
+                &HashMap::from([("w".to_string(), "secret".to_string())]),
+                &out,
+            )
+            .unwrap();
+            assert!(outcome.skipped.is_empty(), "{:?}", outcome.skipped);
+            let body = std::fs::read_to_string(&out).unwrap();
+            assert_eq!(body.matches("\"region\"").count(), 1, "{body}");
+            let doc: serde_json::Value = serde_json::from_str(&body).unwrap();
+            let config = &doc["storage"]["config"];
+            assert_eq!(config["region"].as_str(), Some(expected_region), "{body}");
+            assert_eq!(
+                config["endpoint"].as_str(),
+                Some(expected_authority),
+                "{body}"
+            );
+        }
     }
 }

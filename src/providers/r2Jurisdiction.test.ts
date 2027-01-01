@@ -8,6 +8,7 @@ import {
     jurisdictionSegment,
     parseS3EndpointParams,
     resolveS3Endpoint,
+    s3OptionsForEdit,
     s3TemplateParams,
 } from './registry';
 
@@ -114,5 +115,52 @@ describe('Cloudflare R2 jurisdiction', () => {
         // only reads back {accountId}/{jurisdiction}, so this is {} by design.
         expect(parseS3EndpointParams('ibm-cos', 'https://s3.eu-de.cloud-object-storage.appdomain.cloud/my-bucket'))
             .toEqual({});
+    });
+});
+
+describe('s3OptionsForEdit on Cloudflare R2', () => {
+    it('lets a parsed endpoint win over a contradicting stored accountId and jurisdiction', () => {
+        const endpoint = 'https://realacc.eu.r2.cloudflarestorage.com';
+        const shown = s3OptionsForEdit('cloudflare-r2', {
+            accountId: 'oldacc',
+            jurisdiction: 'us',
+            region: 'auto',
+            endpoint,
+        });
+        expect(shown.accountId).toBe('realacc');
+        expect(shown.jurisdiction).toBe('eu');
+        expect(shown.endpoint).toBe(endpoint);
+        expect(resolveS3Endpoint('cloudflare-r2', shown.region, s3TemplateParams(shown)))
+            .toBe('realacc.eu.r2.cloudflarestorage.com');
+    });
+
+    it('drops a stored jurisdiction when the endpoint names the default placement', () => {
+        const endpoint = 'https://realacc.r2.cloudflarestorage.com';
+        const shown = s3OptionsForEdit('cloudflare-r2', {
+            accountId: 'oldacc',
+            jurisdiction: 'eu',
+            region: 'auto',
+            endpoint,
+        });
+        expect(shown.accountId).toBe('realacc');
+        expect(shown.jurisdiction).toBeUndefined();
+        expect(shown.endpoint).toBe(endpoint);
+        expect(resolveS3Endpoint('cloudflare-r2', shown.region, s3TemplateParams(shown)))
+            .toBe('realacc.r2.cloudflarestorage.com');
+    });
+
+    it('keeps stored values when the endpoint is a custom host the template does not parse', () => {
+        for (const endpoint of [
+            'https://r2-proxy.example.com',
+            'https://a1b2c3.zz.r2.cloudflarestorage.com',
+        ]) {
+            const saved = {
+                accountId: 'storedacc',
+                jurisdiction: 'eu',
+                region: 'auto',
+                endpoint,
+            };
+            expect(s3OptionsForEdit('cloudflare-r2', saved)).toEqual(saved);
+        }
     });
 });

@@ -529,7 +529,14 @@ fn duplicacy_storage_for(
                 Some(ep) => ("s3", ep.authority()),
                 None => ("s3", "amazon.com".to_string()),
             };
-            let region = opt("region").map(|r| format!("{r}@")).unwrap_or_default();
+            let region = crate::bridge_shared::s3_export_region(
+                &server.host,
+                server.options.as_ref(),
+                server.provider_id.as_deref(),
+            )
+            .or_else(|| opt("region"))
+            .map(|r| format!("{r}@"))
+            .unwrap_or_default();
             // Bucket, then the start folder inside it when that is not the bucket itself.
             let bucket = opt("bucket");
             let tail = match &bucket {
@@ -1260,6 +1267,50 @@ mod tests {
                 reason.starts_with("its user name holds"),
                 "{user:?}: {reason}"
             );
+        }
+    }
+
+    #[test]
+    fn wasabi_export_writes_the_endpoint_region_and_keeps_custom_host_region() {
+        for (stored, endpoint, expected_region) in [
+            (
+                "us-east-1",
+                "https://s3.eu-central-1.wasabisys.com",
+                "eu-central-1",
+            ),
+            (
+                "us-west-1",
+                "https://s3.custom-proxy.example.test",
+                "us-west-1",
+            ),
+        ] {
+            let server: DuplicacyExportServer = serde_json::from_value(serde_json::json!({
+                "id": "w", "name": "wasabi", "host": "", "port": 443,
+                "username": "AKW", "protocol": "s3", "providerId": "wasabi",
+                "options": { "bucket": "b", "region": stored, "endpoint": endpoint }
+            }))
+            .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("preferences");
+            let outcome = export_duplicacy(&[server], &HashMap::new(), &path).unwrap();
+            assert!(outcome.skipped.is_empty(), "{:?}", outcome.skipped);
+            let entries: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            let url = entries[0]["storage"].as_str().unwrap();
+            let authority = endpoint.trim_start_matches("https://");
+            assert_eq!(
+                url,
+                format!("s3://{expected_region}@{authority}/b"),
+                "{url}"
+            );
+            assert_eq!(
+                url.matches(&format!("{expected_region}@")).count(),
+                1,
+                "{url}"
+            );
+            if expected_region != stored {
+                assert!(!url.contains(stored), "{url}");
+            }
         }
     }
 }
