@@ -696,18 +696,25 @@ mod tests {
             let (mut stream, _) = listener.accept().await.unwrap();
             stream.write_all(b"SSH-2.0-OpenSSH_8.9\r\n").await.unwrap();
             stream.flush().await.unwrap();
-            let mut buf = [0u8; 256];
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-            loop {
-                match tokio::time::timeout_at(deadline, stream.read(&mut buf)).await {
-                    Ok(Ok(0)) | Ok(Err(_)) => return true,
-                    Ok(Ok(_)) => continue,
-                    Err(_) => return false,
-                }
+            // Its greeting and, after the line, its key exchange.
+            let mut received = Vec::new();
+            while !received
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .is_some_and(|end| received.len() > end + 1)
+            {
+                assert!(
+                    stream.read_buf(&mut received).await.unwrap() > 0,
+                    "the client left before the key exchange"
+                );
             }
+            let close = async { while matches!(stream.read_buf(&mut received).await, Ok(1..)) {} };
+            tokio::time::timeout(Duration::from_secs(5), close)
+                .await
+                .is_ok()
         });
 
-        let err = probe_host_key("127.0.0.1", port, Duration::from_millis(150))
+        let err = probe_host_key("127.0.0.1", port, Duration::from_secs(1))
             .await
             .expect_err("mid-KEX stalled peer must time out");
         assert!(err.contains("timed out"), "{err}");

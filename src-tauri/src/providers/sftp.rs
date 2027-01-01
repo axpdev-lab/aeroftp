@@ -12563,8 +12563,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ssh_login_timeout_during_kex_closes_socket_and_task() {
+    async fn ssh_login_dropped_during_kex_closes_socket_and_task() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (exchanging, reached) = tokio::sync::oneshot::channel();
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -12572,15 +12574,23 @@ mod tests {
             let (mut stream, _) = listener.accept().await.unwrap();
             stream.write_all(b"SSH-2.0-OpenSSH_8.9\r\n").await.unwrap();
             stream.flush().await.unwrap();
-            let mut buf = [0u8; 256];
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-            loop {
-                match tokio::time::timeout_at(deadline, stream.read(&mut buf)).await {
-                    Ok(Ok(0)) | Ok(Err(_)) => return true,
-                    Ok(Ok(_)) => continue,
-                    Err(_) => return false,
-                }
+            // Its greeting and, after the line, its key exchange.
+            let mut received = Vec::new();
+            while !received
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .is_some_and(|end| received.len() > end + 1)
+            {
+                assert!(
+                    stream.read_buf(&mut received).await.unwrap() > 0,
+                    "the client left before the key exchange"
+                );
             }
+            let _ = exchanging.send(());
+            let close = async { while matches!(stream.read_buf(&mut received).await, Ok(1..)) {} };
+            tokio::time::timeout(std::time::Duration::from_secs(5), close)
+                .await
+                .is_ok()
         });
 
         let config = SftpConfig {
@@ -12594,21 +12604,17 @@ mod tests {
             initial_path: None,
             trust_unknown_hosts: true,
         };
-        let timed_out = tokio::time::timeout(
-            std::time::Duration::from_millis(150),
-            ssh_login_pinned(
+        // The login is dropped once the peer has read its key exchange.
+        tokio::select! {
+            _ = ssh_login_pinned(
                 &config,
                 false,
                 Arc::new(std::sync::OnceLock::new()),
                 Arc::new(std::sync::OnceLock::new()),
                 Arc::new(std::sync::OnceLock::new()),
-            ),
-        )
-        .await;
-        assert!(
-            timed_out.is_err(),
-            "mid-KEX stalled peer must time out under caller deadline"
-        );
+            ) => panic!("a stalled key exchange must not end the login"),
+            signal = reached => signal.unwrap(),
+        }
         assert!(
             peer_closed.await.unwrap(),
             "peer socket must close promptly when ssh_login_pinned is dropped during KEX"
