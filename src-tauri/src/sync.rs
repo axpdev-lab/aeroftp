@@ -295,12 +295,13 @@ pub struct CompareOptions {
     /// Compare by size
     pub compare_size: bool,
     /// Compare by checksum (slower but accurate). Best-effort by default: when a
-    /// checksum is unavailable on either side, or the two are of different
-    /// algorithms, the comparison falls back to size/timestamp (see
-    /// `strict_checksum`).
+    /// checksum is unavailable on either side, or the two cannot be compared,
+    /// the comparison falls back to size/timestamp (see `strict_checksum`). Two
+    /// checksums that cannot be compared are a `Conflict` when the sizes agree
+    /// and there are no timestamps to compare.
     pub compare_checksum: bool,
     /// CHECKSUM-01: when set together with `compare_checksum`, a missing checksum
-    /// on either side, or two of different algorithms, is reported as a
+    /// on either side, or two that cannot be compared, is reported as a
     /// `Conflict` instead of silently degrading to size/timestamp, so "I asked
     /// for checksum comparison" never quietly becomes "I compared sizes".
     /// Default false preserves the best-effort behavior.
@@ -1103,25 +1104,41 @@ pub fn compare_timestamps(
     }
 }
 
+/// A digest both sides of a compare can be hashed with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DigestAlgorithm {
+    Sha256,
+    Sha1,
+    Md5,
+}
+
+/// The digest of `info` with its algorithm. `None` when there is none, when the
+/// algorithm is not named or not known, or when the value is not a hex digest
+/// of its length.
+pub(crate) fn known_digest(info: &FileInfo) -> Option<(DigestAlgorithm, &str)> {
+    let hex = info.checksum.as_deref()?;
+    let (algorithm, len) = match info.checksum_alg.as_deref()?.to_ascii_lowercase().as_str() {
+        "sha256" | "sha-256" => (DigestAlgorithm::Sha256, 64),
+        "sha1" | "sha-1" => (DigestAlgorithm::Sha1, 40),
+        "md5" => (DigestAlgorithm::Md5, 32),
+        _ => return None,
+    };
+    (hex.len() == len && hex.bytes().all(|c| c.is_ascii_hexdigit())).then_some((algorithm, hex))
+}
+
 /// Whether the digests of a pair are equal, or `None` when they cannot tell:
-/// one is missing, they are of different algorithms (the local walk hashes
-/// with SHA-256, S3 answers MD5), the algorithm is not named or not known, or
-/// a value is not a hex digest of its length.
+/// one is missing or not known (see [`known_digest`]), or they are of
+/// different algorithms.
 fn digests_equal(local: &FileInfo, remote: &FileInfo) -> Option<bool> {
-    fn known(info: &FileInfo) -> Option<(usize, &str)> {
-        let hex = info.checksum.as_deref()?;
-        // The length of the digest stands for its algorithm.
-        let len = match info.checksum_alg.as_deref()?.to_ascii_lowercase().as_str() {
-            "sha256" | "sha-256" => 64,
-            "sha1" | "sha-1" => 40,
-            "md5" => 32,
-            _ => return None,
-        };
-        (hex.len() == len && hex.bytes().all(|c| c.is_ascii_hexdigit())).then_some((len, hex))
-    }
-    let (local_len, local_hex) = known(local)?;
-    let (remote_len, remote_hex) = known(remote)?;
-    (local_len == remote_len).then(|| local_hex.eq_ignore_ascii_case(remote_hex))
+    let (local_algorithm, local_hex) = known_digest(local)?;
+    let (remote_algorithm, remote_hex) = known_digest(remote)?;
+    (local_algorithm == remote_algorithm).then(|| local_hex.eq_ignore_ascii_case(remote_hex))
+}
+
+/// Whether both sides have a checksum and the two cannot be compared. Unlike a
+/// provider that gives none, that is no reason to trust the size alone.
+fn digests_incomparable(local: &FileInfo, remote: &FileInfo) -> bool {
+    local.checksum.is_some() && remote.checksum.is_some() && digests_equal(local, remote).is_none()
 }
 
 /// Compare a single file pair and determine status
@@ -1145,10 +1162,21 @@ pub fn compare_file_pair(
                 return SyncStatus::Identical;
             }
 
+            // ──── Size-only when the times cannot be compared ────
+            // A missing timestamp (FileLu folders, GitHub listings) or a pair of
+            // stores whose times are not comparable (an FTP LIST listing, see
+            // `ModifyWindow::SizeOnly`) falls back to size only, which also
+            // avoids endless re-syncs.
+            let both_timestamps_present = options.modify_window.compares_times()
+                && l.modified.is_some()
+                && r.modified.is_some();
+
             // ──── Checksum Comparison (when enabled) ────
             // Local file checksums are computed via SHA-256 in get_local_files_recursive
-            // when options.compare_checksum is true. Remote checksums are provider-dependent:
-            // they may be missing, or of another algorithm.
+            // when options.compare_checksum is true, and again with the algorithm of the
+            // remote one where that is SHA-1 or MD5 (`hash_local_like_remote`). Remote
+            // checksums are provider-dependent: they may be missing, or of an algorithm
+            // nothing here can compute.
             if options.compare_checksum {
                 match digests_equal(l, r) {
                     Some(true) => return SyncStatus::Identical,
@@ -1162,19 +1190,19 @@ pub fn compare_file_pair(
                     // decide is a conflict, not a silent downgrade to
                     // size/timestamp.
                     None if options.strict_checksum => return SyncStatus::Conflict,
+                    // Two checksums that cannot be compared, and neither a size
+                    // nor a time to tell the files apart: calling them identical
+                    // would hide an edit that kept the size.
+                    None if digests_incomparable(l, r)
+                        && !(options.compare_size && l.size != r.size)
+                        && !(options.compare_timestamp && both_timestamps_present) =>
+                    {
+                        return SyncStatus::Conflict
+                    }
                     // Best-effort: fall through to size/timestamp.
                     None => {}
                 }
             }
-
-            // ──── Size-only when the times cannot be compared ────
-            // A missing timestamp (FileLu folders, GitHub listings) or a pair of
-            // stores whose times are not comparable (an FTP LIST listing, see
-            // `ModifyWindow::SizeOnly`) falls back to size only, which also
-            // avoids endless re-syncs.
-            let both_timestamps_present = options.modify_window.compares_times()
-                && l.modified.is_some()
-                && r.modified.is_some();
 
             // First check size if enabled
             if options.compare_size && l.size != r.size {
@@ -1290,7 +1318,17 @@ pub fn generate_sync_reason(
         }
         SyncStatus::Conflict => {
             if let (Some(l), Some(r)) = (local_info, remote_info) {
-                let mut parts = vec!["Both modified since last sync".to_string()];
+                let mut parts = vec![if digests_incomparable(l, r) {
+                    let named =
+                        |info: &FileInfo| info.checksum_alg.clone().unwrap_or("unknown".into());
+                    format!(
+                        "Checksums cannot be compared (local: {}, remote: {})",
+                        named(l),
+                        named(r)
+                    )
+                } else {
+                    "Both modified since last sync".to_string()
+                }];
                 if l.size != r.size {
                     parts.push(format!("local: {} bytes, remote: {} bytes", l.size, r.size));
                 }
@@ -15994,8 +16032,9 @@ mod tests {
 
     /// The local side is hashed with SHA-256, while S3 answers MD5 and
     /// ownCloud may answer SHA-1. Two digests of different algorithms, or of
-    /// one nobody named, say nothing about the content: the pair is compared
-    /// as if one side had no digest.
+    /// one nobody named, say nothing about the content: size and timestamp
+    /// decide the pair, and with no timestamp to read it is a conflict, never
+    /// identical on its size alone.
     #[test]
     fn compare_file_pair_ignores_digests_it_cannot_compare() {
         let now = Some(Utc::now());
@@ -16021,7 +16060,7 @@ mod tests {
             let backup = by_checksum(false, false);
             assert_eq!(
                 status(&remote(5, now), &backup),
-                SyncStatus::Identical,
+                SyncStatus::Conflict,
                 "{alg:?}"
             );
             assert_eq!(
@@ -16047,15 +16086,54 @@ mod tests {
                 "{alg:?}"
             );
 
+            // Timestamps were asked for, but this pair has none to compare.
+            assert_eq!(
+                status(&remote(5, None), &timed),
+                SyncStatus::Conflict,
+                "{alg:?}"
+            );
+            let size_only = CompareOptions {
+                modify_window: ModifyWindow::SizeOnly {
+                    reason: crate::sync_core::mtime::SizeOnlyReason::NoComparableTime,
+                },
+                ..by_checksum(true, false)
+            };
+            assert_eq!(
+                status(&remote(5, now), &size_only),
+                SyncStatus::Conflict,
+                "{alg:?}"
+            );
+
             for times in [false, true] {
                 let strict = by_checksum(times, true);
                 let remote = remote(5, now);
                 assert_eq!(status(&remote, &strict), SyncStatus::Conflict, "{alg:?}");
                 let reason =
                     generate_sync_reason(&SyncStatus::Conflict, Some(&local), Some(&remote), false);
-                assert!(!reason.contains("checksums differ"), "{alg:?}: {reason}");
+                assert!(
+                    reason.starts_with("Checksums cannot be compared"),
+                    "{alg:?}: {reason}"
+                );
             }
+
+            // Nor does a baseline call it identical.
+            let remote = remote(5, now);
+            let index = index_with(&["a"], 5, now.unwrap());
+            let report = classify_with_summary(
+                HashMap::from([("a".to_string(), local.clone())]),
+                HashMap::from([("a".to_string(), remote)]),
+                &backup,
+                Some(&index),
+            );
+            assert_eq!(report.summary.identical_count, 0, "{alg:?}");
         }
+
+        // A provider that gives no digest at all keeps the size comparison.
+        let missing = mk_file_info("a", 5, now);
+        assert_eq!(
+            compare_file_pair(Some(&local), Some(&missing), &by_checksum(false, false)),
+            SyncStatus::Identical
+        );
     }
 
     /// Both sides moved away from the baseline and are the same file again. A

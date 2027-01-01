@@ -12643,6 +12643,29 @@ fn compare_inventory_rows(
     Ok(rows)
 }
 
+/// Classify the rows of a provider compare, once the local files whose remote
+/// checksum is not SHA-256 are hashed the way the provider does.
+async fn classify_provider_compare(
+    mut local_files: HashMap<String, crate::sync::FileInfo>,
+    remote_files: HashMap<String, crate::sync::FileInfo>,
+    options: &crate::sync::CompareOptions,
+    index: Option<&crate::sync::SyncIndex>,
+    cancel: &AtomicBool,
+) -> Result<crate::sync::CompareReport, String> {
+    if options.compare_checksum {
+        crate::hash_local_like_remote(&mut local_files, &remote_files, cancel).await;
+        if cancel.load(Ordering::Relaxed) {
+            return Err(crate::COMPARE_CANCELLED.to_string());
+        }
+    }
+    Ok(crate::sync::classify_with_summary(
+        local_files,
+        remote_files,
+        options,
+        index,
+    ))
+}
+
 /// Resolve the keys a crypt-aware compare must normalize the RAW remote listing
 /// with, from whichever unlock path armed this session.
 ///
@@ -12844,7 +12867,7 @@ pub async fn provider_compare_directories(
     profile_id: Option<String>,
     expected_gui_target: Option<u64>,
 ) -> Result<crate::sync::CompareReport, String> {
-    use crate::sync::{classify_with_summary, FileInfo};
+    use crate::sync::FileInfo;
 
     let mut options = options.unwrap_or_default();
     crate::sync::apply_error_correction_excludes(&mut options);
@@ -13214,8 +13237,15 @@ pub async fn provider_compare_directories(
     )
     .ok()
     .flatten();
-    let report = classify_with_summary(local_files, remote_files, &options, index.as_ref())
-        .with_left_out(bound.left_out(&local_seen), &options);
+    let report = classify_provider_compare(
+        local_files,
+        remote_files,
+        &options,
+        index.as_ref(),
+        cancel.flag(),
+    )
+    .await?
+    .with_left_out(bound.left_out(&local_seen), &options);
     info!(
         "Provider compare complete: {} differences out of {} examined (index: {})",
         // A row for a folder on both sides is not a difference to the window.
@@ -40335,10 +40365,118 @@ mod connect_install_cancel_tests {
         assert_eq!(inventory.files[0].checksum_hex, Some("ab".repeat(32)));
     }
 
+    /// The options the Compare tab sends for the `backup` profile: checksums
+    /// and sizes, no timestamps.
+    fn backup_options() -> crate::sync::CompareOptions {
+        let backup = crate::sync::SyncProfile::backup();
+        crate::sync::CompareOptions {
+            compare_timestamp: backup.compare_timestamp,
+            compare_size: backup.compare_size,
+            compare_checksum: backup.compare_checksum,
+            direction: backup.direction,
+            ..Default::default()
+        }
+    }
+
+    /// Walks a folder whose `a.txt` holds `content` and compares it with
+    /// `remote`, as the command does.
+    async fn compare_local_content(
+        content: &str,
+        remote: &HashMap<String, crate::sync::FileInfo>,
+        cancelled: bool,
+    ) -> Result<crate::sync::CompareReport, String> {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(folder.path().join("a.txt"), content).unwrap();
+        let root = folder.path().to_str().unwrap();
+        let (local, _, _) =
+            crate::get_local_files_recursive_checked(root, root, &[], true, None, None, None)
+                .await
+                .unwrap();
+        assert_eq!(local["a.txt"].checksum_alg.as_deref(), Some("sha256"));
+        classify_provider_compare(
+            local,
+            remote.clone(),
+            &backup_options(),
+            None,
+            &AtomicBool::new(cancelled),
+        )
+        .await
+    }
+
+    /// The remote digest decides the pair whatever its algorithm: the same
+    /// content is identical, and other content of the same size is not.
+    #[tokio::test]
+    async fn a_backup_compare_hashes_the_local_side_like_the_remote() {
+        for (alg, hello) in [
+            ("md5", "5d41402abc4b2a76b9719d911017c592"),
+            ("sha1", "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d"),
+            (
+                "sha256",
+                "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+            ),
+        ] {
+            let remote = HashMap::from([(
+                "a.txt".to_string(),
+                crate::sync::FileInfo {
+                    name: "a.txt".to_string(),
+                    path: "/a.txt".to_string(),
+                    size: 5,
+                    modified: None,
+                    is_dir: false,
+                    checksum: Some(hello.to_string()),
+                    checksum_alg: Some(alg.to_string()),
+                },
+            )]);
+            let same = compare_local_content("hello", &remote, false)
+                .await
+                .unwrap();
+            assert!(same.differences.is_empty(), "{alg}: {:?}", same.differences);
+            assert_eq!(same.summary.identical_count, 1, "{alg}");
+
+            let edited = compare_local_content("world", &remote, false)
+                .await
+                .unwrap();
+            assert_eq!(edited.summary.identical_count, 0, "{alg}");
+            assert_eq!(edited.differences.len(), 1, "{alg}");
+            assert_eq!(
+                edited.differences[0].status,
+                crate::sync::SyncStatus::Conflict,
+                "{alg}"
+            );
+            assert!(
+                edited.differences[0]
+                    .sync_reason
+                    .contains("checksums differ"),
+                "{alg}: {}",
+                edited.differences[0].sync_reason
+            );
+        }
+    }
+
+    /// A cancel while the local files are hashed again ends the compare: the
+    /// pairs not reached yet must not come back as a finished plan.
+    #[tokio::test]
+    async fn a_cancel_while_hashing_again_ends_the_compare() {
+        let remote = HashMap::from([(
+            "a.txt".to_string(),
+            crate::sync::FileInfo {
+                name: "a.txt".to_string(),
+                path: "/a.txt".to_string(),
+                size: 5,
+                modified: None,
+                is_dir: false,
+                checksum: Some("5d41402abc4b2a76b9719d911017c592".to_string()),
+                checksum_alg: Some("md5".to_string()),
+            },
+        )]);
+        let refused = compare_local_content("hello", &remote, true).await;
+        assert_eq!(refused.unwrap_err(), crate::COMPARE_CANCELLED);
+    }
+
     /// S3 answers the MD5 of a single-part object and the local walk hashes
     /// with SHA-256: the `backup` profile called every such pair a conflict.
     #[tokio::test]
-    async fn a_backup_compare_does_not_mistake_an_s3_md5_for_other_content() {
+    async fn a_backup_compare_decides_on_the_md5_of_an_s3_object() {
         // "hello": its MD5 is the ETag of a single-part PUT.
         const ETAG: &str = "\"5d41402abc4b2a76b9719d911017c592\"";
         const LISTING: &str = "<ListBucketResult><Name>b</Name><IsTruncated>false</IsTruncated>\
@@ -40400,27 +40538,18 @@ mod connect_install_cancel_tests {
         let remote = compare_inventory_rows("/", inventory.files, inventory.directories).unwrap();
         assert_eq!(remote["a.txt"].checksum_alg.as_deref(), Some("md5"));
 
-        let folder = tempfile::tempdir().unwrap();
-        std::fs::write(folder.path().join("a.txt"), "hello").unwrap();
-        let root = folder.path().to_str().unwrap();
-        let (local, _, _) =
-            crate::get_local_files_recursive_checked(root, root, &[], true, None, None, None)
-                .await
-                .unwrap();
-        assert_eq!(local["a.txt"].checksum_alg.as_deref(), Some("sha256"));
-
-        let backup = crate::sync::SyncProfile::backup();
-        let options = crate::sync::CompareOptions {
-            compare_timestamp: backup.compare_timestamp,
-            compare_size: backup.compare_size,
-            compare_checksum: backup.compare_checksum,
-            direction: backup.direction,
-            ..Default::default()
-        };
-        let report = crate::sync::classify_with_summary(local, remote, &options, None);
+        let same = compare_local_content("hello", &remote, false).await;
+        let edited = compare_local_content("world", &remote, false).await;
         server.abort();
-        assert!(report.differences.is_empty(), "{:?}", report.differences);
-        assert_eq!(report.summary.identical_count, 1);
+        let same = same.unwrap();
+        assert!(same.differences.is_empty(), "{:?}", same.differences);
+        assert_eq!(same.summary.identical_count, 1);
+        let edited = edited.unwrap();
+        assert_eq!(edited.summary.identical_count, 0);
+        assert_eq!(
+            edited.differences[0].status,
+            crate::sync::SyncStatus::Conflict
+        );
     }
 
     /// A clear answers the target it left: the page goes on with that one, not
