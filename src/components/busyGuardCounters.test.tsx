@@ -437,6 +437,38 @@ it('VersionBrowser: a restore of another file leaves the failure in view', async
     expect(alert()).toBe('');
 });
 
+it('VersionBrowser: every file whose restore failed stays in view until its own is restored', async () => {
+    const failing = new Set(['docs/f.txt', 'docs/g.txt']);
+    vi.mocked(invoke).mockImplementation(async (cmd, args) => {
+        if (cmd === 'list_all_file_versions') return [
+            { archive_path: '/a1', original_relative: 'docs/f.txt', archived_at: '', size: 1 },
+            { archive_path: '/a2', original_relative: 'docs/g.txt', archived_at: '', size: 1 },
+        ];
+        if (cmd === 'versions_disk_usage') return 0;
+        if (cmd !== 'restore_file_version') throw new Error(`unexpected command: ${cmd}`);
+        const file = (args as { originalRelative: string }).originalRelative;
+        if (failing.has(file)) throw new Error('disk full');
+        return null;
+    });
+    await render(createElement(VersionBrowser));
+    await flush();
+    const restore = async (row: number) => {
+        await click([...host.querySelectorAll<HTMLButtonElement>('button[title*="estore"]')][row]);
+        await flush();
+    };
+    const shown = () => ['docs/f.txt', 'docs/g.txt']
+        .filter(file => host.querySelector('[role="alert"]')?.textContent?.includes(`${file}: disk full`));
+    await restore(0);
+    await restore(1);
+    expect(shown(), 'both failed').toEqual(['docs/f.txt', 'docs/g.txt']);
+    failing.delete('docs/g.txt');
+    await restore(1);
+    expect(shown(), 'one restored').toEqual(['docs/f.txt']);
+    failing.delete('docs/f.txt');
+    await restore(0);
+    expect(host.querySelector('[role="alert"]'), 'both restored').toBeNull();
+});
+
 it('FileCommentsDialog: the guard stays busy until every delete finishes', async () => {
     const pending = new Map<string, ReturnType<typeof deferred>>();
     vi.mocked(invoke).mockImplementation(async (cmd, args) => {
