@@ -178,6 +178,9 @@ pub fn normalize_profile_option_key(key: &str) -> &str {
         "accessKey" => "access_key",
         "sasToken" => "sas_token",
         "pcloudRegion" => "region",
+        // GitHub and GitLab forms save the branch override as `githubBranch`,
+        // while both provider configs read `extra["branch"]`.
+        "githubBranch" => "branch",
         // S3 STS temporary credentials / AssumeRole (issue #301). The GUI
         // persists these in `options` as camelCase; CLI / MCP / schedulers load
         // the same profile through here, so they must map to the snake_case
@@ -429,23 +432,24 @@ pub fn profile_start_folder(profile: &serde_json::Value) -> String {
 }
 
 /// Insert a single profile option into the `extra` map after normalizing the
-/// key and serializing primitive JSON values to strings.
+/// key and serializing primitive JSON values to strings. Returns `true` when
+/// an entry was written and `false` when skipped by the loader's rules.
 pub fn insert_profile_option(
     extra: &mut HashMap<String, String>,
     key: &str,
     value: &serde_json::Value,
-) {
+) -> bool {
     let normalized_key = canonicalize_profile_option_key(key);
     // Credential identity is the saved record's `id`, never an options
     // field a caller can choose (CWE-639). Skip here so every surface
     // that goes through this helper (CLI, MCP, agent, AI tools) agrees.
     if normalized_key == "profile_id" {
-        return;
+        return false;
     }
     // A launch link's secret handle belongs to that link's session: a
     // profile never carries one into a connection (launch_url::launch_secret).
     if normalized_key == "launch_secret" {
-        return;
+        return false;
     }
     // `ftpsMode` is only the fallback for profiles imported before the
     // importers wrote `tlsMode`: it never replaces a mode already set, so the
@@ -453,24 +457,37 @@ pub fn insert_profile_option(
     // callers walk a serde_json map, sorted today, insertion-ordered the day
     // a dependency enables `preserve_order`).
     if key == "ftpsMode" && extra.contains_key(&normalized_key) {
-        return;
+        return false;
     }
     // An empty TLS mode is no mode: it must not hide an imported `ftpsMode`
     // that came first, nor count as one set (CodeRabbit on #1524).
     if normalized_key == "tls_mode" && value.as_str().is_some_and(|v| v.trim().is_empty()) {
-        return;
+        return false;
+    }
+    // An empty branch is no branch: GUI `build_provider_config` skips it too.
+    // Inserting `branch: ""` would shadow the host's `@branch` suffix and land
+    // writes on the default branch instead.
+    if normalized_key == "branch" && value.as_str().is_some_and(|v| v.trim().is_empty()) {
+        return false;
     }
 
     if let Some(string_value) = value.as_str() {
         extra.insert(normalized_key, string_value.to_string());
+        true
     } else if let Some(bool_value) = value.as_bool() {
         extra.insert(normalized_key, bool_value.to_string());
+        true
     } else if let Some(number_value) = value.as_i64() {
         extra.insert(normalized_key, number_value.to_string());
+        true
     } else if let Some(number_value) = value.as_u64() {
         extra.insert(normalized_key, number_value.to_string());
+        true
     } else if let Some(number_value) = value.as_f64() {
         extra.insert(normalized_key, number_value.to_string());
+        true
+    } else {
+        false
     }
 }
 
@@ -565,21 +582,33 @@ pub fn apply_saved_ftp_tls_default(extra: &mut HashMap<String, String>, protocol
     }
 }
 
-/// The provider options of a saved profile and the host to connect to, for a
-/// surface that connects a profile without a form: the profile's own options
-/// (bucket, region, endpoint, container, key path, profile id, ...) plus the
-/// per-protocol defaults a profile leaves implicit. Azure stores its container
-/// as `bucket`; an S3 preset may store only a bucket and its provider id, the
-/// endpoint and region coming from the preset (and the host from the endpoint
-/// when the profile has none); MEGA defaults to the native client.
-///
-/// The MCP pool and AeroCloud both build their connection here, so a profile
-/// reaches the provider the same way through either.
-pub fn profile_connection_extra(
+/// The address a saved profile connects to: a non-blank `host`, else a
+/// non-blank top-level `server` (some older or imported writers fill only
+/// `server`). The one selector for both connection setup and profile
+/// identity, so editing whichever field supplies the address changes what
+/// approvals and transfer plans pin.
+pub fn profile_server_address(profile: &serde_json::Value) -> &str {
+    let host = profile.get("host").and_then(|v| v.as_str()).unwrap_or("");
+    if !host.trim().is_empty() {
+        return host;
+    }
+    profile
+        .get("server")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("")
+}
+
+/// The initial options a saved profile starts from before its own `options`
+/// are applied: protocol and preset defaults (with the same per-protocol and
+/// relaxed-value exemptions as [`profile_connection_extra`]), protocol alias
+/// options (such as `webdavs` seeding `tls_mode = "https"`), and `provider_id`.
+/// One source of truth for the loader and for any reader that replays
+/// `insert_profile_option` precedence over `profile.options`.
+pub(crate) fn seeded_profile_options(
     profile: &serde_json::Value,
     provider_type: ProviderType,
-    host: &str,
-) -> (HashMap<String, String>, String) {
+) -> HashMap<String, String> {
     let mut extra = HashMap::new();
     if let Some(spec) = crate::connection_manifest::provider_spec(provider_type) {
         let raw_protocol = profile
@@ -631,6 +660,25 @@ pub fn profile_connection_extra(
             extra.insert("provider_id".into(), id.into());
         }
     }
+    extra
+}
+
+/// The provider options of a saved profile and the host to connect to, for a
+/// surface that connects a profile without a form: the profile's own options
+/// (bucket, region, endpoint, container, key path, profile id, ...) plus the
+/// per-protocol defaults a profile leaves implicit. Azure stores its container
+/// as `bucket`; an S3 preset may store only a bucket and its provider id, the
+/// endpoint and region coming from the preset (and the host from the endpoint
+/// when the profile has none); MEGA defaults to the native client.
+///
+/// The MCP pool and AeroCloud both build their connection here, so a profile
+/// reaches the provider the same way through either.
+pub fn profile_connection_extra(
+    profile: &serde_json::Value,
+    provider_type: ProviderType,
+    host: &str,
+) -> (HashMap<String, String>, String) {
+    let mut extra = seeded_profile_options(profile, provider_type);
     apply_profile_options(&mut extra, profile);
     // A profile without a `protocol` field still gets the FTP TLS default of
     // the type it connects as.
@@ -1684,6 +1732,7 @@ mod tests {
         assert_eq!(normalize_profile_option_key("accessKey"), "access_key");
         assert_eq!(normalize_profile_option_key("sasToken"), "sas_token");
         assert_eq!(normalize_profile_option_key("pcloudRegion"), "region");
+        assert_eq!(normalize_profile_option_key("githubBranch"), "branch");
     }
 
     #[test]
@@ -1710,6 +1759,7 @@ mod tests {
             "allow_cleartext_storage_endpoint"
         );
         assert_eq!(canonicalize_profile_option_key("pcloudRegion"), "region");
+        assert_eq!(canonicalize_profile_option_key("githubBranch"), "branch");
         assert_eq!(
             canonicalize_profile_option_key("sessionToken"),
             "session_token"
@@ -2923,7 +2973,10 @@ mod tests {
 
 #[cfg(test)]
 mod provider_id_reach_tests {
-    use super::{apply_profile_options, insert_profile_option};
+    use super::{
+        apply_profile_options, insert_profile_option, profile_connection_extra,
+        profile_server_address,
+    };
     use serde_json::json;
     use std::collections::HashMap;
 
@@ -3069,6 +3122,87 @@ mod provider_id_reach_tests {
         assert_eq!(
             extra.get("session_token").map(String::as_str),
             Some("TOK-EXPLICIT")
+        );
+    }
+
+    #[test]
+    fn an_empty_branch_option_never_overrides_the_host_branch_or_existing_branch() {
+        use crate::providers::{ProviderConfig, ProviderType};
+        for (protocol, kind, host) in [
+            ("github", ProviderType::GitHub, "owner/repo@release"),
+            (
+                "gitlab",
+                ProviderType::GitLab,
+                "gitlab.test/group/repo@release",
+            ),
+        ] {
+            // `githubBranch: ""` must leave `branch` out so `@release` wins.
+            let profile = json!({"id": "p", "name": "P", "protocol": protocol,
+                "host": host, "username": "u", "options": {"githubBranch": ""}});
+            let (extra, _) = profile_connection_extra(&profile, kind, host);
+            assert!(!extra.contains_key("branch"), "{protocol}: {extra:?}");
+            let config = ProviderConfig {
+                name: "P".into(),
+                provider_type: kind,
+                host: host.into(),
+                port: Some(443),
+                username: None,
+                password: Some("token".into()),
+                initial_path: None,
+                extra,
+            };
+            let branch = if kind == ProviderType::GitHub {
+                crate::providers::github::GitHubConfig::from_provider_config(&config)
+                    .unwrap()
+                    .branch
+            } else {
+                crate::providers::gitlab::GitLabConfig::from_provider_config(&config)
+                    .unwrap()
+                    .branch
+            };
+            assert_eq!(branch, "release", "{protocol} host @release branch");
+
+            // An empty `githubBranch` does not clobber an explicit `branch`, and a
+            // direct empty `branch` is skipped in any key order.
+            for options in [
+                json!({"branch": "keep", "githubBranch": ""}),
+                json!({"githubBranch": "", "branch": "keep"}),
+            ] {
+                let profile = json!({"id": "p", "name": "P", "protocol": protocol,
+                    "host": host, "username": "u", "options": options});
+                let (extra, _) = profile_connection_extra(&profile, kind, host);
+                assert_eq!(
+                    extra.get("branch").map(String::as_str),
+                    Some("keep"),
+                    "{protocol} explicit branch kept: {options}"
+                );
+            }
+
+            // A non-empty `githubBranch` still reaches `extra.branch`.
+            let profile = json!({"id": "p", "name": "P", "protocol": protocol,
+                "host": "owner/repo", "username": "u", "options": {"githubBranch": "dev"}});
+            let (extra, _) = profile_connection_extra(&profile, kind, "owner/repo");
+            assert_eq!(extra.get("branch").map(String::as_str), Some("dev"));
+        }
+    }
+
+    #[test]
+    fn profile_server_address_selects_host_then_server() {
+        assert_eq!(
+            profile_server_address(&json!({"host": "https://h.test", "server": "s.test"})),
+            "https://h.test"
+        );
+        assert_eq!(
+            profile_server_address(&json!({"host": "  ", "server": "https://s.test/auth"})),
+            "https://s.test/auth"
+        );
+        assert_eq!(
+            profile_server_address(&json!({"host": "", "server": ""})),
+            ""
+        );
+        assert_eq!(
+            profile_server_address(&json!({"server": "only-server.test"})),
+            "only-server.test"
         );
     }
 }

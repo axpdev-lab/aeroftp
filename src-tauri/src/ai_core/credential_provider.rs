@@ -133,7 +133,10 @@ impl ServerProfile {
         Some(Self {
             id: p.get("id")?.as_str()?.to_string(),
             name: str_or("name", ""),
-            host: str_or("host", ""),
+            // The address the connection really opens (`host` or the `server`
+            // fallback), never `host` alone: an edit to `server` on a profile
+            // with an empty `host` must invalidate an approved target.
+            host: crate::profile_loader::profile_server_address(p).to_string(),
             port: p.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16,
             username: crate::bridge_shared::shown_profile_username(p),
             protocol: str_or("protocol", "ftp"),
@@ -174,8 +177,10 @@ impl ServerProfile {
 /// A digest of the provider options a saved profile connects with, its
 /// secrets left out: an S3 profile edited to another bucket or region keeps
 /// its host, and a call approved for the old one must not land in the new
-/// one (Greptile on #1522). Keys are compared in their canonical form, so a
-/// key written two ways is the same option. Empty for a profile with none.
+/// one (Greptile on #1522). Keys are compared in their canonical form: a
+/// canonical key appearing once keeps its written value as before, and a
+/// canonical key appearing more than once is represented only by the winner
+/// `insert_profile_option` keeps. Empty for a profile with none.
 pub fn profile_destination(p: &serde_json::Value) -> String {
     profile_destination_without(p, &[])
 }
@@ -400,12 +405,10 @@ pub fn overlay_binding(profile: &serde_json::Value) -> serde_json::Value {
 /// Where the saved profile `p` connects as its loader resolves it, as one
 /// opaque digest, never the values: the host it resolves and the options its
 /// connect really uses ([`crate::profile_loader::profile_connection_extra`]:
-/// the preset defaults, and of two keys that are one option the value the
-/// loader keeps), secrets left out. [`profile_destination`] digests the
-/// options as written and keeps both spellings of an option, so a profile
-/// whose `basePath` and `base_path` swap their values keeps its digest there
-/// and opens another collection; here it does not (review on #1712, R11
-/// finding 4).
+/// the preset defaults and alias options resolved on top of the profile's own
+/// options, with its resolved host), secrets left out. [`profile_destination`]
+/// digests only the options written in the profile (one winner per canonical
+/// key), without preset or alias defaults (review on #1712, R11 finding 4).
 pub fn effective_profile_destination(p: &serde_json::Value) -> String {
     use sha2::{Digest, Sha256};
     let protocol = p.get("protocol").and_then(|v| v.as_str()).unwrap_or("ftp");
@@ -427,26 +430,69 @@ pub fn effective_profile_destination(p: &serde_json::Value) -> String {
 /// `excluded`.
 fn profile_destination_without(p: &serde_json::Value, excluded: &[&str]) -> String {
     use sha2::{Digest, Sha256};
-    let mut options: Vec<(String, String)> = p
-        .get("options")
-        .and_then(|v| v.as_object())
-        .map(|options| {
-            options
-                .iter()
-                .map(|(key, value)| {
-                    (
-                        crate::profile_loader::canonicalize_profile_option_key(key),
-                        value.to_string(),
-                    )
-                })
-                .filter(|(key, _)| {
-                    key != "profile_id"
-                        && !crate::ai_tools::is_secret_approval_key(key)
-                        && !excluded.contains(&key.as_str())
-                })
-                .collect()
-        })
+    // Count canonical keys AFTER the historical filters (`profile_id`, secret
+    // keys, `excluded`), all applied to the canonical key as before.
+    let mut entries: Vec<(String, &str, &serde_json::Value)> = Vec::new();
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    if let Some(raw_options) = p.get("options").and_then(|v| v.as_object()) {
+        for (raw_key, value) in raw_options {
+            let canonical = crate::profile_loader::canonicalize_profile_option_key(raw_key);
+            if canonical != "profile_id"
+                && !crate::ai_tools::is_secret_approval_key(&canonical)
+                && !excluded.contains(&canonical.as_str())
+            {
+                *counts.entry(canonical.clone()).or_insert(0) += 1;
+                entries.push((canonical, raw_key.as_str(), value));
+            }
+        }
+    }
+
+    let mut options: Vec<(String, String)> = Vec::with_capacity(entries.len());
+    // Seed the probe with the same initial options (protocol/preset defaults
+    // and alias options such as `webdavs` `tls_mode = "https"`) that the real
+    // loader has before `apply_profile_options`. Without this, an `ftpsMode`
+    // candidate in a duplicate group looked accepted here while the loader
+    // skipped it because `tls_mode` was already seeded.
+    let protocol = p.get("protocol").and_then(|v| v.as_str()).unwrap_or("ftp");
+    let seeded_extra = crate::providers::ProviderType::from_lowercase(protocol)
+        .map(|kind| crate::profile_loader::seeded_profile_options(p, kind))
         .unwrap_or_default();
+    let mut extra_probe = seeded_extra.clone();
+    let mut duplicate_winners: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for (canonical, raw_key, value) in &entries {
+        if counts[canonical] == 1 {
+            // A single-occurrence key keeps its exact historical pair and JSON
+            // `value.to_string()` text, even when `insert_profile_option` skips
+            // it (empty branch, whitespace TLS mode, null, array, object).
+            options.push((canonical.clone(), value.to_string()));
+        } else if crate::profile_loader::insert_profile_option(&mut extra_probe, raw_key, value) {
+            // A duplicate group (`branch` + `githubBranch`, `basePath` +
+            // `base_path`, `ftpsMode` + `tlsMode`, ...) resolves to the one
+            // value `insert_profile_option` writes in original map order.
+            // Skipped candidates keep an earlier winner, and a group skipped
+            // in full contributes no pair.
+            duplicate_winners.insert(canonical.clone(), value.to_string());
+        }
+    }
+    // A duplicate-group winner that overrides a pre-seeded value tags the
+    // VALUE with an `override:` prefix instead of changing the key: profile
+    // values are always serialized JSON text, so no hand-written option key or
+    // value can ever produce `override:...`, whereas on `webdavs` a single
+    // `ftpsMode: "http"` is skipped by the loader (still HTTPS) yet hashes as
+    // `("tls_mode", "\"http\"")`.
+    options.extend(
+        duplicate_winners
+            .into_iter()
+            .map(|(canonical, value_json)| {
+                let encoded = if seeded_extra.contains_key(&canonical) {
+                    format!("override:{value_json}")
+                } else {
+                    value_json
+                };
+                (canonical, encoded)
+            }),
+    );
     if options.is_empty() {
         return String::new();
     }
@@ -844,5 +890,517 @@ mod tests {
         ] {
             assert_eq!(super::RemotePaths::of(provider), Unclassified, "{provider}");
         }
+    }
+
+    /// The `server` field supplies the address when `host` is blank, so the
+    /// connection identity must change when `server` changes (and agree with
+    /// the address the connection builder selects).
+    #[test]
+    fn connection_identity_binds_the_fallback_server_field() {
+        for protocol in ["swift", "ftp", "s3", "github", "gitlab"] {
+            let base = serde_json::json!({
+                "id": "p", "name": "lab", "protocol": protocol,
+                "host": "", "server": "https://a.example/auth", "username": "u", "port": 0,
+            });
+            let approved = super::profile_identity(&base).unwrap();
+            assert_eq!(
+                crate::profile_loader::profile_server_address(&base),
+                "https://a.example/auth"
+            );
+            assert_eq!(
+                super::ServerProfile::from_profile_json(&base).unwrap().host,
+                "https://a.example/auth"
+            );
+
+            let mut moved = base.clone();
+            moved["server"] = serde_json::json!("https://evil.example/auth");
+            let current = super::profile_identity(&moved).unwrap();
+            assert_ne!(current, approved, "{protocol}: server edit kept identity");
+            assert!(
+                super::approved_target_unchanged("lab", Some(&approved), Some(&current)).is_err()
+            );
+
+            // Unchanged profile keeps the identity.
+            assert_eq!(
+                super::profile_identity(&base).as_deref(),
+                Some(approved.as_str())
+            );
+
+            // When `host` supplies the address, `host` is what identity binds.
+            let mut both = base.clone();
+            both["host"] = serde_json::json!("https://h.example/auth");
+            assert_eq!(
+                crate::profile_loader::profile_server_address(&both),
+                "https://h.example/auth"
+            );
+            let both_id = super::profile_identity(&both).unwrap();
+            let mut both_server_edit = both.clone();
+            both_server_edit["server"] = serde_json::json!("https://unused.test");
+            assert_eq!(
+                super::profile_identity(&both_server_edit).unwrap(),
+                both_id,
+                "{protocol}: non-address server field must not invalidate"
+            );
+        }
+    }
+
+    /// CodeRabbit outside-diff on PR #1839: `branch` and `githubBranch` share
+    /// canonical key `branch`. Swapping their values must produce different
+    /// digests and identities and be refused by `approved_target_unchanged`.
+    #[test]
+    fn swapped_branch_and_github_branch_values_change_identity_and_are_refused() {
+        for protocol in ["github", "gitlab"] {
+            let with_options = |options: serde_json::Value| {
+                serde_json::json!({
+                    "id": "repo-1", "name": "repo", "protocol": protocol,
+                    "host": "owner/repo", "port": 443, "username": "u", "options": options,
+                })
+            };
+            let a = with_options(serde_json::json!({"branch": "release", "githubBranch": "main"}));
+            let b = with_options(serde_json::json!({"branch": "main", "githubBranch": "release"}));
+
+            // Positive check that the winners differ as the loader resolves them.
+            for (record, expected) in [(&a, "main"), (&b, "release")] {
+                let kind = if protocol == "github" {
+                    crate::providers::ProviderType::GitHub
+                } else {
+                    crate::providers::ProviderType::GitLab
+                };
+                let (extra, _) =
+                    crate::profile_loader::profile_connection_extra(record, kind, "owner/repo");
+                assert_eq!(
+                    extra.get("branch").map(String::as_str),
+                    Some(expected),
+                    "{protocol} loader winner for {record}"
+                );
+            }
+
+            assert_ne!(
+                super::profile_destination(&a),
+                super::profile_destination(&b),
+                "{protocol}: destinations collided for swapped branch spellings"
+            );
+            let only_main = with_options(serde_json::json!({"branch": "main"}));
+            assert_eq!(
+                super::profile_destination(&a),
+                super::profile_destination(&only_main),
+                "{protocol}: Record A digest must equal the digest of its winner"
+            );
+
+            let id_a = super::profile_identity(&a).unwrap();
+            let id_b = super::profile_identity(&b).unwrap();
+            assert_ne!(id_a, id_b, "{protocol}: connection identities collided");
+            assert!(super::approved_target_unchanged(
+                "repo",
+                Some(&id_a),
+                super::profile_identity(&b).as_deref()
+            )
+            .is_err());
+            assert!(super::approved_target_unchanged(
+                "repo",
+                Some(&id_a),
+                super::profile_identity(&a).as_deref()
+            )
+            .is_ok());
+        }
+    }
+
+    /// Profiles without duplicate canonical keys keep the exact pre-change
+    /// digest bytes (same JSON formatting and SHA-256 hex), so no migration is
+    /// needed for normal profiles.
+    fn old_digest(p: &serde_json::Value, excluded: &[&str]) -> String {
+        use sha2::{Digest, Sha256};
+        let mut options: Vec<(String, String)> = p
+            .get("options")
+            .and_then(|v| v.as_object())
+            .map(|options| {
+                options
+                    .iter()
+                    .map(|(key, value)| {
+                        (
+                            crate::profile_loader::canonicalize_profile_option_key(key),
+                            value.to_string(),
+                        )
+                    })
+                    .filter(|(key, _)| {
+                        key != "profile_id"
+                            && !crate::ai_tools::is_secret_approval_key(key)
+                            && !excluded.contains(&key.as_str())
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if options.is_empty() {
+            return String::new();
+        }
+        options.sort();
+        format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_string(&options).unwrap().as_bytes())
+        )
+    }
+
+    #[test]
+    fn profile_destination_without_duplicates_keeps_byte_identical_digest() {
+        let profile = serde_json::json!({
+            "id": "s", "name": "s", "protocol": "s3", "host": "s3.example.test",
+            "options": {
+                "Bucket": "bkt", "region": "eu-west-1", "pathStyle": false,
+                "timeout": 30, "profileId": "ignored"
+            }
+        });
+        assert_eq!(
+            super::profile_destination(&profile),
+            old_digest(&profile, &[])
+        );
+        assert_eq!(
+            super::profile_destination_without(&profile, super::WEBDAV_URL_OPTIONS),
+            old_digest(&profile, super::WEBDAV_URL_OPTIONS)
+        );
+        assert_eq!(
+            super::profile_destination_without(&profile, &["region"]),
+            old_digest(&profile, &["region"])
+        );
+        assert_eq!(
+            super::profile_destination(&serde_json::json!({"options": {}})),
+            ""
+        );
+        assert_eq!(
+            super::profile_destination(&serde_json::json!({})),
+            old_digest(&serde_json::json!({}), &[])
+        );
+
+        // Single-occurrence edge values that `insert_profile_option` skips or
+        // cannot write still hash with their historical pair and JSON text.
+        let edge_cases = [
+            serde_json::json!({"options": {"branch": ""}}),
+            serde_json::json!({"options": {"tlsMode": "   "}}),
+            serde_json::json!({"options": {"bucket": null}}),
+            serde_json::json!({"options": {"tags": ["a", 2]}}),
+            serde_json::json!({"options": {"meta": {"nested": [1, null]}}}),
+        ];
+        for single in edge_cases {
+            let digest = super::profile_destination(&single);
+            assert!(!digest.is_empty(), "{single}: expected non-empty digest");
+            assert_eq!(
+                digest,
+                old_digest(&single, &[]),
+                "{single}: single-occurrence digest changed"
+            );
+            assert_eq!(
+                super::profile_destination_without(&single, super::WEBDAV_URL_OPTIONS),
+                old_digest(&single, super::WEBDAV_URL_OPTIONS),
+                "{single}: excluded variant changed"
+            );
+        }
+    }
+
+    /// Duplicate canonical groups resolve to the loader's winner, while
+    /// single-occurrence historical edge values in the same profile keep
+    /// their exact historical pairs and serialization.
+    #[test]
+    fn duplicate_groups_resolve_loader_winner_and_singles_keep_history() {
+        use sha2::{Digest, Sha256};
+        let hash_of = |mut pairs: Vec<(String, String)>| -> String {
+            if pairs.is_empty() {
+                return String::new();
+            }
+            pairs.sort();
+            format!(
+                "{:x}",
+                Sha256::digest(serde_json::to_string(&pairs).unwrap().as_bytes())
+            )
+        };
+        let base = |options: serde_json::Value| {
+            serde_json::json!({"id": "m", "name": "m", "protocol": "github",
+                "host": "owner/repo", "username": "u", "options": options})
+        };
+
+        // Mixed singles + duplicate `branch`/`githubBranch` group.
+        let mixed = base(serde_json::json!({
+            "branch": "main", "githubBranch": "develop",
+            "bucket": null, "tags": ["a"], "tlsMode": "   "
+        }));
+        let expected_mixed = hash_of(vec![
+            ("branch".into(), "\"develop\"".into()),
+            ("bucket".into(), "null".into()),
+            ("tags".into(), "[\"a\"]".into()),
+            ("tls_mode".into(), "\"   \"".into()),
+        ]);
+        assert_eq!(super::profile_destination(&mixed), expected_mixed);
+        assert!(!super::profile_destination(&mixed).is_empty());
+
+        // `branch` valid + empty `githubBranch` alias -> winner is `branch`.
+        for options in [
+            serde_json::json!({"branch": "main", "githubBranch": ""}),
+            serde_json::json!({"githubBranch": "", "branch": "main"}),
+        ] {
+            let profile = base(options);
+            assert_eq!(
+                super::profile_destination(&profile),
+                super::profile_destination(&base(serde_json::json!({"branch": "main"}))),
+                "valid branch must survive empty githubBranch alias"
+            );
+        }
+
+        // `ftpsMode` fallback paired with explicit `tlsMode`: `tlsMode` wins
+        // regardless of raw key order and of both spellings' iteration order.
+        for raw in [
+            r#"{"tlsMode":"explicit","ftpsMode":"implicit"}"#,
+            r#"{"ftpsMode":"implicit","tlsMode":"explicit"}"#,
+        ] {
+            let options: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let profile = base(options);
+            let canonical_only_tls = base(serde_json::json!({"tls_mode": "explicit"}));
+            assert_eq!(
+                super::profile_destination(&profile),
+                super::profile_destination(&canonical_only_tls),
+                "tlsMode winner failed for {raw}"
+            );
+        }
+
+        // A duplicate group every candidate of which the loader ignores
+        // contributes nothing; when it is the only group, digest is empty.
+        let all_skipped = base(serde_json::json!({"branch": "", "githubBranch": "   "}));
+        assert_eq!(super::profile_destination(&all_skipped), "");
+        let all_skipped_plus_single =
+            base(serde_json::json!({"branch": "", "githubBranch": "   ", "timeout": 5}));
+        assert_eq!(
+            super::profile_destination(&all_skipped_plus_single),
+            hash_of(vec![("timeout".into(), "5".into())])
+        );
+    }
+
+    /// CodeRabbit on `webdavs` seed: alias `webdavs` seeds `tls_mode = https`
+    /// before profile options run, so a duplicate-group `ftpsMode` is skipped
+    /// and a `tlsMode: null` is skipped, keeping `https`. A single explicit
+    /// `tlsMode: "http"` overrides the seed to `http`. The two must not share
+    /// a digest or connection identity.
+    #[test]
+    fn webdavs_seeded_tls_mode_separates_skipped_ftps_mode_from_explicit_tls_mode() {
+        use crate::providers::ProviderType;
+        let profile = |options: serde_json::Value| {
+            serde_json::json!({
+                "id": "w1", "name": "W", "protocol": "webdavs", "host": "dav.example.test",
+                "port": 443, "username": "u", "options": options,
+            })
+        };
+        let a = profile(serde_json::json!({"ftpsMode": "http", "tlsMode": null}));
+        let b = profile(serde_json::json!({"tlsMode": "http"}));
+
+        // Real loader transport modes for a schemeless host on `webdavs`.
+        let (extra_a, _) = crate::profile_loader::profile_connection_extra(
+            &a,
+            ProviderType::WebDav,
+            "dav.example.test",
+        );
+        let (extra_b, _) = crate::profile_loader::profile_connection_extra(
+            &b,
+            ProviderType::WebDav,
+            "dav.example.test",
+        );
+        assert_eq!(
+            extra_a.get("tls_mode").map(String::as_str),
+            Some("https"),
+            "Profile A must keep the seeded HTTPS mode"
+        );
+        assert_eq!(
+            extra_b.get("tls_mode").map(String::as_str),
+            Some("http"),
+            "Profile B must override to HTTP"
+        );
+
+        assert_ne!(
+            super::profile_destination(&a),
+            super::profile_destination(&b),
+            "destinations must differ for HTTPS vs HTTP"
+        );
+        // Duplicate `tls_mode` group is skipped in full in A, so A digests nothing.
+        assert_eq!(super::profile_destination(&a), "");
+        assert_eq!(
+            super::profile_destination(&b),
+            old_digest(&b, &[]),
+            "single-occurrence Profile B keeps historical digest"
+        );
+
+        let id_a = super::profile_identity(&a).unwrap();
+        let id_b = super::profile_identity(&b).unwrap();
+        assert_ne!(id_a, id_b, "connection identities must differ");
+        assert!(super::approved_target_unchanged(
+            "W",
+            Some(&id_a),
+            super::profile_identity(&b).as_deref()
+        )
+        .is_err());
+        assert!(super::approved_target_unchanged(
+            "W",
+            Some(&id_b),
+            super::profile_identity(&a).as_deref()
+        )
+        .is_err());
+        assert!(super::approved_target_unchanged(
+            "W",
+            Some(&id_a),
+            super::profile_identity(&a).as_deref()
+        )
+        .is_ok());
+    }
+
+    /// CodeRabbit follow-up on `webdavs` seed: a single `ftpsMode: "http"` is
+    /// skipped by the loader (still `https://`) yet keeps its historical
+    /// `("tls_mode", "\"http\"")` digest pair, while a duplicate group that
+    /// overrides the seeded mode to `http` loads `http://` and tags the value
+    /// with `override:` (`("tls_mode", "override:\"http\"")`).
+    #[test]
+    fn webdavs_single_ftps_mode_differs_from_duplicate_group_override() {
+        use crate::providers::{ProviderConfig, ProviderType, WebDavConfig};
+        let profile = |options: serde_json::Value| {
+            serde_json::json!({
+                "id": "w2", "name": "W2", "protocol": "webdavs", "host": "dav.example.test",
+                "port": 443, "username": "u", "options": options,
+            })
+        };
+        let p1 = profile(serde_json::json!({"ftpsMode": "http"}));
+        let p2 = profile(serde_json::json!({"ftpsMode": "http", "tlsMode": "http"}));
+        let p3 = profile(serde_json::json!({"ftpsMode": "http", "tlsMode": null}));
+        let p4 = profile(serde_json::json!({"tlsMode": "http"}));
+
+        let opened_url = |p: &serde_json::Value| -> String {
+            let (extra, host) = crate::profile_loader::profile_connection_extra(
+                p,
+                ProviderType::WebDav,
+                "dav.example.test",
+            );
+            let config = ProviderConfig {
+                name: "w".into(),
+                provider_type: ProviderType::WebDav,
+                host,
+                port: Some(443),
+                username: Some("u".into()),
+                password: None,
+                initial_path: None,
+                extra,
+            };
+            WebDavConfig::opened_url(&config).expect("WebDAV URL opens")
+        };
+        assert!(opened_url(&p1).starts_with("https://"), "p1 loads HTTPS");
+        assert!(opened_url(&p2).starts_with("http://"), "p2 loads HTTP");
+        assert!(opened_url(&p3).starts_with("https://"), "p3 loads HTTPS");
+        assert!(opened_url(&p4).starts_with("http://"), "p4 loads HTTP");
+
+        // Both single-key profiles keep their exact historical digest bytes.
+        assert_eq!(super::profile_destination(&p1), old_digest(&p1, &[]));
+        assert_eq!(super::profile_destination(&p4), old_digest(&p4, &[]));
+        assert_ne!(super::profile_destination(&p1), "");
+
+        // The duplicate override never collides with either single key's pair.
+        assert_ne!(
+            super::profile_destination(&p1),
+            super::profile_destination(&p2)
+        );
+        assert_ne!(
+            super::profile_destination(&p2),
+            super::profile_destination(&p3)
+        );
+        assert_ne!(
+            super::profile_destination(&p1),
+            super::profile_destination(&p3)
+        );
+
+        let id1 = super::profile_identity(&p1).unwrap();
+        let id2 = super::profile_identity(&p2).unwrap();
+        assert_ne!(id1, id2, "connection identities must differ");
+        assert!(super::approved_target_unchanged(
+            "W2",
+            Some(&id1),
+            super::profile_identity(&p2).as_deref()
+        )
+        .is_err());
+        assert!(super::approved_target_unchanged(
+            "W2",
+            Some(&id2),
+            super::profile_identity(&p1).as_deref()
+        )
+        .is_err());
+        assert!(super::approved_target_unchanged(
+            "W2",
+            Some(&id1),
+            super::profile_identity(&p1).as_deref()
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn webdavs_handwritten_override_key_does_not_collide_with_duplicate_group() {
+        use crate::providers::{ProviderConfig, ProviderType, WebDavConfig};
+
+        let make_webdavs = |opts: serde_json::Value| {
+            serde_json::json!({
+                "id": "srv_webdavs_override_key",
+                "name": "W3",
+                "protocol": "webdavs",
+                "host": "dav.example.test",
+                "port": 443,
+                "username": "u",
+                "options": opts
+            })
+        };
+
+        let handwritten = make_webdavs(serde_json::json!({ "tls_mode#override": "http" }));
+        let duplicate = make_webdavs(serde_json::json!({ "ftpsMode": "http", "tlsMode": "http" }));
+
+        let opened_url = |profile: &serde_json::Value| -> String {
+            let (extra, host) = crate::profile_loader::profile_connection_extra(
+                profile,
+                ProviderType::WebDav,
+                "dav.example.test",
+            );
+            let config = ProviderConfig {
+                name: "W3".into(),
+                provider_type: ProviderType::WebDav,
+                host,
+                port: Some(443),
+                username: Some("u".into()),
+                password: None,
+                initial_path: None,
+                extra,
+            };
+            WebDavConfig::opened_url(&config).expect("WebDAV URL opens")
+        };
+
+        assert!(
+            opened_url(&handwritten).starts_with("https://"),
+            "handwritten tls_mode#override leaves webdavs on HTTPS"
+        );
+        assert!(
+            opened_url(&duplicate).starts_with("http://"),
+            "duplicate ftpsMode + tlsMode overrides webdavs to HTTP"
+        );
+        assert_eq!(
+            super::profile_destination(&handwritten),
+            old_digest(&handwritten, &[]),
+            "single handwritten key keeps its historical digest"
+        );
+        assert_ne!(
+            super::profile_destination(&handwritten),
+            super::profile_destination(&duplicate),
+            "handwritten key must never collide with a duplicate-group override"
+        );
+
+        let id_hand = super::profile_identity(&handwritten).unwrap();
+        let id_dup = super::profile_identity(&duplicate).unwrap();
+        assert_ne!(id_hand, id_dup);
+        assert!(super::approved_target_unchanged(
+            "W3",
+            Some(&id_hand),
+            super::profile_identity(&duplicate).as_deref()
+        )
+        .is_err());
+        assert!(super::approved_target_unchanged(
+            "W3",
+            Some(&id_dup),
+            super::profile_identity(&handwritten).as_deref()
+        )
+        .is_err());
     }
 }

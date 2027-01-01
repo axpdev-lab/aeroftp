@@ -100266,10 +100266,10 @@ mod tests {
                 };
                 let (base_a, url_a) = opened(&a);
                 let (base_swapped, url_swapped) = opened(&swapped);
-                assert_eq!(
+                assert_ne!(
                     profile_destination(&a),
                     profile_destination(&swapped),
-                    "the options digest does not see the swap"
+                    "the options digest resolves the winner and sees the swap"
                 );
                 assert_eq!(
                     (base_a.as_str(), base_swapped.as_str()),

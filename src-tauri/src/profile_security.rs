@@ -213,7 +213,10 @@ pub fn preset_owns_profile_address(profile: &Value) -> bool {
         .get("options")
         .and_then(Value::as_object)
         .unwrap_or(&empty);
-    let host = profile.get("host").and_then(Value::as_str).unwrap_or("");
+    // Read the address the connection opens (`host` or `server` fallback):
+    // reading `host` alone made `profile_addresses` empty for `host: ""` and
+    // vacuously exempted an off-preset `server` address.
+    let host = crate::profile_loader::profile_server_address(profile);
     preset_owns(preset, &profile_addresses(host, options))
 }
 
@@ -330,11 +333,11 @@ impl RelaxationPolicy {
     }
 }
 
-/// [`security_relaxations_of`] for a profile stored as JSON (`host`, `port`,
-/// `providerId`, `protocol`, `options`).
+/// [`security_relaxations_of`] for a profile stored as JSON (effective address
+/// from `host` or `server`, `port`, `providerId`, `protocol`, `options`).
 pub fn security_relaxations(profile: &Value) -> Vec<Relaxation> {
     security_relaxations_of(
-        profile.get("host").and_then(Value::as_str).unwrap_or(""),
+        crate::profile_loader::profile_server_address(profile),
         profile
             .get("port")
             .and_then(Value::as_u64)
@@ -474,20 +477,29 @@ pub fn strict_profile_violation(profile: &Value) -> Option<String> {
 /// [`make_parts_safe`] for a profile stored as JSON. Returns the keys reset.
 pub fn make_profile_safe(profile: &mut Value, keep: &[String]) -> Vec<String> {
     let relaxations = security_relaxations(profile);
+    // Work on the address `security_relaxations` read, and write a rewritten
+    // WebDAV `http://` prefix back to the field that held it.
+    let address = crate::profile_loader::profile_server_address(profile);
+    let from_server = profile
+        .get("host")
+        .and_then(Value::as_str)
+        .is_none_or(|h| h.trim().is_empty())
+        && !address.is_empty();
+    let original_host = address.to_string();
+    let mut host = original_host.clone();
     let Some(object) = profile.as_object_mut() else {
         return Vec::new();
     };
-    let mut host = object
-        .get("host")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
     let mut options = object.remove("options");
     let reset = make_parts_safe(&mut host, &mut options, &relaxations, keep);
     if let Some(options) = options {
         object.insert("options".to_string(), options);
     }
-    if object.contains_key("host") || !host.is_empty() {
+    if from_server {
+        if host != original_host {
+            object.insert("server".to_string(), Value::String(host));
+        }
+    } else if object.contains_key("host") || !host.is_empty() {
         object.insert("host".to_string(), Value::String(host));
     }
     reset
@@ -854,5 +866,108 @@ mod tests {
         let mut profile = json!({"host": "files.example.com"});
         assert!(make_profile_safe(&mut profile, &[]).is_empty());
         assert_eq!(profile, json!({"host": "files.example.com"}));
+    }
+
+    /// `host: ""` with an off-preset `server` must not be treated as "names no
+    /// address": the Blomp preset's cleartext-storage default is not inherited
+    /// off-preset, while a `server` pointing at Blomp's own host still is.
+    #[test]
+    fn a_blomp_profile_with_off_preset_server_fallback_inherits_no_cleartext_storage() {
+        use crate::profile_loader::{profile_connection_extra, profile_server_address};
+        use crate::providers::swift::SwiftConfig;
+        use crate::providers::{ProviderConfig, ProviderType};
+
+        let swift_flag = |profile: &Value| {
+            let (extra, host) = profile_connection_extra(
+                profile,
+                ProviderType::Swift,
+                profile_server_address(profile),
+            );
+            assert_ne!(
+                extra
+                    .get("allow_cleartext_storage_endpoint")
+                    .map(String::as_str),
+                Some("true"),
+                "off-preset profile received preset cleartext default: {extra:?}"
+            );
+            let config = ProviderConfig {
+                name: "Blomp".into(),
+                provider_type: ProviderType::Swift,
+                host,
+                port: None,
+                username: Some("u".into()),
+                password: Some("pw".into()),
+                initial_path: None,
+                extra,
+            };
+            SwiftConfig::from_provider_config(&config)
+                .unwrap()
+                .allow_cleartext_storage_endpoint
+        };
+
+        for (protocol, provider_id) in [("swift", Some("blomp")), ("blomp", None)] {
+            let mut off_preset = json!({"id": "b1", "name": "Blomp", "protocol": protocol,
+                "host": "", "server": "https://other.swift.example/auth/v1.0", "port": 0,
+                "username": "u", "options": {}});
+            if let Some(id) = provider_id {
+                off_preset["providerId"] = json!(id);
+            }
+            assert!(
+                !preset_owns_profile_address(&off_preset),
+                "{protocol}: off-preset server was treated as preset-owned"
+            );
+            assert!(
+                !swift_flag(&off_preset),
+                "{protocol}: Swift downgrade guard off"
+            );
+
+            // `security_relaxations` also reads `server` as the address: an
+            // explicit cleartext opt-in is a relaxation off-preset, exempt at Blomp.
+            let mut explicit_off = off_preset.clone();
+            explicit_off["options"]["allowCleartextStorage"] = json!(true);
+            assert!(
+                security_relaxations(&explicit_off)
+                    .iter()
+                    .any(|r| r.key == "allowCleartextStorage"),
+                "{protocol}: explicit off-preset cleartext option not reported"
+            );
+
+            let mut on_preset = off_preset.clone();
+            on_preset["server"] = json!("https://authenticate.blomp.com");
+            assert!(
+                preset_owns_profile_address(&on_preset),
+                "{protocol}: Blomp server should be preset-owned"
+            );
+            let (extra, _) = profile_connection_extra(
+                &on_preset,
+                ProviderType::Swift,
+                profile_server_address(&on_preset),
+            );
+            assert_eq!(
+                extra
+                    .get("allow_cleartext_storage_endpoint")
+                    .map(String::as_str),
+                Some("true")
+            );
+            let mut explicit_on = on_preset.clone();
+            explicit_on["options"]["allowCleartextStorage"] = json!(true);
+            assert!(security_relaxations(&explicit_on).is_empty());
+        }
+    }
+
+    /// WebDAV reset reads and rewrites a `server` fallback `http://` prefix,
+    /// leaving `host` as written and no relaxation behind afterwards.
+    #[test]
+    fn webdav_server_fallback_http_prefix_is_detected_and_rewritten_by_reset() {
+        let mut profile = json!({"id": "w", "protocol": "webdav", "host": "",
+            "server": "http://dav.example.com/dav", "port": 8080, "options": {}});
+        assert!(security_relaxations(&profile)
+            .iter()
+            .any(|r| r.key == "webdavScheme"));
+        assert_eq!(make_profile_safe(&mut profile, &[]), vec!["webdavScheme"]);
+        assert_eq!(profile["server"], json!("https://dav.example.com/dav"));
+        assert_eq!(profile["host"], json!(""));
+        assert_eq!(profile["options"]["webdavScheme"], json!("https"));
+        assert!(security_relaxations(&profile).is_empty(), "{profile}");
     }
 }
