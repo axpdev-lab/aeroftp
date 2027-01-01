@@ -80834,7 +80834,8 @@ async fn execute_cross_profile_plan(
     cancelled: Arc<AtomicBool>,
 ) -> Result<TransferCliSummary, ProviderError> {
     use ftp_client_gui_lib::cross_profile_transfer::{
-        copy_one_file, ensure_planned_directories, should_skip_existing,
+        copy_one_file, copy_one_file_if_absent, ensure_planned_directories, skip_existing_decision,
+        CopyFileOutcome, SkipExistingDecision,
     };
 
     let total = plan.entries.len();
@@ -80876,11 +80877,12 @@ async fn execute_cross_profile_plan(
             break;
         }
 
+        let mut create_only = false;
         if skip_existing {
-            match should_skip_existing(source.mtime_precision(), dest, &entry.dest_path, entry)
+            match skip_existing_decision(source.mtime_precision(), dest, &entry.dest_path, entry)
                 .await
             {
-                Ok(true) => {
+                Ok(SkipExistingDecision::Skip) => {
                     skipped += 1;
                     if !quiet {
                         eprintln!(
@@ -80892,17 +80894,30 @@ async fn execute_cross_profile_plan(
                     }
                     continue;
                 }
-                Ok(false) => {}
+                Ok(SkipExistingDecision::Copy) => {}
+                Ok(SkipExistingDecision::CreateOnly) => {
+                    create_only = true;
+                }
                 Err(e) => {
+                    failed += 1;
+                    failures.push(serde_json::json!({
+                        "source_path": entry.source_path,
+                        "dest_path": entry.dest_path,
+                        "error": ftp_client_gui_lib::cross_profile_transfer::skip_existing_probe_message(
+                            &entry.dest_path,
+                            &e,
+                        ),
+                    }));
                     if !quiet {
                         eprintln!(
-                            "  [{}/{}] {} skip-existing check failed: {}, transferring anyway",
+                            "  [{}/{}] {} ... FAILED (skip-existing check: {})",
                             idx + 1,
                             total,
                             entry.display_name,
                             e
                         );
                     }
+                    continue;
                 }
             }
         }
@@ -80918,17 +80933,41 @@ async fn execute_cross_profile_plan(
         }
 
         let mut file_ok = false;
+        let mut file_skipped = false;
         let mut last_error = String::new();
         for attempt in 1..=max_attempts {
-            match copy_one_file(
-                source,
-                dest,
-                &entry.source_path,
-                &entry.dest_path,
-                entry.modified.as_deref(),
-            )
-            .await
-            {
+            let attempt_result = if create_only {
+                match copy_one_file_if_absent(source, dest, entry).await {
+                    Ok(CopyFileOutcome::Copied) => Ok(()),
+                    Ok(CopyFileOutcome::SkippedExisting) if attempt == 1 => {
+                        file_skipped = true;
+                        break;
+                    }
+                    Ok(CopyFileOutcome::SkippedExisting) => {
+                        // A retry conflict does not prove the file predated
+                        // this transfer: an earlier attempt may have stored it.
+                        let ambiguous = ProviderError::TransferFailed(format!(
+                            "create-only retry conflicted with AlreadyExists after an earlier ambiguous error ({last_error}); destination state is unconfirmed"
+                        ));
+                        last_error = ambiguous.to_string();
+                        if !quiet {
+                            eprintln!("FAILED: {}", last_error);
+                        }
+                        break;
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                copy_one_file(
+                    source,
+                    dest,
+                    &entry.source_path,
+                    &entry.dest_path,
+                    entry.modified.as_deref(),
+                )
+                .await
+            };
+            match attempt_result {
                 Ok(()) => {
                     file_ok = true;
                     break;
@@ -80965,7 +81004,12 @@ async fn execute_cross_profile_plan(
             }
         }
 
-        if file_ok {
+        if file_skipped {
+            skipped += 1;
+            if !quiet {
+                eprintln!("SKIPPED (exists)");
+            }
+        } else if file_ok {
             transferred += 1;
             bytes_transferred += entry.size;
             if !quiet {
@@ -81012,6 +81056,469 @@ async fn execute_cross_profile_plan(
         duration_ms: start.elapsed().as_millis() as u64,
         dry_run: false,
     })
+}
+
+#[cfg(test)]
+mod cross_profile_skip_tests {
+    use super::*;
+    use ftp_client_gui_lib::cross_profile_transfer::{
+        CrossProfileTransferEntry, CrossProfileTransferPlan,
+    };
+
+    struct MockPeer {
+        stat_error: Option<ProviderError>,
+        existing_match: bool,
+        stat_calls: usize,
+        uploads: usize,
+        supports_create_only: bool,
+        create_only_exists: bool,
+        upload_if_absent_calls: usize,
+        fail_download_already_exists: bool,
+        download_attempts: usize,
+        create_only_lost_then_conflict: bool,
+    }
+
+    impl MockPeer {
+        fn source() -> Self {
+            Self {
+                stat_error: None,
+                existing_match: false,
+                stat_calls: 0,
+                uploads: 0,
+                supports_create_only: false,
+                create_only_exists: false,
+                upload_if_absent_calls: 0,
+                fail_download_already_exists: false,
+                download_attempts: 0,
+                create_only_lost_then_conflict: false,
+            }
+        }
+        fn dest(stat_error: Option<ProviderError>, existing_match: bool) -> Self {
+            Self {
+                stat_error,
+                existing_match,
+                stat_calls: 0,
+                uploads: 0,
+                supports_create_only: false,
+                create_only_exists: false,
+                upload_if_absent_calls: 0,
+                fail_download_already_exists: false,
+                download_attempts: 0,
+                create_only_lost_then_conflict: false,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl StorageProvider for MockPeer {
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+        fn provider_type(&self) -> ProviderType {
+            ProviderType::Sftp
+        }
+        fn display_name(&self) -> String {
+            "mock-peer".to_string()
+        }
+        async fn connect(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn disconnect(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        fn is_connected(&self) -> bool {
+            true
+        }
+        async fn list(&mut self, _path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
+            Ok(Vec::new())
+        }
+        async fn pwd(&mut self) -> Result<String, ProviderError> {
+            Ok("/".to_string())
+        }
+        async fn cd(&mut self, _path: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn cd_up(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn download(
+            &mut self,
+            _remote_path: &str,
+            local_path: &str,
+            _progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+        ) -> Result<(), ProviderError> {
+            self.download_attempts += 1;
+            if self.fail_download_already_exists {
+                return Err(ProviderError::AlreadyExists(
+                    "source 409 AlreadyExists from download_checked".into(),
+                ));
+            }
+            std::fs::write(local_path, b"hello").map_err(ProviderError::IoError)
+        }
+        async fn download_checked(
+            &mut self,
+            remote_path: &str,
+            local_path: &str,
+            _size_hint: Option<u64>,
+            on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+        ) -> Result<(), ProviderError> {
+            self.download(remote_path, local_path, on_progress).await
+        }
+        async fn download_to_bytes(
+            &mut self,
+            _remote_path: &str,
+        ) -> Result<Vec<u8>, ProviderError> {
+            Ok(b"hello".to_vec())
+        }
+        async fn upload(
+            &mut self,
+            _local_path: &str,
+            _remote_path: &str,
+            _progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+        ) -> Result<(), ProviderError> {
+            self.uploads += 1;
+            Ok(())
+        }
+        fn supports_upload_if_absent(&self) -> bool {
+            self.supports_create_only
+        }
+        async fn upload_if_absent(
+            &mut self,
+            _local_path: &str,
+            remote_path: &str,
+            _progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+        ) -> Result<(), ProviderError> {
+            self.upload_if_absent_calls += 1;
+            if self.create_only_lost_then_conflict {
+                if self.upload_if_absent_calls == 1 {
+                    return Err(ProviderError::TransferFailed(
+                        "lost upload answer after storing bytes".into(),
+                    ));
+                }
+                return Err(ProviderError::AlreadyExists(remote_path.into()));
+            }
+            if self.create_only_exists {
+                Err(ProviderError::AlreadyExists(remote_path.into()))
+            } else {
+                self.existing_match = true;
+                Ok(())
+            }
+        }
+        async fn mkdir(&mut self, _path: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn delete(&mut self, _path: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn rmdir(&mut self, _path: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn rmdir_recursive(&mut self, _path: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn rename(&mut self, _from: &str, _to: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn stat(&mut self, path: &str) -> Result<RemoteEntry, ProviderError> {
+            self.stat_calls += 1;
+            if let Some(err) = self.stat_error.take() {
+                return Err(err);
+            }
+            if self.existing_match || self.uploads > 0 {
+                return Ok(RemoteEntry::file("f.bin".into(), path.into(), 5));
+            }
+            Err(ProviderError::NotFound(path.into()))
+        }
+        async fn size(&mut self, path: &str) -> Result<u64, ProviderError> {
+            Ok(self.stat(path).await?.size)
+        }
+        async fn exists(&mut self, _path: &str) -> Result<bool, ProviderError> {
+            Ok(true)
+        }
+        async fn keep_alive(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn server_info(&mut self) -> Result<String, ProviderError> {
+            Ok("mock-peer".into())
+        }
+    }
+
+    fn plan() -> CrossProfileTransferPlan {
+        CrossProfileTransferPlan {
+            source_profile: "src".into(),
+            dest_profile: "dst".into(),
+            entries: vec![CrossProfileTransferEntry {
+                source_path: "/src/f.bin".into(),
+                dest_path: "/dst/f.bin".into(),
+                display_name: "f.bin".into(),
+                size: 5,
+                modified: None,
+                is_dir: false,
+            }],
+            directories: Vec::new(),
+            total_files: 1,
+            total_bytes: 5,
+        }
+    }
+
+    fn run_with_cli_stack<F: std::future::Future<Output = ()> + Send + 'static>(fut: F) {
+        std::thread::Builder::new()
+            .stack_size(32 * 1024 * 1024)
+            .spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("tokio runtime")
+                    .block_on(fut);
+            })
+            .expect("spawn test thread")
+            .join()
+            .expect("test thread panicked");
+    }
+
+    #[test]
+    fn cli_skip_existing_probe_error_fails_without_upload_or_retry() {
+        run_with_cli_stack(async {
+            let cli = Cli::try_parse_from(["aeroftp", "profiles"]).expect("cli args");
+            let errors = vec![
+                ProviderError::PermissionDenied("acl denied by destination".into()),
+                ProviderError::NetworkError("socket reset while stat".into()),
+                ProviderError::ServerError("503 storage unavailable".into()),
+            ];
+            for probe_err in errors {
+                let exact_reason = probe_err.to_string();
+                let mut source = MockPeer::source();
+                let mut dest = MockPeer::dest(Some(probe_err), false);
+                let summary = execute_cross_profile_plan(
+                    &mut source,
+                    &mut dest,
+                    &plan(),
+                    true,
+                    &cli,
+                    true,
+                    Arc::new(AtomicBool::new(false)),
+                )
+                .await
+                .expect("per-file probe failure is reported in summary");
+                assert_eq!(summary.failed_files, 1);
+                assert_eq!(summary.transferred_files, 0);
+                assert_eq!(summary.skipped_files, 0);
+                assert_eq!(summary.failures.len(), 1);
+                let recorded = summary.failures[0]["error"].as_str().unwrap_or_default();
+                assert!(recorded.contains(&exact_reason), "{recorded}");
+                assert!(recorded.contains("/dst/f.bin"), "{recorded}");
+                assert_eq!(dest.uploads, 0, "failed probe must never upload");
+                assert_eq!(dest.stat_calls, 1, "failed probe must not be retried");
+            }
+        });
+    }
+
+    #[test]
+    fn cli_skip_existing_not_found_copies_and_matching_file_skips() {
+        run_with_cli_stack(async {
+            let cli = Cli::try_parse_from(["aeroftp", "profiles"]).expect("cli args");
+            let mut source = MockPeer::source();
+            let mut missing =
+                MockPeer::dest(Some(ProviderError::NotFound("/dst/f.bin".into())), false);
+            let summary = execute_cross_profile_plan(
+                &mut source,
+                &mut missing,
+                &plan(),
+                true,
+                &cli,
+                true,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .expect("missing destination copies");
+            assert_eq!(summary.transferred_files, 1);
+            assert_eq!(summary.failed_files, 0);
+            assert_eq!(summary.skipped_files, 0);
+            assert!(summary.failures.is_empty());
+            assert_eq!(missing.uploads, 1);
+
+            let mut source2 = MockPeer::source();
+            let mut present = MockPeer::dest(None, true);
+            let summary = execute_cross_profile_plan(
+                &mut source2,
+                &mut present,
+                &plan(),
+                true,
+                &cli,
+                true,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .expect("existing match skips");
+            assert_eq!(summary.skipped_files, 1);
+            assert_eq!(summary.transferred_files, 0);
+            assert_eq!(summary.failed_files, 0);
+            assert_eq!(present.uploads, 0);
+        });
+    }
+
+    #[test]
+    fn cli_skip_existing_not_supported_uses_create_only_or_fails_closed() {
+        run_with_cli_stack(async {
+            let cli = Cli::try_parse_from(["aeroftp", "profiles"]).expect("cli args");
+            let not_supported =
+                || ProviderError::NotSupported("ImageKit cannot prove absence".into());
+
+            // Create-only supported and file absent: upload_if_absent only.
+            let mut src = MockPeer::source();
+            let mut dst = MockPeer::dest(Some(not_supported()), false);
+            dst.supports_create_only = true;
+            let summary = execute_cross_profile_plan(
+                &mut src,
+                &mut dst,
+                &plan(),
+                true,
+                &cli,
+                true,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .expect("absent create-only transfers");
+            assert_eq!(summary.transferred_files, 1);
+            assert_eq!(summary.skipped_files, 0);
+            assert_eq!(summary.failed_files, 0);
+            assert_eq!(dst.upload_if_absent_calls, 1);
+            assert_eq!(dst.uploads, 0, "never calls overwriting upload");
+
+            // upload_if_absent finds the file already there: skipped, not failed.
+            let mut src2 = MockPeer::source();
+            let mut dst2 = MockPeer::dest(Some(not_supported()), false);
+            dst2.supports_create_only = true;
+            dst2.create_only_exists = true;
+            let summary = execute_cross_profile_plan(
+                &mut src2,
+                &mut dst2,
+                &plan(),
+                true,
+                &cli,
+                true,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .expect("AlreadyExists from create-only is a skip");
+            assert_eq!(summary.skipped_files, 1);
+            assert_eq!(summary.transferred_files, 0);
+            assert_eq!(summary.failed_files, 0);
+            assert!(summary.failures.is_empty());
+            assert_eq!(dst2.upload_if_absent_calls, 1);
+            assert_eq!(dst2.uploads, 0, "existing file never overwritten");
+
+            // Create-only unsupported: fail closed, no upload at all.
+            let mut src3 = MockPeer::source();
+            let mut dst3 = MockPeer::dest(Some(not_supported()), false);
+            let summary = execute_cross_profile_plan(
+                &mut src3,
+                &mut dst3,
+                &plan(),
+                true,
+                &cli,
+                true,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .expect("probe failure recorded in summary");
+            assert_eq!(summary.failed_files, 1);
+            assert_eq!(summary.transferred_files, 0);
+            assert_eq!(summary.skipped_files, 0);
+            assert!(summary.failures[0]["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("ImageKit cannot prove absence"));
+            assert_eq!(dst3.upload_if_absent_calls, 0);
+            assert_eq!(dst3.uploads, 0);
+        });
+    }
+
+    #[test]
+    fn cli_skip_existing_source_already_exists_fails_with_no_uploads() {
+        run_with_cli_stack(async {
+            let cli = Cli::try_parse_from(["aeroftp", "profiles"]).expect("cli args");
+            let mut src = MockPeer::source();
+            src.fail_download_already_exists = true;
+            let mut dst = MockPeer::dest(
+                Some(ProviderError::NotSupported("cannot prove absence".into())),
+                false,
+            );
+            dst.supports_create_only = true;
+
+            let summary = execute_cross_profile_plan(
+                &mut src,
+                &mut dst,
+                &plan(),
+                true,
+                &cli,
+                true,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .expect("source failure recorded in summary");
+
+            assert_eq!(summary.failed_files, 1);
+            assert_eq!(summary.skipped_files, 0);
+            assert_eq!(summary.transferred_files, 0);
+            assert_eq!(summary.failures.len(), 1);
+            let recorded = summary.failures[0]["error"].as_str().unwrap_or_default();
+            assert!(
+                recorded.contains("source 409 AlreadyExists from download_checked"),
+                "{recorded}"
+            );
+            assert_eq!(src.download_attempts, 1, "AlreadyExists not retried");
+            assert_eq!(dst.uploads, 0, "overwriting upload never called");
+            assert_eq!(
+                dst.upload_if_absent_calls, 0,
+                "upload_if_absent never called"
+            );
+        });
+    }
+
+    #[test]
+    fn cli_create_only_retry_conflict_after_ambiguous_error_fails_not_skips() {
+        run_with_cli_stack(async {
+            let cli = Cli::try_parse_from(["aeroftp", "--retries-sleep", "0s", "profiles"])
+                .expect("cli args");
+            let mut src = MockPeer::source();
+            let mut dst = MockPeer::dest(
+                Some(ProviderError::NotSupported("cannot prove absence".into())),
+                false,
+            );
+            dst.supports_create_only = true;
+            dst.create_only_lost_then_conflict = true;
+
+            let summary = execute_cross_profile_plan(
+                &mut src,
+                &mut dst,
+                &plan(),
+                true,
+                &cli,
+                true,
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .expect("retry conflict reported in summary");
+
+            assert_eq!(summary.skipped_files, 0);
+            assert_eq!(summary.failed_files, 1);
+            assert_eq!(summary.transferred_files, 0);
+            assert_eq!(summary.total_bytes, 0);
+            assert_eq!(summary.failures.len(), 1);
+            let recorded = summary.failures[0]["error"].as_str().unwrap_or_default();
+            assert!(
+                recorded.contains("ambiguous") || recorded.contains("unconfirmed"),
+                "{recorded}"
+            );
+            assert!(
+                recorded.contains("lost upload answer after storing bytes"),
+                "{recorded}"
+            );
+            assert_eq!(dst.upload_if_absent_calls, 2, "stops after retry conflict");
+            assert_eq!(dst.uploads, 0, "overwriting upload never called");
+        });
+    }
 }
 
 /// Open a saved profile the way `ls` and `put` do: OAuth tokens from the
@@ -99759,10 +100266,10 @@ mod tests {
                 };
                 let (base_a, url_a) = opened(&a);
                 let (base_swapped, url_swapped) = opened(&swapped);
-                assert_eq!(
+                assert_ne!(
                     profile_destination(&a),
                     profile_destination(&swapped),
-                    "the options digest does not see the swap"
+                    "the options digest resolves the winner and sees the swap"
                 );
                 assert_eq!(
                     (base_a.as_str(), base_swapped.as_str()),

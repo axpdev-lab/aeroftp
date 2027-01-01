@@ -152,3 +152,17 @@ describe('Share Link modal start-up', () => {
         expect(creates()[0][1]).toEqual({ path: '/docs/report.pdf', isDir: true });
     });
 });
+
+it('only makes absolute HTTP(S) share URLs clickable and keeps every link revocable', async () => {
+    const web = ['https://example.invalid/a?sig=a%2Bb', 'http://localhost:8080/s/b'];
+    const urls = [...web, 'javascript:void(0)', 'file:///tmp/test', 'custom://test', 'data:text/plain,test',
+        'mailto:a@example.invalid', '//example.invalid/test', '/relative', 'https:relative', 'https://'];
+    invoke.mockImplementation(async (command: string) => command === 'provider_share_link_capabilities'
+        ? { ...CAPPED_EXPIRY, supports_list_links: true, supports_revoke: true }
+        : urls.map((url, i) => ({ id: String(i), url })));
+    await act(async () => root.render(modal()));
+    const buttons = () => [...host.querySelectorAll('button')];
+    await act(async () => buttons().find(b => b.textContent?.startsWith('shareLinkModal.tabManage'))!.click());
+    expect(buttons().filter(b => b.textContent === 'shareLinkModal.manageRevoke')).toHaveLength(urls.length);
+    expect([...host.querySelectorAll('a[href]')].map(a => a.getAttribute('href'))).toEqual(web);
+});

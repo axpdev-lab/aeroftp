@@ -152,6 +152,7 @@
             "cancelEditing": "Canslo Golygu",
             "createAccount": "Creu cyfrif",
             "docs": "Dogfennau",
+            "providerGuide": "Canllaw {provider}",
             "fourshared": {
                 "backToExistingAccount": "Yn ôl i'r cyfrif presennol",
                 "connectTo4shared": "Cysylltu â 4shared",

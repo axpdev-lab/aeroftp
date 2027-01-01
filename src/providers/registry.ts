@@ -1176,6 +1176,8 @@ export const PROVIDERS: ProviderConfig[] = [
         features: {
             shareLink: true,
             sync: true,
+            // Altare U3 keeps no file versions; s3.rs shuts its version gate.
+            versioning: false,
         },
         healthCheckUrl: 'https://u3.altare.global',
         helpUrl: 'https://docs.altare.gg/u3',
@@ -2525,6 +2527,7 @@ export const PROVIDERS: ProviderConfig[] = [
         // (403), but the per-account Swift container named after the login email
         // works fully. swift.rs falls back to it; see discover_container().
         stable: true,
+        contactVerified: true,
         fields: [
             {
                 key: 'username',

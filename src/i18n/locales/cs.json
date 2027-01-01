@@ -152,6 +152,7 @@
             "cancelEditing": "Zrušit úpravu",
             "createAccount": "Vytvořit účet",
             "docs": "Dokumentace",
+            "providerGuide": "Průvodce od {provider}",
             "fourshared": {
                 "backToExistingAccount": "Zpět na stávající účet",
                 "connectTo4shared": "Připojit k 4shared",

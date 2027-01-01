@@ -166,22 +166,50 @@ struct KoofrFileInfo {
     file: KoofrFile,
 }
 
+// Koofr returns Unix milliseconds. Keep RFC 3339 strings from older
+// responses and ignore unusable metadata on an otherwise valid link.
+fn link_date<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    let value = serde_json::Value::deserialize(d)?;
+    let millis = match &value {
+        serde_json::Value::String(text) => {
+            if chrono::DateTime::parse_from_rfc3339(text).is_ok() {
+                return Ok(Some(text.clone()));
+            }
+            text.parse::<i64>().ok()
+        }
+        _ => value.as_i64(),
+    };
+    Ok(millis
+        .filter(|ms| *ms > 0)
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map(|date| date.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)))
+}
+
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct KoofrLink {
     id: String,
-    #[serde(default)]
-    url: String,
-    #[serde(rename = "shortUrl")]
+    url: Option<String>,
     short_url: Option<String>,
-    #[serde(rename = "hasPassword")]
-    #[allow(dead_code)]
     has_password: Option<bool>,
-    #[serde(rename = "validFrom", default)]
-    valid_from: Option<String>,
-    #[serde(rename = "validTo", default)]
+    // validFrom is a validity boundary, not the creation time.
+    #[serde(default, deserialize_with = "link_date")]
+    created: Option<String>,
+    #[serde(default, deserialize_with = "link_date")]
     valid_to: Option<String>,
-    #[serde(default)]
     path: Option<String>,
+}
+
+impl KoofrLink {
+    fn public_url(&self) -> Result<String, ProviderError> {
+        self.short_url
+            .as_deref()
+            .filter(|url| !url.trim().is_empty())
+            .or(self.url.as_deref())
+            .filter(|url| !url.trim().is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| ProviderError::ParseError("Koofr link has no public URL".into()))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -648,6 +676,25 @@ impl KoofrProvider {
         }
         let base = self.current_path.trim_end_matches('/');
         Self::normalize_path(&format!("{}/{}", base, path))
+    }
+
+    // A public URL is opaque. Only an exact path on this mount establishes
+    // which links belong to the requested file.
+    async fn links_for_path(&self, path: &str) -> Result<Vec<KoofrLink>, ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
+        let url = format!("{}/mounts/{}/links", self.api_base(), self.mount_id);
+        let resp = Self::check_response(self.get(&url).await?).await?;
+        let response: KoofrLinksResponse = resp.json().await.map_http_err(|e| {
+            ProviderError::ServerError(format!("Failed to parse links: {}", e))
+        })?;
+        let resolved = self.resolve_path(path);
+        Ok(response
+            .links
+            .into_iter()
+            .filter(|link| link.path.as_deref() == Some(resolved.as_str()))
+            .collect())
     }
 
     /// Split "/a/b/file.txt" → ("/a/b", "file.txt")
@@ -1567,77 +1614,39 @@ impl StorageProvider for KoofrProvider {
 
         let _ = &options; // acknowledge options
         Ok(ShareLinkResult {
-            url: link.short_url.unwrap_or(link.url),
+            url: link.public_url()?,
             password: None,
-            expires_at: None,
+            expires_at: link.valid_to,
         })
     }
 
     async fn list_share_links(&mut self, path: &str) -> Result<Vec<ShareLinkInfo>, ProviderError> {
-        if !self.connected {
-            return Err(ProviderError::NotConnected);
-        }
-
-        let url = format!("{}/mounts/{}/links", self.api_base(), self.mount_id);
-        let resp = self.get(&url).await?;
-        let resp = Self::check_response(resp).await?;
-        let links_resp: KoofrLinksResponse = resp.json().await.map_http_err(|e| {
-            ProviderError::ServerError(format!("Failed to parse links: {}", e))
-        })?;
-
-        let resolved = self.resolve_path(path);
-        let links = links_resp
-            .links
+        self.links_for_path(path)
+            .await?
             .into_iter()
-            .filter(|link| {
-                if let Some(ref p) = link.path {
-                    p == &resolved
-                } else {
-                    link.url.contains(&resolved)
-                }
+            .map(|link| {
+                Ok(ShareLinkInfo {
+                    url: link.public_url()?,
+                    id: link.id,
+                    created_at: link.created,
+                    expires_at: link.valid_to,
+                    password_protected: link.has_password.unwrap_or(false),
+                    permissions: None,
+                })
             })
-            .map(|link| ShareLinkInfo {
-                id: link.id,
-                url: link.short_url.unwrap_or(link.url),
-                created_at: link.valid_from,
-                expires_at: link.valid_to,
-                password_protected: link.has_password.unwrap_or(false),
-                permissions: None,
-            })
-            .collect();
-
-        Ok(links)
+            .collect()
     }
 
     async fn remove_share_link(&mut self, path: &str) -> Result<(), ProviderError> {
-        if !self.connected {
-            return Err(ProviderError::NotConnected);
+        let links = self.links_for_path(path).await?;
+        if links.is_empty() {
+            return Err(ProviderError::NotFound(
+                "No Koofr share link found for this path".into(),
+            ));
         }
-
-        // First, find the link for this path
-        let url = format!("{}/mounts/{}/links", self.api_base(), self.mount_id);
-        let resp = self.get(&url).await?;
-        let resp = Self::check_response(resp).await?;
-        let links: KoofrLinksResponse = resp.json().await.map_http_err(|e| {
-            ProviderError::ServerError(format!("Failed to parse links: {}", e))
-        })?;
-
-        let resolved = self.resolve_path(path);
-        // No link found is not an error
-        for link in &links.links {
-            if link.url.contains(&resolved) || link.id == resolved {
-                let delete_url = format!(
-                    "{}/mounts/{}/links/{}",
-                    self.api_base(),
-                    self.mount_id,
-                    link.id
-                );
-                let resp = self.delete_req(&delete_url).await?;
-                Self::check_response(resp).await?;
-                return Ok(());
-            }
+        for link in links {
+            self.remove_share_link_by_id(path, &link.id).await?;
         }
-
         Ok(())
     }
 
@@ -3566,6 +3575,131 @@ mod tests {
             ..config.clone()
         };
         assert!(KoofrConfig::from_provider_config(&config_no_pass).is_err());
+    }
+
+    // Fields observed on a real POST and GET. IDs, paths and URLs are synthetic.
+    fn sample_link() -> serde_json::Value {
+        serde_json::json!({
+            "id":"L1", "path":"/a.txt", "hasPassword":false,
+            "url":"https://example.test/long", "shortUrl":"https://example.test/s",
+            "created":1798663751566_i64, "validTo":1799873351557_i64
+        })
+    }
+
+    async fn link_fixture(
+        links: serde_json::Value,
+    ) -> (KoofrProvider, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        use std::sync::{Arc, Mutex};
+        let deletes: Arc<Mutex<Vec<String>>> = Arc::default();
+        let seen = deletes.clone();
+        let app = axum::Router::new().fallback(axum::routing::any(
+            move |method: axum::http::Method, uri: axum::http::Uri| {
+                let path = uri.path();
+                let reply = match method {
+                    axum::http::Method::POST if path == "/mounts/M/links" => {
+                        (201, links[0].to_string())
+                    }
+                    axum::http::Method::GET if path == "/mounts/M/links" => {
+                        (200, serde_json::json!({"links":links}).to_string())
+                    }
+                    axum::http::Method::DELETE => {
+                        seen.lock().unwrap().push(path.to_string());
+                        (204, String::new())
+                    }
+                    _ => (404, String::new()),
+                };
+                async move { (axum::http::StatusCode::from_u16(reply.0).unwrap(), reply.1) }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let mut p = identity_test_provider();
+        p.connected = true;
+        p.mount_id = "M".into();
+        p.api_base_override = Some(format!("http://{addr}"));
+        (p, deletes)
+    }
+
+    #[tokio::test]
+    async fn koofr_link_created_with_numeric_deadline() {
+        let (mut p, _) = link_fixture(serde_json::json!([sample_link()])).await;
+        let link = p
+            .create_share_link("/a.txt", Default::default())
+            .await
+            .unwrap();
+        assert_eq!(link.url, "https://example.test/s");
+        assert_eq!(link.expires_at.as_deref(), Some("2027-01-13T20:49:11.557Z"));
+    }
+
+    #[tokio::test]
+    async fn koofr_link_dates_distinguish_creation_from_validity() {
+        let (mut p, _) = link_fixture(serde_json::json!([
+            sample_link(),
+            {"id":"L2","path":"/a.txt","url":"short","validFrom":1798663751566_i64,"validTo":0},
+            {"id":"L3","path":"/a.txt","url":"short","created":null,"validTo":null},
+            {"id":"L4","path":"/a.txt","url":"short","hasPassword":true},
+            {"id":"L5","path":"/a.txt","url":"long","shortUrl":"","validTo":"2027-01-01T00:00:00Z"}
+        ]))
+        .await;
+        let rows = p.list_share_links("/a.txt").await.unwrap();
+        assert_eq!(rows.len(), 5);
+        assert_eq!(
+            rows[0].created_at.as_deref(),
+            Some("2026-12-30T20:49:11.566Z")
+        );
+        assert_eq!(
+            rows[0].expires_at.as_deref(),
+            Some("2027-01-13T20:49:11.557Z")
+        );
+        assert!(rows[1..4]
+            .iter()
+            .all(|l| l.created_at.is_none() && l.expires_at.is_none()));
+        assert!(rows[3].password_protected);
+        assert_eq!(rows[4].url, "long");
+        assert_eq!(rows[4].expires_at.as_deref(), Some("2027-01-01T00:00:00Z"));
+    }
+
+    #[tokio::test]
+    async fn koofr_link_revoke_opaque_url_by_exact_path() {
+        let (mut p, deletes) = link_fixture(serde_json::json!([
+            {"id":"right","path":"/a.txt","url":"https://example.test/s"}
+        ]))
+        .await;
+        p.remove_share_link("/a.txt").await.unwrap();
+        assert_eq!(*deletes.lock().unwrap(), ["/mounts/M/links/right"]);
+    }
+
+    #[tokio::test]
+    async fn koofr_link_no_url_guess_or_similar_name() {
+        let (mut p, deletes) = link_fixture(serde_json::json!([
+            {"id":"backup","path":"/a.txt.bak","url":"https://example.test/a.txt.bak"},
+            {"id":"unknown","url":"https://example.test/a.txt"},
+            {"id":"first","path":"/a.txt","url":"short"},
+            {"id":"second","path":"/a.txt","url":"short2"}
+        ]))
+        .await;
+        let rows = p.list_share_links("/a.txt").await.unwrap();
+        assert_eq!(
+            rows.iter().map(|l| l.id.as_str()).collect::<Vec<_>>(),
+            ["first", "second"]
+        );
+        p.remove_share_link("/a.txt").await.unwrap();
+        assert_eq!(
+            *deletes.lock().unwrap(),
+            ["/mounts/M/links/first", "/mounts/M/links/second"]
+        );
+    }
+
+    #[tokio::test]
+    async fn koofr_link_missing_or_invalid_target_never_succeeds() {
+        let (mut p, deletes) = link_fixture(serde_json::json!([
+            {"id":"../files","path":"/a.txt","url":"short"}
+        ]))
+        .await;
+        assert!(p.remove_share_link("/missing").await.is_err());
+        assert!(p.remove_share_link("/a.txt").await.is_err());
+        assert!(deletes.lock().unwrap().is_empty());
     }
 
     /// Revoking one link out of the Manage list deletes that link by its

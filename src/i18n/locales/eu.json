@@ -152,6 +152,7 @@
             "cancelEditing": "Edizioa bertan behera utzi",
             "createAccount": "Sortu kontua",
             "docs": "Dokumentazioa",
+            "providerGuide": "{provider} gida",
             "fourshared": {
                 "backToExistingAccount": "Itzuli lehendik dagoen kontura",
                 "connectTo4shared": "Konektatu 4shared-era",

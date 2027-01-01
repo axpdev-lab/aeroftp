@@ -43,6 +43,24 @@ pub static AI_STREAM_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
         .unwrap_or_default()
 });
 
+/// Most bytes read from an AI endpoint's error body (4 MiB). Provider error
+/// JSON is short; a larger body is refused while it arrives.
+pub(crate) const MAX_ERROR_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Most bytes read from a whole AI JSON reply or model catalog (32 MiB).
+/// OpenRouter's `/models` catalog is a few MiB and a whole chat reply is a
+/// few hundred KiB, so legitimate answers stay well under it.
+pub(crate) const MAX_JSON_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+/// Most wire bytes read from a streaming AI reply (32 MiB). Bounds the state
+/// accumulated across many short SSE or NDJSON lines, which a per-line buffer
+/// limit alone does not bound.
+pub(crate) const MAX_STREAM_BODY_BYTES: usize = 32 * 1024 * 1024;
+
+/// Most bytes of one line of Ollama pull progress before its newline (1 MiB).
+/// A pull stream can run for hours, so only its line buffer is capped.
+const MAX_PULL_LINE_BYTES: usize = 1024 * 1024;
+
 /// Safely truncate a string at a UTF-8 character boundary
 pub(crate) fn truncate_safe(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
@@ -676,6 +694,183 @@ impl Serialize for AIError {
     }
 }
 
+fn ai_reply_too_large_error(limit: usize) -> AIError {
+    AIError::InvalidResponse(format!(
+        "AI server reply exceeded the maximum allowed size of {limit} bytes"
+    ))
+}
+
+/// Incremental UTF-8 and line reader for an Ollama pull stream. Keeps only an
+/// incomplete character suffix (at most 3 bytes) between chunks, refuses
+/// permanently invalid UTF-8 at once, and counts pending bytes in the open line.
+#[derive(Default)]
+struct PullLineDecoder {
+    buffer: String,
+    pending: Vec<u8>,
+}
+
+impl PullLineDecoder {
+    fn push(&mut self, bytes: &[u8], max_line_bytes: usize) -> Result<Vec<String>, String> {
+        self.pending.extend_from_slice(bytes);
+        match std::str::from_utf8(&self.pending) {
+            Ok(text) => {
+                self.buffer.push_str(text);
+                self.pending.clear();
+            }
+            Err(error) => {
+                let valid_up_to = error.valid_up_to();
+                if error.error_len().is_some() {
+                    self.pending.clear();
+                    return Err("Ollama pull stream contains invalid UTF-8".into());
+                }
+                let valid = std::str::from_utf8(&self.pending[..valid_up_to])
+                    .map_err(|_| "Ollama pull stream contains invalid UTF-8".to_string())?;
+                self.buffer.push_str(valid);
+                self.pending.drain(..valid_up_to);
+            }
+        }
+        self.take_lines(max_line_bytes)
+    }
+
+    /// Drain complete lines without their `\n` or `\r\n` delimiter and check
+    /// the unterminated tail plus any pending incomplete UTF-8 bytes.
+    fn take_lines(&mut self, max_line_bytes: usize) -> Result<Vec<String>, String> {
+        let limit_error = || {
+            format!(
+                "AI server reply exceeded the maximum allowed size of {max_line_bytes} bytes per line"
+            )
+        };
+        let mut lines = Vec::new();
+        while let Some(end) = self.buffer.find('\n') {
+            let raw = &self.buffer[..end];
+            let line = raw.strip_suffix('\r').unwrap_or(raw);
+            if line.len() > max_line_bytes {
+                self.pending.clear();
+                self.buffer.clear();
+                return Err(limit_error());
+            }
+            lines.push(line.to_string());
+            self.buffer.drain(..=end);
+        }
+        let tail = if self.pending.is_empty() {
+            self.buffer.strip_suffix('\r').unwrap_or(&self.buffer)
+        } else {
+            self.buffer.as_str()
+        };
+        if tail.len().saturating_add(self.pending.len()) > max_line_bytes {
+            self.pending.clear();
+            self.buffer.clear();
+            return Err(limit_error());
+        }
+        Ok(lines)
+    }
+
+    fn finish(&self) -> Result<&str, String> {
+        if !self.pending.is_empty() {
+            return Err("Ollama pull stream ended with an incomplete UTF-8 character".into());
+        }
+        Ok(&self.buffer)
+    }
+}
+
+/// Read an AI HTTP response body in chunks, refusing as soon as more than
+/// `limit` bytes would be kept. An over-cap `Content-Length` is refused before
+/// any body byte is read; dropping `response` on refusal aborts the transfer.
+pub(crate) async fn read_response_bytes_bounded(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, AIError> {
+    if let Some(length) = response.content_length() {
+        if length > limit as u64 {
+            return Err(ai_reply_too_large_error(limit));
+        }
+    }
+    let initial = response
+        .content_length()
+        .unwrap_or(0)
+        .min(limit as u64)
+        .min(64 * 1024) as usize;
+    let mut body = Vec::with_capacity(initial);
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|error| AIError::Request(error.without_url()))?
+    {
+        if body.len().saturating_add(chunk.len()) > limit {
+            return Err(ai_reply_too_large_error(limit));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+pub(crate) async fn read_response_text_bounded(
+    response: reqwest::Response,
+    limit: usize,
+) -> Result<String, AIError> {
+    let content_type = response.headers().get(http::header::CONTENT_TYPE).cloned();
+    let bytes = read_response_bytes_bounded(response, limit).await?;
+    // Decode with reqwest's own text decoder on an in-memory response: no second
+    // HTTP request, full charset/BOM/quoted-parameter parity, byte cap already met.
+    let mut builder = http::Response::builder();
+    if let Some(value) = content_type {
+        builder = builder.header(http::header::CONTENT_TYPE, value);
+    }
+    let in_memory = builder
+        .body(bytes)
+        .map_err(|e| AIError::InvalidResponse(format!("Invalid response header: {e}")))?;
+    reqwest::Response::from(in_memory)
+        .text()
+        .await
+        .map_err(|e| AIError::Request(e.without_url()))
+}
+
+pub(crate) async fn read_response_json_bounded<T: serde::de::DeserializeOwned>(
+    response: reqwest::Response,
+    limit: usize,
+) -> Result<T, AIError> {
+    let bytes = read_response_bytes_bounded(response, limit).await?;
+    serde_json::from_slice(&bytes)
+        .map_err(|e| AIError::InvalidResponse(format!("JSON parse error: {e}")))
+}
+
+/// Total wire bytes of one streamed reply, refused once `limit` is passed.
+/// Bytes already drained from the line buffer still count, so an endless run
+/// of small events or keepalives cannot fill RAM or run on unnoticed.
+pub(crate) struct StreamReplyBudget {
+    limit: usize,
+    used: usize,
+}
+
+impl StreamReplyBudget {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self { limit, used: 0 }
+    }
+
+    /// Refuses an over-limit `Content-Length` from the headers, before any body
+    /// byte is awaited on a stream client that has no total read timeout.
+    pub(crate) fn from_response(
+        response: &reqwest::Response,
+        limit: usize,
+    ) -> Result<Self, AIError> {
+        if response
+            .content_length()
+            .is_some_and(|length| length > limit as u64)
+        {
+            return Err(ai_reply_too_large_error(limit));
+        }
+        Ok(Self::new(limit))
+    }
+
+    pub(crate) fn add(&mut self, chunk_bytes: usize) -> Result<(), AIError> {
+        self.used = self.used.saturating_add(chunk_bytes);
+        if self.used > self.limit {
+            return Err(ai_reply_too_large_error(self.limit));
+        }
+        Ok(())
+    }
+}
+
 // Google Gemini
 mod gemini {
     use super::*;
@@ -840,7 +1035,13 @@ mod gemini {
             .send()
             .await?;
 
-        let mut body: serde_json::Value = response.json().await?;
+        let status = response.status();
+        let limit = if status.is_success() {
+            MAX_JSON_BODY_BYTES
+        } else {
+            MAX_ERROR_BODY_BYTES
+        };
+        let mut body: serde_json::Value = read_response_json_bounded(response, limit).await?;
         let gemini_response = GeminiResponse::deserialize(&body)
             .map_err(|e| AIError::InvalidResponse(e.to_string()))?;
 
@@ -1152,7 +1353,10 @@ mod openai_compat {
         }
 
         let (status, body) = match post_openai_chat(client, &url, headers, body).await? {
-            Ok(response) => (response.status(), response.text().await?),
+            Ok(response) => (
+                response.status(),
+                read_response_text_bounded(response, MAX_JSON_BODY_BYTES).await?,
+            ),
             Err(refusal) => refusal,
         };
 
@@ -1391,7 +1595,13 @@ mod anthropic {
             .send()
             .await?;
 
-        let mut whole: serde_json::Value = response.json().await?;
+        let status = response.status();
+        let limit = if status.is_success() {
+            MAX_JSON_BODY_BYTES
+        } else {
+            MAX_ERROR_BODY_BYTES
+        };
+        let mut whole: serde_json::Value = read_response_json_bounded(response, limit).await?;
         let blocks = whole["content"].as_array_mut().into_iter().flatten();
         for block in blocks.filter(|block| block["type"] == "tool_use") {
             crate::ai_native::claude_input(block, "").map_err(AIError::InvalidResponse)?;
@@ -1607,7 +1817,10 @@ pub(crate) async fn post_openai_chat(
         if status.is_success() {
             return Ok(Ok(response));
         }
-        let error = response.text().await.unwrap_or_default();
+        let error = match read_response_text_bounded(response, MAX_ERROR_BODY_BYTES).await {
+            Ok(error) => error,
+            Err(error) => return Ok(Err((status, error.to_string()))),
+        };
         if !drop_refused_sampling(status, &error, &mut body) {
             return Ok(Err((status, error)));
         }
@@ -1793,14 +2006,19 @@ pub(crate) async fn list_model_entries(
         if *provider_type == AIProviderType::Ollama {
             return Err(AIError::Api("Ollama not reachable".to_string()));
         }
-        let body = response.text().await.unwrap_or_default();
+        let body = read_response_text_bounded(response, MAX_ERROR_BODY_BYTES)
+            .await
+            .map_err(|e| AIError::Api(format!("HTTP {status}: {e}")))?;
         return Err(AIError::Api(format!(
             "HTTP {}: {}",
             status,
             provider_error_text(&body, api_key.as_deref(), 200)
         )));
     }
-    Ok(model_entries(provider_type, response.json().await?))
+    Ok(model_entries(
+        provider_type,
+        read_response_json_bounded(response, MAX_JSON_BODY_BYTES).await?,
+    ))
 }
 
 fn model_entries(
@@ -1873,7 +2091,9 @@ pub async fn ollama_pull_model(
 
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = read_response_text_bounded(response, MAX_ERROR_BODY_BYTES)
+            .await
+            .map_err(|e| format!("HTTP {}: {}", status, e))?;
         return Err(format!(
             "HTTP {}: {}",
             status,
@@ -1882,27 +2102,12 @@ pub async fn ollama_pull_model(
     }
 
     let mut stream = response.bytes_stream();
-    let mut buffer = String::new();
-    let mut raw_buffer: Vec<u8> = Vec::new();
+    let mut decoder = PullLineDecoder::default();
 
     while let Some(chunk) = stream.next().await {
         let bytes = chunk.map_err(|e| format!("Stream error: {}", e))?;
-        raw_buffer.extend_from_slice(&bytes);
-        match String::from_utf8(std::mem::take(&mut raw_buffer)) {
-            Ok(s) => buffer.push_str(&s),
-            Err(e) => {
-                let valid_up_to = e.utf8_error().valid_up_to();
-                let bytes = e.into_bytes();
-                buffer.push_str(std::str::from_utf8(&bytes[..valid_up_to]).unwrap_or_default());
-                raw_buffer = bytes[valid_up_to..].to_vec();
-            }
-        }
-
-        while let Some(line_end) = buffer.find('\n') {
-            let line = buffer[..line_end].trim().to_string();
-            buffer = buffer[line_end + 1..].to_string();
-
-            if line.is_empty() {
+        for line in decoder.push(&bytes, MAX_PULL_LINE_BYTES)? {
+            if line.trim().is_empty() {
                 continue;
             }
 
@@ -1926,9 +2131,10 @@ pub async fn ollama_pull_model(
     }
 
     // Process remaining buffer after stream closes
-    if !buffer.trim().is_empty() {
-        let line = buffer.trim().to_string();
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&line) {
+    let remaining = decoder.finish()?;
+    if !remaining.trim().is_empty() {
+        let line = remaining.trim();
+        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(line) {
             let status = parsed["status"].as_str().unwrap_or("").to_string();
             let total = parsed["total"].as_u64();
             let completed = parsed["completed"].as_u64();
@@ -1973,7 +2179,9 @@ pub async fn ollama_list_running(base_url: String) -> Result<Vec<OllamaRunningMo
 
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = read_response_text_bounded(response, MAX_ERROR_BODY_BYTES)
+            .await
+            .map_err(|e| format!("HTTP {}: {}", status, e))?;
         return Err(format!(
             "HTTP {}: {}",
             status,
@@ -1981,10 +2189,11 @@ pub async fn ollama_list_running(base_url: String) -> Result<Vec<OllamaRunningMo
         ));
     }
 
-    let body: serde_json::Value = response
-        .json()
+    let bytes = read_response_bytes_bounded(response, MAX_JSON_BODY_BYTES)
         .await
-        .map_err(|e| format!("Failed to parse response: {}", e))?;
+        .map_err(|e| format!("Failed to read response: {}", e))?;
+    let body: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|e| format!("Failed to parse response: {}", e))?;
 
     let models = body["models"]
         .as_array()
@@ -2503,5 +2712,608 @@ mod api_key_tests {
         .unwrap();
         assert!(ok);
         peer.await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod bounded_reply_tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    const OVER_LIMIT: &str = "exceeded the maximum allowed size";
+
+    async fn read_request_head(socket: &mut TcpStream) {
+        let mut raw = Vec::new();
+        let mut part = [0u8; 4096];
+        let header_end = loop {
+            if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                break end + 4;
+            }
+            let read = socket.read(&mut part).await.unwrap_or(0);
+            assert!(read > 0, "client closed before sending request headers");
+            raw.extend_from_slice(&part[..read]);
+        };
+        let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
+        let length: usize = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                if name.eq_ignore_ascii_case("content-length") {
+                    value.trim().parse().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        while raw.len() < header_end + length {
+            let read = socket.read(&mut part).await.unwrap_or(0);
+            assert!(read > 0, "client closed before sending its request body");
+            raw.extend_from_slice(&part[..read]);
+        }
+    }
+
+    /// Answers the next connection with `head` and `body`, then either closes
+    /// or holds the socket open until the client closes it.
+    async fn one_response(
+        head: String,
+        body: Vec<u8>,
+        wait_for_client_close: bool,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            read_request_head(&mut socket).await;
+            let _ = socket.write_all(head.as_bytes()).await;
+            if !body.is_empty() {
+                let _ = socket.write_all(&body).await;
+            }
+            if wait_for_client_close {
+                let close = async {
+                    let mut buf = [0u8; 256];
+                    while matches!(socket.read(&mut buf).await, Ok(n) if n > 0) {}
+                };
+                tokio::time::timeout(Duration::from_secs(3), close)
+                    .await
+                    .expect("peer closed the connection before the fixture close deadline");
+            } else {
+                let _ = socket.shutdown().await;
+            }
+        });
+        (format!("http://{address}"), server)
+    }
+
+    /// Outer join deadline (10s) is longer than the fixture close deadline (3s)
+    /// so a peer that never closes fails as a fixture timeout, not a join hang.
+    async fn join_server(server: tokio::task::JoinHandle<()>) {
+        tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("fixture server finished before the outer join deadline")
+            .unwrap();
+    }
+
+    #[test]
+    fn ollama_pull_line_cap_measures_each_line_without_its_delimiter() {
+        let limit = 32;
+
+        // Exact-limit line with LF, CRLF, or an unterminated tail.
+        for suffix in ["\n", "\r\n", ""] {
+            let mut decoder = PullLineDecoder::default();
+            let input = format!("{}{}", "x".repeat(limit), suffix);
+            let lines = decoder.push(input.as_bytes(), limit).unwrap();
+            if suffix.is_empty() {
+                assert!(lines.is_empty());
+                assert_eq!(decoder.finish().unwrap().len(), limit);
+            } else {
+                assert_eq!(lines, ["x".repeat(limit)]);
+                assert_eq!(decoder.finish().unwrap(), "");
+            }
+        }
+
+        // Oversized complete line (with another line behind it) and oversized tail.
+        for body in [
+            format!("{}\nshort\n", "x".repeat(limit + 1)),
+            "x".repeat(limit + 1),
+        ] {
+            let mut decoder = PullLineDecoder::default();
+            let error = decoder.push(body.as_bytes(), limit).unwrap_err();
+            assert!(
+                error.contains("exceeded the maximum allowed size"),
+                "{error}"
+            );
+        }
+
+        // Multiple short lines plus an exact-limit line in one chunk exceed the
+        // cap in total length, but each line on its own fits.
+        let first = "a".repeat(10);
+        let second = "b".repeat(11);
+        let exact = "c".repeat(limit);
+        let mut decoder = PullLineDecoder::default();
+        let chunk = format!("{first}\n{second}\r\n{exact}\nleftover");
+        let lines = decoder.push(chunk.as_bytes(), limit).unwrap();
+        assert_eq!(lines, [first, second, exact]);
+        assert_eq!(decoder.finish().unwrap(), "leftover");
+    }
+
+    #[test]
+    fn ollama_pull_decoder_rejects_invalid_utf8_and_keeps_only_incomplete_suffix() {
+        let limit = 1024;
+        // Bypass report: initial 0xFF followed by a flood of valid bytes.
+        let mut decoder = PullLineDecoder::default();
+        let mut first = vec![0xFF];
+        first.extend_from_slice(&[b'a'; 16 * 1024]);
+        let error = decoder.push(&first, limit).unwrap_err();
+        assert!(error.contains("invalid UTF-8"), "{error}");
+        assert!(decoder.pending.is_empty(), "pending cleared on error");
+
+        // Incomplete sequence followed by an invalid continuation byte.
+        let mut decoder = PullLineDecoder::default();
+        assert!(decoder.push(b"abc\xE2", limit).unwrap().is_empty());
+        assert_eq!(decoder.pending, [0xE2]);
+        assert!(decoder
+            .push(b"\xFFmore", limit)
+            .unwrap_err()
+            .contains("invalid UTF-8"));
+
+        // Overlong encoding inside a JSON line is permanently invalid.
+        let mut decoder = PullLineDecoder::default();
+        assert!(decoder.push(b"{\"status\":\"\xC0\xAF\"}\n", limit).is_err());
+
+        // A 2-byte char and a 4-byte char fed one byte per chunk decode whole.
+        let source = "{\"status\":\"pé🦀\"}\n";
+        let mut decoder = PullLineDecoder::default();
+        let mut lines = Vec::new();
+        for byte in source.as_bytes() {
+            lines.extend(decoder.push(&[*byte], limit).unwrap());
+        }
+        assert_eq!(lines.len(), 1);
+        assert_eq!(decoder.pending.len(), 0);
+        let parsed: serde_json::Value = serde_json::from_str(&lines[0]).unwrap();
+        assert_eq!(parsed["status"], "pé🦀");
+
+        // Retained incomplete-character bytes count toward the open line limit.
+        let mut decoder = PullLineDecoder::default();
+        assert!(decoder.push(b"01234567", 10).unwrap().is_empty());
+        assert!(decoder.push(&[0xF0, 0x9F], 10).unwrap().is_empty()); // 8 + 2 = exact limit
+        assert_eq!(decoder.pending.len(), 2);
+        let error = decoder.push(&[0xA6], 10).unwrap_err(); // 8 + 3 = over limit
+        assert!(
+            error.contains("exceeded the maximum allowed size"),
+            "{error}"
+        );
+        assert!(
+            decoder.pending.is_empty(),
+            "pending cleared on line-limit error"
+        );
+
+        // A CR inside an open line is only a delimiter once LF or EOF follows it.
+        let mut decoder = PullLineDecoder::default();
+        assert!(decoder.push(b"ab\r", 3).unwrap().is_empty());
+        let error = decoder.push(&[0xC3], 3).unwrap_err(); // 3 + 1 bytes, CR not stripped
+        assert!(
+            error.contains("exceeded the maximum allowed size"),
+            "{error}"
+        );
+        assert!(decoder.pending.is_empty() && decoder.buffer.is_empty());
+
+        // Truncated UTF-8 at EOF is refused by finish(); completing it is accepted.
+        let mut decoder = PullLineDecoder::default();
+        assert!(decoder.push(b"{\"status\":\"", 64).unwrap().is_empty());
+        assert!(decoder.push(&[0xE2, 0x82], 64).unwrap().is_empty());
+        assert!(decoder.finish().is_err(), "truncated UTF-8 refused at EOF");
+        assert!(decoder.push(&[0xAC], 64).unwrap().is_empty());
+        assert_eq!(decoder.finish().unwrap(), "{\"status\":\"€");
+    }
+
+    fn content_length_head(status: &str, length: usize, content_type: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+        )
+    }
+
+    fn chunked_frame(data: &[u8]) -> Vec<u8> {
+        let mut frame = format!("{:x}\r\n", data.len()).into_bytes();
+        frame.extend_from_slice(data);
+        frame.extend_from_slice(b"\r\n");
+        frame
+    }
+
+    #[tokio::test]
+    async fn a_body_under_or_at_the_limit_is_read_whole_with_and_without_content_length() {
+        let json_body = br#"{"data":[{"id":"model-a"}]}"#;
+        let head = content_length_head("200 OK", json_body.len(), "application/json");
+        let (base, server) = one_response(head, json_body.to_vec(), false).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client.get(&base).send().await.unwrap();
+        let parsed: serde_json::Value = read_response_json_bounded(response, json_body.len())
+            .await
+            .unwrap();
+        join_server(server).await;
+        let expected: serde_json::Value = serde_json::from_slice(json_body).unwrap();
+        assert_eq!(parsed, expected);
+
+        let full = "half one, half two";
+        let mut framed = chunked_frame(&full.as_bytes()[..9]);
+        framed.extend_from_slice(&chunked_frame(&full.as_bytes()[9..]));
+        framed.extend_from_slice(b"0\r\n\r\n");
+        let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            .to_string();
+        for limit in [full.len(), full.len() + 100] {
+            let (base, server) = one_response(head.clone(), framed.clone(), false).await;
+            let response = client.get(&base).send().await.unwrap();
+            let text = read_response_text_bounded(response, limit).await.unwrap();
+            join_server(server).await;
+            assert_eq!(text, full);
+        }
+    }
+
+    #[tokio::test]
+    async fn content_length_over_the_limit_is_refused_before_any_body_byte_arrives() {
+        let limit = 4096;
+        let head = content_length_head("200 OK", limit + 1, "application/json");
+        // The server never writes a body byte and waits for the client to close.
+        let (base, server) = one_response(head, Vec::new(), true).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client.get(&base).send().await.unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(3),
+            read_response_text_bounded(response, limit),
+        )
+        .await
+        .expect("refusal must not wait for body bytes")
+        .expect_err("over-limit Content-Length must be refused");
+        assert!(error.to_string().contains(OVER_LIMIT), "{error}");
+        assert!(error.to_string().contains("4096"), "{error}");
+        join_server(server).await;
+    }
+
+    #[tokio::test]
+    async fn chunked_body_over_the_limit_is_refused_as_it_arrives_without_waiting_for_eof() {
+        let limit = 4096;
+        let mut framed = chunked_frame(&vec![b'a'; 2048]);
+        framed.extend_from_slice(&chunked_frame(&vec![b'b'; 2048]));
+        framed.extend_from_slice(&chunked_frame(&vec![b'c'; 2048]));
+        // No terminating zero chunk and the connection stays open.
+        let head = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            .to_string();
+        let (base, server) = one_response(head, framed, true).await;
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = client.get(&base).send().await.unwrap();
+        let error = tokio::time::timeout(
+            Duration::from_secs(3),
+            read_response_bytes_bounded(response, limit),
+        )
+        .await
+        .expect("refusal must not wait for end of stream")
+        .expect_err("body past the limit must be refused");
+        assert!(error.to_string().contains(OVER_LIMIT), "{error}");
+        join_server(server).await;
+    }
+
+    #[test]
+    fn stream_reply_budget_stops_past_the_limit_and_keeps_refusing() {
+        let mut budget = StreamReplyBudget::new(1024);
+        budget.add(600).unwrap();
+        budget.add(424).unwrap();
+        let error = budget.add(1).unwrap_err().to_string();
+        assert!(
+            error.contains(OVER_LIMIT) && error.contains("1024"),
+            "{error}"
+        );
+        assert!(budget.add(0).is_err());
+        let mut overflow = StreamReplyBudget::new(8);
+        assert!(overflow.add(usize::MAX).is_err());
+        assert!(overflow.add(usize::MAX).is_err());
+    }
+
+    fn custom_request(base_url: String) -> AIRequest {
+        serde_json::from_value(serde_json::json!({
+            "provider_type": "custom", "model": "m", "base_url": base_url,
+            "api_key": "fixture-key",
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn whole_chat_model_list_and_error_bodies_enforce_the_production_caps() {
+        // Non-streaming OpenAI-compatible chat completion JSON body.
+        let (base, server) = one_response(
+            content_length_head("200 OK", MAX_JSON_BODY_BYTES + 1, "application/json"),
+            Vec::new(),
+            true,
+        )
+        .await;
+        let error = tokio::time::timeout(Duration::from_secs(5), call_ai(custom_request(base)))
+            .await
+            .expect("whole chat reply must be refused from its header")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains(OVER_LIMIT), "{error}");
+        join_server(server).await;
+
+        // Model catalog JSON body through list_models.
+        let (base, server) = one_response(
+            content_length_head("200 OK", MAX_JSON_BODY_BYTES + 1, "application/json"),
+            Vec::new(),
+            true,
+        )
+        .await;
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            list_models(AIProviderType::OpenAI, base, Some("fixture-key".into())),
+        )
+        .await
+        .expect("model catalog must be refused from its header")
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains(OVER_LIMIT), "{error}");
+        join_server(server).await;
+
+        // Non-success error body of post_openai_chat: keeps status and the size reason.
+        let (base, server) = one_response(
+            content_length_head(
+                "500 Internal Server Error",
+                MAX_ERROR_BODY_BYTES + 1,
+                "text/html",
+            ),
+            Vec::new(),
+            true,
+        )
+        .await;
+        let error = tokio::time::timeout(Duration::from_secs(5), call_ai(custom_request(base)))
+            .await
+            .expect("error body must be refused from its header")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("500") && error.contains(OVER_LIMIT),
+            "{error}"
+        );
+        join_server(server).await;
+
+        // A normal whole chat reply well under the cap still succeeds end to end.
+        let reply = serde_json::json!({
+            "choices": [{"message": {"role": "assistant", "content": "fine"}, "finish_reason": "stop"}]
+        })
+        .to_string();
+        let (base, server) = one_response(
+            content_length_head("200 OK", reply.len(), "application/json"),
+            reply.into_bytes(),
+            false,
+        )
+        .await;
+        let answer = call_ai(custom_request(base)).await.unwrap();
+        join_server(server).await;
+        assert_eq!(answer.content, "fine");
+    }
+
+    fn adapter_request(
+        provider: &str,
+        model: &str,
+        base_url: String,
+        extra: serde_json::Value,
+    ) -> AIRequest {
+        let mut value = serde_json::json!({
+            "provider_type": provider, "model": model, "base_url": base_url,
+            "api_key": "fixture-key",
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        if let (Some(obj), Some(extra_obj)) = (value.as_object_mut(), extra.as_object()) {
+            for (key, val) in extra_obj {
+                obj.insert(key.clone(), val.clone());
+            }
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[tokio::test]
+    async fn native_and_responses_adapters_keep_503_status_on_oversized_error_body() {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        for provider in ["native", "responses"] {
+            let (base, server) = one_response(
+                content_length_head(
+                    "503 Service Unavailable",
+                    MAX_ERROR_BODY_BYTES + 1,
+                    "application/json",
+                ),
+                Vec::new(),
+                true,
+            )
+            .await;
+            let error = match provider {
+                "native" => {
+                    let request =
+                        adapter_request("openrouter", "fixture-model", base, serde_json::json!({}));
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        crate::ai_native::call(&client, &request),
+                    )
+                    .await
+                    .expect("native call refused headers promptly")
+                    .unwrap_err()
+                    .to_string()
+                }
+                _ => {
+                    let request = adapter_request(
+                        "openai",
+                        "gpt-4o",
+                        base,
+                        serde_json::json!({"use_responses_api": true}),
+                    );
+                    tokio::time::timeout(
+                        Duration::from_secs(5),
+                        crate::openai_responses::call(&client, &request),
+                    )
+                    .await
+                    .expect("responses call refused headers promptly")
+                    .unwrap_err()
+                    .to_string()
+                }
+            };
+            assert!(error.contains("503"), "{provider}: {error}");
+            assert!(error.contains(OVER_LIMIT), "{provider}: {error}");
+            join_server(server).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn gemini_and_anthropic_use_error_cap_only_for_unsuccessful_status() {
+        let pad = "a".repeat(MAX_ERROR_BODY_BYTES);
+        let gemini_ok = serde_json::json!({
+            "candidates": [{"content": {"parts": [{"text": &pad}]}, "finishReason": "STOP"}]
+        })
+        .to_string();
+        let anthropic_ok = serde_json::json!({
+            "content": [{"type": "text", "text": &pad}], "stop_reason": "end_turn"
+        })
+        .to_string();
+        for (provider, model, success_body) in [
+            ("google", "gemini-2.0-flash", gemini_ok),
+            ("anthropic", "claude-3-5-sonnet-latest", anthropic_ok),
+        ] {
+            let declared = success_body.len();
+            assert!(declared > MAX_ERROR_BODY_BYTES && declared < MAX_JSON_BODY_BYTES);
+            let request_for =
+                |base: String| adapter_request(provider, model, base, serde_json::json!({}));
+
+            // An error body of the exact same declared size is refused from headers.
+            let (base, server) = one_response(
+                content_length_head("500 Internal Server Error", declared, "application/json"),
+                Vec::new(),
+                true,
+            )
+            .await;
+            let error = tokio::time::timeout(Duration::from_secs(5), call_ai(request_for(base)))
+                .await
+                .expect("oversized error body refused from headers")
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(OVER_LIMIT), "{provider}: {error}");
+            join_server(server).await;
+
+            // An equally sized successful JSON reply is accepted.
+            let (base, server) = one_response(
+                content_length_head("200 OK", declared, "application/json"),
+                success_body.into_bytes(),
+                false,
+            )
+            .await;
+            let answer = tokio::time::timeout(Duration::from_secs(10), call_ai(request_for(base)))
+                .await
+                .expect("successful large reply read promptly")
+                .unwrap();
+            join_server(server).await;
+            assert_eq!(answer.content, pad);
+        }
+    }
+
+    async fn bounded_vs_reqwest_text(content_type: Option<&str>, body: &[u8]) -> (String, String) {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let head = |length: usize| {
+            let content_type = match content_type {
+                Some(value) => format!("Content-Type: {value}\r\n"),
+                None => String::new(),
+            };
+            format!(
+                "HTTP/1.1 200 OK\r\n{content_type}Content-Length: {length}\r\nConnection: close\r\n\r\n"
+            )
+        };
+        let (base, server) = one_response(head(body.len()), body.to_vec(), false).await;
+        let response = client.get(&base).send().await.unwrap();
+        let bounded = read_response_text_bounded(response, body.len())
+            .await
+            .unwrap();
+        join_server(server).await;
+
+        let (base, server) = one_response(head(body.len()), body.to_vec(), false).await;
+        let reference = client
+            .get(&base)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        join_server(server).await;
+        (bounded, reference)
+    }
+
+    #[tokio::test]
+    async fn utf8_bom_is_stripped_and_matches_reqwest_text() {
+        let clean = "Hello, monde! Euro sign: € and accents: éà";
+        let mut with_bom = b"\xEF\xBB\xBF".to_vec();
+        with_bom.extend_from_slice(clean.as_bytes());
+
+        for content_type in [Some("text/plain; charset=utf-8"), Some("text/plain"), None] {
+            let (bounded, reference) = bounded_vs_reqwest_text(content_type, &with_bom).await;
+            assert_eq!(bounded, clean, "{content_type:?}");
+            assert_eq!(reference, clean, "{content_type:?}");
+            assert!(!bounded.starts_with('\u{FEFF}'));
+
+            let (plain, plain_ref) = bounded_vs_reqwest_text(content_type, clean.as_bytes()).await;
+            assert_eq!(plain, plain_ref);
+            assert_eq!(plain, clean);
+        }
+    }
+
+    #[tokio::test]
+    async fn windows_1252_and_iso_8859_1_match_reqwest_text_and_keep_the_byte_cap() {
+        // Includes smart quotes, euro sign, en-dash and Latin-1 letters/currency.
+        let raw = [0x22u8, 0x93, 0x94, 0x80, 0x96, 0xE9, 0xA3, 0xB0];
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+        for content_type in [
+            "text/plain; charset=windows-1252",
+            "text/plain; charset=iso-8859-1",
+            "text/plain; charset=\"windows-1252\"",
+            "text/plain; CHARSET=WINDOWS-1252",
+        ] {
+            let (bounded, reference) = bounded_vs_reqwest_text(Some(content_type), &raw).await;
+            assert_eq!(bounded, reference, "{content_type}");
+            assert_eq!(
+                bounded,
+                "\u{0022}\u{201C}\u{201D}\u{20AC}\u{2013}\u{00E9}\u{00A3}\u{00B0}"
+            );
+
+            // One byte less than the raw length still trips the byte cap.
+            let (base, server) = one_response(
+                content_length_head("200 OK", raw.len(), content_type),
+                raw.to_vec(),
+                false,
+            )
+            .await;
+            let response = client.get(&base).send().await.unwrap();
+            let error = read_response_text_bounded(response, raw.len() - 1)
+                .await
+                .unwrap_err();
+            join_server(server).await;
+            assert!(error.to_string().contains(OVER_LIMIT), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn quoted_charset_trap_and_bom_overrides_match_reqwest_text() {
+        // A naive split on ';' would mistake the quoted note for a charset param.
+        let trap = r#"text/plain; note="x;charset=windows-1252;y"; charset=utf-8"#;
+        let (bounded, reference) = bounded_vs_reqwest_text(Some(trap), b"\xC3\xA9").await;
+        assert_eq!(bounded, reference);
+        assert_eq!(bounded, "\u{00E9}");
+
+        // UTF-16LE BOM selects UTF-16LE even with a charset=utf-8 header.
+        for content_type in [Some("text/plain; charset=utf-8"), None] {
+            let (bounded, reference) =
+                bounded_vs_reqwest_text(content_type, b"\xFF\xFE\x41\x00").await;
+            assert_eq!(bounded, reference);
+            assert_eq!(bounded, "A");
+        }
+
+        // UTF-8 BOM overrides a discordant windows-1252 charset declaration.
+        let discordant = b"\xEF\xBB\xBF\xC3\xA9";
+        let (bounded, reference) =
+            bounded_vs_reqwest_text(Some("text/plain; charset=windows-1252"), discordant).await;
+        assert_eq!(bounded, reference);
+        assert_eq!(bounded, "\u{00E9}");
     }
 }

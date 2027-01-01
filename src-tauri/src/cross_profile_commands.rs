@@ -10,9 +10,10 @@ use crate::ai_tools::{
     create_copy_destination, create_temp_provider_expecting, load_saved_servers, SavedServerInfo,
 };
 use crate::cross_profile_transfer::{
-    copy_one_file_with_options, failures_with_tally_gap, plan_transfer, should_skip_existing,
-    CrossProfileCopyOptions, CrossProfileFileFailure, CrossProfileTransferEntry,
-    CrossProfileTransferPlan, CrossProfileTransferRequest,
+    copy_one_file_with_options, failures_with_tally_gap, plan_transfer, skip_existing_decision,
+    skip_existing_probe_message, CopyFileOutcome, CrossProfileCopyOptions, CrossProfileFileFailure,
+    CrossProfileTransferEntry, CrossProfileTransferPlan, CrossProfileTransferRequest,
+    SkipExistingDecision,
 };
 use crate::transfer_domain::{
     TransferBatchConfig, TransferDirection, TransferEntry, TransferFailure, TransferFailureKind,
@@ -297,6 +298,12 @@ impl CrossProfileBatchCounters {
             .push(failure);
     }
 
+    fn record_file_error(&self, failure: CrossProfileFileFailure) {
+        self.failed.fetch_add(1, Ordering::Relaxed);
+        self.terminal.fetch_add(1, Ordering::Relaxed);
+        self.record_failure(failure);
+    }
+
     fn take_failures(&self) -> Vec<CrossProfileFileFailure> {
         std::mem::take(
             &mut *self
@@ -327,98 +334,159 @@ impl TransferExecutor for CrossProfileExecutor {
     }
 }
 
-impl CrossProfileExecutor {
-    async fn execute_entry(&self, entry: TransferEntry) -> TransferOutcome {
-        if self.cancel_token.is_cancelled() {
-            self.emit_cancelled_once();
+#[allow(clippy::too_many_arguments)]
+async fn execute_entry_with<OpenFut, CopyFut>(
+    entry: &TransferEntry,
+    skip_existing: bool,
+    source_mtime_precision: Option<Duration>,
+    cancel_token: &CancellationToken,
+    open_dest: impl FnOnce() -> OpenFut,
+    mut copy_once: impl FnMut(bool) -> CopyFut,
+    on_cancelled: impl Fn(),
+    on_skip: impl Fn(),
+    on_start: impl Fn(),
+    on_complete: impl Fn(),
+    on_error: impl Fn(&crate::providers::ProviderError),
+) -> TransferOutcome
+where
+    OpenFut:
+        std::future::Future<Output = Result<Box<dyn crate::providers::StorageProvider>, String>>,
+    CopyFut: std::future::Future<Output = Result<CopyFileOutcome, crate::providers::ProviderError>>,
+{
+    if cancel_token.is_cancelled() {
+        on_cancelled();
+        return transfer_cancelled();
+    }
+
+    let mut create_only = false;
+    if skip_existing {
+        match open_dest().await {
+            Ok(provider) => {
+                let mut dest = ProviderGuard::new(provider, "destination");
+                match probe_skip_existing(source_mtime_precision, dest.provider_mut(), entry).await
+                {
+                    Ok(SkipExistingDecision::Skip) => {
+                        let _ = dest.disconnect().await;
+                        on_skip();
+                        return TransferOutcome::Skipped {
+                            reason: "Skipped existing destination file".to_string(),
+                        };
+                    }
+                    Ok(SkipExistingDecision::Copy) => {
+                        let _ = dest.disconnect().await;
+                    }
+                    Ok(SkipExistingDecision::CreateOnly) => {
+                        let _ = dest.disconnect().await;
+                        create_only = true;
+                    }
+                    Err(err) => {
+                        let _ = dest.disconnect().await;
+                        if cancel_token.is_cancelled() {
+                            on_cancelled();
+                            return transfer_cancelled();
+                        }
+                        let error = skip_probe_failure_error(&entry.local_path, &err);
+                        on_error(&error);
+                        return transfer_failed(error.to_string());
+                    }
+                }
+            }
+            Err(err) => {
+                if cancel_token.is_cancelled() {
+                    on_cancelled();
+                    return transfer_cancelled();
+                }
+                let error = skip_probe_failure_error(
+                    &entry.local_path,
+                    &crate::providers::ProviderError::ConnectionFailed(err),
+                );
+                on_error(&error);
+                return transfer_failed(error.to_string());
+            }
+        }
+    }
+
+    on_start();
+
+    let mut last_attempt_err = String::new();
+    for attempt in 1..=CROSS_PROFILE_MAX_RETRY {
+        if cancel_token.is_cancelled() {
+            on_cancelled();
             return transfer_cancelled();
         }
 
-        if self.skip_existing {
-            match self.dest.open().await {
-                Ok(provider) => {
-                    let mut dest = ProviderGuard::new(provider, "destination");
-                    match should_skip_existing(
-                        self.source_mtime_precision,
-                        dest.provider_mut(),
-                        &entry.local_path,
-                        &entry_to_cross_profile(&entry),
-                    )
-                    .await
-                    {
-                        Ok(true) => {
-                            let _ = dest.disconnect().await;
-                            self.emit_file_skip(&entry);
-                            return TransferOutcome::Skipped {
-                                reason: "Skipped existing destination file".to_string(),
-                            };
-                        }
-                        Ok(false) => {
-                            let _ = dest.disconnect().await;
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                "cross-profile: skip-existing check failed for {}: {}",
-                                entry.local_path,
-                                err
-                            );
-                            let _ = dest.disconnect().await;
-                        }
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        "cross-profile: destination provider for skip-existing failed: {}",
-                        err
-                    );
-                }
+        let result = copy_once(create_only).await;
+        match result {
+            Ok(CopyFileOutcome::Copied) => {
+                on_complete();
+                return TransferOutcome::Success;
             }
-        }
-
-        self.emit_file_start(&entry);
-
-        for attempt in 1..=CROSS_PROFILE_MAX_RETRY {
-            if self.cancel_token.is_cancelled() {
-                self.emit_cancelled_once();
-                return transfer_cancelled();
+            Ok(CopyFileOutcome::SkippedExisting) if attempt == 1 => {
+                on_skip();
+                return TransferOutcome::Skipped {
+                    reason: "Skipped existing destination file".to_string(),
+                };
             }
-
-            let result = self.copy_entry_once(&entry).await;
-            match result {
-                Ok(()) => {
-                    self.emit_file_complete(&entry);
-                    return TransferOutcome::Success;
-                }
-                Err(err) if copy_is_over(attempt, &err) => {
-                    self.emit_file_error(&entry, &err);
-                    return transfer_failed(err.to_string());
-                }
-                Err(err) => {
-                    tracing::warn!(
-                        "cross-profile: attempt {}/{} failed for {}: {}",
-                        attempt,
-                        CROSS_PROFILE_MAX_RETRY,
-                        entry.remote_path,
-                        err
-                    );
-                    tokio::select! {
-                        _ = tokio::time::sleep(CROSS_PROFILE_RETRY_DELAY) => {}
-                        _ = self.cancel_token.cancelled() => {
-                            self.emit_cancelled_once();
-                            return transfer_cancelled();
-                        }
+            Ok(CopyFileOutcome::SkippedExisting) => {
+                // A conflict on a retry does not prove the file predated this
+                // transfer: an earlier attempt may have stored it before its
+                // answer was lost.
+                let error = crate::providers::ProviderError::TransferFailed(format!(
+                    "create-only retry conflicted with AlreadyExists after an earlier ambiguous error ({last_attempt_err}); destination state is unconfirmed"
+                ));
+                on_error(&error);
+                return transfer_failed(error.to_string());
+            }
+            Err(err) if copy_is_over(attempt, &err) => {
+                on_error(&err);
+                return transfer_failed(err.to_string());
+            }
+            Err(err) => {
+                last_attempt_err = err.to_string();
+                tracing::warn!(
+                    "cross-profile: attempt {}/{} failed for {}: {}",
+                    attempt,
+                    CROSS_PROFILE_MAX_RETRY,
+                    entry.remote_path,
+                    err
+                );
+                tokio::select! {
+                    _ = tokio::time::sleep(CROSS_PROFILE_RETRY_DELAY) => {}
+                    _ = cancel_token.cancelled() => {
+                        on_cancelled();
+                        return transfer_cancelled();
                     }
                 }
             }
         }
+    }
 
-        transfer_failed("cross-profile retry loop exhausted".to_string())
+    transfer_failed("cross-profile retry loop exhausted".to_string())
+}
+
+impl CrossProfileExecutor {
+    async fn execute_entry(&self, entry: TransferEntry) -> TransferOutcome {
+        execute_entry_with(
+            &entry,
+            self.skip_existing,
+            self.source_mtime_precision,
+            &self.cancel_token,
+            || self.dest.open(),
+            |create_only| self.copy_entry_once(&entry, create_only),
+            || self.emit_cancelled_once(),
+            || self.emit_file_skip(&entry),
+            || self.emit_file_start(&entry),
+            || self.emit_file_complete(&entry),
+            |err| self.emit_file_error(&entry, err),
+        )
+        .await
     }
 
     async fn copy_entry_once(
         &self,
         entry: &TransferEntry,
-    ) -> Result<(), crate::providers::ProviderError> {
+        create_only: bool,
+    ) -> Result<CopyFileOutcome, crate::providers::ProviderError> {
         let mut source = ProviderGuard::new(
             self.source
                 .open()
@@ -445,6 +513,7 @@ impl CrossProfileExecutor {
                 download_segments:
                     crate::transfer_settings::DownloadSegmentsRequest::MeasuredDefault,
                 cancel_token: self.cancel_token.clone(),
+                create_only,
             },
         )
         .await;
@@ -526,9 +595,7 @@ impl CrossProfileExecutor {
     }
 
     fn emit_file_error(&self, entry: &TransferEntry, err: &crate::providers::ProviderError) {
-        self.counters.failed.fetch_add(1, Ordering::Relaxed);
-        self.counters.terminal.fetch_add(1, Ordering::Relaxed);
-        self.counters.record_failure(CrossProfileFileFailure {
+        self.counters.record_file_error(CrossProfileFileFailure {
             source_path: entry.remote_path.clone(),
             dest_path: entry.local_path.clone(),
             error: err.to_string(),
@@ -586,10 +653,34 @@ impl CrossProfileExecutor {
     }
 }
 
-/// Whether a failed attempt is the last one: none is left, or the destination
-/// may already have the file, and another copy would be written over it.
+/// Whether a failed attempt is the last one: none is left, the destination
+/// may already have the file, or a backend reported `AlreadyExists`, which a
+/// whole-file retry would meet again.
 fn copy_is_over(attempt: u32, err: &crate::providers::ProviderError) -> bool {
-    attempt >= CROSS_PROFILE_MAX_RETRY || crate::providers::was_applied(err)
+    attempt >= CROSS_PROFILE_MAX_RETRY
+        || crate::providers::was_applied(err)
+        || matches!(err, crate::providers::ProviderError::AlreadyExists(_))
+}
+
+async fn probe_skip_existing(
+    source_mtime_precision: Option<Duration>,
+    dest: &mut dyn crate::providers::StorageProvider,
+    entry: &TransferEntry,
+) -> Result<SkipExistingDecision, crate::providers::ProviderError> {
+    skip_existing_decision(
+        source_mtime_precision,
+        dest,
+        &entry.local_path,
+        &entry_to_cross_profile(entry),
+    )
+    .await
+}
+
+fn skip_probe_failure_error(
+    dest_path: &str,
+    err: &crate::providers::ProviderError,
+) -> crate::providers::ProviderError {
+    crate::providers::ProviderError::TransferFailed(skip_existing_probe_message(dest_path, err))
 }
 
 fn entry_to_cross_profile(entry: &TransferEntry) -> CrossProfileTransferEntry {
@@ -967,5 +1058,721 @@ mod tests {
         assert!(!copy_is_over(1, &lost));
         assert!(!copy_is_over(CROSS_PROFILE_MAX_RETRY - 1, &lost));
         assert!(copy_is_over(CROSS_PROFILE_MAX_RETRY, &lost));
+    }
+
+    struct StatProbeDest {
+        stat_error: Option<ProviderError>,
+        existing: Option<crate::providers::RemoteEntry>,
+        stat_calls: usize,
+        uploads: usize,
+        supports_create_only: bool,
+    }
+
+    impl StatProbeDest {
+        fn new(
+            stat_error: Option<ProviderError>,
+            existing: Option<crate::providers::RemoteEntry>,
+        ) -> Self {
+            Self {
+                stat_error,
+                existing,
+                stat_calls: 0,
+                uploads: 0,
+                supports_create_only: false,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::providers::StorageProvider for StatProbeDest {
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+        fn provider_type(&self) -> crate::providers::ProviderType {
+            crate::providers::ProviderType::Sftp
+        }
+        fn display_name(&self) -> String {
+            "stat-probe".to_string()
+        }
+        async fn connect(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn disconnect(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        fn is_connected(&self) -> bool {
+            true
+        }
+        async fn list(
+            &mut self,
+            _path: &str,
+        ) -> Result<Vec<crate::providers::RemoteEntry>, ProviderError> {
+            Ok(Vec::new())
+        }
+        async fn pwd(&mut self) -> Result<String, ProviderError> {
+            Ok("/".to_string())
+        }
+        async fn cd(&mut self, _path: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn cd_up(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn download(
+            &mut self,
+            _remote_path: &str,
+            _local_path: &str,
+            _progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+        ) -> Result<(), ProviderError> {
+            Err(ProviderError::NotSupported("download".into()))
+        }
+        async fn download_to_bytes(
+            &mut self,
+            _remote_path: &str,
+        ) -> Result<Vec<u8>, ProviderError> {
+            Err(ProviderError::NotSupported("download_to_bytes".into()))
+        }
+        fn supports_upload_if_absent(&self) -> bool {
+            self.supports_create_only
+        }
+        async fn upload(
+            &mut self,
+            _local_path: &str,
+            _remote_path: &str,
+            _progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+        ) -> Result<(), ProviderError> {
+            self.uploads += 1;
+            Ok(())
+        }
+        async fn mkdir(&mut self, _path: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn delete(&mut self, _path: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn rmdir(&mut self, _path: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn rmdir_recursive(&mut self, _path: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn rename(&mut self, _from: &str, _to: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn stat(
+            &mut self,
+            path: &str,
+        ) -> Result<crate::providers::RemoteEntry, ProviderError> {
+            self.stat_calls += 1;
+            if let Some(err) = self.stat_error.take() {
+                return Err(err);
+            }
+            if let Some(existing) = &self.existing {
+                return Ok(existing.clone());
+            }
+            Err(ProviderError::NotFound(path.to_string()))
+        }
+        async fn size(&mut self, path: &str) -> Result<u64, ProviderError> {
+            Ok(self.stat(path).await?.size)
+        }
+        async fn exists(&mut self, _path: &str) -> Result<bool, ProviderError> {
+            Ok(true)
+        }
+        async fn keep_alive(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn server_info(&mut self) -> Result<String, ProviderError> {
+            Ok("stat-probe".into())
+        }
+    }
+
+    fn skip_probe_entry() -> TransferEntry {
+        TransferEntry {
+            id: "id-1".into(),
+            display_name: "f.bin".into(),
+            remote_path: "/src/f.bin".into(),
+            local_path: "/dst/f.bin".into(),
+            size: 5,
+            modified: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn skip_probe_errors_fail_the_file_once_without_copying() {
+        let cases: Vec<ProviderError> = vec![
+            ProviderError::PermissionDenied("acl denied by destination".into()),
+            ProviderError::NetworkError("connection reset during HEAD".into()),
+            ProviderError::ServerError("503 destination unavailable".into()),
+        ];
+        for probe_err in cases {
+            let exact_reason = probe_err.to_string();
+            let entry = skip_probe_entry();
+            let counters = CrossProfileBatchCounters::new();
+            let cancel = CancellationToken::new();
+            let copy_attempts = std::sync::atomic::AtomicUsize::new(0);
+            let started = std::sync::atomic::AtomicUsize::new(0);
+            let mut probe_err = Some(probe_err);
+
+            let outcome = execute_entry_with(
+                &entry,
+                true,
+                None,
+                &cancel,
+                move || {
+                    let err = probe_err.take();
+                    async move {
+                        Ok(Box::new(StatProbeDest::new(err, None))
+                            as Box<dyn crate::providers::StorageProvider>)
+                    }
+                },
+                |_| {
+                    copy_attempts.fetch_add(1, Ordering::Relaxed);
+                    async { Ok(CopyFileOutcome::Copied) }
+                },
+                || {},
+                || {
+                    counters.skipped.fetch_add(1, Ordering::Relaxed);
+                    counters.terminal.fetch_add(1, Ordering::Relaxed);
+                },
+                || {
+                    started.fetch_add(1, Ordering::Relaxed);
+                },
+                || {
+                    counters.transferred.fetch_add(1, Ordering::Relaxed);
+                    counters.terminal.fetch_add(1, Ordering::Relaxed);
+                },
+                |err| {
+                    counters.record_file_error(CrossProfileFileFailure {
+                        source_path: entry.remote_path.clone(),
+                        dest_path: entry.local_path.clone(),
+                        error: err.to_string(),
+                    });
+                },
+            )
+            .await;
+
+            match outcome {
+                TransferOutcome::Failed(f) => {
+                    assert!(!f.retryable);
+                    assert!(f.message.contains(&exact_reason), "{}", f.message);
+                    assert!(f.message.contains(&entry.local_path), "{}", f.message);
+                    let recorded = counters.take_failures();
+                    assert_eq!(recorded.len(), 1);
+                    assert_eq!(recorded[0].error, f.message);
+                    assert_eq!(recorded[0].source_path, entry.remote_path);
+                    assert_eq!(recorded[0].dest_path, entry.local_path);
+                }
+                other => panic!("expected failed outcome, got {other:?}"),
+            }
+            assert_eq!(counters.failed.load(Ordering::Relaxed), 1);
+            assert_eq!(counters.terminal.load(Ordering::Relaxed), 1);
+            assert_eq!(counters.transferred.load(Ordering::Relaxed), 0);
+            assert_eq!(counters.skipped.load(Ordering::Relaxed), 0);
+            assert_eq!(started.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                copy_attempts.load(Ordering::Relaxed),
+                0,
+                "destination must not be copied over after a probe error"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn skip_probe_not_found_proceeds_and_matching_entry_skips() {
+        let entry = skip_probe_entry();
+        let cancel = CancellationToken::new();
+
+        let copy_attempts = std::sync::atomic::AtomicUsize::new(0);
+        let outcome = execute_entry_with(
+            &entry,
+            true,
+            None,
+            &cancel,
+            || async {
+                Ok(Box::new(StatProbeDest::new(
+                    Some(ProviderError::NotFound("no such file".into())),
+                    None,
+                ))
+                    as Box<dyn crate::providers::StorageProvider>)
+            },
+            |_| {
+                copy_attempts.fetch_add(1, Ordering::Relaxed);
+                async { Ok(CopyFileOutcome::Copied) }
+            },
+            || {},
+            || {},
+            || {},
+            || {},
+            |_| {},
+        )
+        .await;
+        assert!(matches!(outcome, TransferOutcome::Success));
+        assert_eq!(copy_attempts.load(Ordering::Relaxed), 1);
+
+        let skip_copy_attempts = std::sync::atomic::AtomicUsize::new(0);
+        let matching_entry =
+            crate::providers::RemoteEntry::file("f.bin".into(), "/dst/f.bin".into(), entry.size);
+        let outcome = execute_entry_with(
+            &entry,
+            true,
+            None,
+            &cancel,
+            move || {
+                let existing = matching_entry.clone();
+                async move {
+                    Ok(Box::new(StatProbeDest::new(None, Some(existing)))
+                        as Box<dyn crate::providers::StorageProvider>)
+                }
+            },
+            |_| {
+                skip_copy_attempts.fetch_add(1, Ordering::Relaxed);
+                async { Ok(CopyFileOutcome::Copied) }
+            },
+            || {},
+            || {},
+            || {},
+            || {},
+            |_| {},
+        )
+        .await;
+        assert!(matches!(outcome, TransferOutcome::Skipped { .. }));
+        assert_eq!(skip_copy_attempts.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn destination_open_error_fails_without_copying() {
+        let entry = skip_probe_entry();
+        let counters = CrossProfileBatchCounters::new();
+        let cancel = CancellationToken::new();
+        let copy_attempts = std::sync::atomic::AtomicUsize::new(0);
+
+        let outcome = execute_entry_with(
+            &entry,
+            true,
+            None,
+            &cancel,
+            || async { Err("dial timeout 10s".to_string()) },
+            |_| {
+                copy_attempts.fetch_add(1, Ordering::Relaxed);
+                async { Ok(CopyFileOutcome::Copied) }
+            },
+            || {},
+            || {},
+            || {},
+            || {},
+            |err| {
+                counters.record_file_error(CrossProfileFileFailure {
+                    source_path: entry.remote_path.clone(),
+                    dest_path: entry.local_path.clone(),
+                    error: err.to_string(),
+                });
+            },
+        )
+        .await;
+
+        match outcome {
+            TransferOutcome::Failed(f) => {
+                assert!(f
+                    .message
+                    .contains("skip-existing check failed for /dst/f.bin"));
+                assert!(f.message.contains("dial timeout 10s"));
+            }
+            other => panic!("expected failed outcome, got {other:?}"),
+        }
+        assert_eq!(counters.failed.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.terminal.load(Ordering::Relaxed), 1);
+        assert_eq!(copy_attempts.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn skip_probe_not_supported_create_only_and_fail_closed() {
+        let entry = skip_probe_entry();
+        let cancel = CancellationToken::new();
+
+        // Create-only supported: probe NotSupported runs copy with create_only
+        // and maps typed SkippedExisting via on_skip.
+        let skips = std::sync::atomic::AtomicUsize::new(0);
+        let errors = std::sync::atomic::AtomicUsize::new(0);
+        let create_only_flags = std::sync::atomic::AtomicUsize::new(0);
+        let outcome = execute_entry_with(
+            &entry,
+            true,
+            None,
+            &cancel,
+            || async {
+                let mut dest = StatProbeDest::new(
+                    Some(ProviderError::NotSupported("absence is not proven".into())),
+                    None,
+                );
+                dest.supports_create_only = true;
+                Ok(Box::new(dest) as Box<dyn crate::providers::StorageProvider>)
+            },
+            |create_only| {
+                if create_only {
+                    create_only_flags.fetch_add(1, Ordering::Relaxed);
+                }
+                async { Ok(CopyFileOutcome::SkippedExisting) }
+            },
+            || {},
+            || {
+                skips.fetch_add(1, Ordering::Relaxed);
+            },
+            || {},
+            || {},
+            |_| {
+                errors.fetch_add(1, Ordering::Relaxed);
+            },
+        )
+        .await;
+        assert!(matches!(outcome, TransferOutcome::Skipped { .. }));
+        assert_eq!(create_only_flags.load(Ordering::Relaxed), 1);
+        assert_eq!(skips.load(Ordering::Relaxed), 1);
+        assert_eq!(errors.load(Ordering::Relaxed), 0);
+
+        // Create-only unsupported: NotSupported probe fails closed, no copy.
+        let copy_attempts = std::sync::atomic::AtomicUsize::new(0);
+        let outcome = execute_entry_with(
+            &entry,
+            true,
+            None,
+            &cancel,
+            || async {
+                Ok(Box::new(StatProbeDest::new(
+                    Some(ProviderError::NotSupported(
+                        "no stat and no create-only".into(),
+                    )),
+                    None,
+                ))
+                    as Box<dyn crate::providers::StorageProvider>)
+            },
+            |_| {
+                copy_attempts.fetch_add(1, Ordering::Relaxed);
+                async { Ok(CopyFileOutcome::Copied) }
+            },
+            || {},
+            || {},
+            || {},
+            || {},
+            |_| {},
+        )
+        .await;
+        match outcome {
+            TransferOutcome::Failed(f) => {
+                assert!(
+                    f.message.contains("no stat and no create-only"),
+                    "{}",
+                    f.message
+                );
+            }
+            other => panic!("expected failed outcome, got {other:?}"),
+        }
+        assert_eq!(copy_attempts.load(Ordering::Relaxed), 0);
+    }
+
+    struct DagConflictMock {
+        is_dest: bool,
+        upload_calls: Arc<std::sync::atomic::AtomicUsize>,
+        create_only_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::providers::StorageProvider for DagConflictMock {
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+            self
+        }
+        fn provider_type(&self) -> crate::providers::ProviderType {
+            crate::providers::ProviderType::ImageKit
+        }
+        fn display_name(&self) -> String {
+            "dag-conflict".into()
+        }
+        async fn connect(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn disconnect(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        fn is_connected(&self) -> bool {
+            true
+        }
+        async fn list(
+            &mut self,
+            _path: &str,
+        ) -> Result<Vec<crate::providers::RemoteEntry>, ProviderError> {
+            Ok(Vec::new())
+        }
+        async fn pwd(&mut self) -> Result<String, ProviderError> {
+            Ok("/".into())
+        }
+        async fn cd(&mut self, _path: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn cd_up(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn download(
+            &mut self,
+            _remote_path: &str,
+            _local_path: &str,
+            _progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+        ) -> Result<(), ProviderError> {
+            Err(ProviderError::AlreadyExists(
+                "source 409 during download_checked".into(),
+            ))
+        }
+        async fn download_checked(
+            &mut self,
+            remote_path: &str,
+            local_path: &str,
+            _size_hint: Option<u64>,
+            on_progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+        ) -> Result<(), ProviderError> {
+            self.download(remote_path, local_path, on_progress).await
+        }
+        async fn download_to_bytes(
+            &mut self,
+            _remote_path: &str,
+        ) -> Result<Vec<u8>, ProviderError> {
+            Err(ProviderError::AlreadyExists("source 409".into()))
+        }
+        fn supports_upload_if_absent(&self) -> bool {
+            self.is_dest
+        }
+        async fn upload(
+            &mut self,
+            _local_path: &str,
+            _remote_path: &str,
+            _progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+        ) -> Result<(), ProviderError> {
+            self.upload_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        async fn upload_if_absent(
+            &mut self,
+            _local_path: &str,
+            _remote_path: &str,
+            _progress: Option<Box<dyn Fn(u64, u64) + Send>>,
+        ) -> Result<(), ProviderError> {
+            self.create_only_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        }
+        async fn mkdir(&mut self, _path: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn delete(&mut self, _path: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn rmdir(&mut self, _path: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn rmdir_recursive(&mut self, _path: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn rename(&mut self, _from: &str, _to: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn stat(
+            &mut self,
+            path: &str,
+        ) -> Result<crate::providers::RemoteEntry, ProviderError> {
+            Err(ProviderError::NotSupported(format!("no stat for {path}")))
+        }
+        async fn size(&mut self, path: &str) -> Result<u64, ProviderError> {
+            Ok(self.stat(path).await?.size)
+        }
+        async fn exists(&mut self, _path: &str) -> Result<bool, ProviderError> {
+            Ok(false)
+        }
+        async fn keep_alive(&mut self) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        async fn server_info(&mut self) -> Result<String, ProviderError> {
+            Ok("dag-conflict".into())
+        }
+    }
+
+    #[tokio::test]
+    async fn dag_create_only_source_already_exists_fails_without_any_upload() {
+        let entry = skip_probe_entry();
+        let cancel = CancellationToken::new();
+        let upload_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let create_only_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let copy_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counters = Arc::new(CrossProfileBatchCounters::new());
+        let skips = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let outcome = execute_entry_with(
+            &entry,
+            true,
+            None,
+            &cancel,
+            || async {
+                Ok(Box::new(StatProbeDest {
+                    supports_create_only: true,
+                    ..StatProbeDest::new(
+                        Some(ProviderError::NotSupported("no absence proof".into())),
+                        None,
+                    )
+                })
+                    as Box<dyn crate::providers::StorageProvider>)
+            },
+            {
+                let upload_calls = Arc::clone(&upload_calls);
+                let create_only_calls = Arc::clone(&create_only_calls);
+                let copy_attempts = Arc::clone(&copy_attempts);
+                move |create_only| {
+                    let upload_calls = Arc::clone(&upload_calls);
+                    let create_only_calls = Arc::clone(&create_only_calls);
+                    copy_attempts.fetch_add(1, Ordering::Relaxed);
+                    async move {
+                        let mut src = DagConflictMock {
+                            is_dest: false,
+                            upload_calls: Arc::clone(&upload_calls),
+                            create_only_calls: Arc::clone(&create_only_calls),
+                        };
+                        let mut dst = DagConflictMock {
+                            is_dest: true,
+                            upload_calls: Arc::clone(&upload_calls),
+                            create_only_calls: Arc::clone(&create_only_calls),
+                        };
+                        copy_one_file_with_options(
+                            &mut src,
+                            &mut dst,
+                            "/src/f.bin",
+                            "/dst/f.bin",
+                            None,
+                            CrossProfileCopyOptions {
+                                create_only,
+                                ..Default::default()
+                            },
+                        )
+                        .await
+                    }
+                }
+            },
+            || {},
+            {
+                let skips = Arc::clone(&skips);
+                move || {
+                    skips.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            || {},
+            || {},
+            {
+                let counters = Arc::clone(&counters);
+                let entry = entry.clone();
+                move |err: &ProviderError| {
+                    counters.record_file_error(CrossProfileFileFailure {
+                        source_path: entry.remote_path.clone(),
+                        dest_path: entry.local_path.clone(),
+                        error: err.to_string(),
+                    });
+                }
+            },
+        )
+        .await;
+
+        match outcome {
+            TransferOutcome::Failed(f) => {
+                assert!(
+                    f.message.contains("source 409 during download_checked"),
+                    "{}",
+                    f.message
+                );
+            }
+            other => panic!("expected Failed on source AlreadyExists, got {other:?}"),
+        }
+        assert_eq!(
+            copy_attempts.load(Ordering::Relaxed),
+            1,
+            "AlreadyExists not retried"
+        );
+        assert_eq!(skips.load(Ordering::Relaxed), 0, "never counted as skipped");
+        assert_eq!(counters.failed.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.skipped.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            upload_calls.load(Ordering::Relaxed),
+            0,
+            "upload never called"
+        );
+        assert_eq!(
+            create_only_calls.load(Ordering::Relaxed),
+            0,
+            "upload_if_absent never called"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_only_retry_conflict_after_ambiguous_error_fails_not_skips() {
+        let entry = skip_probe_entry();
+        let cancel = CancellationToken::new();
+        let counters = CrossProfileBatchCounters::new();
+        let skips = std::sync::atomic::AtomicUsize::new(0);
+        let attempts = std::sync::atomic::AtomicUsize::new(0);
+
+        let outcome = execute_entry_with(
+            &entry,
+            true,
+            None,
+            &cancel,
+            || async {
+                let mut dest = StatProbeDest::new(
+                    Some(ProviderError::NotSupported("no absence proof".into())),
+                    None,
+                );
+                dest.supports_create_only = true;
+                Ok(Box::new(dest) as Box<dyn crate::providers::StorageProvider>)
+            },
+            |_| {
+                let attempt = attempts.fetch_add(1, Ordering::Relaxed) + 1;
+                async move {
+                    if attempt == 1 {
+                        Err(ProviderError::TransferFailed(
+                            "lost upload answer after sending".into(),
+                        ))
+                    } else {
+                        Ok(CopyFileOutcome::SkippedExisting)
+                    }
+                }
+            },
+            || {},
+            || {
+                skips.fetch_add(1, Ordering::Relaxed);
+            },
+            || {},
+            || {},
+            |err| {
+                counters.record_file_error(CrossProfileFileFailure {
+                    source_path: entry.remote_path.clone(),
+                    dest_path: entry.local_path.clone(),
+                    error: err.to_string(),
+                });
+            },
+        )
+        .await;
+
+        match outcome {
+            TransferOutcome::Failed(f) => {
+                assert!(
+                    f.message.contains("unconfirmed") || f.message.contains("ambiguous"),
+                    "{}",
+                    f.message
+                );
+                assert!(
+                    f.message.contains("lost upload answer after sending"),
+                    "{}",
+                    f.message
+                );
+            }
+            other => panic!("expected Failed on retry conflict, got {other:?}"),
+        }
+        assert_eq!(skips.load(Ordering::Relaxed), 0, "on_skip never called");
+        assert_eq!(attempts.load(Ordering::Relaxed), 2, "no further retries");
+        assert_eq!(counters.failed.load(Ordering::Relaxed), 1);
+        assert_eq!(counters.skipped.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.transferred.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.bytes_transferred.load(Ordering::Relaxed), 0);
+        assert_eq!(counters.take_failures().len(), 1);
     }
 }

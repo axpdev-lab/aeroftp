@@ -218,7 +218,20 @@ pub(crate) async fn call(client: &Client, request: &AIRequest) -> Result<AIRespo
         .send()
         .await?;
     let status = response.status();
-    let response_body = response.text().await?;
+    let limit = if status.is_success() {
+        crate::ai::MAX_JSON_BODY_BYTES
+    } else {
+        crate::ai::MAX_ERROR_BODY_BYTES
+    };
+    let response_body = crate::ai::read_response_text_bounded(response, limit)
+        .await
+        .map_err(|error| {
+            if status.is_success() {
+                error
+            } else {
+                AIError::Api(format!("[{status}] {error}"))
+            }
+        })?;
     if !status.is_success() {
         let detail = serde_json::from_str::<Value>(&response_body)
             .ok()

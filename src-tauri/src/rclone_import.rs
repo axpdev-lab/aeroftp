@@ -1579,12 +1579,20 @@ fn map_remote(
                 _ => "us-east-1".to_string(),
             };
 
-            // Build S3 endpoint host
+            // Keep the full URL in options, but give the profile separate
+            // host and port fields, including for a bare host:port.
+            let mut port = 443;
             let host = if !endpoint.is_empty() {
-                http_scheme_of(&endpoint)
-                    .map_or(endpoint.as_str(), |(_, rest)| rest)
-                    .trim_end_matches('/')
-                    .to_string()
+                let (host, inline) = endpoint_address(&endpoint)
+                    .ok_or_else(|| "s3 host is not a valid endpoint".to_string())?;
+                port = inline.map(u32::from).unwrap_or_else(|| {
+                    if http_scheme_of(&endpoint).is_some_and(|(scheme, _)| scheme == "http://") {
+                        80
+                    } else {
+                        443
+                    }
+                });
+                host
             } else if provider_id == "amazon-s3" {
                 format!("s3.{}.amazonaws.com", region)
             } else if provider_id == "fastly" {
@@ -1628,7 +1636,7 @@ fn map_remote(
                 protocol: "s3".to_string(),
                 provider_id: Some(provider_id.to_string()),
                 host,
-                port: 443,
+                port,
                 username: get_str("access_key_id").unwrap_or("").to_string(),
                 password: get_aeroftp_plain_secret(
                     "secret_access_key",
@@ -3060,6 +3068,51 @@ fn with_http_scheme(raw: &str) -> String {
         Some((scheme, rest)) => format!("{scheme}{rest}"),
         None => format!("https://{raw}"),
     }
+}
+
+fn endpoint_address(raw: &str) -> Option<(String, Option<u16>)> {
+    let parts = crate::bridge_shared::split_endpoint(raw)?;
+    crate::bridge_shared::split_host_port(parts.host_port)
+}
+
+/// Insert a separate profile port before the path without reserializing
+/// escaped paths, query strings or templates. An explicit port always wins,
+/// even an explicit default (which a URL parser would erase).
+fn profile_url(raw: &str, port: u32, fallback_scheme: &str) -> String {
+    let (scheme, rest) = http_scheme_of(raw).map_or((fallback_scheme, raw), |(scheme, rest)| {
+        (scheme.trim_end_matches("://"), rest)
+    });
+    let default = if scheme == "http" { 80 } else { 443 };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, suffix) = rest.split_at(end);
+    if port != 0 && port != default {
+        if let Some((host, None)) = crate::bridge_shared::split_host_port(authority) {
+            return format!("{scheme}://{host}:{port}{suffix}");
+        }
+    }
+    format!("{scheme}://{rest}")
+}
+
+fn s3_export_cleartext_allowed(options: Option<&serde_json::Value>) -> bool {
+    let mut extra = HashMap::new();
+    if let Some(fields) = options.and_then(serde_json::Value::as_object) {
+        for (key, value) in fields {
+            if crate::profile_loader::canonicalize_profile_option_key(key)
+                == "allow_cleartext_endpoint"
+            {
+                crate::profile_loader::insert_profile_option(&mut extra, key, value);
+            }
+        }
+    }
+    crate::providers::types::s3_cleartext_allowed(&extra)
+}
+
+fn s3_profile_url(raw: &str, port: u32) -> String {
+    let configured = u16::try_from(port).ok().filter(|p| *p != 0);
+    let scheme = endpoint_address(raw).map_or("https", |(host, inline)| {
+        crate::providers::types::infer_s3_endpoint_scheme(&host, inline.or(configured))
+    });
+    profile_url(raw.trim_end_matches('/'), port, scheme)
 }
 
 fn split_authority_prefix(trimmed: &str) -> AuthorityPrefix<'_> {
@@ -5287,6 +5340,7 @@ fn swift_auth_url(server: &RcloneExportServer) -> Option<String> {
     if raw.is_empty() {
         return None;
     }
+    // SwiftConfig dials the auth URL as written, even with a stale port field.
     Some(with_http_scheme(raw))
 }
 
@@ -5329,7 +5383,7 @@ fn webdav_is_local_bridge(host: &str, port: u32) -> bool {
 /// offline export cannot probe, so it writes the bridges' default, plain
 /// HTTP, and a note says where to change it. Elsewhere the GUI keeps the
 /// user's choice in `options.webdavScheme` (`tls_mode` after normalization);
-/// without one, port 80 is HTTP and the rest HTTPS.
+/// automatic mode follows WebDavConfig::opened_url, including private hosts.
 fn webdav_export_scheme(
     host: &str,
     port: u32,
@@ -5345,7 +5399,9 @@ fn webdav_export_scheme(
     match saved.as_deref() {
         Some("http") => "http",
         Some("https") => "https",
+        _ if matches!(port, 0 | 443) => "https",
         _ if port == 80 => "http",
+        _ if crate::providers::WebDavConfig::is_local_or_filen_host(host) => "http",
         _ => "https",
     }
 }
@@ -6163,6 +6219,8 @@ pub fn export_rclone(
             };
         // INI value safety: clean every free-text field before it is written so
         // a crafted host/username/option can never forge a new [section].
+        // Removing line breaks from a stored option must never turn it into consent.
+        let original_options = server.options.as_ref();
         let server = sanitize_export_server(server);
         let server = &server;
         let proto = server.protocol.as_deref().unwrap_or("ftp");
@@ -6388,6 +6446,11 @@ pub fn export_rclone(
                 // rclone must recognize them, including the purge root's own
                 // marker, instead of constructing a DELETE for `<key>//`.
                 body.push_str("directory_markers = true\n");
+                notes.push_str(
+                    "# Keep directory_markers enabled so rclone can delete empty AeroFTP folders.\n\
+                     # This can add a request per uploaded file. If you do not need empty folders,\n\
+                     # use --s3-directory-markers=false on that rclone copy command only.\n",
+                );
                 // A stored alias (`fastly-object-storage`, `backblaze-b2`) exports
                 // as its preset, with the preset's region and addressing.
                 let provider_id = crate::connection_manifest::canonical_preset_id(
@@ -6581,7 +6644,16 @@ pub fn export_rclone(
 
                 let exported_endpoint = resolved_endpoint.clone();
                 if let Some(endpoint) = resolved_endpoint {
-                    let endpoint = with_http_scheme(endpoint.trim_end_matches('/'));
+                    let endpoint = s3_profile_url(&endpoint, server.port);
+                    if crate::profile_export::endpoint_needs_cleartext_consent(Some(&endpoint))
+                        && !s3_export_cleartext_allowed(original_options)
+                    {
+                        let reason = "S3 over HTTP outside this machine requires explicit cleartext consent in the profile or an HTTPS endpoint";
+                        output.push_str(&format!("# skipped profile '{sanitized}': {reason}\n\n"));
+                        outcome.skip(&server.name, reason);
+                        names.release(&remote_name);
+                        continue;
+                    }
                     body.push_str(&format!("endpoint = {}\n", endpoint));
 
                     // Local self-signed bridges (Filen Desktop S3 at
@@ -6773,7 +6845,7 @@ pub fn export_rclone(
                 // `webdavs://...`) because the GUI persists the full URL as
                 // the host on certain WebDAV presets. In that case we MUST
                 // NOT prepend another scheme or rclone refuses to dial, and
-                // rclone only speaks http/https URLs.
+                // rclone only speaks lowercase http/https URLs.
                 fn url_scheme(raw: &str) -> Option<(&'static str, &str)> {
                     let (scheme, rest) = raw.split_once("://")?;
                     if scheme.eq_ignore_ascii_case("http")
@@ -6805,22 +6877,17 @@ pub fn export_rclone(
                         format!("{}{}", host, effective_base)
                     }
                 } else {
-                    let scheme = webdav_export_scheme(host, server.port, options);
-                    if webdav_is_local_bridge(host, server.port) {
+                    let (bare, written) = crate::util::endpoint::read_server_field(host);
+                    let port = written.map(u32::from).unwrap_or(server.port);
+                    let scheme = webdav_export_scheme(&bare, port, options);
+                    if webdav_is_local_bridge(&bare, port) {
                         notes.push_str(&format!(
                             "# '{}': local bridge on plain HTTP, its default; if TLS is on in the bridge app, make the url https:// (self-signed: add override.no_check_certificate = true)\n",
                             remote_name
                         ));
                     }
-                    // Only the scheme's own default port goes without saying:
-                    // HTTP on 443 written as `http://host` dialled 80.
-                    let default_port = if scheme == "https" { 443 } else { 80 };
-                    let port_str = if server.port == default_port || server.port == 0 {
-                        String::new()
-                    } else {
-                        format!(":{}", server.port)
-                    };
-                    format!("{}://{}{}{}", scheme, host, port_str, effective_base)
+                    let host = profile_url(&bare, port, scheme);
+                    format!("{host}{effective_base}")
                 };
                 // Resolve {username} template that Nextcloud-derived
                 // presets store verbatim in the URL or initial path
@@ -10691,7 +10758,7 @@ region = custom-stored
                 "{name}"
             );
             assert!(
-                back.host.to_ascii_lowercase().contains(":7337"),
+                back.port == 7337 && !back.host.contains(':'),
                 "{name}: {}",
                 back.host
             );
@@ -16215,6 +16282,45 @@ token = {\"access_token\":\"acc\",\"token_type\":\"Zoho-oauthtoken\",\"refresh_t
         );
     }
 
+    fn assert_s3_marker_advice(config: &str, names: &[&str]) {
+        let flag = "--s3-directory-markers=false";
+        let sections = parse_rclone_conf(config);
+        for &name in names {
+            let (notes, body) = notes_and_body(config, name);
+            assert!(body.contains(&"directory_markers = true"));
+            assert_eq!(sections[name]["directory_markers"], "true");
+            let note = notes.join("\n");
+            assert!(note.contains("Keep directory_markers enabled"));
+            assert!(note.contains("can add a request per uploaded file"));
+            assert!(
+                note.contains("use --s3-directory-markers=false on that rclone copy command only")
+            );
+        }
+        // Each flag is accounted for by a comment immediately above an S3 section.
+        assert_eq!(config.matches(flag).count(), names.len());
+        assert!(!config.contains("temporary copy"));
+        assert!(!config.contains("directory_markers = false"));
+    }
+
+    #[test]
+    fn test_export_directory_marker_advice_is_scoped_to_s3() {
+        let servers = [
+            export_server("first", "s3", None),
+            export_server("plain", "ftp", None),
+            export_server("second", "s3", None),
+        ];
+        let (_, config) = export_to_string(&servers, "mixed-markers");
+        assert_s3_marker_advice(&config, &["first", "second"]);
+        let sections = parse_rclone_conf(&config);
+        assert_eq!(sections["plain"]["type"], "ftp");
+        assert!(!sections["plain"].contains_key("directory_markers"));
+        let (notes, body) = notes_and_body(&config, "plain");
+        assert!(!notes
+            .iter()
+            .chain(&body)
+            .any(|line| line.contains("directory_markers")));
+    }
+
     #[test]
     fn test_export_backblaze_s3_uses_supported_rclone_provider() {
         let dir = tempfile::tempdir().unwrap();
@@ -16234,8 +16340,238 @@ token = {\"access_token\":\"acc\",\"token_type\":\"Zoho-oauthtoken\",\"refresh_t
             let config = std::fs::read_to_string(path).unwrap();
             assert!(config.contains("provider = Other\n"));
             assert!(!config.contains("provider = Backblaze"));
-            assert!(config.contains("directory_markers = true\n"));
+            assert_s3_marker_advice(&config, &["b2-s3"]);
             assert!(config.contains("s3.eu-central-003.backblazeb2.com"));
+        }
+    }
+
+    #[test]
+    fn profile_port_round_trip_s3() {
+        for (host, port, options, expected, effective) in [
+            (
+                "https://s.example",
+                7337,
+                serde_json::json!({}),
+                "https://s.example:7337",
+                7337,
+            ),
+            (
+                "s.example:7337",
+                9000,
+                serde_json::json!({}),
+                "https://s.example:7337",
+                7337,
+            ),
+            (
+                "s.example",
+                443,
+                serde_json::json!({}),
+                "https://s.example",
+                443,
+            ),
+            (
+                "http://localhost",
+                80,
+                serde_json::json!({}),
+                "http://localhost",
+                80,
+            ),
+            (
+                "127.0.0.1",
+                9000,
+                serde_json::json!({}),
+                "http://127.0.0.1:9000",
+                9000,
+            ),
+            (
+                "s.example",
+                8443,
+                serde_json::json!({"endpoint":"https://other.example/base"}),
+                "https://other.example:8443/base",
+                8443,
+            ),
+            (
+                "https://s.example:443",
+                7337,
+                serde_json::json!({}),
+                "https://s.example:443",
+                443,
+            ),
+            (
+                "[::1]",
+                3900,
+                serde_json::json!({}),
+                "http://[::1]:3900",
+                3900,
+            ),
+        ] {
+            let mut profile = server_with("store", "s3", host, port, Some("custom-s3"), options);
+            for _ in 0..2 {
+                let (_, conf) = export_to_string(std::slice::from_ref(&profile), "port-s3");
+                assert_eq!(
+                    section_of(&conf, "store")
+                        .lines()
+                        .find_map(|line| line.strip_prefix("endpoint = ")),
+                    Some(expected)
+                );
+                let back = import_section(&conf, "store");
+                assert_eq!(back.port, effective);
+                assert_eq!(
+                    back.host,
+                    url::Url::parse(expected).unwrap().host_str().unwrap()
+                );
+                profile.host = back.host;
+                profile.port = back.port;
+                profile.options = back.options;
+                profile.provider_id = back.provider_id;
+            }
+        }
+    }
+
+    #[test]
+    fn profile_port_preset_endpoints() {
+        for (preset, expected) in [
+            ("coritan", "https://s3.fra.coritan.com:7337"),
+            ("quotaless-s3", "https://io.quotaless.cloud:8000"),
+            ("filen-desktop-s3", "https://local.s3.filen.io:1800"),
+        ] {
+            let profile = server_with(
+                "store",
+                "s3",
+                "",
+                443,
+                Some(preset),
+                serde_json::json!({"region":"fra"}),
+            );
+            let (_, conf) = export_to_string(&[profile], "preset-port");
+            assert!(
+                section_of(&conf, "store")
+                    .lines()
+                    .any(|line| line.strip_prefix("endpoint = ") == Some(expected)),
+                "{preset}"
+            );
+        }
+    }
+
+    #[test]
+    fn profile_port_round_trip_swift() {
+        for (host, port) in [
+            ("http://id.example/v3", 443),
+            ("https://id.example/v3", 8443),
+            ("id.example/v3", 8443),
+            ("https://id.example:8443/v3", 443),
+        ] {
+            let profile = server_with("identity", "swift", host, port, None, serde_json::json!({}));
+            let config = crate::providers::ProviderConfig {
+                name: profile.name.clone(),
+                provider_type: crate::providers::ProviderType::Swift,
+                host: profile.host.clone(),
+                port: Some(port as u16),
+                username: None,
+                password: None,
+                initial_path: None,
+                extra: HashMap::new(),
+            };
+            let native = crate::providers::swift::SwiftConfig::from_provider_config(&config)
+                .unwrap()
+                .auth_url;
+            let (_, conf) = export_to_string(&[profile], "port-swift");
+            assert!(section_of(&conf, "identity")
+                .lines()
+                .any(|line| line.strip_prefix("auth = ") == Some(&native)));
+            assert_eq!(
+                import_section(&conf, "identity").port,
+                u32::from(
+                    url::Url::parse(&native)
+                        .unwrap()
+                        .port_or_known_default()
+                        .unwrap()
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn s3_export_requires_cleartext_consent() {
+        for (host, port) in [
+            ("store.example", 9000),
+            ("store.example:3900", 443),
+            ("http://store.example", 80),
+            ("127.example", 9001),
+        ] {
+            for options in [
+                serde_json::json!({}),
+                serde_json::json!({"allowCleartextEndpoint":false}),
+                serde_json::json!({"allow_cleartext_endpoint":"yes"}),
+                serde_json::json!({"allowCleartextEndpoint":"tr\nue"}),
+            ] {
+                let profile = server_with("store", "s3", host, port, Some("custom-s3"), options);
+                let (outcome, conf) = export_to_string(&[profile], "no-consent");
+                assert_eq!(outcome.profiles, 0);
+                assert!(conf.is_empty());
+                assert!(outcome.skipped[0].reason.contains("cleartext"));
+            }
+        }
+        for options in [
+            serde_json::json!({"allowCleartextEndpoint":true}),
+            serde_json::json!({"allow_cleartext_endpoint":" TRUE "}),
+        ] {
+            let profile = server_with(
+                "store",
+                "s3",
+                "store.example",
+                9000,
+                Some("custom-s3"),
+                options,
+            );
+            let (_, conf) = export_to_string(&[profile], "consented");
+            assert!(section_of(&conf, "store").contains("endpoint = http://store.example:9000\n"));
+        }
+    }
+
+    #[test]
+    fn profile_port_import_s3() {
+        for (endpoint, port) in [
+            ("http://store.example", 80),
+            ("store.example:3900", 3900),
+            ("https://store.example:7337", 7337),
+        ] {
+            let conf = format!("[store]\ntype = s3\nprovider = Other\nendpoint = {endpoint}\n");
+            let profile = import_section(&conf, "store");
+            assert_eq!(profile.port, port);
+            assert_eq!(profile.host, "store.example");
+        }
+    }
+
+    #[test]
+    fn profile_port_round_trip_webdav() {
+        for (host, port) in [
+            ("http://dav.example/team", 443),
+            ("https://dav.example/team", 8443),
+            ("https://dav.example:8443/team", 443),
+            ("dav.example:8443/team", 443),
+            ("dav.example/team", 8443),
+            ("dav.example:80/team", 443),
+        ] {
+            let profile = server_with("dav", "webdav", host, port, None, serde_json::json!({}));
+            let native =
+                webdav_connect_url("custom-webdav", host, port, &profile.username).unwrap();
+            let (_, conf) = export_to_string(&[profile], "port-dav");
+            assert!(
+                section_of(&conf, "dav")
+                    .lines()
+                    .any(|line| line.strip_prefix("url = ") == Some(&native)),
+                "{host}"
+            );
+            assert_eq!(
+                import_section(&conf, "dav").port,
+                u32::from(
+                    url::Url::parse(&native)
+                        .unwrap()
+                        .port_or_known_default()
+                        .unwrap()
+                )
+            );
         }
     }
 
@@ -18104,6 +18440,48 @@ token = {\"access_token\":\"acc\",\"token_type\":\"Zoho-oauthtoken\",\"refresh_t
         let secrets = result.provider_secrets.get(&id).expect("the app");
         assert_eq!(secrets.oauth_client_id.as_deref(), Some("my-app"));
         assert_eq!(secrets.oauth_client_secret.as_deref(), Some("my-secret"));
+    }
+
+    #[test]
+    fn webdav_auto_scheme_matches_native_on_private_hosts() {
+        for (host, port, expected) in [
+            ("192.168.1.5:5005/team", 80, "http://192.168.1.5:5005/team"),
+            ("192.168.1.5/team", 443, "https://192.168.1.5/team"),
+            ("192.168.1.5/team", 5005, "http://192.168.1.5:5005/team"),
+            ("192.168.1.5/team", 0, "https://192.168.1.5/team"),
+            ("192.168.1.5/team", 80, "http://192.168.1.5/team"),
+            (
+                "192.168.1.5.example/team",
+                5005,
+                "https://192.168.1.5.example:5005/team",
+            ),
+        ] {
+            for options in [
+                serde_json::json!({}),
+                serde_json::json!({"webdavScheme":"auto"}),
+            ] {
+                let profile = server_with("dav", "webdav", host, port, None, options);
+                let native =
+                    webdav_connect_url("custom-webdav", host, port, &profile.username).unwrap();
+                assert_eq!(native, expected);
+                let (_, conf) = export_to_string(&[profile], "private-dav");
+                let sections = parse_rclone_conf(&conf);
+                assert_eq!(sections["dav"]["url"], native, "{host} on {port}");
+            }
+        }
+        let tls = server_with(
+            "dav",
+            "webdav",
+            "192.168.1.5/team",
+            5005,
+            None,
+            serde_json::json!({"webdavScheme":"https"}),
+        );
+        let (_, conf) = export_to_string(&[tls], "private-dav-tls");
+        assert_eq!(
+            parse_rclone_conf(&conf)["dav"]["url"],
+            "https://192.168.1.5:5005/team"
+        );
     }
 
     #[test]
@@ -20236,7 +20614,8 @@ password = PlainCryptNotObscured
                 .find(|server| server.name == name)
                 .unwrap()
         };
-        assert_eq!(server("s3-query").host, "objects.example.test:9000");
+        assert_eq!(server("s3-query").host, "objects.example.test");
+        assert_eq!(server("s3-query").port, 9000);
         assert_eq!(
             server("s3-query")
                 .options

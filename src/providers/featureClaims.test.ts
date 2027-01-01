@@ -136,6 +136,13 @@ describe('feature claims follow the backend gate', () => {
         expect(dialogRows().find(row => row.logoId === id)?.versioning).toBe(false);
     });
 
+    it('altare-u3 claims no versions in the preset or the Providers row', () => {
+        expect(getAllProviders().find(p => p.id === 'altare-u3')?.features?.versioning).toBe(false);
+        expect(dialogRows().find(row => row.name === 'Altare U3')?.versioning).toBe(false);
+        expect(sourceOf('s3.rs')).toContain('"altare-u3"');
+        expect(sourceOf('s3.rs')).toContain('Some("Altare U3")');
+    });
+
     // A declared `versioning: false` is kept only if the backend gate shuts for
     // the id: on a Nextcloud file root the WebDAV gate opens unless the id is in
     // VERSIONS_OFF_PRESETS, and the GUI file menu, the CLI and MCP read that gate.

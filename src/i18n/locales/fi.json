@@ -152,6 +152,7 @@
             "cancelEditing": "Peruuta muokkaus",
             "createAccount": "Luo tili",
             "docs": "Dokumentaatio",
+            "providerGuide": "Ohje: {provider}",
             "fourshared": {
                 "backToExistingAccount": "Takaisin olemassa olevaan tiliin",
                 "connectTo4shared": "Yhdistä 4shared-palveluun",

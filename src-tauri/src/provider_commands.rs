@@ -2618,7 +2618,7 @@ pub struct ProviderConnectionParams {
 /// says, or `None` where the user's server is the endpoint. One list for the
 /// connection and for the liveness probe, which compares endpoints only where
 /// they are the user's.
-fn fixed_api_host(provider_type: ProviderType) -> Option<&'static str> {
+pub(crate) fn fixed_api_host(provider_type: ProviderType) -> Option<&'static str> {
     Some(match provider_type {
         ProviderType::Mega => "mega.nz",
         ProviderType::Proton => "drive.proton.me",

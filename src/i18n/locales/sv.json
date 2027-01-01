@@ -152,6 +152,7 @@
             "cancelEditing": "Avbryt redigering",
             "createAccount": "Skapa konto",
             "docs": "Dokument",
+            "providerGuide": "Guide från {provider}",
             "fourshared": {
                 "backToExistingAccount": "Tillbaka till befintligt konto",
                 "connectTo4shared": "Anslut till 4shared",

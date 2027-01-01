@@ -14,12 +14,18 @@ import { getProviderById } from '../providers';
 export const BLOMP_AUTH_URL =
     getProviderById('blomp')?.defaults?.server || 'https://authenticate.blomp.com';
 
-const canonical = (url: string): string => url.trim().replace(/\/+$/, '').toLowerCase();
+// The Keystone version path is dropped too: rclone writes `/v2.0` in the auth
+// URL, its import keeps it, and the backend reaches the same endpoint either way.
+// Matched case-sensitively, as the backend does before it adds the path itself.
+const canonical = (url: string): string =>
+    url.trim().replace(/\/+$/, '').replace(/\/v2\.0(\/tokens)?$/, '').toLowerCase();
 
 /**
  * Whether an auth URL still points at the Blomp preset. Compared without a
- * trailing slash and case-insensitively, because a host typed by hand is the
- * expected input here and neither difference changes which service is reached.
+ * trailing slash or an exact lowercase `/v2.0` or `/v2.0/tokens` suffix, and
+ * case-insensitively on scheme and host, because a host typed by hand or
+ * imported is the expected input here and none of these differences changes
+ * which service is reached.
  */
 export const isBlompAuthUrl = (server: string | undefined): boolean =>
     canonical(server || '') === canonical(BLOMP_AUTH_URL);
