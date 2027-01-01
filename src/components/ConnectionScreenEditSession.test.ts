@@ -56,6 +56,9 @@ describe('ConnectionScreen edit sessions', () => {
         expect(source).toMatch(/type=\{showFilenApiKey \? 'text' : 'password'\}\n\s*data-clipboard-secret="true"/);
         expect(source.match(/type=\{showAeroCryptPassword \? 'text' : 'password'\}\n\s*data-clipboard-secret="true"/g) ?? []).toHaveLength(2);
         expect(source).toMatch(/type=\{showAeroCryptSalt \? 'text' : 'password'\}\n\s*data-clipboard-secret="true"/);
+        // The InfiniCloud API key has no reveal toggle: it is always text, so
+        // only the marker tells a copy of it from a copy of plain text.
+        expect(source).toMatch(/type="text"\n\s*data-clipboard-secret="true"\n\s*value=\{connectionParams\.options\?\.apiKey \|\| ''\}/);
     });
 
     it('hands every sign-in that swapped the backend to App or reports it', () => {
