@@ -1453,6 +1453,12 @@ impl RawByteStream for RusshRawStream {
         self.eof = true;
         Ok(self.outcome.clone())
     }
+
+    /// The messages of a channel come in order, and each one is noted when it
+    /// is read: all that came before the last byte read is here.
+    async fn set_stderr_aside(&mut self) {
+        self.outcome.set_stderr_aside();
+    }
 }
 
 #[async_trait]
@@ -3226,6 +3232,8 @@ mod tests {
         no_room: bool,
         /// How many lines a command that runs writes to stderr.
         complaints: usize,
+        /// What it writes to stderr after its output.
+        last_words: &'static str,
         /// How many small chunks a command that runs writes to stdout.
         stdout_burst: usize,
         /// A command that runs writes to stderr all the time, and never ends.
@@ -3297,6 +3305,9 @@ mod tests {
                 }
             } else {
                 session.data(channel, b"ok".to_vec())?;
+            }
+            if !self.last_words.is_empty() {
+                session.extended_data(channel, 1, self.last_words.as_bytes().to_vec())?;
             }
             match self.ends {
                 Ends::Well => session.exit_status_request(channel, 0)?,
@@ -3384,6 +3395,52 @@ mod tests {
                 assert!(took < REFUSAL_LIMIT / 4, "{took:?}");
             }
         }
+    }
+
+    /// What came on stderr before the caller said so is kept apart from what
+    /// comes after it, and no more of it is kept.
+    #[tokio::test]
+    async fn stderr_from_before_the_answer_is_kept_apart() {
+        for (aside, text) in [(false, "no space left; still here"), (true, "still here")] {
+            let server = RunsNoCommand {
+                recovers: true,
+                complaints: 1,
+                last_words: "still here\n",
+                ends: Ends::With(23),
+                ..Default::default()
+            };
+            let transport = server.connect().await;
+            let mut stream = transport
+                .open_raw_channel(dummy_config().probe_request)
+                .await
+                .expect("the channel opens");
+            assert_eq!(stream.read_bytes(1024).await.expect("output"), b"ok");
+            if aside {
+                stream.set_stderr_aside().await;
+            }
+            let outcome = stream.wait_end(REFUSAL_LIMIT).await.expect("an end");
+            assert_eq!(outcome.status, Some(23));
+            assert_eq!(outcome.stderr_text(), text);
+        }
+
+        let server = RunsNoCommand {
+            recovers: true,
+            complaints: 80_000,
+            ends: Ends::With(23),
+            ..Default::default()
+        };
+        let transport = server.connect().await;
+        let mut stream = transport
+            .open_raw_channel(dummy_config().probe_request)
+            .await
+            .expect("the channel opens");
+        assert_eq!(stream.read_bytes(1024).await.expect("output"), b"ok");
+        stream.set_stderr_aside().await;
+        let outcome = stream.wait_end(REFUSAL_LIMIT).await.expect("an end");
+        assert_eq!(outcome.stderr_text(), "");
+        let told = outcome.describe();
+        assert!(told.ends_with("; no space left)"), "{told}");
+        assert!((4096..10_240).contains(&told.len()), "{}", told.len());
     }
 
     /// A megabyte of stderr neither stops the command nor is kept whole.

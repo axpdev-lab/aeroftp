@@ -910,6 +910,8 @@ enum RawWorkerCommand {
     Shutdown(oneshot::Sender<Result<(), RawWorkerError>>),
     /// Wait this long for the command to end.
     End(Duration, oneshot::Sender<CommandOutcome>),
+    /// See [`RawByteStream::set_stderr_aside`].
+    SetStderrAside(oneshot::Sender<()>),
     #[allow(dead_code)] // reserved hard-stop path for worker teardown
     Terminate,
 }
@@ -1060,6 +1062,18 @@ impl RawByteStream for SshRawStream {
         self.check_cancel("wait_end")?;
         Ok(outcome)
     }
+
+    async fn set_stderr_aside(&mut self) {
+        let (tx, rx) = oneshot::channel();
+        // A worker that is gone has nothing to keep.
+        if self
+            .sender
+            .send(RawWorkerCommand::SetStderrAside(tx))
+            .is_ok()
+        {
+            let _ = rx.await;
+        }
+    }
 }
 
 #[async_trait]
@@ -1159,6 +1173,8 @@ fn spawn_raw_worker(
         let _raw_cleanup = cleanup_guard;
         // How the command ended, once a read has seen it.
         let mut ended: Option<CommandOutcome> = None;
+        // What is known of the command before that.
+        let mut so_far = CommandOutcome::default();
         loop {
             if cancel_flag.load(Ordering::SeqCst) {
                 let _ = channel.close();
@@ -1169,10 +1185,31 @@ fn spawn_raw_worker(
                 Ok(RawWorkerCommand::End(limit, reply)) => {
                     let outcome = ended
                         .get_or_insert_with(|| {
-                            wait_command_end(&session, &mut channel, limit, &cancel_flag)
+                            wait_command_end(
+                                &session,
+                                &mut channel,
+                                so_far.clone(),
+                                limit,
+                                &cancel_flag,
+                            )
                         })
                         .clone();
                     let _ = reply.send(outcome);
+                }
+                Ok(RawWorkerCommand::SetStderrAside(reply)) => {
+                    // libssh2 queues it until somebody reads it. The count is
+                    // for a command that never stops writing.
+                    let mut buf = [0u8; 16 * 1024];
+                    session.set_blocking(false);
+                    for _ in 0..256 {
+                        match channel.stderr().read(&mut buf) {
+                            Ok(n) if n > 0 => so_far.add_stderr(&buf[..n]),
+                            _ => break,
+                        }
+                    }
+                    session.set_blocking(true);
+                    so_far.set_stderr_aside();
+                    let _ = reply.send(());
                 }
                 Ok(RawWorkerCommand::Write(bytes, reply)) => {
                     // Do NOT call `channel.flush()` after write.
@@ -1217,7 +1254,7 @@ fn spawn_raw_worker(
                                 let close_error = channel.wait_close().err().map(|e| e.to_string());
                                 let status = channel.exit_status().unwrap_or(-1);
                                 let signal = channel.exit_signal().ok().and_then(|s| s.exit_signal);
-                                let mut outcome = CommandOutcome::default();
+                                let mut outcome = so_far.clone();
                                 if close_error.is_none() && signal.is_none() {
                                     outcome.status = Some(status as u32);
                                 }
@@ -1272,11 +1309,11 @@ fn spawn_raw_worker(
 fn wait_command_end(
     session: &ssh2::Session,
     channel: &mut ssh2::Channel,
+    mut outcome: CommandOutcome,
     limit: Duration,
     cancel_flag: &AtomicBool,
 ) -> CommandOutcome {
     const PAUSE: Duration = Duration::from_millis(2);
-    let mut outcome = CommandOutcome::default();
     let until = Instant::now() + limit;
     let mut buf = [0u8; 16 * 1024];
     let mut closing = false;

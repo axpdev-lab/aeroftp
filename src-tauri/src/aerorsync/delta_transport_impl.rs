@@ -3285,6 +3285,150 @@ mod tests {
         );
     }
 
+    /// What a login shell prints on stderr on the way to rsync is no word about
+    /// the transfer once rsync has answered. A complaint that comes later is.
+    /// Where the command fails without one, the early words are told as such.
+    #[tokio::test]
+    async fn what_the_login_shell_printed_is_not_about_the_upload() {
+        use crate::aerorsync::mock::{MockRemoteShellTransport, MockTransportConfig};
+        use crate::aerorsync::types::UploadProof::{Confirmed, ExitStatus};
+
+        const NOISE: &str = "stty: standard input: Inappropriate ioctl for device";
+        const WORDS: &str = "rsync: lsetxattr failed";
+        let ended = |status: Option<u32>, words: &str| {
+            let mut end = status.map_or_else(CommandOutcome::default, CommandOutcome::exited);
+            end.add_stderr(words.as_bytes());
+            end
+        };
+        let wrote = format!("the file arrived, but the server wrote: {WORDS}");
+        let failed = format!("the file arrived, but remote rsync exited with code 23: {WORDS}");
+        let early = format!("(the server wrote before rsync answered: {NOISE})");
+        let mute = format!("the file arrived, but remote rsync exited with code 23 {early}");
+        let dir = fresh_tempdir();
+        for (source, is_link) in upload_sources(&dir) {
+            let yes = [(MuxTag::Success, 1i32.to_le_bytes().to_vec())];
+            let confirmed = upload_session_inbound(1, is_link, &yes, 5);
+            let silent = upload_session_inbound(1, is_link, &[], 5);
+            for (inbound, end, proof, warnings) in [
+                (&confirmed, ended(None, ""), Confirmed, vec![]),
+                (&confirmed, ended(Some(0), ""), Confirmed, vec![]),
+                (&confirmed, ended(None, WORDS), Confirmed, vec![&wrote]),
+                (&confirmed, ended(Some(0), WORDS), Confirmed, vec![&wrote]),
+                (&confirmed, ended(Some(23), WORDS), Confirmed, vec![&failed]),
+                (&confirmed, ended(Some(23), ""), Confirmed, vec![&mute]),
+                (&silent, ended(Some(0), ""), ExitStatus, vec![]),
+            ] {
+                let label = format!("link {is_link}, {end:?}");
+                let transport = MockRemoteShellTransport::new(
+                    MockTransportConfig::healthy_upload()
+                        .with_raw_end(inbound.clone(), end)
+                        .with_raw_noise(format!("{NOISE}\n").as_bytes()),
+                );
+                let report = upload_to(transport, &source).await.expect(&label);
+                assert_eq!(report.upload_proof, Some(proof), "{label}");
+                assert_eq!(
+                    report.warnings.iter().collect::<Vec<_>>(),
+                    warnings,
+                    "{label}"
+                );
+            }
+
+            // Refused later on: the reason alone, or else the early words.
+            // Never started: the words are the reason.
+            let words = format!("exited with code 23: {WORDS}");
+            let no_words = format!("exited with code 23 {early}");
+            let no_status = format!("ended without an exit status {early}");
+            let no_rsync = format!("exited with code 127: {NOISE}");
+            let no_lists = format!("exited with code 1: {NOISE}");
+            for (inbound, end, told) in [
+                (silent.clone(), ended(Some(23), WORDS), words),
+                (silent.clone(), ended(Some(23), ""), no_words),
+                (silent.clone(), ended(None, ""), no_status),
+                (Vec::new(), ended(Some(127), ""), no_rsync),
+                (
+                    upload_greeting()[..4].to_vec(),
+                    ended(Some(1), ""),
+                    no_lists,
+                ),
+            ] {
+                let transport = MockRemoteShellTransport::new(
+                    MockTransportConfig::healthy_upload()
+                        .with_raw_end(inbound, end)
+                        .with_raw_noise(format!("{NOISE}\n").as_bytes()),
+                );
+                let error = match upload_to(transport, &source).await {
+                    Err(
+                        TransferError::Native { error, .. }
+                        | TransferError::Unconfirmed { error }
+                        | TransferError::Link { error },
+                    ) => error,
+                    other => panic!("link {is_link}, {told}: {other:?}"),
+                };
+                assert_eq!(
+                    error.detail,
+                    format!("remote rsync {told}"),
+                    "link {is_link}"
+                );
+            }
+        }
+    }
+
+    /// Both SSH stacks tell what came on stderr before the command answered
+    /// from what came after.
+    #[cfg(all(ci_lane3, unix))]
+    #[tokio::test]
+    async fn stderr_from_before_the_answer_live_lane_3_is_kept_apart() {
+        use crate::aerorsync::ssh_transport::SshRemoteShellTransport;
+        use crate::aerorsync::transport::{RawByteStream, RawRemoteShellTransport};
+
+        if tokio::net::TcpStream::connect("127.0.0.1:2224")
+            .await
+            .is_err()
+        {
+            crate::aerorsync::lane3_skip(format_args!(
+                "[lane3-stderr] harness not reachable on 127.0.0.1:2224: skipping"
+            ));
+            return;
+        }
+        let Some(key_path) = lane3_key_path() else {
+            return;
+        };
+        async fn end_of(mut stream: impl RawByteStream, aside: bool) -> String {
+            assert_eq!(stream.read_bytes(16).await.expect("an answer"), b"ok");
+            if aside {
+                stream.set_stderr_aside().await;
+            }
+            stream.write_bytes(b"go on\n").await.expect("still there");
+            let end = stream.wait_end(std::time::Duration::from_secs(10)).await;
+            let end = end.expect("nobody cancelled");
+            assert_eq!(end.status, Some(23), "{end:?}");
+            end.describe()
+        }
+        let request = |words: &str| crate::aerorsync::transport::RemoteExecRequest {
+            program: "sh".into(),
+            args: vec![
+                "-c".into(),
+                format!("echo noise >&2; sleep 0.2; printf ok; read line; {words} exit 23"),
+            ],
+            environment: Vec::new(),
+        };
+        let config = || lane3_ssh_config(key_path.clone());
+        let early = " (the server wrote before rsync answered: noise)";
+        for (aside, words, told) in [
+            (false, "echo words >&2;", ": noise; words"),
+            (true, "echo words >&2;", ": words"),
+            (true, "", early),
+        ] {
+            let told = format!("remote rsync exited with code 23{told}");
+            let single = SshRemoteShellTransport::new(config());
+            let stream = single.open_raw_stream(request(words)).await;
+            assert_eq!(end_of(stream.expect("libssh2"), aside).await, told);
+            let batch = RusshSessionTransport::connect(config()).await;
+            let stream = batch.expect("russh").open_raw_stream(request(words)).await;
+            assert_eq!(end_of(stream.expect("a channel"), aside).await, told);
+        }
+    }
+
     /// A server that does not take the option ends before it greets: the
     /// upload starts once more without it, and the next ones do not ask. Any
     /// other end is no reason for a second command.

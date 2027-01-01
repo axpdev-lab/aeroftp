@@ -4206,6 +4206,7 @@ mod b3_2_reactive {
         ) -> Result<CommandOutcome, AerorsyncError> {
             Ok(self.end.clone())
         }
+        async fn set_stderr_aside(&mut self) {}
     }
 
     struct DummyStream;

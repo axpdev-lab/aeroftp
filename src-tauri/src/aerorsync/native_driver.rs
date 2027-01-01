@@ -2643,6 +2643,11 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         let comp_algos = self.preamble_profile.compression_algos.clone();
         self.perform_preamble_exchange(31, &csum_algos, &comp_algos)
             .await?;
+        // rsync has answered twice by now, so what the login shell wrote before
+        // it has come too, even where stdout overtook it.
+        if let Some(stream) = self.stream.as_mut() {
+            stream.set_stderr_aside().await;
+        }
         self.session_used = true;
         Ok(())
     }
@@ -2716,10 +2721,12 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         if confirmed {
             self.upload_proof = Some(UploadProof::Confirmed);
             let known = stream.wait_end(std::time::Duration::ZERO).await;
-            self.upload_remark = known
-                .ok()
-                .filter(|end| end.failed() || !end.stderr_text().is_empty())
-                .map(|end| end.describe());
+            // The end was not waited for: that none is known says nothing.
+            self.upload_remark = known.ok().and_then(|end| match end.stderr_text() {
+                _ if end.failed() => Some(end.describe()),
+                text if text.is_empty() => None,
+                text => Some(format!("the server wrote: {text}")),
+            });
             return Ok(());
         }
         let outcome = stream.wait_end(EXIT_LIMIT).await?;

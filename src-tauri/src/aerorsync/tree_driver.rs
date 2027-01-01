@@ -6076,6 +6076,10 @@ mod tests {
         ) -> Result<crate::aerorsync::transport::CommandOutcome, AerorsyncError> {
             self.inner.wait_end(limit).await
         }
+
+        async fn set_stderr_aside(&mut self) {
+            self.inner.set_stderr_aside().await
+        }
     }
 
     #[cfg(ci_lane3)]

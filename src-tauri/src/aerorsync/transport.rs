@@ -164,6 +164,12 @@ pub trait RawByteStream: Send {
     /// command is not told to stop: call this once it has nothing left to
     /// wait for, and before [`Self::shutdown`]. Fails only when cancelled.
     async fn wait_end(&mut self, limit: Duration) -> Result<CommandOutcome, AerorsyncError>;
+
+    /// Keep what came on stderr so far apart from what comes later. For the
+    /// moment rsync has answered: most often it is what the login shell
+    /// printed on the way, which is not about the transfer. It explains an end
+    /// only when nothing later does.
+    async fn set_stderr_aside(&mut self);
 }
 
 /// How much of a command's stderr is kept: its end, where the reason is.
@@ -177,6 +183,8 @@ pub struct CommandOutcome {
     /// Name of the signal that ended it.
     pub signal: Option<String>,
     stderr: Vec<u8>,
+    /// What was on stderr at [`RawByteStream::set_stderr_aside`].
+    early_stderr: Vec<u8>,
 }
 
 impl CommandOutcome {
@@ -196,6 +204,11 @@ impl CommandOutcome {
         self.stderr.extend_from_slice(bytes);
     }
 
+    /// See [`RawByteStream::set_stderr_aside`].
+    pub(crate) fn set_stderr_aside(&mut self) {
+        self.early_stderr = std::mem::take(&mut self.stderr);
+    }
+
     /// Whether the server said how the command ended.
     pub fn is_known(&self) -> bool {
         self.status.is_some() || self.signal.is_some()
@@ -206,22 +219,25 @@ impl CommandOutcome {
         self.signal.is_some() || self.status.is_some_and(|status| status != 0)
     }
 
-    /// The end of stderr on one line. The server chose this text: control
-    /// characters are left out.
+    /// The end of stderr on one line, without what was set aside. The server
+    /// chose this text: control characters are left out.
     pub fn stderr_text(&self) -> String {
         printable(&String::from_utf8_lossy(&self.stderr))
     }
 
-    /// How the command ended, in words, with what it wrote to stderr.
+    /// How the command ended, in words, with what it wrote to stderr. What was
+    /// set aside is told only when nothing came after it.
     pub fn describe(&self) -> String {
         let end = match (&self.signal, self.status) {
             (Some(signal), _) => format!("was ended by signal {}", printable(signal)),
             (None, Some(status)) => format!("exited with code {status}"),
             (None, None) => "ended without an exit status".to_string(),
         };
+        let early = printable(&String::from_utf8_lossy(&self.early_stderr));
         match self.stderr_text() {
-            text if text.is_empty() => format!("remote rsync {end}"),
-            text => format!("remote rsync {end}: {text}"),
+            text if !text.is_empty() => format!("remote rsync {end}: {text}"),
+            _ if early.is_empty() => format!("remote rsync {end}"),
+            _ => format!("remote rsync {end} (the server wrote before rsync answered: {early})"),
         }
     }
 }
