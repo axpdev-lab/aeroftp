@@ -3132,7 +3132,7 @@ export const s3OptionsForEdit = (
     // so the form takes the region the endpoint names, the one the profile
     // signs with (resolveProfileS3Location).
     if (provider.id === 'linode-object-storage' && options.endpoint) {
-        const named = s3RegionFromPresetHost(options.endpoint);
+        const named = regionFromS3Endpoint(provider.id, options.endpoint);
         if (named && named !== options.region) options = { ...options, region: named };
     }
     return options;

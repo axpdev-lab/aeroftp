@@ -346,4 +346,25 @@ describe('s3OptionsForEdit on an Akamai profile imported by 4.3.1', () => {
         const proxy = { region: 'us-east-1', endpoint: 'https://s3.example.com' };
         expect(s3OptionsForEdit('linode-object-storage', proxy, '')).toEqual(proxy);
     });
+
+    it("keeps the stored region next to another service's endpoint", () => {
+        // That host names a region of its own service, which is neither an
+        // entry of this menu nor the region this profile signs with.
+        const foreign = { region: 'us-ord-10', endpoint: 'https://s3.eu-central-2.wasabisys.com' };
+        expect(s3OptionsForEdit('linode-object-storage', foreign, '')).toEqual(foreign);
+    });
+});
+
+describe('s3OptionsForEdit on an imported Cloudflare R2 profile', () => {
+    it('recovers the account id and the jurisdiction and keeps the endpoint on every reopening', () => {
+        const endpoint = 'https://abc.eu.r2.cloudflarestorage.com';
+        const shown = s3OptionsForEdit('cloudflare-r2', { bucket: 'b', endpoint }, '');
+        expect(shown).toMatchObject({ bucket: 'b', accountId: 'abc', jurisdiction: 'eu', endpoint });
+        expect(s3OptionsForEdit('cloudflare-r2', shown, '')).toEqual(shown);
+    });
+
+    it('does not replace an account id or a jurisdiction the profile states', () => {
+        const saved = { accountId: 'mine', jurisdiction: 'fedramp', endpoint: 'https://abc.eu.r2.cloudflarestorage.com' };
+        expect(s3OptionsForEdit('cloudflare-r2', saved, '')).toMatchObject(saved);
+    });
 });

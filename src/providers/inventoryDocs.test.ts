@@ -16,6 +16,7 @@ import metainfoRaw from '../../app.aeroftp.AeroFTP.metainfo.xml?raw';
 describe('published figures match docs/PROVIDER-INVENTORY.json', () => {
     const inventory = JSON.parse(inventoryRaw) as {
         counts: { presets: number; providers: number; connection_methods: number };
+        presets_by_category: Record<string, string[]>;
     };
     const presets = inventory.counts.presets;
     const providers = inventory.counts.providers;
@@ -31,6 +32,17 @@ describe('published figures match docs/PROVIDER-INVENTORY.json', () => {
 
     it('docs/PROTOCOL-FEATURES.md quotes the preset count', () => {
         expect(protocolFeaturesRaw).toContain(`**${presets} pre-configured presets**`);
+    });
+
+    it.each([
+        ['s3', 'S3-compatible ('],
+        ['webdav', 'WebDAV-compatible ('],
+        ['ftp', 'FTP, FTPS and SFTP ('],
+    ])('docs/PROTOCOL-FEATURES.md names every %s preset it counts', (category, opening) => {
+        const line = protocolFeaturesRaw.split('\n').find(l => l.includes('pre-configured presets**')) ?? '';
+        const names = line.split(opening)[1]?.split(')')[0].split(', ') ?? [];
+        expect(names).toHaveLength(inventory.presets_by_category[category].length);
+        expect(new Set(names).size).toBe(names.length);
     });
 
     it('docs/PROVIDERS.md quotes the providers caption', () => {
