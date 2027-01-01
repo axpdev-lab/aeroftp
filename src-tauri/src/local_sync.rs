@@ -141,7 +141,9 @@ fn push_entry(report: &mut LocalSyncReport, entry: LocalSyncEntry) {
 async fn copy_file_with_global_bandwidth(src: &Path, temp: &Path) -> std::io::Result<u64> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let permissions = tokio::fs::metadata(src).await?.permissions();
+    let src_meta = tokio::fs::metadata(src).await?;
+    let permissions = src_meta.permissions();
+    let modified = src_meta.modified().ok();
     let mut input = tokio::fs::File::open(src).await?;
     let mut output = tokio::fs::OpenOptions::new()
         .write(true)
@@ -165,6 +167,12 @@ async fn copy_file_with_global_bandwidth(src: &Path, temp: &Path) -> std::io::Re
     }
     output.flush().await?;
     drop(output);
+    // Restore source mtime before applying permissions (so read-only source
+    // modes do not block utimensat) and before rename so SizeAndMtime / Full
+    // verification passes when delta falls back to classic copy.
+    if let Some(modified) = modified {
+        filetime::set_file_mtime(temp, filetime::FileTime::from_system_time(modified))?;
+    }
     tokio::fs::set_permissions(temp, permissions).await?;
     Ok(copied)
 }
@@ -606,5 +614,40 @@ mod tests {
     fn an_invalid_exclude_is_an_error_for_the_dialog() {
         let err = crate::sync::compile_excludes(&["a[b".to_string()]).unwrap_err();
         assert!(err.contains("invalid exclude pattern 'a[b'"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_copy_preserves_source_mtime_for_size_and_mtime_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.bin");
+        let dst = dir.path().join("dst.bin");
+        std::fs::write(&src, b"older payload").unwrap();
+        std::fs::write(&dst, b"previous destination").unwrap();
+
+        // Give the source a timestamp two hours in the past (well outside
+        // ModifyWindow::default()), then copy through the classic fallback
+        // and run the exact post-copy SizeAndMtime verifier used by
+        // `local_sync_run`.
+        let old_mtime = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        filetime::set_file_mtime(&src, filetime::FileTime::from_system_time(old_mtime)).unwrap();
+        let expected_mtime = std::fs::metadata(&src)
+            .unwrap()
+            .modified()
+            .ok()
+            .map(<chrono::DateTime<chrono::Utc>>::from);
+
+        copy_into_place(&src, &dst).await.unwrap();
+        let verify = crate::sync::verify_local_file(
+            dst.to_string_lossy().as_ref(),
+            b"older payload".len() as u64,
+            expected_mtime,
+            &VerifyPolicy::SizeAndMtime,
+            None,
+        );
+        assert!(
+            verify.passed,
+            "classic copy fallback must preserve source mtime for SizeAndMtime verification: {:?}",
+            verify.message
+        );
     }
 }

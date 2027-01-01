@@ -939,6 +939,10 @@ pub struct RusshRawStream {
     /// lets russh apply SSH receive-window backpressure. Defaults to
     /// [`EARLY_BYTES`]; overridden in tests to exercise the cap cheaply.
     early_limit: usize,
+    /// True once a `ChannelMsg::Eof` has been buffered in `early`; repeated
+    /// EOF packets from a misbehaving peer are ignored so they cannot grow
+    /// `early` past the byte bound.
+    early_eof: bool,
     /// True after `ChannelMsg::Eof` / `Close` / `None`. Subsequent
     /// `read_bytes` returns `Ok(vec![])` per [`RawByteStream`] contract.
     eof: bool,
@@ -971,6 +975,7 @@ impl RusshRawStream {
             early: VecDeque::new(),
             early_bytes: 0,
             early_limit: EARLY_BYTES,
+            early_eof: false,
             eof: false,
             channel: Some(channel.split()),
             session,
@@ -1061,10 +1066,19 @@ impl RusshRawStream {
                             "russh channel.data: the command ended before it read its input",
                         );
                     }
-                    Some(message @ (ChannelMsg::Data { .. } | ChannelMsg::Eof)) => {
+                    Some(message @ ChannelMsg::Data { .. }) => {
                         self.early_bytes =
                             self.early_bytes.saturating_add(early_entry_bytes(&message));
                         self.early.push_back(message);
+                    }
+                    Some(ChannelMsg::Eof) => {
+                        // Buffer at most one EOF marker; repeated SSH_MSG_CHANNEL_EOF
+                        // packets carry no new state and must not grow `early` without
+                        // bound while `early_entry_bytes` keeps EOF at cost 0.
+                        if !self.early_eof {
+                            self.early_eof = true;
+                            self.early.push_back(ChannelMsg::Eof);
+                        }
                     }
                     // Nothing the reader would use.
                     Some(_) => {}
@@ -1089,8 +1103,9 @@ const EARLY_BYTES: usize = 2 * DELTA_SSH_CHANNEL_WINDOW as usize;
 
 /// Accounted byte footprint of one `early` entry. `Data` counts its payload
 /// plus the `ChannelMsg` slot so many tiny packets cannot grow the deque
-/// without bound; `Eof` is a single trailing marker and costs 0 so it never
-/// prevents polling the `Close` that follows it.
+/// without bound; `Eof` costs 0 because `write_piece` deduplicates repeated
+/// EOF packets via `early_eof`, so at most one marker enters `early` and it
+/// never prevents polling the `Close` that follows it.
 fn early_entry_bytes(message: &ChannelMsg) -> usize {
     match message {
         ChannelMsg::Data { data } => data.len().saturating_add(std::mem::size_of::<ChannelMsg>()),
@@ -3788,5 +3803,92 @@ mod tests {
         // for write room instead of erroring; unread pieces stay in russh's
         // channel queue and are drained in order by `read_bytes`.
         run_speaks_much_then_reads(80, Some(128)).await;
+    }
+
+    struct FloodsEofThenCloses {
+        eofs: usize,
+    }
+
+    impl russh::server::Handler for FloodsEofThenCloses {
+        type Error = russh::Error;
+
+        async fn auth_password(
+            &mut self,
+            _user: &str,
+            _password: &str,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _channel: Channel<russh::server::Msg>,
+            reply: russh::server::ChannelOpenHandle,
+            _session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn exec_request(
+            &mut self,
+            channel: russh::ChannelId,
+            _data: &[u8],
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            session.channel_success(channel)?;
+            for _ in 0..self.eofs {
+                session.eof(channel)?;
+            }
+            session.close(channel)
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_eofs_while_write_is_blocked_buffer_at_most_one_and_still_observe_close() {
+        let host_key =
+            russh::keys::PrivateKey::random(&mut rand_010::rng(), Algorithm::Ed25519).unwrap();
+        let config = Arc::new({
+            let mut config = russh::server::Config::default();
+            config.keys = vec![host_key];
+            config.window_size = 0;
+            config
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let session =
+                russh::server::run_stream(config, stream, FloodsEofThenCloses { eofs: 200 }).await;
+            let _ = session.expect("ssh session").await;
+        });
+
+        let transport = RusshSessionTransport::connect(SshTransportConfig {
+            port,
+            auth_password: Some(SecretString::from("any".to_string())),
+            io_timeout_ms: 30_000,
+            ..dummy_config()
+        })
+        .await
+        .expect("login");
+        let mut stream = transport
+            .open_raw_channel(dummy_config().probe_request)
+            .await
+            .unwrap();
+        let err = tokio::time::timeout(REFUSAL_LIMIT, stream.write_bytes(&[7; 1000]))
+            .await
+            .expect("write must observe Close after repeated EOFs")
+            .expect_err("write must fail on closed channel");
+        assert_eq!(err.kind, AerorsyncErrorKind::TransportFailure, "{err}");
+        assert!(err.detail.contains("the command ended"), "{err}");
+        let eof_count = stream
+            .early
+            .iter()
+            .filter(|m| matches!(m, ChannelMsg::Eof))
+            .count();
+        assert_eq!(
+            eof_count, 1,
+            "repeated EOFs must be deduplicated to at most one entry in early"
+        );
     }
 }

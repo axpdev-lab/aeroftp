@@ -791,6 +791,23 @@ async fn write_atomic_chunked_core(
         }
         Err(e) => return Err(WriteAtomicError::PreOpen(e)),
     };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // Enforce exact 0o600 on the opened fd so an owner-masking umask
+        // (e.g. 0277) cannot strip owner bits from the documented default.
+        if let Err(e) = file
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .await
+        {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path).await;
+            return Err(WriteAtomicError::PostOpen {
+                stage: "chmod",
+                source: e,
+            });
+        }
+    }
 
     let write_result = async {
         let mut offset = 0usize;
@@ -1013,8 +1030,22 @@ impl StreamingAtomicWriter {
                 cap_std::fs::OpenOptionsExt::mode(&mut options, 0o600);
                 match held.open_with(&temp_name, &options) {
                     Ok(file) => {
+                        let std_file = file.into_std();
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            // Enforce exact 0o600 on the opened fd so an
+                            // owner-masking umask cannot strip owner bits.
+                            if let Err(e) =
+                                std_file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                            {
+                                drop(std_file);
+                                let _ = held.remove_file(&temp_name);
+                                return Err(e);
+                            }
+                        }
                         let claimed = ClaimedFile {
-                            file: Some(tokio::fs::File::from_std(file.into_std())),
+                            file: Some(tokio::fs::File::from_std(std_file)),
                             locked: false,
                             remove_on_drop: Some(TempRemoval {
                                 dir: std::sync::Arc::clone(&held),
@@ -2604,6 +2635,9 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
+        // Ensure the temp directory itself stays writable even when the test
+        // process runs under an owner-masking umask (e.g. 0277).
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let target = dir.path().join("secret.bin");
 
         // Fresh StreamingAtomicWriter::new creates its temp with mode 0600.

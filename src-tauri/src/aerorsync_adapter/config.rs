@@ -135,6 +135,7 @@ mod tests {
             .expect("from_rsync_config should accept SshKey method with both materials");
         assert_eq!(transport.ssh_config().host, "example.invalid");
         assert_eq!(transport.ssh_config().port, 2222);
+        assert_eq!(transport.ssh_config().connect_timeout_ms, 30_000);
         assert_eq!(transport.ssh_config().private_key_path, key_path);
         let propagated = transport
             .ssh_config()

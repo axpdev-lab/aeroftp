@@ -61728,6 +61728,18 @@ fn is_local_to_local_sync(
     looks_local(src_arg) && looks_local(dst_arg)
 }
 
+/// Plain copy that gives `dst` the time `src` had before the copy started. Read
+/// afterwards, the time of an edit made meanwhile would land on the old content,
+/// and a later size and time comparison would call the two files equal.
+fn copy_keeping_mtime(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<u64> {
+    let modified = std::fs::metadata(src).and_then(|m| m.modified()).ok();
+    let copied = std::fs::copy(src, dst)?;
+    if let Some(modified) = modified {
+        let _ = filetime::set_file_mtime(dst, filetime::FileTime::from_system_time(modified));
+    }
+    Ok(copied)
+}
+
 /// Z.2.2: mirror a local source tree to a local destination tree. Files
 /// above the delta threshold go through `LocalDeltaTransport` (when the
 /// `aerorsync` feature is compiled and `--no-local-delta` is not set);
@@ -61932,7 +61944,7 @@ async fn cmd_sync_local_to_local(
         }
 
         if !used_delta {
-            match std::fs::copy(&src, &dst) {
+            match copy_keeping_mtime(&src, &dst) {
                 Ok(n) => {
                     total_bytes_on_wire = total_bytes_on_wire.saturating_add(n);
                 }
@@ -106218,6 +106230,32 @@ mod tests {
         assert!(!is_local_to_local_sync(false, a, None, b, "/2026"));
         assert!(is_local_to_local_sync(true, a, None, b, "/2026"));
         assert!(!is_local_to_local_sync(false, a, Some("NAS"), b, "/"));
+    }
+
+    #[test]
+    fn copy_keeping_mtime_preserves_source_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src.bin");
+        let dst = dir.path().join("dst.bin");
+        std::fs::write(&src, b"older cli payload").unwrap();
+
+        let old_mtime = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+        filetime::set_file_mtime(&src, filetime::FileTime::from_system_time(old_mtime)).unwrap();
+        let src_mtime = std::fs::metadata(&src).unwrap().modified().unwrap();
+
+        let copied = copy_keeping_mtime(&src, &dst).unwrap();
+        assert_eq!(copied, b"older cli payload".len() as u64);
+        assert_eq!(std::fs::read(&dst).unwrap(), b"older cli payload");
+
+        let dst_mtime = std::fs::metadata(&dst).unwrap().modified().unwrap();
+        let delta = src_mtime
+            .duration_since(dst_mtime)
+            .or_else(|_| dst_mtime.duration_since(src_mtime))
+            .unwrap();
+        assert!(
+            delta <= std::time::Duration::from_secs(2),
+            "copy_keeping_mtime must preserve source mtime (src={src_mtime:?}, dst={dst_mtime:?}, delta={delta:?})"
+        );
     }
 
     #[test]
