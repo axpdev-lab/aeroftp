@@ -7919,4 +7919,216 @@ mod tests {
         assert_eq!(mtime(&child), 2_000_000);
         std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
+
+    /// Reproduces the `drive_download_tree` hang when a remote sender streams
+    /// more than the real 16 MiB `EARLY_BYTES` cap (e.g. a huge incremental
+    /// directory segment) while the client is blocked writing signatures for a
+    /// local baseline in `send_tree_file_request`, and the remote then closes
+    /// the channel without ever granting write room.
+    #[tokio::test]
+    async fn drive_download_tree_observes_channel_close_past_early_bytes_cap() {
+        use crate::aerorsync::engine_adapter::CurrentDeltaSyncBridge;
+        use crate::aerorsync::russh_session_transport::RusshSessionTransport;
+        use crate::aerorsync::ssh_transport::{SshHostKeyPolicy, SshTransportConfig};
+        use crate::aerorsync::transport::RemoteExecRequest;
+        use secrecy::SecretString;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        struct FloodsLookaheadThenCloses {
+            initial_bytes: Vec<u8>,
+            flood_bytes: usize,
+            channel: Option<russh::Channel<russh::server::Msg>>,
+            flood_started: Arc<AtomicBool>,
+            flood_sent: Arc<AtomicUsize>,
+        }
+
+        impl russh::server::Handler for FloodsLookaheadThenCloses {
+            type Error = russh::Error;
+
+            async fn auth_password(
+                &mut self,
+                _user: &str,
+                _password: &str,
+            ) -> Result<russh::server::Auth, Self::Error> {
+                Ok(russh::server::Auth::Accept)
+            }
+
+            async fn channel_open_session(
+                &mut self,
+                channel: russh::Channel<russh::server::Msg>,
+                reply: russh::server::ChannelOpenHandle,
+                _session: &mut russh::server::Session,
+            ) -> Result<(), Self::Error> {
+                // Keep the server channel alive so russh does not auto-adjust
+                // the receive window once our task stops reading.
+                self.channel = Some(channel);
+                reply.accept().await;
+                Ok(())
+            }
+
+            async fn exec_request(
+                &mut self,
+                channel: russh::ChannelId,
+                _data: &[u8],
+                session: &mut russh::server::Session,
+            ) -> Result<(), Self::Error> {
+                session.channel_success(channel)?;
+                session.data(channel, self.initial_bytes.clone())?;
+                let mut srv_channel = self.channel.take().expect("opened channel");
+                let handle = session.handle();
+                let flood_bytes = self.flood_bytes;
+                let flood_started = Arc::clone(&self.flood_started);
+                let flood_sent = Arc::clone(&self.flood_sent);
+                tokio::spawn(async move {
+                    // Drain only until the client enters `send_tree_file_request`
+                    // (preamble + 4-byte filter mux frame < 100 B). Then keep
+                    // `srv_channel` alive without calling `wait()` so the
+                    // server's 512-byte receive window stays closed forever.
+                    let mut received = 0usize;
+                    while received < 100 {
+                        match srv_channel.wait().await {
+                            Some(russh::ChannelMsg::Data { data }) => received += data.len(),
+                            Some(_) => continue,
+                            None => return,
+                        }
+                    }
+                    flood_started.store(true, Ordering::SeqCst);
+                    let chunk = vec![b'z'; 64 * 1024];
+                    let mut sent = 0usize;
+                    while sent < flood_bytes {
+                        if handle.data(channel, chunk.clone()).await.is_err() {
+                            break;
+                        }
+                        sent += chunk.len();
+                        flood_sent.store(sent, Ordering::SeqCst);
+                    }
+                    let _ = handle.eof(channel).await;
+                    let _ = handle.close(channel).await;
+                    drop(srv_channel);
+                });
+                Ok(())
+            }
+        }
+
+        // Build server preamble + initial dir_flist (`CF_INC_RECURSE`, Product
+        // flags: `-c` sets `always_checksum = true`, no uid/gid lists)
+        // containing `.` and `big.bin`.
+        let mut o = opts();
+        o.always_checksum = true;
+        o.preserve_uid = false;
+        o.preserve_gid = false;
+        o.preserve_devices = false;
+        o.preserve_specials = false;
+        let mut dot = sample_entry(".");
+        dot.mode = 0o040_755;
+        dot.size = 0;
+        let mut big = sample_entry("big.bin");
+        big.size = 256 * 1024;
+        big.checksum = vec![0u8; 16];
+        let mut codec = FileListCodecState::new();
+        let mut flist = encode_file_list_entry(&dot, &o, &mut codec);
+        flist.extend_from_slice(&encode_file_list_entry(&big, &o, &mut codec));
+        flist.extend_from_slice(&encode_file_list_terminator(&o));
+
+        let mut initial_bytes = encode_server_preamble(&ServerPreamble {
+            protocol_version: 31,
+            compat_flags: 0x80 | CF_INC_RECURSE,
+            checksum_algos: "xxh128".to_string(),
+            compression_algos: "none".to_string(),
+            checksum_seed: 0x1234_5678,
+            consumed: 0,
+        });
+        initial_bytes.extend_from_slice(&mux_frame(&flist));
+
+        // Local destination already has a 256 KiB basis for `big.bin`, so
+        // `send_tree_file_request` writes ~5 KiB of block signatures (> the
+        // server's 512-byte receive window) and blocks in `write_piece`.
+        let dest_dir = tempfile::tempdir().unwrap();
+        std::fs::write(dest_dir.path().join("big.bin"), vec![0x42u8; 256 * 1024]).unwrap();
+
+        let host_key =
+            russh::keys::PrivateKey::random(&mut rand_010::rng(), russh::keys::Algorithm::Ed25519)
+                .unwrap();
+        let server_cfg = Arc::new({
+            let mut cfg = russh::server::Config::default();
+            cfg.keys = vec![host_key];
+            cfg.window_size = 512;
+            cfg
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Exceed the real 16 MiB `EARLY_BYTES` cap (2 * 8 MiB channel window).
+        let flood_bytes = 16 * 1024 * 1024 + 128 * 1024;
+        let flood_started = Arc::new(AtomicBool::new(false));
+        let flood_started_srv = Arc::clone(&flood_started);
+        let flood_sent = Arc::new(AtomicUsize::new(0));
+        let flood_sent_srv = Arc::clone(&flood_sent);
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let session = russh::server::run_stream(
+                server_cfg,
+                stream,
+                FloodsLookaheadThenCloses {
+                    initial_bytes,
+                    flood_bytes,
+                    channel: None,
+                    flood_started: flood_started_srv,
+                    flood_sent: flood_sent_srv,
+                },
+            )
+            .await;
+            let _ = session.expect("ssh session").await;
+        });
+
+        let transport = RusshSessionTransport::connect(SshTransportConfig {
+            host: "127.0.0.1".into(),
+            port,
+            username: "test".into(),
+            private_key_path: std::path::PathBuf::from("/dev/null"),
+            connect_timeout_ms: 5_000,
+            io_timeout_ms: 30_000,
+            worker_idle_poll_ms: 250,
+            max_frame_size: 1 << 20,
+            host_key_policy: SshHostKeyPolicy::AcceptAny,
+            probe_request: RemoteExecRequest {
+                program: "rsync".into(),
+                args: vec!["--version".into()],
+                environment: Vec::new(),
+            },
+            auth_password: Some(SecretString::from("any".to_string())),
+            auth_agent: false,
+            pinned_private_key: None,
+            pinned_password: false,
+        })
+        .await
+        .expect("login");
+
+        let mut driver = AerorsyncDriver::new(transport, CancelHandle::inert());
+        let err = tokio::time::timeout(
+            Duration::from_secs(10),
+            driver.drive_download_tree(
+                RemoteCommandSpec::download("/remote/tree/"),
+                dest_dir.path(),
+                TreeDownloadOptions::default(),
+                &CurrentDeltaSyncBridge::new(),
+                &mut CollectingSink::default(),
+            ),
+        )
+        .await
+        .expect("drive_download_tree must not hang when peer closes after >16 MiB unread output")
+        .expect_err("closed channel without write room must fail");
+        assert!(
+            flood_started.load(Ordering::SeqCst),
+            "server must have flooded past the 16 MiB EARLY_BYTES cap"
+        );
+        assert!(
+            flood_sent.load(Ordering::SeqCst) >= flood_bytes,
+            "server must have sent all >16 MiB before closing, sent {}",
+            flood_sent.load(Ordering::SeqCst)
+        );
+        assert_eq!(err.kind, AerorsyncErrorKind::TransportFailure, "{err}");
+        assert!(err.detail.contains("the command ended"), "{err}");
+    }
 }
