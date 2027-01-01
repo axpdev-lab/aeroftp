@@ -5,10 +5,10 @@ import type { CompareResult, CompareResultEntry } from '../../utils/compareEndpo
 import type { PresetPlan } from '../../utils/syncPresets';
 import type { ProviderType, RetryPolicy, SyncJournal } from '../../types';
 
-export type AeroSyncToolTab = 'templates' | 'multiPath' | 'rollback' | 'history' | 'scheduler';
+export type AeroSyncToolTab = 'templates' | 'rollback' | 'history';
 export type AeroSyncTab = 'compare' | 'plan' | 'sync' | AeroSyncToolTab;
 
-export const AERO_SYNC_TOOL_TABS: readonly AeroSyncToolTab[] = ['templates', 'multiPath', 'rollback', 'history', 'scheduler'];
+export const AERO_SYNC_TOOL_TABS: readonly AeroSyncToolTab[] = ['templates', 'rollback', 'history'];
 
 export type AeroSyncPairKind = 'local-local' | 'local-remote' | 'remote-local';
 
