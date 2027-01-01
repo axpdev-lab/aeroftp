@@ -255,6 +255,9 @@ pub struct RsyncStats {
     /// Baseline blocks directly reused by the native delta stream.
     /// Crate-private so production UI/API surfaces remain unchanged.
     pub(crate) copy_blocks: u64,
+    /// How it is known that an upload of the native transport arrived:
+    /// `"confirmed"` by the receiving rsync, or from its `"exit-status"`.
+    pub upload_proof: Option<&'static str>,
     /// Warnings collected during transfer (non-fatal). Empty on a clean run.
     /// `pub(crate)` because entries may contain remote file paths and must
     /// not flow to logs, UI, or MCP responses without sanitization.
@@ -278,6 +281,10 @@ pub enum RsyncError {
     SpawnFailed(String),
     /// Local rsync exited non-zero.
     TransferFailed { exit: i32, stderr: String },
+    /// The native session ran, and the remote rsync did not end well.
+    /// `message` is how it ended, with the server's own text. `sent` is
+    /// whether data of the file had left for it.
+    RemoteEnded { message: String, sent: bool },
     /// Caller needs password auth but Fase 1 is key-only.
     PasswordAuthUnsupported,
     /// Password auth was selected but no usable password was supplied.
@@ -315,6 +322,7 @@ impl std::fmt::Display for RsyncError {
             Self::TransferFailed { exit, stderr } => {
                 write!(f, "rsync exit {}: {}", exit, stderr.trim())
             }
+            Self::RemoteEnded { message, .. } => write!(f, "{message}"),
             Self::PasswordAuthUnsupported => {
                 write!(f, "password-based SSH auth is not implemented yet")
             }

@@ -709,6 +709,13 @@ pub struct DeltaTransferStats {
     /// didn't compute one (tiny or empty transfer): the directory-wide
     /// average in [`DeltaSavingsSummary`] is recomputed independently.
     pub speedup: f64,
+    /// How it is known that an upload arrived
+    /// ([`crate::rsync_over_ssh::RsyncStats::upload_proof`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_proof: Option<String>,
+    /// What went wrong without failing the transfer, ready to be shown.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Aggregate savings across a single sync run. `None` (never initialised)
@@ -757,6 +764,8 @@ impl DeltaTransferStats {
             bytes_received: stats.bytes_received,
             total_size: stats.total_size,
             speedup: stats.speedup,
+            upload_proof: stats.upload_proof.map(str::to_string),
+            warnings: crate::delta_sync_rsync::shown_warnings(stats),
         }
     }
 
@@ -2957,9 +2966,8 @@ pub(crate) async fn perform_download(
         if let Some(batch) = delta_batch.as_deref_mut() {
             authorize_sync_io!(transfer.local_access, local_root, transfer.rel);
             let local_path_buf = std::path::PathBuf::from(&local_path);
-            let result = crate::delta_sync_rsync::try_delta_transfer_with_batch(
+            let result = crate::delta_sync_rsync::try_delta_download_with_batch(
                 batch,
-                crate::delta_sync_rsync::SyncDirection::Download,
                 &local_path_buf,
                 &remote_path,
             )
@@ -12838,6 +12846,8 @@ mod tests {
                 bytes_received: 0,
                 total_size: total,
                 speedup,
+                upload_proof: None,
+                warnings: vec![],
             }),
             fallback_reason: None,
             ec_status: None,
@@ -12852,6 +12862,8 @@ mod tests {
                 bytes_received,
                 total_size: total,
                 speedup,
+                upload_proof: None,
+                warnings: vec![],
             }),
             fallback_reason: None,
             ec_status: None,

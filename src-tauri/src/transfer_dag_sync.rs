@@ -3997,6 +3997,8 @@ mod tests {
                 bytes_received: 40,
                 total_size: 1_000,
                 speedup: 8.0,
+                upload_proof: None,
+                warnings: vec![],
             }),
             fallback_reason: None,
             ec_status: None,
@@ -4018,6 +4020,8 @@ mod tests {
                 bytes_received: 130,
                 total_size: 1_000,
                 speedup: 7.0,
+                upload_proof: None,
+                warnings: vec![],
             }),
             fallback_reason: None,
             ec_status: None,
@@ -5072,6 +5076,7 @@ mod tests {
                     speedup: 1.0,
                     duration_ms: 1,
                     copy_blocks: 0,
+                    upload_proof: None,
                     warnings: vec![],
                 })
             }

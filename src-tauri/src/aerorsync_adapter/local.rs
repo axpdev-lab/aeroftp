@@ -38,6 +38,7 @@ fn local_report_to_rsync_stats(report: TransferReport) -> RsyncStats {
         speedup,
         duration_ms: report.duration_ms,
         copy_blocks: report.session.copy_blocks,
+        upload_proof: None,
         warnings: report.warnings,
     }
 }
@@ -61,6 +62,10 @@ fn local_error_to_rsync(err: TransferError) -> RsyncError {
         TransferError::Native { error, committed } => RsyncError::HardRejection(format!(
             "local delta reported a native error ({:?}, committed={}): {}",
             error.kind, committed, error.detail
+        )),
+        TransferError::Unconfirmed { error } => RsyncError::HardRejection(format!(
+            "local delta reported the end of a remote command: {}",
+            error.detail
         )),
     }
 }

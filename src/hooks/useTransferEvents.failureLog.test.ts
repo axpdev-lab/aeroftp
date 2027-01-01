@@ -603,3 +603,24 @@ describe('transfer.resumeConnectConfirm plural', () => {
         expect(tr.resumeConnectConfirm_many).toContain('{count}');
     });
 });
+
+describe('a transfer that arrived although the server reported a problem', () => {
+    it.each(['upload', 'download'])('shows the words of the server on the finished %s', async (direction) => {
+        const { entries } = await mount('/srv', '/home/u');
+        const transfer = { transfer_id: 'd1', filename: 'a.bin', direction };
+        const delta_stats = { bytes_sent: 1, total_size: 2, speedup: 2 };
+        await emit({ ...transfer, event_type: 'start' });
+        const warning = 'remote rsync exited with code 23: Permission denied (13)';
+        await emit({
+            ...transfer, event_type: 'complete', message: '(3.0 MB via delta)',
+            delta_stats: { ...delta_stats, warnings: [warning, 'second'] },
+        });
+        expect(entries[0].status).toBe('success');
+        expect(entries[0].message).toContain('(3.0 MB via delta)');
+        expect(entries[0].message.endsWith(`; ${warning}; second`)).toBe(true);
+
+        await emit({ ...transfer, transfer_id: 'd2', event_type: 'start' });
+        await emit({ ...transfer, transfer_id: 'd2', event_type: 'complete', message: '(3.0 MB via delta)', delta_stats });
+        expect(entries[1].message.endsWith('(3.0 MB via delta)')).toBe(true);
+    });
+});

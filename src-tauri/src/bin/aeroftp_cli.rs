@@ -6546,6 +6546,10 @@ struct CliSyncResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ec_sidecar_delete_failed: Option<u32>,
     errors: Vec<String>,
+    /// Files that arrived although the server reported a problem. Emitted only
+    /// when there is one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
     elapsed_secs: f64,
     /// Per-file execution plan. Populated in `--dry-run` so agents can pilot
     /// sync without having to parse the text-verbose output. Empty on real
@@ -7960,6 +7964,24 @@ impl Drop for RedactErrorsGuard {
 
 fn redacting_errors() -> bool {
     REDACT_ERRORS.load(Ordering::Relaxed) > 0
+}
+
+/// What to try when the server refused an upload sent by delta: rsync needs to
+/// create a file beside the destination, an ordinary upload does not.
+fn without_delta_hint(delta_refused: bool) -> &'static str {
+    if delta_refused {
+        " (an upload without --delta may go through)"
+    } else {
+        ""
+    }
+}
+
+/// Say on stderr, in every output format, what went wrong without failing the
+/// command.
+fn print_warnings(warnings: &[String]) {
+    for warning in warnings {
+        eprintln!("Warning: {warning}");
+    }
 }
 
 fn print_error(format: OutputFormat, msg: &str, code: i32) {
@@ -40155,6 +40177,8 @@ async fn cmd_get(
                     .map(|s| s.bytes_sent + s.bytes_received)
                     .unwrap_or(0);
                 let speedup = result.stats.as_ref().map(|s| s.speedup).unwrap_or(0.0);
+                let warnings = result.warnings();
+                print_warnings(&warnings);
                 match format {
                     OutputFormat::Text => {
                         if !cli.quiet {
@@ -40170,7 +40194,7 @@ async fn cmd_get(
                         }
                     }
                     OutputFormat::Json => {
-                        print_json(&serde_json::json!({
+                        let mut done = serde_json::json!({
                             "status": "ok",
                             "operation": "download",
                             "path": remote,
@@ -40179,7 +40203,11 @@ async fn cmd_get(
                             "delta": true,
                             "delta_speedup": speedup,
                             "elapsed_secs": elapsed.as_secs_f64(),
-                        }));
+                        });
+                        if !warnings.is_empty() {
+                            done["warnings"] = warnings.into();
+                        }
+                        print_json(&done);
                     }
                 }
                 let _ = provider.disconnect().await;
@@ -42044,6 +42072,7 @@ async fn cmd_get_recursive(
                 ec_sidecar_deleted: None,
                 ec_sidecar_delete_failed: None,
                 errors,
+                warnings: vec![],
                 elapsed_secs: elapsed.as_secs_f64(),
                 plan: Vec::new(),
                 skipped_links: Vec::new(),
@@ -42455,6 +42484,7 @@ async fn cmd_get_glob(
                 ec_sidecar_deleted: None,
                 ec_sidecar_delete_failed: None,
                 errors,
+                warnings: vec![],
                 elapsed_secs: elapsed.as_secs_f64(),
                 plan: Vec::new(),
                 skipped_links: Vec::new(),
@@ -42897,7 +42927,8 @@ async fn cmd_put(
         };
         if let Some(result) = delta_outcome {
             if let Some(hard) = result.hard_error {
-                print_error(format, &format!("delta upload hard error: {hard}"), 4);
+                let hint = without_delta_hint(result.delta_refused);
+                print_error(format, &format!("delta upload hard error: {hard}{hint}"), 4);
                 let _ = provider.disconnect().await;
                 return 4;
             }
@@ -42913,6 +42944,8 @@ async fn cmd_put(
                     .map(|s| s.bytes_sent + s.bytes_received)
                     .unwrap_or(0);
                 let speedup = result.stats.as_ref().map(|s| s.speedup).unwrap_or(0.0);
+                let warnings = result.warnings();
+                print_warnings(&warnings);
                 match format {
                     OutputFormat::Text => {
                         if !cli.quiet {
@@ -42929,7 +42962,7 @@ async fn cmd_put(
                         }
                     }
                     OutputFormat::Json => {
-                        print_json(&serde_json::json!({
+                        let mut done = serde_json::json!({
                             "status": "ok",
                             "operation": "upload",
                             "path": remote_path,
@@ -42939,7 +42972,14 @@ async fn cmd_put(
                             "delta_speedup": speedup,
                             "elapsed_secs": elapsed.as_secs_f64(),
                             "suggested_next_command": suggest_stat_followup(cli, remote_path),
-                        }));
+                        });
+                        if let Some(proof) = result.stats.as_ref().and_then(|s| s.upload_proof) {
+                            done["upload_proof"] = proof.into();
+                        }
+                        if !warnings.is_empty() {
+                            done["warnings"] = warnings.into();
+                        }
+                        print_json(&done);
                     }
                 }
                 apply_remote_access(provider.as_mut(), remote_path, false, access, cli).await;
@@ -43620,6 +43660,7 @@ async fn cmd_put_recursive(
                 ec_sidecar_deleted: None,
                 ec_sidecar_delete_failed: None,
                 errors,
+                warnings: vec![],
                 elapsed_secs: elapsed.as_secs_f64(),
                 plan: Vec::new(),
                 skipped_links: Vec::new(),
@@ -65125,6 +65166,7 @@ async fn cmd_sync(
                         0,
                     ),
                     errors: immutable_refusals.clone(),
+                    warnings: vec![],
                     elapsed_secs: start.elapsed().as_secs_f64(),
                     plan,
                     skipped_links: reported_links.clone(),
@@ -65217,6 +65259,8 @@ async fn cmd_sync(
     let mut downloaded: u32 = 0;
     let mut deleted: u32 = 0;
     let mut errors: Vec<String> = immutable_refusals;
+    // Files that arrived although the server reported a problem.
+    let mut warnings: Vec<String> = Vec::new();
     errors.append(&mut kept_since_first);
     // What each download left on disk, read when it completed (relative
     // path): the bisync snapshot records that, not the file as it is when
@@ -65361,8 +65405,11 @@ async fn cmd_sync(
                     .await;
                     if res.used_delta {
                         uploaded += 1;
+                        let told = res.warnings().into_iter();
+                        warnings.extend(told.map(|warning| format!("upload {rel}: {warning}")));
                     } else if let Some(hard) = res.hard_error.as_ref() {
-                        errors.push(format!("upload {}: hard rejection: {}", rel, hard));
+                        let hint = without_delta_hint(res.delta_refused);
+                        errors.push(format!("upload {rel}: hard rejection: {hard}{hint}"));
                         if ftp_client_gui_lib::rsync_over_ssh::is_login_refusal(hard) {
                             login_refused = Some(hard.clone());
                         }
@@ -65719,7 +65766,7 @@ async fn cmd_sync(
 
     // G91: mirror of the upload batch above, for the download leg. The delta
     // engine has always routed both directions
-    // (`try_delta_transfer_with_batch` dispatches `SyncDirection::Download` to
+    // (`try_delta_download_with_batch` goes to
     // `DeltaBatch::download`, which `AerorsyncBatch` implements with the same
     // retry budget as its upload twin), but only the upload phase ever called
     // it: `sync --delta --direction download` therefore moved whole files
@@ -65747,7 +65794,7 @@ async fn cmd_sync(
     if use_aerorsync_batch && !error_correction_enabled && !leftover_download_jobs.is_empty() {
         use ftp_client_gui_lib::delta_sync_rsync::{
             download_metadata_policy, open_delta_batch, owed_without_delta,
-            try_delta_transfer_with_batch, with_download_policy, SyncDirection as DeltaDir,
+            try_delta_download_with_batch, with_download_policy,
         };
         let policy = download_metadata_policy(provider.as_mut());
         let needs_base = policy.is_none();
@@ -65826,17 +65873,15 @@ async fn cmd_sync(
                             continue;
                         }
                         let res = with_download_policy(
-                            try_delta_transfer_with_batch(
-                                batch.as_mut(),
-                                DeltaDir::Download,
-                                local_path,
-                                &remote_path,
-                            )
-                            .await,
+                            try_delta_download_with_batch(batch.as_mut(), local_path, &remote_path)
+                                .await,
                             policy.as_ref(),
                         );
                         if res.used_delta {
                             downloaded += 1;
+                            let told = res.warnings().into_iter();
+                            warnings
+                                .extend(told.map(|warning| format!("download {rel}: {warning}")));
                             if let Some(state) = sync_local_state(&local_path_s) {
                                 landed.insert(rel.clone(), state);
                             }
@@ -66511,6 +66556,7 @@ async fn cmd_sync(
     // source is what let the two answers drift apart at the boundary.
     let hit_max_transfer = session_transfer_exceeded(resolve_max_transfer(cli)) || over_budget > 0;
 
+    print_warnings(&warnings);
     match format {
         OutputFormat::Text => {
             if !cli.quiet {
@@ -66577,6 +66623,7 @@ async fn cmd_sync(
                     ec_counters.sidecar_delete_failed,
                 ),
                 errors: errors.clone(),
+                warnings,
                 elapsed_secs: elapsed.as_secs_f64(),
                 plan: Vec::new(),
                 skipped_links: reported_links.clone(),
@@ -75659,6 +75706,7 @@ async fn cmd_put_glob(
                 ec_sidecar_deleted: None,
                 ec_sidecar_delete_failed: None,
                 errors,
+                warnings: vec![],
                 elapsed_secs: elapsed.as_secs_f64(),
                 plan: Vec::new(),
                 skipped_links: Vec::new(),

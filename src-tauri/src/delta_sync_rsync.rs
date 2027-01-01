@@ -29,6 +29,7 @@
 #![allow(dead_code)]
 
 use crate::delta_transport::DeltaTransport;
+use crate::providers::sftp::{DeltaUploadTarget, SftpProvider};
 use crate::rsync_over_ssh::{RsyncCapability, RsyncError, RsyncStats, DEFAULT_MIN_FILE_SIZE};
 use regex::Regex;
 use std::collections::HashMap;
@@ -112,6 +113,14 @@ fn sanitize_rsync_message(raw: &str) -> String {
     s
 }
 
+/// The warnings of a transfer as they may be shown: redacted, bounded, and on
+/// one line each, whatever the server wrote.
+pub(crate) fn shown_warnings(stats: &RsyncStats) -> Vec<String> {
+    let shown =
+        |warning: &String| sanitize_rsync_message(warning).replace(|c: char| c.is_control(), " ");
+    stats.warnings.iter().map(shown).collect()
+}
+
 /// Direction of the file operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SyncDirection {
@@ -145,6 +154,9 @@ pub struct DeltaSyncResult {
     /// that download through a [`ClassicFallbackStage`], which restores the
     /// metadata before it publishes the file.
     pub fallback_metadata: Option<Arc<dyn crate::delta_transport::ClassicFallbackMetadata>>,
+    /// With `hard_error` on an upload: the server refused what was sent to it
+    /// by delta. An upload without delta may still go through.
+    pub delta_refused: bool,
 }
 
 /// Verdict returned by the preventive eligibility gate.
@@ -171,6 +183,7 @@ impl DeltaSyncResult {
             fallback_reason: None,
             hard_error: None,
             fallback_metadata: None,
+            delta_refused: false,
         }
     }
 
@@ -183,6 +196,7 @@ impl DeltaSyncResult {
             fallback_reason: Some(sanitize_rsync_message(reason.as_ref())),
             hard_error: None,
             fallback_metadata: None,
+            delta_refused: false,
         }
     }
 
@@ -194,6 +208,38 @@ impl DeltaSyncResult {
             fallback_reason: None,
             hard_error: Some(sanitize_rsync_message(reason.as_ref())),
             fallback_metadata: None,
+            delta_refused: false,
+        }
+    }
+
+    /// What a transfer that succeeded has to tell the user all the same.
+    pub fn warnings(&self) -> Vec<String> {
+        self.stats.as_ref().map(shown_warnings).unwrap_or_default()
+    }
+
+    /// The remote rsync did not end well ([`RsyncError::RemoteEnded`]). The one
+    /// place that decides what comes next. An upload is an error once data was
+    /// sent: nothing says what the server did with it. So is a link, whatever
+    /// was sent: the ordinary upload would follow it. The rest may go the
+    /// ordinary way.
+    async fn remote_ended(
+        direction: SyncDirection,
+        local_path: &Path,
+        message: &str,
+        sent: bool,
+    ) -> Self {
+        tracing::warn!("delta {direction:?}: {}", sanitize_rsync_message(message));
+        let what = match direction {
+            SyncDirection::Download => return Self::fallback(message),
+            SyncDirection::Upload => match tokio::fs::symlink_metadata(local_path).await {
+                Ok(meta) if meta.is_symlink() => "symbolic link",
+                _ if sent => "file",
+                _ => return Self::fallback(message),
+            },
+        };
+        Self {
+            delta_refused: true,
+            ..Self::hard_error(format!("the server did not take the {what}: {message}"))
         }
     }
 }
@@ -897,10 +943,11 @@ pub async fn transfer_with_delta(
     let result = match outcome {
         Ok(stats) => {
             tracing::info!(
-                "delta sync {:?} ok: transport={}, remote_version={}, sent={}B, received={}B, speedup={:.2}x, duration={}ms",
+                "delta sync {:?} ok: transport={}, remote_version={}, proof={}, sent={}B, received={}B, speedup={:.2}x, duration={}ms",
                 direction,
                 transport.name(),
                 capability.version,
+                stats.upload_proof.unwrap_or("none"),
                 stats.bytes_sent,
                 stats.bytes_received,
                 stats.speedup,
@@ -929,6 +976,9 @@ pub async fn transfer_with_delta(
             // the transfer outright. The split lives in
             // `hard_rejection_result`.
             Ok(hard_rejection_result(&msg))
+        }
+        Err(RsyncError::RemoteEnded { message, sent }) => {
+            Ok(DeltaSyncResult::remote_ended(direction, local_path, &message, sent).await)
         }
         Err(e) => {
             // TransferFailed, SpawnFailed, Io, Cancelled, VersionTooOld, ProbeFailed →
@@ -1149,8 +1199,8 @@ pub async fn try_delta_transfer_with_progress(
     };
 
     if direction == SyncDirection::Upload {
-        if let Some(refused) = refuse_upload_over_a_link(sftp, local_path, remote_path).await {
-            return Some(refused);
+        if let Some(instead) = kept_off_delta(sftp, local_path, remote_path).await {
+            return Some(instead);
         }
     }
 
@@ -1165,21 +1215,29 @@ pub async fn try_delta_transfer_with_progress(
     .await
 }
 
-/// The fallback of an upload whose destination is, or may be, a link: every
-/// SFTP upload by delta asks here first. A file below the delta threshold is
-/// not asked about, delta refuses it by itself without a request.
-async fn refuse_upload_over_a_link(
-    sftp: &mut crate::providers::sftp::SftpProvider,
+/// What happens instead of an upload by delta when its destination does not
+/// allow one ([`SftpProvider::delta_upload_target`]), `None` when it does:
+/// every SFTP upload by delta asks here first. A file below the delta threshold
+/// is not asked about, delta refuses it by itself without a request.
+async fn kept_off_delta(
+    sftp: &mut SftpProvider,
     local_path: &Path,
     remote_path: &str,
 ) -> Option<DeltaSyncResult> {
-    let local = tokio::fs::symlink_metadata(local_path).await;
-    if local.is_ok_and(|meta| meta.is_file() && meta.len() < DEFAULT_MIN_FILE_SIZE) {
+    let small = |meta: std::fs::Metadata| meta.is_file() && meta.len() < DEFAULT_MIN_FILE_SIZE;
+    if tokio::fs::symlink_metadata(local_path)
+        .await
+        .is_ok_and(small)
+    {
         return None;
     }
-    let reason = sftp.delta_upload_obstacle(remote_path).await?;
-    tracing::info!("delta upload of '{remote_path}' left to the ordinary path: {reason}");
-    Some(DeltaSyncResult::fallback(reason))
+    let (reason, instead) = match sftp.delta_upload_target(remote_path).await {
+        DeltaUploadTarget::Delta => return None,
+        DeltaUploadTarget::Ordinary(reason) => (reason, DeltaSyncResult::fallback(reason)),
+        DeltaUploadTarget::Refused(reason) => (reason, DeltaSyncResult::hard_error(reason)),
+    };
+    tracing::info!("no delta upload of '{remote_path}': {reason}");
+    Some(instead)
 }
 
 /// Preserve the existing result surface without reusing the native envelope
@@ -1211,6 +1269,7 @@ fn s3_delta_result(
             // Executor plan + wire time; excludes HEAD and matcher read.
             duration_ms,
             copy_blocks: copy_parts,
+            upload_proof: None,
             warnings: vec![],
         }),
         Err(error) => match classify_delta_failure(&error) {
@@ -1452,7 +1511,10 @@ pub async fn open_delta_batch_with_transport(
 /// - `batch` was returned by `transport.begin_batch()` and is_noop() is false.
 /// - The caller decides per-file whether to route through this batch
 ///   path or the legacy [`try_delta_transfer`] single-shot path.
-pub async fn try_delta_transfer_with_batch(
+///
+/// [`try_delta_download_with_batch`] and [`try_delta_upload_with_batch`] are
+/// the ways in.
+async fn transfer_with_batch(
     batch: &mut dyn crate::delta_transport::DeltaBatch,
     direction: SyncDirection,
     local_path: &Path,
@@ -1469,8 +1531,9 @@ pub async fn try_delta_transfer_with_batch(
     let result = match outcome {
         Ok(stats) => {
             tracing::info!(
-                "delta batch {:?} ok: sent={}B, received={}B, speedup={:.2}x, duration={}ms",
+                "delta batch {:?} ok: proof={}, sent={}B, received={}B, speedup={:.2}x, duration={}ms",
                 direction,
+                stats.upload_proof.unwrap_or("none"),
                 stats.bytes_sent,
                 stats.bytes_received,
                 stats.speedup,
@@ -1482,6 +1545,9 @@ pub async fn try_delta_transfer_with_batch(
             "file size {size} bytes is below delta threshold {threshold} bytes"
         )),
         Err(RsyncError::HardRejection(msg)) => hard_rejection_result(&msg),
+        Err(RsyncError::RemoteEnded { message, sent }) => {
+            DeltaSyncResult::remote_ended(direction, local_path, &message, sent).await
+        }
         Err(e) => {
             let e = e.to_string();
             tracing::warn!(
@@ -1495,23 +1561,29 @@ pub async fn try_delta_transfer_with_batch(
     attach_owed_metadata(result, owed_metadata)
 }
 
-/// The upload of [`try_delta_transfer_with_batch`], for a batch opened on
-/// `provider`: one whose destination is a link goes the ordinary way.
+/// Download one file through a batch.
+pub async fn try_delta_download_with_batch(
+    batch: &mut dyn crate::delta_transport::DeltaBatch,
+    local_path: &Path,
+    remote_path: &str,
+) -> DeltaSyncResult {
+    transfer_with_batch(batch, SyncDirection::Download, local_path, remote_path).await
+}
+
+/// Upload one file through a batch opened on `provider`, where the destination
+/// allows it, as in [`try_delta_transfer`].
 pub async fn try_delta_upload_with_batch(
     provider: &mut dyn crate::providers::StorageProvider,
     batch: &mut dyn crate::delta_transport::DeltaBatch,
     local_path: &Path,
     remote_path: &str,
 ) -> DeltaSyncResult {
-    if let Some(sftp) = provider
-        .as_any_mut()
-        .downcast_mut::<crate::providers::sftp::SftpProvider>()
-    {
-        if let Some(refused) = refuse_upload_over_a_link(sftp, local_path, remote_path).await {
-            return refused;
+    if let Some(sftp) = provider.as_any_mut().downcast_mut::<SftpProvider>() {
+        if let Some(instead) = kept_off_delta(sftp, local_path, remote_path).await {
+            return instead;
         }
     }
-    try_delta_transfer_with_batch(batch, SyncDirection::Upload, local_path, remote_path).await
+    transfer_with_batch(batch, SyncDirection::Upload, local_path, remote_path).await
 }
 
 /// Clear the probe cache. Called on disconnect or explicit user action.
@@ -2366,6 +2438,7 @@ mod tests {
             speedup: 66.6,
             duration_ms: 123,
             copy_blocks: 0,
+            upload_proof: None,
             warnings: vec![],
         };
         let r = DeltaSyncResult::used(stats.clone());
@@ -3418,6 +3491,7 @@ mod tests {
                     speedup: 10.0,
                     duration_ms: 1,
                     copy_blocks: 0,
+                    upload_proof: None,
                     warnings: vec![],
                 })
             }

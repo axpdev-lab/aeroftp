@@ -12,7 +12,9 @@
 
 use crate::aerorsync::fallback_policy::{classify_fallback, FallbackVerdict};
 use crate::aerorsync::transport::TransportProbe;
-use crate::aerorsync::types::{AerorsyncError, TransferError, TransferReport};
+use crate::aerorsync::types::{
+    AerorsyncError, AerorsyncErrorKind, TransferError, TransferReport, UploadProof,
+};
 use crate::rsync_over_ssh::{RsyncCapability, RsyncError, RsyncStats};
 
 /// Render a crate-owned [`TransferReport`] into the application
@@ -36,6 +38,10 @@ pub fn report_to_rsync_stats(report: TransferReport) -> RsyncStats {
         speedup,
         duration_ms: report.duration_ms,
         copy_blocks: report.session.copy_blocks,
+        upload_proof: report.upload_proof.map(|proof| match proof {
+            UploadProof::Confirmed => "confirmed",
+            UploadProof::ExitStatus => "exit-status",
+        }),
         warnings: report.warnings,
     }
 }
@@ -54,6 +60,10 @@ pub fn to_rsync_error(err: TransferError) -> RsyncError {
         TransferError::Io(io) => RsyncError::Io(io),
         TransferError::TooSmall { size, threshold } => RsyncError::TooSmall { size, threshold },
         TransferError::Native { error, committed } => map_native_error_to_rsync(error, committed),
+        TransferError::Unconfirmed { error } => RsyncError::RemoteEnded {
+            message: error.detail,
+            sent: true,
+        },
     }
 }
 
@@ -71,7 +81,16 @@ pub fn to_rsync_error(err: TransferError) -> RsyncError {
 /// - `FallbackVerdict::HardError` → `RsyncError::HardRejection(...)` →
 ///   `DeltaSyncResult::hard_error` → surfaced to the user, classic
 ///   fallback suppressed. This is the R4 solution.
+///
+/// A remote command that broke the session off is outside the matrix: it
+/// keeps its own words, and the caller decides with them.
 fn map_native_error_to_rsync(err: AerorsyncError, committed: bool) -> RsyncError {
+    if err.kind == AerorsyncErrorKind::RemoteCommandFailed {
+        return RsyncError::RemoteEnded {
+            message: err.detail,
+            sent: committed,
+        };
+    }
     match classify_fallback(&err, committed) {
         FallbackVerdict::Cancel => RsyncError::Cancelled,
         FallbackVerdict::AttemptClassicSftpFallback => RsyncError::TransferFailed {
@@ -275,6 +294,7 @@ mod tests {
             total_size: 100,
             duration_ms: 50,
             warnings: vec!["w1".into()],
+            upload_proof: None,
         });
         assert_eq!(stats.bytes_sent, 0);
         assert_eq!(stats.total_size, 100);
@@ -295,10 +315,43 @@ mod tests {
             total_size: 100,
             duration_ms: 200,
             warnings: Vec::new(),
+            upload_proof: None,
         });
         assert!((stats.speedup - 4.0).abs() < 1e-9);
         assert_eq!(stats.bytes_sent, 5);
         assert_eq!(stats.bytes_received, 20);
+    }
+
+    /// The end of the remote command keeps its own words, and whether data had
+    /// been sent goes with it: always, once the session came to its end.
+    #[test]
+    fn a_remote_command_that_failed_says_whether_data_was_sent() {
+        use crate::aerorsync::transport::CommandOutcome;
+
+        let mut refused = CommandOutcome::exited(23);
+        refused.add_stderr(b"Permission denied (13)\n");
+        let error = || AerorsyncError::remote_command_failed(&refused);
+        let broke_off = |committed| TransferError::Native {
+            error: error(),
+            committed,
+        };
+        for (err, was_sent) in [
+            (broke_off(false), false),
+            (broke_off(true), true),
+            (TransferError::Unconfirmed { error: error() }, true),
+        ] {
+            assert!(!err.is_transient_channel_drop());
+            match to_rsync_error(err) {
+                RsyncError::RemoteEnded { message, sent } => {
+                    assert_eq!(
+                        message,
+                        "remote rsync exited with code 23: Permission denied (13)"
+                    );
+                    assert_eq!(sent, was_sent);
+                }
+                other => panic!("{other:?}"),
+            }
+        }
     }
 
     /// Every string the module hands the application, pinned whole.
