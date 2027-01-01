@@ -13,6 +13,7 @@ use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use super::multi_thread::RangeSourceFingerprint;
+use super::private_temp;
 use super::types::ProviderError;
 
 /// Global flag: when true, skip .aerotmp and write directly to the final path.
@@ -179,9 +180,7 @@ async fn write_part_record(
         provenance: provenance.cloned(),
     })
     .map_err(std::io::Error::other)?;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let mut file = fs::OpenOptions::from(private_temp::options())
         .open(record)
         .await?;
     file.write_all(&body).await?;
@@ -887,10 +886,7 @@ fn read_record_bytes(record: &Path) -> std::io::Result<Vec<u8>> {
 /// before the caller lets the claim on its pair go.
 fn create_record(record: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(record)?;
+    let mut file = private_temp::options().open(record)?;
     #[cfg(test)]
     let written = if hand_over_hook::record_write_fails() {
         Err(std::io::Error::other(
@@ -1207,6 +1203,7 @@ mod hand_over_hook {
 /// see each other's, so a writer looks at its temporary once more before it
 /// publishes it ([`ClaimedWriter::may_publish`]).
 pub(crate) mod temp_claim {
+    use super::super::private_temp;
     use super::super::temp_reservation::{self, Reservation};
     use std::io::{Error, ErrorKind, Result};
     use std::path::Path;
@@ -1311,6 +1308,8 @@ pub(crate) mod temp_claim {
         if !locked && reserved.is_none() {
             reserved = Some(reserve(temp)?);
         }
+        // Claimed first: only this download's own part is changed.
+        private_temp::restrict(&file);
         Ok(Claimed::new(file, locked, reserved))
     }
 
@@ -1460,11 +1459,7 @@ pub(crate) mod temp_claim {
         };
         let mut probed = false;
         loop {
-            match std::fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(temp)
-            {
+            match private_temp::options().open(temp) {
                 Ok(file) => {
                     // A lock this filesystem cannot take keeps the file: the
                     // file this call made is never left behind by a failed
@@ -2958,8 +2953,11 @@ impl AtomicFile {
         part_settlement::finish(key, async move {
             self.file.may_publish(&self.temp_path)?;
             let temp = self.temp_path.clone();
+            let file = self.file.handle()?;
             let close = |mut writer: Self| writer.committed = true;
-            rename_off_runtime(temp, publication, self, close).await.0
+            rename_off_runtime(temp, file, publication, self, close)
+                .await
+                .0
         })
         .await
     }
@@ -2972,10 +2970,13 @@ impl AtomicFile {
 
 /// The rename that ends a commit, then `close`, which ends the hold of `writer` on
 /// the file, as one step. A rename that did not run gives the writer back.
+/// Just before it `file`, the temporary at `from`, gets the permissions of the
+/// file it becomes ([`private_temp::open_up`]), and loses them again if it stays.
 /// `publication` was made before the commit became one that a dropped await does
 /// not stop.
 async fn rename_off_runtime<W: Send + 'static>(
     from: PathBuf,
+    file: std::fs::File,
     publication: super::seen_local::Publication,
     writer: W,
     close: fn(W),
@@ -2983,9 +2984,19 @@ async fn rename_off_runtime<W: Send + 'static>(
     let step = tokio::task::spawn_blocking(move || {
         #[cfg(test)]
         hold_in_tests(publication.path());
-        let mut writer = Some(writer);
-        let published =
-            publication.publish_and_close(&from, || writer.take().into_iter().for_each(close));
+        private_temp::open_up(&file, &from);
+        // Closed with the writer: Windows dates a file when its last handle goes.
+        let mut open = Some((writer, file));
+        let published = publication.publish_and_close(&from, || {
+            if let Some((writer, file)) = open.take() {
+                drop(file);
+                close(writer);
+            }
+        });
+        let writer = open.map(|(writer, file)| {
+            private_temp::restrict(&file);
+            writer
+        });
         (published, writer)
     });
     step.await
@@ -3497,12 +3508,14 @@ impl ResumableFile {
             self.file.shutdown().await?;
             if !self.inplace {
                 self.file.may_publish(&self.temp_path)?;
+                let file = self.file.handle()?;
                 // The record goes first, while this writer still holds the
                 // part: a record removed after rename could be a new writer's.
                 remove_part_record(&self.record_path).await;
                 let temp = self.temp_path.clone();
                 let close = |mut writer: Self| writer.committed = true;
-                let (published, writer) = rename_off_runtime(temp, publication, self, close).await;
+                let (published, writer) =
+                    rename_off_runtime(temp, file, publication, self, close).await;
                 // A file saved meanwhile stays, and the part goes: without its
                 // record nothing goes on from it.
                 if let Some(writer) = writer {

@@ -6159,9 +6159,19 @@ pub async fn provider_detect_aero_remote(
         std::process::id(),
         chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
     ));
-    tokio::fs::write(&tmp, &bytes)
-        .await
-        .map_err(|e| format!("temp header write: {e}"))?;
+    // In the folder every user shares, and it holds the start of a remote file.
+    tokio::task::spawn_blocking({
+        let tmp = tmp.clone();
+        move || {
+            use std::io::Write;
+            crate::providers::private_temp::options()
+                .open(&tmp)?
+                .write_all(&bytes)
+        }
+    })
+    .await
+    .map_err(|e| format!("temp header write: {e}"))?
+    .map_err(|e| format!("temp header write: {e}"))?;
     let tmp_str = tmp.to_string_lossy().to_string();
 
     let container = crate::aerovault_v3::detect_aero_container(tmp_str.clone())

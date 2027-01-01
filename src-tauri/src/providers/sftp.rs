@@ -5873,9 +5873,7 @@ async fn create_sftp_readahead_temp(
     }
 
     let temp_path = super::atomic_write::readahead_temp_path_for(final_path);
-    let file = tokio::fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
+    let file = tokio::fs::OpenOptions::from(super::private_temp::options())
         .open(&temp_path)
         .await
         .map_err(|e| {
@@ -6795,6 +6793,7 @@ async fn sftp_readahead_download(
         .map_err(|why| {
             ProviderError::TransferFailed(format!("the download was not kept: {why}"))
         })?;
+    super::private_temp::open_up_closed(&guard.path).await;
     super::seen_local::publish_off_runtime(&guard.path, Path::new(local_path))
         .await
         .map_err(|e| {
@@ -11392,6 +11391,8 @@ mod tests {
         provider
             .download("/down.bin", &local.to_string_lossy(), None)
             .await?;
+        #[cfg(unix)]
+        crate::providers::private_temp::seen::written_privately(&local);
         Ok(std::fs::read(&local).expect("downloaded file"))
     }
 

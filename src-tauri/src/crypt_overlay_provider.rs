@@ -1448,15 +1448,14 @@ async fn write_plaintext_atomic(output_path: &str, plaintext: &[u8]) -> Result<(
     // created new, which refuses a link (deep-scan 36).
     let target = std::path::Path::new(output_path);
     let tmp = crate::util::temp_name::unshared_beside(target)?;
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
+    let mut file = tokio::fs::OpenOptions::from(crate::providers::private_temp::options())
         .open(&tmp)
         .await?;
     tokio::io::AsyncWriteExt::write_all(&mut file, plaintext).await?;
     file.sync_all().await?;
     // Windows does not rename an open file.
     drop(file.into_std().await);
+    crate::providers::private_temp::open_up_closed(&tmp).await;
     crate::providers::seen_local::publish_off_runtime(&tmp, target).await?;
     Ok(())
 }
@@ -5048,6 +5047,7 @@ pub(crate) mod tests {
         assert_eq!(std::fs::read(&victim).unwrap(), b"precious");
         assert_eq!(std::fs::read(&out).unwrap(), b"decrypted");
         assert!(tmp.is_symlink(), "the link is not a leftover of ours");
+        crate::providers::private_temp::seen::written_privately(&out);
     }
 
     /// With a local folder, a file outside the encrypted part is read as it is:
