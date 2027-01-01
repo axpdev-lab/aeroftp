@@ -25288,7 +25288,21 @@ async fn compare_local_directories(
 
 /// Compute SHA-256 hash of a local file (streaming, 64KB chunks)
 async fn compute_sha256(path: &std::path::Path) -> Option<String> {
-    use sha2::{Digest, Sha256};
+    compute_digest::<sha2::Sha256>(path, None).await
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    /// Called by [`compute_digest`] after each read that returned data.
+    pub(crate) static AFTER_DIGEST_READ: Box<dyn Fn()>;
+}
+
+/// The hex digest of the regular file at `path`. `None` when it cannot be read,
+/// or when `stop` was raised.
+async fn compute_digest<D: sha2::Digest>(
+    path: &std::path::Path,
+    stop: Option<&std::sync::atomic::AtomicBool>,
+) -> Option<String> {
     use tokio::io::AsyncReadExt;
 
     let opened = {
@@ -25298,16 +25312,63 @@ async fn compute_sha256(path: &std::path::Path) -> Option<String> {
             .ok()?
     };
     let mut file = tokio::fs::File::from_std(opened.ok()?);
-    let mut hasher = Sha256::new();
+    let mut hasher = D::new();
     let mut buf = vec![0u8; 65_536];
     loop {
+        if stop.is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed)) {
+            return None;
+        }
         let n = file.read(&mut buf).await.ok()?;
         if n == 0 {
             break;
         }
         hasher.update(&buf[..n]);
+        #[cfg(test)]
+        let _ = AFTER_DIGEST_READ.try_with(|after_read| after_read());
     }
-    Some(format!("{:x}", hasher.finalize()))
+    Some(hex::encode(hasher.finalize()))
+}
+
+/// Hash the local files with the algorithm of their remote checksum, so the two
+/// can be compared: the walk hashes with SHA-256, while S3 answers MD5 and
+/// ownCloud may answer SHA-1. Only the pairs of one size are read again, since
+/// another size already tells the two apart. A file that cannot be read keeps
+/// the checksum it has. Returns early when `stop` is raised.
+pub(crate) async fn hash_local_like_remote(
+    local: &mut HashMap<String, FileInfo>,
+    remote: &HashMap<String, FileInfo>,
+    stop: &std::sync::atomic::AtomicBool,
+) {
+    use crate::sync::{known_digest, DigestAlgorithm};
+
+    for pair in crate::sync_names::pair_paths(local, remote) {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let (Some(local_path), Some(remote_path)) = (&pair.local, &pair.remote) else {
+            continue;
+        };
+        let (Some(here), Some(there)) = (local.get_mut(local_path), remote.get(remote_path)) else {
+            continue;
+        };
+        if here.is_dir || there.is_dir || here.size != there.size {
+            continue;
+        }
+        let path = std::path::Path::new(&here.path);
+        let (name, digest) = match known_digest(there) {
+            Some((DigestAlgorithm::Md5, _)) => {
+                ("md5", compute_digest::<md5::Md5>(path, Some(stop)).await)
+            }
+            Some((DigestAlgorithm::Sha1, _)) => {
+                ("sha1", compute_digest::<sha1::Sha1>(path, Some(stop)).await)
+            }
+            Some((DigestAlgorithm::Sha256, _)) | None => continue,
+        };
+        if digest.is_some() {
+            here.checksum = digest;
+            here.checksum_alg = Some(name.to_string());
+        }
+    }
 }
 
 /// CLAUDE-AV-B3-13: marker embedded in the error a compare command returns when
