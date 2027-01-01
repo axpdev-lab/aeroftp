@@ -528,20 +528,17 @@ impl RusshSessionTransport {
         let addr = format!("{}:{}", config.host, config.port);
         let mut handle = if config.connect_timeout_ms > 0 {
             let connect_timeout = Duration::from_millis(config.connect_timeout_ms);
-            tokio::time::timeout(
-                connect_timeout,
-                client::connect(russh_config, &addr, handler),
-            )
-            .await
-            .map_err(|_| {
-                AerorsyncError::transport(format!(
-                    "russh connect {addr} timed out after {} ms",
-                    config.connect_timeout_ms
-                ))
-            })?
-            .map_err(|e| connect_error(&addr, e))?
+            tokio::time::timeout(connect_timeout, connect_russh(russh_config, &addr, handler))
+                .await
+                .map_err(|_| {
+                    AerorsyncError::transport(format!(
+                        "russh connect {addr} timed out after {} ms",
+                        config.connect_timeout_ms
+                    ))
+                })?
+                .map_err(|e| connect_error(&addr, e))?
         } else {
-            client::connect(russh_config, &addr, handler)
+            connect_russh(russh_config, &addr, handler)
                 .await
                 .map_err(|e| connect_error(&addr, e))?
         };
@@ -1464,6 +1461,116 @@ fn delta_ssh_client_config(io_timeout_ms: u64, preferred: Preferred) -> Config {
 /// half is used, so a download had about 1 MiB in flight per round trip and
 /// the server sat idle for the rest of it.
 const DELTA_SSH_CHANNEL_WINDOW: u32 = 8 * 1024 * 1024;
+
+/// The socket of a delta SSH connection that is still opening (banner + KEX).
+/// `russh::client::connect_stream` spawns `session.run` after reading the SSH
+/// banner; while KEX is active, `russh` does not poll its outbound command
+/// receiver, so dropping the connect future on timeout or cancelled reconnect
+/// would otherwise leave the task and TCP socket open until
+/// `inactivity_timeout`. Dropping [`Opening`] before [`Opening::done`] fails
+/// the next poll on the stream with `ConnectionAborted`, ending `session.run`
+/// and closing the socket promptly on Unix and Windows alike (same pattern as
+/// `src-tauri/src/ssh_shell.rs`, kept local because this module may not import
+/// from the application).
+struct OpeningStream {
+    socket: tokio::net::TcpStream,
+    opening: OpeningState,
+}
+
+enum OpeningState {
+    Pending(tokio::sync::oneshot::Receiver<()>),
+    /// Handshake completed: plain socket from here on.
+    Done,
+    Dropped,
+}
+
+struct Opening(tokio::sync::oneshot::Sender<()>);
+
+impl Opening {
+    fn new() -> (Self, tokio::sync::oneshot::Receiver<()>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        (Self(tx), rx)
+    }
+
+    fn done(self) {
+        let _ = self.0.send(());
+    }
+}
+
+impl OpeningStream {
+    fn check(&mut self, cx: &mut std::task::Context<'_>) -> std::io::Result<()> {
+        use std::future::Future as _;
+        if let OpeningState::Pending(opening) = &mut self.opening {
+            match std::pin::Pin::new(opening).poll(cx) {
+                std::task::Poll::Ready(Ok(())) => self.opening = OpeningState::Done,
+                std::task::Poll::Ready(Err(_)) => self.opening = OpeningState::Dropped,
+                std::task::Poll::Pending => {}
+            }
+        }
+        match self.opening {
+            OpeningState::Dropped => Err(std::io::ErrorKind::ConnectionAborted.into()),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl tokio::io::AsyncRead for OpeningStream {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.check(cx)?;
+        std::pin::Pin::new(&mut self.socket).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for OpeningStream {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.check(cx)?;
+        std::pin::Pin::new(&mut self.socket).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.check(cx)?;
+        std::pin::Pin::new(&mut self.socket).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.socket).poll_shutdown(cx)
+    }
+}
+
+async fn connect_russh(
+    config: Arc<Config>,
+    addr: &str,
+    handler: RusshHandler,
+) -> Result<Handle<RusshHandler>, russh::Error> {
+    let socket = tokio::net::TcpStream::connect(addr).await?;
+    if config.nodelay {
+        if let Err(e) = socket.set_nodelay(true) {
+            tracing::warn!("aerorsync: set_nodelay failed: {e}");
+        }
+    }
+    let (opening, dropped) = Opening::new();
+    let stream = OpeningStream {
+        socket,
+        opening: OpeningState::Pending(dropped),
+    };
+    let handle = client::connect_stream(config, stream, handler).await?;
+    opening.done();
+    Ok(handle)
+}
 
 /// The error of a refused or failed `client::connect`. A host key the
 /// handler refused (`check_server_key` answered false, which russh reports
@@ -3889,6 +3996,91 @@ mod tests {
         assert_eq!(
             eof_count, 1,
             "repeated EOFs must be deduplicated to at most one entry in early"
+        );
+    }
+
+    async fn wait_for_peer_close(mut stream: tokio::net::TcpStream) -> bool {
+        use tokio::io::AsyncReadExt;
+        let mut buf = [0u8; 256];
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            match tokio::time::timeout_at(deadline, stream.read(&mut buf)).await {
+                Ok(Ok(0)) | Ok(Err(_)) => return true,
+                Ok(Ok(_)) => continue,
+                Err(_) => return false,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn connect_timeout_during_kex_closes_socket_and_task() {
+        use tokio::io::AsyncWriteExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer_closed = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.write_all(b"SSH-2.0-OpenSSH_8.9\r\n").await.unwrap();
+            stream.flush().await.unwrap();
+            wait_for_peer_close(stream).await
+        });
+
+        let err = match RusshSessionTransport::connect(SshTransportConfig {
+            port,
+            connect_timeout_ms: 150,
+            io_timeout_ms: 30_000,
+            ..dummy_config()
+        })
+        .await
+        {
+            Ok(_) => panic!("mid-KEX stalled peer must time out"),
+            Err(e) => e,
+        };
+        assert_eq!(err.kind, AerorsyncErrorKind::TransportFailure, "{err}");
+        assert!(err.detail.contains("timed out"), "{err}");
+        assert!(
+            peer_closed.await.unwrap(),
+            "peer socket must close promptly after connect timeout during KEX"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelled_reconnect_during_kex_closes_socket_and_task() {
+        use tokio::io::AsyncWriteExt;
+        let server = RunsNoCommand {
+            recovers: true,
+            ..Default::default()
+        };
+        let mut transport = server.connect().await;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (banner_tx, banner_rx) = tokio::sync::oneshot::channel();
+        let peer_closed = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.write_all(b"SSH-2.0-OpenSSH_8.9\r\n").await.unwrap();
+            stream.flush().await.unwrap();
+            let _ = banner_tx.send(());
+            wait_for_peer_close(stream).await
+        });
+
+        transport.config.port = port;
+        transport.config.connect_timeout_ms = 10_000;
+        transport.config.io_timeout_ms = 30_000;
+        let handle = transport.cancel_handle();
+        let cancel_task = tokio::spawn(async move {
+            banner_rx.await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            handle.cancel();
+        });
+        let err = transport
+            .reconnect()
+            .await
+            .expect_err("cancelled reconnect must fail");
+        cancel_task.await.unwrap();
+        assert_eq!(err.kind, AerorsyncErrorKind::Cancelled, "{err}");
+        assert!(
+            peer_closed.await.unwrap(),
+            "peer socket must close promptly after cancelled reconnect during KEX"
         );
     }
 }
