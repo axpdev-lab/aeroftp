@@ -4540,7 +4540,8 @@
                     "cropRatioFree": "Szabad",
                     "cropRatioOriginal": "Eredeti",
                     "rotateCcw90Short": "90° balra",
-                    "rotateCw90Short": "90° jobbra"
+                    "rotateCw90Short": "90° jobbra",
+                    "webpLimit": "A veszteséges WebP oldalanként legfeljebb 16 383 pixelt támogat. Válassza a Veszteségmentes lehetőséget vagy méretezze át a képet."
                 },
                 "toggleTransparencyBg": "Átlátszósági háttér (váltás)"
             },

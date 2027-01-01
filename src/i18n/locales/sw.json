@@ -4540,7 +4540,8 @@
                     "cropRatioFree": "Huru",
                     "cropRatioOriginal": "Asili",
                     "rotateCcw90Short": "90° kinyume cha saa",
-                    "rotateCw90Short": "90° mwelekeo wa saa"
+                    "rotateCw90Short": "90° mwelekeo wa saa",
+                    "webpLimit": "WebP yenye hasara inasaidia hadi pikseli 16,383 kwa upande. Chagua Bila hasara au badilisha ukubwa wa picha."
                 },
                 "toggleTransparencyBg": "Mandharinyuma ya uwazi (zungusha)"
             },

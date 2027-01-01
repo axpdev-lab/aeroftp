@@ -4540,7 +4540,8 @@
                     "cropRatioFree": "Serbest",
                     "cropRatioOriginal": "Orijinal",
                     "rotateCcw90Short": "90° saat yönü tersine",
-                    "rotateCw90Short": "90° saat yönünde"
+                    "rotateCw90Short": "90° saat yönünde",
+                    "webpLimit": "Kayıplı WebP kenar başına en fazla 16.383 piksel destekler. Kayıpsız seçeneğini seçin veya görüntüyü yeniden boyutlandırın."
                 },
                 "toggleTransparencyBg": "Saydamlık arka planı (değiştir)"
             },

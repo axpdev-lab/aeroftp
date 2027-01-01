@@ -3056,7 +3056,8 @@
                     "cropRatioFree": "Free",
                     "cropRatioOriginal": "Original",
                     "rotateCcw90Short": "90° CCW",
-                    "rotateCw90Short": "90° CW"
+                    "rotateCw90Short": "90° CW",
+                    "webpLimit": "Lossy WebP supports up to 16,383 pixels per side. Choose Lossless or resize the image."
                 }
             },
             "mixer": {

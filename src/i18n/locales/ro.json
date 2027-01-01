@@ -4540,7 +4540,8 @@
                     "cropRatioFree": "Liber",
                     "cropRatioOriginal": "Original",
                     "rotateCcw90Short": "90° antiorar",
-                    "rotateCw90Short": "90° orar"
+                    "rotateCw90Short": "90° orar",
+                    "webpLimit": "WebP cu pierderi acceptă până la 16.383 pixeli pe latură. Alege Fără pierderi sau redimensionează imaginea."
                 },
                 "toggleTransparencyBg": "Fundal de transparență (comută)"
             },

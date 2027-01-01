@@ -4540,7 +4540,8 @@
                     "cropRatioFree": "Bebas",
                     "cropRatioOriginal": "Asal",
                     "rotateCcw90Short": "90° ke kiri",
-                    "rotateCw90Short": "90° ke kanan"
+                    "rotateCw90Short": "90° ke kanan",
+                    "webpLimit": "WebP dengan kehilangan menyokong sehingga 16,383 piksel setiap sisi. Pilih Tanpa kehilangan atau ubah saiz imej."
                 },
                 "toggleTransparencyBg": "Latar kelutsinaran (kitar)"
             },

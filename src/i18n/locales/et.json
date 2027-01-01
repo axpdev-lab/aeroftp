@@ -4540,7 +4540,8 @@
                     "cropRatioFree": "Vaba",
                     "cropRatioOriginal": "Originaal",
                     "rotateCcw90Short": "90° vastupäeva",
-                    "rotateCw90Short": "90° päripäeva"
+                    "rotateCw90Short": "90° päripäeva",
+                    "webpLimit": "Kadudega WebP toetab kuni 16 383 pikslit küljel. Vali Kadudeta või muuda pildi suurust."
                 },
                 "toggleTransparencyBg": "Läbipaistvuse taust (vaheta)"
             },

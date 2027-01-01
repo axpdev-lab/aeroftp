@@ -4522,7 +4522,7 @@
                     "saveSaving": "Зачувување...",
                     "saveSaved": "Сликата е успешно зачувана",
                     "saveFailed": "Неуспешно зачувување на сликата",
-                    "lossless": "Bez zaguba",
+                    "lossless": "Без загуба",
                     "lossy": "So zaguba",
                     "losslessHint": "Povratno: pikselite se zacuvuvaat tocno pri zacuvuvanje vo format bez zaguba",
                     "lossyHint": "Gi menuva pikselite: promenata ne moze tocno da se vrati",
@@ -4540,7 +4540,8 @@
                     "cropRatioFree": "Слободно",
                     "cropRatioOriginal": "Оригинал",
                     "rotateCcw90Short": "90° налево",
-                    "rotateCw90Short": "90° надесно"
+                    "rotateCw90Short": "90° надесно",
+                    "webpLimit": "WebP со загуби поддржува до 16.383 пиксели по страна. Изберете Без загуба или променете ја големината на сликата."
                 },
                 "toggleTransparencyBg": "Позадина на проѕирност (менувај)"
             },

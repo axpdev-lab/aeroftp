@@ -4540,7 +4540,8 @@
                     "cropRatioFree": "Fri",
                     "cropRatioOriginal": "Original",
                     "rotateCcw90Short": "90° mod uret",
-                    "rotateCw90Short": "90° med uret"
+                    "rotateCw90Short": "90° med uret",
+                    "webpLimit": "WebP med tab understøtter op til 16.383 pixels pr. side. Vælg Tabsfri eller ændr billedets størrelse."
                 },
                 "toggleTransparencyBg": "Gennemsigtighedsbaggrund (skift)"
             },

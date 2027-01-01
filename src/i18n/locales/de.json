@@ -4540,7 +4540,8 @@
                     "cropRatioFree": "Frei",
                     "cropRatioOriginal": "Original",
                     "rotateCcw90Short": "90° gegen UZS",
-                    "rotateCw90Short": "90° im UZS"
+                    "rotateCw90Short": "90° im UZS",
+                    "webpLimit": "WebP mit Verlust unterstützt bis zu 16.383 Pixel pro Seite. Wählen Sie Verlustfrei oder ändern Sie die Größe des Bildes."
                 },
                 "toggleTransparencyBg": "Transparenz-Hintergrund (wechseln)"
             },

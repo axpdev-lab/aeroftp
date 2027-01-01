@@ -4540,7 +4540,8 @@
                     "cropRatioFree": "Vrij",
                     "cropRatioOriginal": "Origineel",
                     "rotateCcw90Short": "90° linksom",
-                    "rotateCw90Short": "90° rechtsom"
+                    "rotateCw90Short": "90° rechtsom",
+                    "webpLimit": "WebP met verlies ondersteunt maximaal 16.383 pixels per zijde. Kies Verliesvrij of wijzig de grootte van de afbeelding."
                 },
                 "toggleTransparencyBg": "Transparantieachtergrond (wisselen)"
             },

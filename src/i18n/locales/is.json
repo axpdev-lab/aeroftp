@@ -4540,7 +4540,8 @@
                     "cropRatioFree": "Frjálst",
                     "cropRatioOriginal": "Upprunalegt",
                     "rotateCcw90Short": "90° rangsælis",
-                    "rotateCw90Short": "90° réttsælis"
+                    "rotateCw90Short": "90° réttsælis",
+                    "webpLimit": "WebP með tapi styður allt að 16.383 mynddíla á hlið. Veldu Taplaust eða breyttu stærð myndarinnar."
                 },
                 "toggleTransparencyBg": "Bakgrunnur gegnsæis (skipta)"
             },

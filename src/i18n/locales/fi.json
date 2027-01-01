@@ -4540,7 +4540,8 @@
                     "cropRatioFree": "Vapaa",
                     "cropRatioOriginal": "Alkuperäinen",
                     "rotateCcw90Short": "90° vastapäivään",
-                    "rotateCw90Short": "90° myötäpäivään"
+                    "rotateCw90Short": "90° myötäpäivään",
+                    "webpLimit": "Häviöllinen WebP tukee enintään 16 383 pikseliä sivultaan. Valitse Haviodon tai muuta kuvan kokoa."
                 },
                 "toggleTransparencyBg": "Läpinäkyvyyden tausta (vaihda)"
             },

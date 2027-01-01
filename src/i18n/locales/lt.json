@@ -4540,7 +4540,8 @@
                     "cropRatioFree": "Laisvas",
                     "cropRatioOriginal": "Originalas",
                     "rotateCcw90Short": "90° prieš laikrodžio rodyklę",
-                    "rotateCw90Short": "90° pagal laikrodžio rodyklę"
+                    "rotateCw90Short": "90° pagal laikrodžio rodyklę",
+                    "webpLimit": "WebP su nuostoliais palaiko iki 16 383 pikselių vienoje pusėje. Pasirinkite Be nuostolių arba pakeiskite paveikslėlio dydį."
                 },
                 "toggleTransparencyBg": "Skaidrumo fonas (perjungti)"
             },

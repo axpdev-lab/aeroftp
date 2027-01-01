@@ -4540,7 +4540,8 @@
                     "cropRatioFree": "Prosto",
                     "cropRatioOriginal": "Izvirnik",
                     "rotateCcw90Short": "90° v levo",
-                    "rotateCw90Short": "90° v desno"
+                    "rotateCw90Short": "90° v desno",
+                    "webpLimit": "WebP z izgubo podpira do 16 383 slikovnih pik na stran. Izberite Brez izgub ali spremenite velikost slike."
                 },
                 "toggleTransparencyBg": "Ozadje prosojnosti (preklopi)"
             },

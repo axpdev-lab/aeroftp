@@ -4540,7 +4540,8 @@
                     "cropRatioFree": "Libre",
                     "cropRatioOriginal": "Original",
                     "rotateCcw90Short": "90° antihorario",
-                    "rotateCw90Short": "90° horario"
+                    "rotateCw90Short": "90° horario",
+                    "webpLimit": "WebP con pérdida admite hasta 16.383 píxeles por lado. Elige Sin pérdida o redimensiona la imagen."
                 },
                 "toggleTransparencyBg": "Fondo de transparencia (alternar)"
             },

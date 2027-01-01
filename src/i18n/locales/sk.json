@@ -4540,7 +4540,8 @@
                     "cropRatioFree": "Voľný",
                     "cropRatioOriginal": "Pôvodný",
                     "rotateCcw90Short": "90° doľava",
-                    "rotateCw90Short": "90° doprava"
+                    "rotateCw90Short": "90° doprava",
+                    "webpLimit": "WebP so stratou podporuje až 16 383 pixelov na stranu. Vyberte Bezstratovy alebo zmeňte veľkosť obrázka."
                 },
                 "toggleTransparencyBg": "Pozadie priehľadnosti (prepnúť)"
             },

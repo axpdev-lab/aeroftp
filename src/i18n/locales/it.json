@@ -5032,7 +5032,8 @@
                     "cropRatioFree": "Libero",
                     "cropRatioOriginal": "Originale",
                     "rotateCcw90Short": "90° antiorario",
-                    "rotateCw90Short": "90° orario"
+                    "rotateCw90Short": "90° orario",
+                    "webpLimit": "WebP con perdita supporta fino a 16.383 pixel per lato. Scegli Senza perdita o ridimensiona l'immagine."
                 }
             },
             "video": {

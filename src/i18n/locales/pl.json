@@ -4540,7 +4540,8 @@
                     "cropRatioFree": "Dowolne",
                     "cropRatioOriginal": "Oryginalne",
                     "rotateCcw90Short": "90° w lewo",
-                    "rotateCw90Short": "90° w prawo"
+                    "rotateCw90Short": "90° w prawo",
+                    "webpLimit": "WebP stratny obsługuje do 16 383 pikseli na bok. Wybierz Bezstratny lub zmień rozmiar obrazu."
                 },
                 "toggleTransparencyBg": "Tło przezroczystości (przełącz)"
             },

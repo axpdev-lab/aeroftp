@@ -4540,7 +4540,8 @@
                     "cropRatioFree": "อิสระ",
                     "cropRatioOriginal": "ต้นฉบับ",
                     "rotateCcw90Short": "90° ทวนเข็ม",
-                    "rotateCw90Short": "90° ตามเข็ม"
+                    "rotateCw90Short": "90° ตามเข็ม",
+                    "webpLimit": "WebP แบบสูญเสียรองรับสูงสุด 16,383 พิกเซลต่อด้าน เลือกไม่สูญเสียหรือปรับขนาดรูปภาพ"
                 },
                 "toggleTransparencyBg": "พื้นหลังความโปร่งใส (วนสลับ)"
             },

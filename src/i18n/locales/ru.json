@@ -4522,7 +4522,7 @@
                     "saveSaving": "Сохранение...",
                     "saveSaved": "Изображение успешно сохранено",
                     "saveFailed": "Не удалось сохранить изображение",
-                    "lossless": "Bez poter",
+                    "lossless": "Без потерь",
                     "lossy": "S poteryami",
                     "losslessHint": "Obratimo: pikseli sohranyayutsya tochno pri sohranenii v format bez poter",
                     "lossyHint": "Izmenyaet pikseli: izmenenie nelzya tochno otmenit",
@@ -4540,7 +4540,8 @@
                     "cropRatioFree": "Произвольно",
                     "cropRatioOriginal": "Оригинал",
                     "rotateCcw90Short": "90° влево",
-                    "rotateCw90Short": "90° вправо"
+                    "rotateCw90Short": "90° вправо",
+                    "webpLimit": "WebP с потерями поддерживает до 16 383 пикселей на сторону. Выберите Без потерь или измените размер изображения."
                 },
                 "toggleTransparencyBg": "Фон прозрачности (переключить)"
             },

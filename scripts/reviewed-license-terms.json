@@ -23,6 +23,46 @@
   "_notices": "A copyright notice that may continue on its next line (no holder after the years, an open parenthesis, a trailing comma, and, of or by) is never joined by a guess: the generation fails unless the notice is reviewed here with every line it continues on (following), each matched upstream, and the whole notice read at its source. A reviewed line that is an example value in documentation, not anyone's notice, is marked with \"example\" (the package, version and file it was reviewed in) and an empty notice, and gives no attribution there; the same lines in another package or file are read as a notice. A reviewed line that cites a work the code refers to (a book, a paper), not a notice of the code, is marked with \"citation\" (the package, version and file it was reviewed in) and an empty notice, and gives no attribution there; the same lines in another package or file are read as a notice.",
   "notices": [
     {
+      "line": "Copyright (C) 2025",
+      "following": [
+        "VALUE \"OriginalFilename\", \"libsharpyuv.dll\""
+      ],
+      "notice": "Copyright (C) 2025",
+      "source": "libwebp-sys 0.14.5 vendor/sharpyuv/libsharpyuv.rc:29-30"
+    },
+    {
+      "line": "Copyright (C) 2025",
+      "following": [
+        "VALUE \"OriginalFilename\", \"libwebpdemux.dll\""
+      ],
+      "notice": "Copyright (C) 2025",
+      "source": "libwebp-sys 0.14.5 vendor/src/demux/libwebpdemux.rc:29-30"
+    },
+    {
+      "line": "Copyright (C) 2025",
+      "following": [
+        "VALUE \"OriginalFilename\", \"libwebp.dll\""
+      ],
+      "notice": "Copyright (C) 2025",
+      "source": "libwebp-sys 0.14.5 vendor/src/libwebp.rc:29-30"
+    },
+    {
+      "line": "Copyright (C) 2025",
+      "following": [
+        "VALUE \"OriginalFilename\", \"libwebpdecoder.dll\""
+      ],
+      "notice": "Copyright (C) 2025",
+      "source": "libwebp-sys 0.14.5 vendor/src/libwebpdecoder.rc:29-30"
+    },
+    {
+      "line": "Copyright (C) 2025",
+      "following": [
+        "VALUE \"OriginalFilename\", \"libwebpmux.dll\""
+      ],
+      "notice": "Copyright (C) 2025",
+      "source": "libwebp-sys 0.14.5 vendor/src/mux/libwebpmux.rc:29-30"
+    },
+    {
       "line": "Copyright (C) 1987,88,89,90,91,92,93,94,95,96,98,99,2000,2001,2002,2003,2004,2006",
       "following": [
         "Free Software Foundation, Inc."

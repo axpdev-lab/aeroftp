@@ -4540,7 +4540,8 @@
                     "cropRatioFree": "Слободно",
                     "cropRatioOriginal": "Оригинал",
                     "rotateCcw90Short": "90° улево",
-                    "rotateCw90Short": "90° удесно"
+                    "rotateCw90Short": "90° удесно",
+                    "webpLimit": "WebP са губитком подржава до 16.383 пиксела по страни. Изаберите Без губитака или промените величину слике."
                 },
                 "toggleTransparencyBg": "Позадина провидности (кружи)"
             },

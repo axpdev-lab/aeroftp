@@ -616,12 +616,12 @@ const VENDORED_SKIP_DIR = /^(?:\.git|\.github|node_modules|tests?|testdata|fixtu
 // (copying.rs, copyright.mjs, copyright.pm, license.yml, dompurify's
 // src/license_header, a lowercase name after the separator).
 const VENDORED_LICENSE_FILE =
-  /^(?:licen[sc]e|copying|unlicense|notice|copyright|(?:third|3rd)[-_]?party(?:[-_]?(?:notices?(?:[-_]?text)?|licen[sc]es?))?)(?:[-_][^.]*)?(?:\.(?:txt|md|markdown|rst|info-zip|apache|mit|bsd|gplv[23]|lgplv2\.1|unicode|spdx))?$/i;
+  /^(?:licen[sc]e|copying|patents|unlicense|notice|copyright|(?:third|3rd)[-_]?party(?:[-_]?(?:notices?(?:[-_]?text)?|licen[sc]es?))?)(?:[-_][^.]*)?(?:\.(?:txt|md|markdown|rst|info-zip|apache|mit|bsd|gplv[23]|lgplv2\.1|unicode|spdx))?$/i;
 // A notice by name: NOTICE, COPYRIGHT, and the third-party notices a package
 // collects for the code it bundles (monaco-editor's ThirdPartyNotices.txt,
 // uds_windows' THIRDPARTYNOTICES, security-framework's THIRD_PARTY). Each is
 // reproduced whole: its terms are those of the code it names.
-const NOTICE_FILE = /^(?:notice|copyright|(?:third|3rd)[-_]?party)/i;
+const NOTICE_FILE = /^(?:notice|patents$|copyright|(?:third|3rd)[-_]?party)/i;
 // The files that can cover a package's own license: its license files,
 // with the license_file it declares (whatever its name), never a vendored
 // one. A third-party notices file (THIRD_PARTY_LICENSE.txt) is reproduced as

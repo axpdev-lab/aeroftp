@@ -24,15 +24,15 @@ source version and its SHA-256.
 
 ## Licensing Exceptions
 
-- **UnRAR (`unrar_sys`):** RAR extraction uses the UnRAR source code by Alexander Roshal (through the unrar crate, vendored unrar_sys), distributed under its own license, which allows it to be used and redistributed but forbids using it to re-create the RAR compression algorithm. AeroFTP only extracts RAR archives and never creates them. The UnRAR license is not a free-software license, and it is not GPL-compatible. For the full text of the UnRAR license, see [Notice Entry 611](#exception-unrar-sys).
+- **UnRAR (`unrar_sys`):** RAR extraction uses the UnRAR source code by Alexander Roshal (through the unrar crate, vendored unrar_sys), distributed under its own license, which allows it to be used and redistributed but forbids using it to re-create the RAR compression algorithm. AeroFTP only extracts RAR archives and never creates them. The UnRAR license is not a free-software license, and it is not GPL-compatible. For the full text of the UnRAR license, see [Notice Entry 614](#exception-unrar-sys).
 
 ---
 
 ## Summary of Components
 
-- **Rust (Cargo) Production Crates:** 1160
+- **Rust (Cargo) Production Crates:** 1161
 - **Node.js / Web (npm) Production Packages:** 130
-- **Total Listed Components:** 1290
+- **Total Listed Components:** 1291
 
 ---
 
@@ -516,6 +516,7 @@ source version and its SHA-256.
 | libsqlite3-sys | 0.30.1 | MIT | [Link](https://github.com/rusqlite/rusqlite) |
 | libssh2-sys | 0.3.4 | MIT OR Apache-2.0 | [Link](https://github.com/alexcrichton/ssh2-rs) |
 | libunftp | 0.27.1 | Apache-2.0 | [Link](https://github.com/Cloudinvoke/libunftp) |
+| libwebp-sys | 0.14.5 | MIT | [Link](https://github.com/NoXF/libwebp-sys) |
 | libz-sys | 1.1.33 | MIT OR Apache-2.0 | [Link](https://github.com/rust-lang/libz-sys) |
 | line-clipping | 0.3.8 | MIT OR Apache-2.0 | [Link](https://github.com/ratatui/line-clipping) |
 | linux-raw-sys | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | [Link](https://github.com/sunfishcode/linux-raw-sys) |
@@ -21194,6 +21195,53 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ### Notice Entry 257
 
 **Used by component(s):**
+- `gopenpgp-sys@0.3.9` (cargo, file: `go/vendor/github.com/ProtonMail/go-crypto/PATENTS`)
+  - The notices of `go/vendor/github.com/ProtonMail/go-crypto/` are listed with `go/vendor/github.com/ProtonMail/go-crypto/LICENSE`
+- `gopenpgp-sys@0.3.9` (cargo, file: `go/vendor/golang.org/x/crypto/PATENTS`)
+  - Copyright 2010 The Go Authors. All rights reserved. (go/vendor/golang.org/x/crypto/cast5/cast5.go)
+  - Copyright 2014 The Go Authors. All rights reserved. (go/vendor/golang.org/x/crypto/hkdf/hkdf.go)
+  - Copyright 2015 The Go Authors. All rights reserved. (go/vendor/golang.org/x/crypto/sha3/keccakf_amd64.go)
+  - Copyright 2016 The Go Authors. All rights reserved. (go/vendor/golang.org/x/crypto/blake2b/blake2b.go)
+  - Copyright 2017 The Go Authors. All rights reserved. (go/vendor/golang.org/x/crypto/argon2/argon2.go)
+  - Copyright 2023 The Go Authors. All rights reserved. (go/vendor/golang.org/x/crypto/sha3/hashes_noasm.go)
+  - Copyright 2025 The Go Authors. All rights reserved. (go/vendor/golang.org/x/crypto/blake2b/go125.go)
+- `gopenpgp-sys@0.3.9` (cargo, file: `go/vendor/golang.org/x/sys/PATENTS`)
+  - Copyright 2018 The Go Authors. All rights reserved. (go/vendor/golang.org/x/sys/cpu/asm_aix_ppc64.s)
+  - Copyright 2019 The Go Authors. All rights reserved. (go/vendor/golang.org/x/sys/cpu/byteorder.go)
+  - Copyright 2020 The Go Authors. All rights reserved. (go/vendor/golang.org/x/sys/cpu/cpu_linux_mips64x.go)
+  - Copyright 2022 The Go Authors. All rights reserved. (go/vendor/golang.org/x/sys/cpu/cpu_loong64.go)
+  - Copyright 2023 The Go Authors. All rights reserved. (go/vendor/golang.org/x/sys/cpu/endian_big.go)
+  - Copyright 2024 The Go Authors. All rights reserved. (go/vendor/golang.org/x/sys/cpu/asm_darwin_x86_gc.s)
+  - Copyright 2025 The Go Authors. All rights reserved. (go/vendor/golang.org/x/sys/cpu/cpu_linux_loong64.go)
+
+```text
+Additional IP Rights Grant (Patents)
+
+"This implementation" means the copyrightable works distributed by
+Google as part of the Go project.
+
+Google hereby grants to You a perpetual, worldwide, non-exclusive,
+no-charge, royalty-free, irrevocable (except as stated in this section)
+patent license to make, have made, use, offer to sell, sell, import,
+transfer and otherwise run, modify and propagate the contents of this
+implementation of Go, where such license applies only to those patent
+claims, both currently owned or controlled by Google and acquired in
+the future, licensable by Google that are necessarily infringed by this
+implementation of Go.  This grant does not include claims that would be
+infringed only as a consequence of further modification of this
+implementation.  If you or your agent or exclusive licensee institute or
+order or agree to the institution of patent litigation against any
+entity (including a cross-claim or counterclaim in a lawsuit) alleging
+that this implementation of Go or any code incorporated within this
+implementation of Go constitutes direct or contributory patent
+infringement, or inducement of patent infringement, then any patent
+rights granted to you under this License for this implementation of Go
+shall terminate as of the date such litigation is filed.
+```
+
+### Notice Entry 258
+
+**Used by component(s):**
 - `gopenpgp-sys@0.3.9` (cargo, file: `go/vendor/github.com/ProtonMail/gopenpgp/v3/LICENSE`)
 
 ```text
@@ -21220,7 +21268,7 @@ FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS
 IN THE SOFTWARE.
 ```
 
-### Notice Entry 258
+### Notice Entry 259
 
 **Used by component(s):**
 - `gopenpgp-sys@0.3.9` (cargo, file: `go/vendor/github.com/cloudflare/circl/LICENSE`)
@@ -21288,25 +21336,13 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### Notice Entry 259
+### Notice Entry 260
 
 **Used by component(s):**
 - `gopenpgp-sys@0.3.9` (cargo, file: `go/vendor/golang.org/x/crypto/LICENSE`)
-  - Copyright 2010 The Go Authors. All rights reserved. (go/vendor/golang.org/x/crypto/cast5/cast5.go)
-  - Copyright 2014 The Go Authors. All rights reserved. (go/vendor/golang.org/x/crypto/hkdf/hkdf.go)
-  - Copyright 2015 The Go Authors. All rights reserved. (go/vendor/golang.org/x/crypto/sha3/keccakf_amd64.go)
-  - Copyright 2016 The Go Authors. All rights reserved. (go/vendor/golang.org/x/crypto/blake2b/blake2b.go)
-  - Copyright 2017 The Go Authors. All rights reserved. (go/vendor/golang.org/x/crypto/argon2/argon2.go)
-  - Copyright 2023 The Go Authors. All rights reserved. (go/vendor/golang.org/x/crypto/sha3/hashes_noasm.go)
-  - Copyright 2025 The Go Authors. All rights reserved. (go/vendor/golang.org/x/crypto/blake2b/go125.go)
+  - The notices of `go/vendor/golang.org/x/crypto/` are listed with `go/vendor/golang.org/x/crypto/PATENTS`
 - `gopenpgp-sys@0.3.9` (cargo, file: `go/vendor/golang.org/x/sys/LICENSE`)
-  - Copyright 2018 The Go Authors. All rights reserved. (go/vendor/golang.org/x/sys/cpu/asm_aix_ppc64.s)
-  - Copyright 2019 The Go Authors. All rights reserved. (go/vendor/golang.org/x/sys/cpu/byteorder.go)
-  - Copyright 2020 The Go Authors. All rights reserved. (go/vendor/golang.org/x/sys/cpu/cpu_linux_mips64x.go)
-  - Copyright 2022 The Go Authors. All rights reserved. (go/vendor/golang.org/x/sys/cpu/cpu_loong64.go)
-  - Copyright 2023 The Go Authors. All rights reserved. (go/vendor/golang.org/x/sys/cpu/endian_big.go)
-  - Copyright 2024 The Go Authors. All rights reserved. (go/vendor/golang.org/x/sys/cpu/asm_darwin_x86_gc.s)
-  - Copyright 2025 The Go Authors. All rights reserved. (go/vendor/golang.org/x/sys/cpu/cpu_linux_loong64.go)
+  - The notices of `go/vendor/golang.org/x/sys/` are listed with `go/vendor/golang.org/x/sys/PATENTS`
 
 ```text
 Copyright 2009 The Go Authors.
@@ -21338,7 +21374,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### Notice Entry 260
+### Notice Entry 261
 
 **Used by component(s):**
 - `group@0.13.0` (cargo, file: `COPYRIGHT`)
@@ -21363,7 +21399,7 @@ conditions.
 
 <a id="notice-h2"></a>
 
-### Notice Entry 261
+### Notice Entry 262
 
 **Used by component(s):**
 - `h2@0.4.21` (cargo, file: `LICENSE`)
@@ -21399,7 +21435,7 @@ DEALINGS IN THE SOFTWARE.
 <a id="notice-ident-case"></a>
 <a id="notice-papaya"></a>
 
-### Notice Entry 262
+### Notice Entry 263
 
 **Used by component(s):**
 - `half@2.7.1` (cargo, file: `LICENSE-MIT`)
@@ -21437,7 +21473,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 263
+### Notice Entry 264
 
 **Used by component(s):**
 - `hash32@0.2.1` (cargo, file: `LICENSE-MIT`)
@@ -21470,7 +21506,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 264
+### Notice Entry 265
 
 **Used by component(s):**
 - `hashlink@0.9.1` (cargo, file: `LICENSE-MIT`)
@@ -21504,7 +21540,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 265
+### Notice Entry 266
 
 **Used by component(s):**
 - `heapless@0.7.17` (cargo, file: `LICENSE-MIT`)
@@ -21537,7 +21573,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 266
+### Notice Entry 267
 
 **Used by component(s):**
 - `heck@0.4.1` (cargo, file: `LICENSE-MIT`)
@@ -21575,7 +21611,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 267
+### Notice Entry 268
 
 **Used by component(s):**
 - `hex@0.4.3` (cargo, file: `LICENSE-MIT`)
@@ -21603,7 +21639,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 268
+### Notice Entry 269
 
 **Used by component(s):**
 - `hex-literal@1.1.0` (cargo, file: `LICENSE-MIT`)
@@ -21639,7 +21675,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="notice-hickory-proto"></a>
 
-### Notice Entry 269
+### Notice Entry 270
 
 **Used by component(s):**
 - `hickory-proto@0.26.4` (cargo, file: `LICENSE-APACHE`)
@@ -21860,7 +21896,7 @@ Apache License
    limitations under the License.
 ```
 
-### Notice Entry 270
+### Notice Entry 271
 
 **Used by component(s):**
 - `hickory-proto@0.26.4` (cargo, file: `LICENSE-MIT`)
@@ -21888,7 +21924,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 271
+### Notice Entry 272
 
 **Used by component(s):**
 - `hkdf@0.12.4` (cargo, file: `LICENSE-MIT`)
@@ -21925,7 +21961,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="notice-html-url-attributes"></a>
 
-### Notice Entry 272
+### Notice Entry 273
 
 **Used by component(s):**
 - `html-url-attributes@3.0.1` (npm, file: `license`)
@@ -21954,7 +21990,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-### Notice Entry 273
+### Notice Entry 274
 
 **Used by component(s):**
 - `html5ever@0.38.0` (cargo, file: `LICENSE-MIT`)
@@ -21991,7 +22027,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="notice-http"></a>
 
-### Notice Entry 274
+### Notice Entry 275
 
 **Used by component(s):**
 - `http@1.6.0` (cargo, file: `LICENSE-APACHE`)
@@ -22200,7 +22236,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-### Notice Entry 275
+### Notice Entry 276
 
 **Used by component(s):**
 - `http@1.6.0` (cargo, file: `LICENSE-MIT`)
@@ -22236,7 +22272,7 @@ DEALINGS IN THE SOFTWARE.
 <a id="notice-http-body"></a>
 <a id="notice-http-body-util"></a>
 
-### Notice Entry 276
+### Notice Entry 277
 
 **Used by component(s):**
 - `http-body@1.1.0` (cargo, file: `LICENSE`)
@@ -22272,7 +22308,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="notice-http-range"></a>
 
-### Notice Entry 277
+### Notice Entry 278
 
 **Used by component(s):**
 - `http-range@0.1.6` (cargo, file: `LICENSE`)
@@ -22301,7 +22337,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 278
+### Notice Entry 279
 
 **Used by component(s):**
 - `httparse@1.10.1` (cargo, file: `LICENSE-MIT`)
@@ -22330,7 +22366,7 @@ THE SOFTWARE.
 
 <a id="notice-httpdate"></a>
 
-### Notice Entry 279
+### Notice Entry 280
 
 **Used by component(s):**
 - `httpdate@1.0.3` (cargo, file: `LICENSE-APACHE`)
@@ -22539,7 +22575,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-### Notice Entry 280
+### Notice Entry 281
 
 **Used by component(s):**
 - `httpdate@1.0.3` (cargo, file: `LICENSE-MIT`)
@@ -22568,7 +22604,7 @@ THE SOFTWARE.
 
 <a id="notice-hyper"></a>
 
-### Notice Entry 281
+### Notice Entry 282
 
 **Used by component(s):**
 - `hyper@1.13.1` (cargo, file: `LICENSE`)
@@ -22596,7 +22632,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-### Notice Entry 282
+### Notice Entry 283
 
 **Used by component(s):**
 - `hyper-rustls@0.27.10` (cargo, file: `LICENSE-ISC`)
@@ -22621,7 +22657,7 @@ ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
 THIS SOFTWARE.
 ```
 
-### Notice Entry 283
+### Notice Entry 284
 
 **Used by component(s):**
 - `hyper-rustls@0.27.10` (cargo, file: `LICENSE-MIT`)
@@ -22656,7 +22692,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 284
+### Notice Entry 285
 
 **Used by component(s):**
 - `hyper-tls@0.6.0` (cargo, file: `LICENSE-MIT`)
@@ -22685,7 +22721,7 @@ THE SOFTWARE.
 
 <a id="notice-hyper-util"></a>
 
-### Notice Entry 285
+### Notice Entry 286
 
 **Used by component(s):**
 - `hyper-util@0.1.22` (cargo, file: `LICENSE`)
@@ -22715,7 +22751,7 @@ THE SOFTWARE.
 <a id="notice-iana-time-zone"></a>
 <a id="notice-iana-time-zone-haiku"></a>
 
-### Notice Entry 286
+### Notice Entry 287
 
 **Used by component(s):**
 - `iana-time-zone@0.1.65` (cargo, file: `LICENSE-APACHE`)
@@ -22925,7 +22961,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-### Notice Entry 287
+### Notice Entry 288
 
 **Used by component(s):**
 - `iana-time-zone@0.1.65` (cargo, file: `LICENSE-MIT`)
@@ -22961,7 +22997,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="notice-ico"></a>
 
-### Notice Entry 288
+### Notice Entry 289
 
 **Used by component(s):**
 - `ico@0.5.0` (cargo, file: `LICENSE`)
@@ -23009,7 +23045,7 @@ SOFTWARE.
 <a id="notice-zerovec"></a>
 <a id="notice-zerovec-derive"></a>
 
-### Notice Entry 289
+### Notice Entry 290
 
 **Used by component(s):**
 - `icu_collections@2.4.0` (cargo, file: `LICENSE`)
@@ -23085,7 +23121,7 @@ Portions of ICU4X may have been adapted from ICU4C and/or ICU4J.
 ICU 1.8.1 to ICU 57.1 © 1995-2016 International Business Machines Corporation and others.
 ```
 
-### Notice Entry 290
+### Notice Entry 291
 
 **Used by component(s):**
 - `idea@0.5.1` (cargo, file: `LICENSE-MIT`)
@@ -23118,7 +23154,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 291
+### Notice Entry 292
 
 **Used by component(s):**
 - `identity-hash@0.1.0` (cargo, file: `LICENSE-MIT`)
@@ -23145,7 +23181,7 @@ WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 292
+### Notice Entry 293
 
 **Used by component(s):**
 - `idna@1.1.0` (cargo, file: `LICENSE-MIT`)
@@ -23180,7 +23216,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 293
+### Notice Entry 294
 
 **Used by component(s):**
 - `idna_adapter@1.2.2` (cargo, file: `LICENSE-MIT`)
@@ -23215,7 +23251,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="notice-igd-next"></a>
 
-### Notice Entry 294
+### Notice Entry 295
 
 **Used by component(s):**
 - `igd-next@0.18.0` (cargo, file: `LICENSE`)
@@ -23244,7 +23280,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 295
+### Notice Entry 296
 
 **Used by component(s):**
 - `image_hasher@3.1.1` (cargo, file: `LICENSE-MIT`)
@@ -23277,7 +23313,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 296
+### Notice Entry 297
 
 **Used by component(s):**
 - `indexmap@1.9.3` (cargo, file: `LICENSE-MIT`)
@@ -23313,7 +23349,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="notice-infer"></a>
 
-### Notice Entry 297
+### Notice Entry 298
 
 **Used by component(s):**
 - `infer@0.19.0` (cargo, file: `LICENSE`)
@@ -23344,7 +23380,7 @@ SOFTWARE.
 
 <a id="notice-inline-style-parser"></a>
 
-### Notice Entry 298
+### Notice Entry 299
 
 **Used by component(s):**
 - `inline-style-parser@0.2.7` (npm, file: `LICENSE`)
@@ -23364,7 +23400,7 @@ THE SOFTWARE IS PROVIDED 'AS IS', WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 <a id="notice-inotify"></a>
 <a id="notice-inotify-sys"></a>
 
-### Notice Entry 299
+### Notice Entry 300
 
 **Used by component(s):**
 - `inotify@0.11.5` (cargo, file: `LICENSE`)
@@ -23386,7 +23422,7 @@ TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
 THIS SOFTWARE.
 ```
 
-### Notice Entry 300
+### Notice Entry 301
 
 **Used by component(s):**
 - `inout@0.1.4` (cargo, file: `LICENSE-MIT`)
@@ -23420,7 +23456,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 301
+### Notice Entry 302
 
 **Used by component(s):**
 - `inout@0.2.6` (cargo, file: `LICENSE-MIT`)
@@ -23456,7 +23492,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="notice-instability"></a>
 
-### Notice Entry 302
+### Notice Entry 303
 
 **Used by component(s):**
 - `instability@0.3.14` (cargo, file: `LICENSE.md`)
@@ -23488,7 +23524,7 @@ SOFTWARE.
 
 <a id="notice-instant"></a>
 
-### Notice Entry 303
+### Notice Entry 304
 
 **Used by component(s):**
 - `instant@0.1.13` (cargo, file: `LICENSE`)
@@ -23523,7 +23559,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### Notice Entry 304
+### Notice Entry 305
 
 **Used by component(s):**
 - `io-extras@0.19.1` (cargo, file: `COPYRIGHT`)
@@ -23560,7 +23596,7 @@ is licensed under:
 at your option.
 ```
 
-### Notice Entry 305
+### Notice Entry 306
 
 **Used by component(s):**
 - `io-lifetimes@2.0.4` (cargo, file: `COPYRIGHT`)
@@ -23598,7 +23634,7 @@ is licensed under:
 at your option.
 ```
 
-### Notice Entry 306
+### Notice Entry 307
 
 **Used by component(s):**
 - `ipconfig@0.3.4` (cargo, file: `LICENSE-MIT`)
@@ -23633,7 +23669,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="notice-ipnet"></a>
 
-### Notice Entry 307
+### Notice Entry 308
 
 **Used by component(s):**
 - `ipnet@2.12.3` (cargo, file: `LICENSE-APACHE`)
@@ -23843,7 +23879,7 @@ Apache License
    limitations under the License.
 ```
 
-### Notice Entry 308
+### Notice Entry 309
 
 **Used by component(s):**
 - `ipnet@2.12.3` (cargo, file: `LICENSE-MIT`)
@@ -23858,7 +23894,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 309
+### Notice Entry 310
 
 **Used by component(s):**
 - `iroh@1.7.0` (cargo, file: `LICENSE-BSD3`)
@@ -23904,7 +23940,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 <a id="notice-n0-future"></a>
 <a id="notice-nested-enum-utils"></a>
 
-### Notice Entry 310
+### Notice Entry 311
 
 **Used by component(s):**
 - `iroh-blobs@0.103.1` (cargo, file: `LICENSE-APACHE`)
@@ -24117,7 +24153,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-### Notice Entry 311
+### Notice Entry 312
 
 **Used by component(s):**
 - `iroh-blobs@0.103.1` (cargo, file: `LICENSE-MIT`)
@@ -24160,7 +24196,7 @@ DEALINGS IN THE SOFTWARE.
 <a id="notice-n0-error"></a>
 <a id="notice-n0-watcher"></a>
 
-### Notice Entry 312
+### Notice Entry 313
 
 **Used by component(s):**
 - `iroh-docs@0.101.0` (cargo, file: `LICENSE-APACHE`)
@@ -24374,7 +24410,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-### Notice Entry 313
+### Notice Entry 314
 
 **Used by component(s):**
 - `iroh-docs@0.101.0` (cargo, file: `LICENSE-MIT`)
@@ -24412,7 +24448,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 314
+### Notice Entry 315
 
 **Used by component(s):**
 - `iroh-io@0.6.2` (cargo, file: `LICENSE-MIT`)
@@ -24445,7 +24481,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 315
+### Notice Entry 316
 
 **Used by component(s):**
 - `iroh-relay@1.7.0` (cargo, file: `LICENSE-BSD3`)
@@ -24486,7 +24522,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 <a id="notice-is-docker"></a>
 <a id="notice-is-wsl"></a>
 
-### Notice Entry 316
+### Notice Entry 317
 
 **Used by component(s):**
 - `is-docker@0.2.0` (cargo, file: `LICENSE`)
@@ -24519,7 +24555,7 @@ SOFTWARE.
 
 <a id="notice-javascriptcore-rs"></a>
 
-### Notice Entry 317
+### Notice Entry 318
 
 **Used by component(s):**
 - `javascriptcore-rs@1.1.2` (cargo, file: `LICENSE`)
@@ -24554,7 +24590,7 @@ SOFTWARE.
 <a id="notice-soup3"></a>
 <a id="notice-soup3-sys"></a>
 
-### Notice Entry 318
+### Notice Entry 319
 
 **Used by component(s):**
 - `javascriptcore-rs-sys@1.1.1` (cargo, file: `LICENSE`)
@@ -24585,7 +24621,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 319
+### Notice Entry 320
 
 **Used by component(s):**
 - `jni@0.21.1` (cargo, file: `LICENSE-MIT`)
@@ -24614,7 +24650,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 320
+### Notice Entry 321
 
 **Used by component(s):**
 - `jni-sys@0.3.1` (cargo, file: `LICENSE-MIT`)
@@ -24644,7 +24680,7 @@ SOFTWARE.
 
 <a id="notice-js-tokens"></a>
 
-### Notice Entry 321
+### Notice Entry 322
 
 **Used by component(s):**
 - `js-tokens@4.0.0` (npm, file: `LICENSE`)
@@ -24673,7 +24709,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-### Notice Entry 322
+### Notice Entry 323
 
 **Used by component(s):**
 - `json-patch@3.0.1` (cargo, file: `LICENSE-MIT`)
@@ -24704,7 +24740,7 @@ SOFTWARE.
 
 <a id="notice-jsonptr"></a>
 
-### Notice Entry 323
+### Notice Entry 324
 
 **Used by component(s):**
 - `jsonptr@0.6.3` (cargo, file: `LICENSE-APACHE`)
@@ -24913,7 +24949,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-### Notice Entry 324
+### Notice Entry 325
 
 **Used by component(s):**
 - `jsonptr@0.6.3` (cargo, file: `LICENSE-MIT`)
@@ -24944,7 +24980,7 @@ SOFTWARE.
 
 <a id="notice-jsonwebtoken"></a>
 
-### Notice Entry 325
+### Notice Entry 326
 
 **Used by component(s):**
 - `jsonwebtoken@10.4.0` (cargo, file: `LICENSE`)
@@ -24973,7 +25009,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 326
+### Notice Entry 327
 
 **Used by component(s):**
 - `k256@0.13.4` (cargo, file: `LICENSE-MIT`)
@@ -25006,7 +25042,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 327
+### Notice Entry 328
 
 **Used by component(s):**
 - `kasuari@0.4.13` (cargo, file: `LICENSE-MIT`)
@@ -25036,7 +25072,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 328
+### Notice Entry 329
 
 **Used by component(s):**
 - `keccak@0.2.2` (cargo, file: `LICENSE-MIT`)
@@ -25070,7 +25106,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 329
+### Notice Entry 330
 
 **Used by component(s):**
 - `kem@0.3.0` (cargo, file: `LICENSE-APACHE`)
@@ -25091,7 +25127,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-### Notice Entry 330
+### Notice Entry 331
 
 **Used by component(s):**
 - `keyboard-types@0.7.0` (cargo, file: `LICENSE-MIT`)
@@ -25120,7 +25156,7 @@ THE SOFTWARE.
 
 <a id="notice-keyring"></a>
 
-### Notice Entry 331
+### Notice Entry 332
 
 **Used by component(s):**
 - `keyring@3.6.3` (cargo, file: `LICENSE-APACHE`)
@@ -25329,7 +25365,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-### Notice Entry 332
+### Notice Entry 333
 
 **Used by component(s):**
 - `keyring@3.6.3` (cargo, file: `LICENSE-MIT`)
@@ -25365,7 +25401,7 @@ DEALINGS IN THE SOFTWARE.
 <a id="notice-kqueue"></a>
 <a id="notice-kqueue-sys"></a>
 
-### Notice Entry 333
+### Notice Entry 334
 
 **Used by component(s):**
 - `kqueue@1.2.1` (cargo, file: `LICENSE`)
@@ -25395,7 +25431,7 @@ SOFTWARE.
 
 <a id="notice-lazy-regex"></a>
 
-### Notice Entry 334
+### Notice Entry 335
 
 **Used by component(s):**
 - `lazy-regex@3.6.2` (cargo, file: `LICENSE`)
@@ -25424,7 +25460,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 335
+### Notice Entry 336
 
 **Used by component(s):**
 - `libappindicator@0.9.0` (cargo, file: `LICENSE-MIT`)
@@ -25456,7 +25492,7 @@ SOFTWARE.
 
 <a id="notice-libbz2-rs-sys"></a>
 
-### Notice Entry 336
+### Notice Entry 337
 
 **Used by component(s):**
 - `libbz2-rs-sys@0.2.7` (cargo, file: `LICENSE`)
@@ -25512,7 +25548,7 @@ bzip2/libbzip2 version 1.1.0 of 6 September 2010
 --------------------------------------------------------------------------
 ```
 
-### Notice Entry 337
+### Notice Entry 338
 
 **Used by component(s):**
 - `libc@0.2.192` (cargo, file: `LICENSE-MIT`)
@@ -25545,7 +25581,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 338
+### Notice Entry 339
 
 **Used by component(s):**
 - `libdbus-sys@0.2.7` (cargo, file: `vendor/dbus/COPYING`)
@@ -26214,7 +26250,7 @@ library.  If this is what you want to do, use the GNU Library General
 Public License instead of this License.
 ```
 
-### Notice Entry 339
+### Notice Entry 340
 
 **Used by component(s):**
 - `libdbus-sys@0.2.7` (cargo, file: `vendor/dbus/cmake/modules/COPYING-CMAKE-SCRIPTS`)
@@ -26250,7 +26286,7 @@ THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 <a id="notice-libloading"></a>
 
-### Notice Entry 340
+### Notice Entry 341
 
 **Used by component(s):**
 - `libloading@0.7.4` (cargo, file: `LICENSE`)
@@ -26273,7 +26309,7 @@ THIS SOFTWARE.
 
 <a id="notice-libm"></a>
 
-### Notice Entry 341
+### Notice Entry 342
 
 **Used by component(s):**
 - `libm@0.2.16` (cargo, file: `LICENSE.txt`)
@@ -26546,7 +26582,7 @@ Copyright notices are retained in src/* files where relevant.
 
 <a id="notice-libredox"></a>
 
-### Notice Entry 342
+### Notice Entry 343
 
 **Used by component(s):**
 - `libredox@0.1.25` (cargo, file: `LICENSE`)
@@ -26578,7 +26614,7 @@ SOFTWARE.
 <a id="notice-libsqlite3-sys"></a>
 <a id="notice-rusqlite"></a>
 
-### Notice Entry 343
+### Notice Entry 344
 
 **Used by component(s):**
 - `libsqlite3-sys@0.30.1` (cargo, file: `LICENSE`)
@@ -26606,7 +26642,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-### Notice Entry 344
+### Notice Entry 345
 
 **Used by component(s):**
 - `libsqlite3-sys@0.30.1` (cargo, file: `sqlcipher/LICENSE`)
@@ -26640,7 +26676,7 @@ ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### Notice Entry 345
+### Notice Entry 346
 
 **Used by component(s):**
 - `libssh2-sys@0.3.4` (cargo, file: `libssh2/COPYING`)
@@ -26685,7 +26721,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
  */
 ```
 
-### Notice Entry 346
+### Notice Entry 347
 
 **Used by component(s):**
 - `libssh2-sys@0.3.4` (cargo, file: `libssh2/LICENSES/BSD-2-Clause.txt`)
@@ -26716,7 +26752,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### Notice Entry 347
+### Notice Entry 348
 
 **Used by component(s):**
 - `libssh2-sys@0.3.4` (cargo, file: `libssh2/LICENSES/BSD-3-Clause.txt`)
@@ -26751,7 +26787,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### Notice Entry 348
+### Notice Entry 349
 
 **Used by component(s):**
 - `libssh2-sys@0.3.4` (cargo, file: `libssh2/LICENSES/FSFULLR.txt`)
@@ -26765,7 +26801,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 # modifications, as long as this notice is preserved.
 ```
 
-### Notice Entry 349
+### Notice Entry 350
 
 **Used by component(s):**
 - `libssh2-sys@0.3.4` (cargo, file: `libssh2/LICENSES/SAX-PD-2.0.txt`)
@@ -26784,7 +26820,7 @@ David Megginson, Megginson Technologies Ltd.
 2000-05-05
 ```
 
-### Notice Entry 350
+### Notice Entry 351
 
 **Used by component(s):**
 - `libssh2-sys@0.3.4` (cargo, file: `libssh2/LICENSES/curl.txt`)
@@ -26814,7 +26850,7 @@ be used in advertising or otherwise to promote the sale, use or other dealings
 in this Software without prior written authorization of the copyright holder.
 ```
 
-### Notice Entry 351
+### Notice Entry 352
 
 **Used by component(s):**
 - `libunftp@0.27.1` (cargo, file: `COPYRIGHT`)
@@ -26835,7 +26871,90 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-### Notice Entry 352
+### Notice Entry 353
+
+**Used by component(s):**
+- `libwebp-sys@0.14.5` (cargo, file: `vendor/COPYING`)
+  - Copyright (C) 2025 (vendor/sharpyuv/libsharpyuv.rc)
+  - Copyright 2010 Google Inc. All Rights Reserved. (vendor/src/dec/frame_dec.c)
+  - Copyright 2011 Google Inc. All Rights Reserved. (vendor/src/dec/alpha_dec.c)
+  - Copyright 2012 Google Inc. All Rights Reserved. (vendor/src/dec/vp8l_dec.c)
+  - Copyright 2013 Google Inc. All Rights Reserved. (vendor/src/dec/alphai_dec.h)
+  - Copyright 2014 Google Inc. All Rights Reserved. (vendor/src/dsp/alpha_processing_mips_dsp_r2.c)
+  - Copyright 2015 Google Inc. All Rights Reserved. (vendor/src/dec/common_dec.h)
+  - Copyright 2016 Google Inc. All Rights Reserved. (vendor/src/dsp/common_sse2.h)
+  - Copyright 2017 Google Inc. All Rights Reserved. (vendor/src/dsp/alpha_processing_neon.c)
+  - Copyright 2018 Google Inc. All Rights Reserved. (vendor/src/dsp/cost_neon.c)
+  - Copyright 2021 Google Inc. All Rights Reserved. (vendor/src/dsp/lossless_sse41.c)
+  - Copyright 2022 Google Inc. All Rights Reserved. (vendor/sharpyuv/sharpyuv.c)
+  - Copyright 2023 Google Inc. All Rights Reserved. (vendor/src/utils/palette.c)
+  - Copyright 2025 Google Inc. All Rights Reserved. (vendor/src/dsp/lossless_avx2.c)
+
+```text
+Copyright (c) 2010, Google Inc. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are
+met:
+
+  * Redistributions of source code must retain the above copyright
+    notice, this list of conditions and the following disclaimer.
+
+  * Redistributions in binary form must reproduce the above copyright
+    notice, this list of conditions and the following disclaimer in
+    the documentation and/or other materials provided with the
+    distribution.
+
+  * Neither the name of Google nor the names of its contributors may
+    be used to endorse or promote products derived from this software
+    without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS
+"AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT
+LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR
+A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT
+HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL,
+SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT
+LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE,
+DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY
+THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+```
+
+### Notice Entry 354
+
+**Used by component(s):**
+- `libwebp-sys@0.14.5` (cargo, file: `vendor/PATENTS`)
+  - The notices of `vendor/` are listed with `vendor/COPYING`
+
+```text
+Additional IP Rights Grant (Patents)
+------------------------------------
+
+"These implementations" means the copyrightable works that implement the WebM
+codecs distributed by Google as part of the WebM Project.
+
+Google hereby grants to you a perpetual, worldwide, non-exclusive, no-charge,
+royalty-free, irrevocable (except as stated in this section) patent license to
+make, have made, use, offer to sell, sell, import, transfer, and otherwise
+run, modify and propagate the contents of these implementations of WebM, where
+such license applies only to those patent claims, both currently owned by
+Google and acquired in the future, licensable by Google that are necessarily
+infringed by these implementations of WebM. This grant does not include claims
+that would be infringed only as a consequence of further modification of these
+implementations. If you or your agent or exclusive licensee institute or order
+or agree to the institution of patent litigation or any other patent
+enforcement activity against any entity (including a cross-claim or
+counterclaim in a lawsuit) alleging that any of these implementations of WebM
+or any code incorporated within any of these implementations of WebM
+constitute direct or contributory patent infringement, or inducement of
+patent infringement, then any patent rights granted to you under this License
+for these implementations of WebM shall terminate as of the date such
+litigation is filed.
+```
+
+### Notice Entry 355
 
 **Used by component(s):**
 - `libz-sys@1.1.33` (cargo, file: `LICENSE-MIT`)
@@ -26869,7 +26988,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 353
+### Notice Entry 356
 
 **Used by component(s):**
 - `libz-sys@1.1.33` (cargo, file: `src/zlib-ng/LICENSE.md`)
@@ -26947,7 +27066,7 @@ freely, subject to the following restrictions:
 3. This notice may not be removed or altered from any source distribution.
 ```
 
-### Notice Entry 354
+### Notice Entry 357
 
 **Used by component(s):**
 - `libz-sys@1.1.33` (cargo, file: `src/zlib/LICENSE`)
@@ -26986,7 +27105,7 @@ Copyright notice:
   jloup@gzip.org          madler@alumni.caltech.edu
 ```
 
-### Notice Entry 355
+### Notice Entry 358
 
 **Used by component(s):**
 - `libz-sys@1.1.33` (cargo, file: `src/zlib/contrib/minizip/LICENSE.Info-Zip`)
@@ -27054,7 +27173,7 @@ the above disclaimer and the following restrictions:
 
 <a id="notice-line-clipping"></a>
 
-### Notice Entry 356
+### Notice Entry 359
 
 **Used by component(s):**
 - `line-clipping@0.3.8` (cargo, file: `LICENSE-APACHE`)
@@ -27264,7 +27383,7 @@ Apache License
    limitations under the License.
 ```
 
-### Notice Entry 357
+### Notice Entry 360
 
 **Used by component(s):**
 - `line-clipping@0.3.8` (cargo, file: `LICENSE-MIT`)
@@ -27293,7 +27412,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 358
+### Notice Entry 361
 
 **Used by component(s):**
 - `linux-raw-sys@0.12.1` (cargo, file: `COPYRIGHT`)
@@ -27330,7 +27449,7 @@ is licensed under:
 at your option.
 ```
 
-### Notice Entry 359
+### Notice Entry 362
 
 **Used by component(s):**
 - `litrs@1.1.0` (cargo, file: `LICENSE-MIT`)
@@ -27363,7 +27482,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 360
+### Notice Entry 363
 
 **Used by component(s):**
 - `lock_api@0.4.14` (cargo, file: `LICENSE-MIT`)
@@ -27406,7 +27525,7 @@ DEALINGS IN THE SOFTWARE.
 <a id="notice-stringify-entities"></a>
 <a id="notice-trim-lines"></a>
 
-### Notice Entry 361
+### Notice Entry 364
 
 **Used by component(s):**
 - `longest-streak@3.1.0` (npm, file: `license`)
@@ -27441,7 +27560,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 <a id="notice-loom"></a>
 <a id="notice-slab"></a>
 
-### Notice Entry 362
+### Notice Entry 365
 
 **Used by component(s):**
 - `loom@0.7.3` (cargo, file: `LICENSE`)
@@ -27477,7 +27596,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="notice-loose-envify"></a>
 
-### Notice Entry 363
+### Notice Entry 366
 
 **Used by component(s):**
 - `loose-envify@1.4.0` (npm, file: `LICENSE`)
@@ -27508,7 +27627,7 @@ THE SOFTWARE.
 
 <a id="notice-lru"></a>
 
-### Notice Entry 364
+### Notice Entry 367
 
 **Used by component(s):**
 - `lru@0.18.5` (cargo, file: `LICENSE`)
@@ -27539,7 +27658,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 365
+### Notice Entry 368
 
 **Used by component(s):**
 - `lru-slab@0.1.3` (cargo, file: `LICENSE-MIT`)
@@ -27554,7 +27673,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 366
+### Notice Entry 369
 
 **Used by component(s):**
 - `lru-slab@0.1.3` (cargo, file: `LICENSE-ZLIB`)
@@ -27583,7 +27702,7 @@ the following restrictions:
 
 <a id="notice-lucide-react"></a>
 
-### Notice Entry 367
+### Notice Entry 370
 
 **Used by component(s):**
 - `lucide-react@1.96.0` (npm, file: `LICENSE`)
@@ -27634,7 +27753,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 368
+### Notice Entry 371
 
 **Used by component(s):**
 - `lzma-sys@0.1.20` (cargo, file: `LICENSE-MIT`)
@@ -27668,7 +27787,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 369
+### Notice Entry 372
 
 **Used by component(s):**
 - `lzma-sys@0.1.20` (cargo, file: `xz-5.2/COPYING`)
@@ -27740,7 +27859,7 @@ XZ Utils Licensing
     information.
 ```
 
-### Notice Entry 370
+### Notice Entry 373
 
 **Used by component(s):**
 - `lzma-sys@0.1.20` (cargo, file: `xz-5.2/COPYING.GPLv2`)
@@ -28103,7 +28222,7 @@ library.  If this is what you want to do, use the GNU Lesser General
 Public License instead of this License.
 ```
 
-### Notice Entry 371
+### Notice Entry 374
 
 **Used by component(s):**
 - `lzma-sys@0.1.20` (cargo, file: `xz-5.2/COPYING.GPLv3`)
@@ -28788,7 +28907,7 @@ Public License instead of this License.  But first, please read
 
 <a id="notice-mac-addr"></a>
 
-### Notice Entry 372
+### Notice Entry 375
 
 **Used by component(s):**
 - `mac-addr@0.3.0` (cargo, file: `LICENSE`)
@@ -28819,7 +28938,7 @@ SOFTWARE.
 
 <a id="notice-marked"></a>
 
-### Notice Entry 373
+### Notice Entry 376
 
 **Used by component(s):**
 - `marked@14.0.0` (npm, file: `LICENSE.md`)
@@ -28877,7 +28996,7 @@ This software is provided by the copyright holders and contributors “as is” 
 
 <a id="notice-matchers"></a>
 
-### Notice Entry 374
+### Notice Entry 377
 
 **Used by component(s):**
 - `matchers@0.2.0` (cargo, file: `LICENSE`)
@@ -28907,7 +29026,7 @@ SOFTWARE.
 <a id="notice-matchit"></a>
 <a id="notice-seize"></a>
 
-### Notice Entry 375
+### Notice Entry 378
 
 **Used by component(s):**
 - `matchit@0.8.4` (cargo, file: `LICENSE`)
@@ -28938,7 +29057,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 376
+### Notice Entry 379
 
 **Used by component(s):**
 - `matchit@0.8.4` (cargo, file: `LICENSE.httprouter`)
@@ -28977,7 +29096,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 <a id="notice-maybe-owned"></a>
 
-### Notice Entry 377
+### Notice Entry 380
 
 **Used by component(s):**
 - `maybe-owned@0.3.4` (cargo, file: `LICENSE-APACHE`)
@@ -29186,7 +29305,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-### Notice Entry 378
+### Notice Entry 381
 
 **Used by component(s):**
 - `maybe-owned@0.3.4` (cargo, file: `LICENSE-MIT`)
@@ -29219,7 +29338,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 379
+### Notice Entry 382
 
 **Used by component(s):**
 - `md-5@0.10.6` (cargo, file: `LICENSE-MIT`)
@@ -29256,7 +29375,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 380
+### Notice Entry 383
 
 **Used by component(s):**
 - `md-5@0.11.0` (cargo, file: `LICENSE-MIT`)
@@ -29294,7 +29413,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 381
+### Notice Entry 384
 
 **Used by component(s):**
 - `md4@0.10.2` (cargo, file: `LICENSE-MIT`)
@@ -29329,7 +29448,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="notice-md5"></a>
 
-### Notice Entry 382
+### Notice Entry 385
 
 **Used by component(s):**
 - `md5@0.8.1` (cargo, file: `LICENSE.md`)
@@ -29388,7 +29507,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 <a id="notice-mdast-util-phrasing"></a>
 
-### Notice Entry 383
+### Notice Entry 386
 
 **Used by component(s):**
 - `mdast-util-phrasing@4.1.0` (npm, file: `license`)
@@ -29421,7 +29540,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 <a id="notice-memoffset"></a>
 
-### Notice Entry 384
+### Notice Entry 387
 
 **Used by component(s):**
 - `memoffset@0.9.1` (cargo, file: `LICENSE`)
@@ -29451,7 +29570,7 @@ SOFTWARE.
 
 <a id="notice-micromark-extension-gfm-footnote"></a>
 
-### Notice Entry 385
+### Notice Entry 388
 
 **Used by component(s):**
 - `micromark-extension-gfm-footnote@2.1.0` (npm, file: `license`)
@@ -29481,7 +29600,7 @@ TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 386
+### Notice Entry 389
 
 **Used by component(s):**
 - `mime@0.3.18` (cargo, file: `LICENSE-MIT`)
@@ -29510,7 +29629,7 @@ THE SOFTWARE.
 
 <a id="notice-mime-guess"></a>
 
-### Notice Entry 387
+### Notice Entry 390
 
 **Used by component(s):**
 - `mime_guess@2.0.5` (cargo, file: `LICENSE`)
@@ -29539,7 +29658,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 388
+### Notice Entry 391
 
 **Used by component(s):**
 - `minimal-lexical@0.2.1` (cargo, file: `LICENSE.md`)
@@ -29584,7 +29703,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### Notice Entry 389
+### Notice Entry 392
 
 **Used by component(s):**
 - `miniz_oxide@0.8.9` (cargo, file: `LICENSE`)
@@ -29618,7 +29737,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 390
+### Notice Entry 393
 
 **Used by component(s):**
 - `miniz_oxide@0.8.9` (cargo, file: `LICENSE-MIT.md`)
@@ -29651,7 +29770,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 391
+### Notice Entry 394
 
 **Used by component(s):**
 - `miniz_oxide@0.8.9` (cargo, file: `LICENSE-ZLIB.md`)
@@ -29676,7 +29795,7 @@ Permission is granted to anyone to use this software for any purpose, including 
 
 <a id="notice-mio"></a>
 
-### Notice Entry 392
+### Notice Entry 395
 
 **Used by component(s):**
 - `mio@1.2.5` (cargo, file: `LICENSE`)
@@ -29705,7 +29824,7 @@ THE SOFTWARE.
 
 <a id="notice-ml-dsa"></a>
 
-### Notice Entry 393
+### Notice Entry 396
 
 **Used by component(s):**
 - `ml-dsa@0.1.2` (cargo, file: `LICENSE-APACHE`)
@@ -29914,7 +30033,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-### Notice Entry 394
+### Notice Entry 397
 
 **Used by component(s):**
 - `ml-dsa@0.1.2` (cargo, file: `LICENSE-MIT`)
@@ -29948,7 +30067,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 395
+### Notice Entry 398
 
 **Used by component(s):**
 - `ml-kem@0.3.4` (cargo, file: `LICENSE-MIT`)
@@ -29978,7 +30097,7 @@ SOFTWARE.
 
 <a id="notice-monaco-editor"></a>
 
-### Notice Entry 396
+### Notice Entry 399
 
 **Used by component(s):**
 - `monaco-editor@0.58.0` (npm, file: `LICENSE`)
@@ -30014,7 +30133,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 397
+### Notice Entry 400
 
 **Used by component(s):**
 - `monaco-editor@0.58.0` (npm, file: `ThirdPartyNotices.txt`)
@@ -30472,7 +30591,7 @@ END OF vscode-swift NOTICES AND INFORMATION
 <a id="notice-moxcms"></a>
 <a id="notice-pxfm"></a>
 
-### Notice Entry 398
+### Notice Entry 401
 
 **Used by component(s):**
 - `moxcms@0.8.1` (cargo, file: `LICENSE-APACHE.md`)
@@ -30683,7 +30802,7 @@ Apache License
    limitations under the License.
 ```
 
-### Notice Entry 399
+### Notice Entry 402
 
 **Used by component(s):**
 - `moxcms@0.8.1` (cargo, file: `LICENSE.md`)
@@ -30720,7 +30839,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 <a id="notice-ms"></a>
 
-### Notice Entry 400
+### Notice Entry 403
 
 **Used by component(s):**
 - `ms@2.1.3` (npm, file: `license.md`)
@@ -30749,7 +30868,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 401
+### Notice Entry 404
 
 **Used by component(s):**
 - `muda@0.19.3` (cargo, file: `LICENSE-MIT`)
@@ -30779,7 +30898,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 402
+### Notice Entry 405
 
 **Used by component(s):**
 - `muda@0.19.3` (cargo, file: `LICENSE.spdx`)
@@ -30806,7 +30925,7 @@ PackageDownloadLocation: git+ssh://github.com/tauri-apps/muda.git
 Creator: Person: Daniel Thompson-Yvetot
 ```
 
-### Notice Entry 403
+### Notice Entry 406
 
 **Used by component(s):**
 - `multimap@0.10.1` (cargo, file: `LICENSE-MIT`)
@@ -30839,7 +30958,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 404
+### Notice Entry 407
 
 **Used by component(s):**
 - `multiversion_no_op@1.0.0` (cargo, file: `COPYRIGHT`)
@@ -30862,7 +30981,7 @@ See the Licenses for the specific language governing permissions and
 limitations under the Licenses.
 ```
 
-### Notice Entry 405
+### Notice Entry 408
 
 **Used by component(s):**
 - `n0-mainline@0.5.0` (cargo, file: `LICENSE-MIT`)
@@ -30893,7 +31012,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 406
+### Notice Entry 409
 
 **Used by component(s):**
 - `native-tls@0.2.18` (cargo, file: `LICENSE-MIT`)
@@ -30922,7 +31041,7 @@ SOFTWARE.
 
 <a id="notice-netdev"></a>
 
-### Notice Entry 407
+### Notice Entry 410
 
 **Used by component(s):**
 - `netdev@0.48.1` (cargo, file: `LICENSE`)
@@ -30951,7 +31070,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 408
+### Notice Entry 411
 
 **Used by component(s):**
 - `netlink-packet-core@0.9.0` (cargo, file: `LICENSE-MIT`)
@@ -30991,7 +31110,7 @@ SOFTWARE.
 
 <a id="notice-netlink-packet-route"></a>
 
-### Notice Entry 409
+### Notice Entry 412
 
 **Used by component(s):**
 - `netlink-packet-route@0.33.0` (cargo, file: `LICENSE-MIT`)
@@ -31020,7 +31139,7 @@ SOFTWARE.
 <a id="notice-new-debug-unreachable"></a>
 <a id="notice-ordered-float"></a>
 
-### Notice Entry 410
+### Notice Entry 413
 
 **Used by component(s):**
 - `new_debug_unreachable@1.0.6` (cargo, file: `LICENSE-MIT`)
@@ -31056,7 +31175,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="notice-nix"></a>
 
-### Notice Entry 411
+### Notice Entry 414
 
 **Used by component(s):**
 - `nix@0.28.0` (cargo, file: `LICENSE`)
@@ -31091,7 +31210,7 @@ THE SOFTWARE.
 
 <a id="notice-nom"></a>
 
-### Notice Entry 412
+### Notice Entry 415
 
 **Used by component(s):**
 - `nom@7.1.3` (cargo, file: `LICENSE`)
@@ -31124,7 +31243,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 <a id="notice-noq-proto"></a>
 <a id="notice-noq-udp"></a>
 
-### Notice Entry 413
+### Notice Entry 416
 
 **Used by component(s):**
 - `noq@1.7.0` (cargo, file: `LICENSE-APACHE`)
@@ -31337,7 +31456,7 @@ Apache License
    limitations under the License.
 ```
 
-### Notice Entry 414
+### Notice Entry 417
 
 **Used by component(s):**
 - `noq@1.7.0` (cargo, file: `LICENSE-MIT`)
@@ -31355,7 +31474,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 415
+### Notice Entry 418
 
 **Used by component(s):**
 - `notify@9.0.1` (cargo, file: `LICENSE-CC0`)
@@ -31405,7 +31524,7 @@ For these and/or other purposes and motivations, and without any expectation of 
      d. Affirmer understands and acknowledges that Creative Commons is not a party to this document and has no duty or obligation with respect to this CC0 or use of the Work.
 ```
 
-### Notice Entry 416
+### Notice Entry 419
 
 **Used by component(s):**
 - `notify-rust@4.18.0` (cargo, file: `LICENSE-MIT`)
@@ -31436,7 +31555,7 @@ SOFTWARE.
 
 <a id="notice-nu-ansi-term"></a>
 
-### Notice Entry 417
+### Notice Entry 420
 
 **Used by component(s):**
 - `nu-ansi-term@0.50.3` (cargo, file: `LICENSE`)
@@ -31466,7 +31585,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 418
+### Notice Entry 421
 
 **Used by component(s):**
 - `num-conv@0.2.2` (cargo, file: `LICENSE-MIT`)
@@ -31493,7 +31612,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 419
+### Notice Entry 422
 
 **Used by component(s):**
 - `num_enum@0.7.6` (cargo, file: `LICENSE-BSD`)
@@ -31531,7 +31650,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 <a id="notice-num-threads"></a>
 
-### Notice Entry 420
+### Notice Entry 423
 
 **Used by component(s):**
 - `num_threads@0.1.8` (cargo, file: `LICENSE-Apache`)
@@ -31740,7 +31859,7 @@ Apache License
    limitations under the License.
 ```
 
-### Notice Entry 421
+### Notice Entry 424
 
 **Used by component(s):**
 - `num_threads@0.1.8` (cargo, file: `LICENSE-MIT`)
@@ -31767,7 +31886,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 422
+### Notice Entry 425
 
 **Used by component(s):**
 - `ocb3@0.1.0` (cargo, file: `LICENSE-MIT`)
@@ -31800,7 +31919,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 423
+### Notice Entry 426
 
 **Used by component(s):**
 - `olpc-cjson@0.1.4` (cargo, file: `LICENSE-MIT`)
@@ -31817,7 +31936,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN  NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE  SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 424
+### Notice Entry 427
 
 **Used by component(s):**
 - `opaque-debug@0.3.1` (cargo, file: `LICENSE-MIT`)
@@ -31852,7 +31971,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="notice-open"></a>
 
-### Notice Entry 425
+### Notice Entry 428
 
 **Used by component(s):**
 - `open@5.4.5` (cargo, file: `LICENSE.md`)
@@ -31885,7 +32004,7 @@ FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR
 OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 426
+### Notice Entry 429
 
 **Used by component(s):**
 - `openssl@0.10.82` (cargo, file: `LICENSE`)
@@ -31908,7 +32027,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-### Notice Entry 427
+### Notice Entry 430
 
 **Used by component(s):**
 - `openssl-macros@0.1.1` (cargo, file: `LICENSE-MIT`)
@@ -31935,7 +32054,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 428
+### Notice Entry 431
 
 **Used by component(s):**
 - `openssl-src@300.6.1+3.6.3` (cargo, file: `openssl/LICENSE.txt`)
@@ -32372,7 +32491,7 @@ Apache License
    END OF TERMS AND CONDITIONS
 ```
 
-### Notice Entry 429
+### Notice Entry 432
 
 **Used by component(s):**
 - `openssl-src@300.6.1+3.6.3` (cargo, file: `openssl/external/perl/Text-Template-1.56/LICENSE`)
@@ -32762,7 +32881,7 @@ The End
 
 <a id="notice-option-ext"></a>
 
-### Notice Entry 430
+### Notice Entry 433
 
 **Used by component(s):**
 - `option-ext@0.2.0` (cargo, file: `LICENSE.txt`)
@@ -33147,7 +33266,7 @@ Exhibit B - "Incompatible With Secondary Licenses" Notice
 <a id="notice-os-pipe"></a>
 <a id="notice-shared-child"></a>
 
-### Notice Entry 431
+### Notice Entry 434
 
 **Used by component(s):**
 - `os_pipe@1.2.4` (cargo, file: `LICENSE`)
@@ -33177,7 +33296,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-### Notice Entry 432
+### Notice Entry 435
 
 **Used by component(s):**
 - `p256@0.13.2` (cargo, file: `LICENSE-MIT`)
@@ -33213,7 +33332,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 433
+### Notice Entry 436
 
 **Used by component(s):**
 - `p384@0.13.1` (cargo, file: `LICENSE-MIT`)
@@ -33247,7 +33366,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 434
+### Notice Entry 437
 
 **Used by component(s):**
 - `parking@2.2.1` (cargo, file: `LICENSE-THIRD-PARTY`)
@@ -33267,7 +33386,7 @@ copied, modified, or distributed except according to those terms.
 <a id="notice-parse-entities"></a>
 <a id="notice-property-information"></a>
 
-### Notice Entry 435
+### Notice Entry 438
 
 **Used by component(s):**
 - `parse-entities@4.0.2` (npm, file: `license`)
@@ -33298,7 +33417,7 @@ TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
 SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 436
+### Notice Entry 439
 
 **Used by component(s):**
 - `pbkdf2@0.12.2` (cargo, file: `LICENSE-MIT`)
@@ -33335,7 +33454,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="notice-pem"></a>
 
-### Notice Entry 437
+### Notice Entry 440
 
 **Used by component(s):**
 - `pem@3.0.6` (cargo, file: `LICENSE.md`)
@@ -33369,7 +33488,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 438
+### Notice Entry 441
 
 **Used by component(s):**
 - `pem-rfc7468@1.0.0` (cargo, file: `LICENSE-MIT`)
@@ -33403,7 +33522,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 439
+### Notice Entry 442
 
 **Used by component(s):**
 - `petgraph@0.8.3` (cargo, file: `assets/images/LICENSE.md`)
@@ -33424,7 +33543,7 @@ work.  If not, see <http://creativecommons.org/licenses/by-sa/4.0/>.
 <a id="notice-phf-macros"></a>
 <a id="notice-phf-shared"></a>
 
-### Notice Entry 440
+### Notice Entry 443
 
 **Used by component(s):**
 - `phf@0.13.1` (cargo, file: `LICENSE`)
@@ -33456,7 +33575,7 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 441
+### Notice Entry 444
 
 **Used by component(s):**
 - `pkcs1@0.7.5` (cargo, file: `LICENSE-MIT`)
@@ -33493,7 +33612,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="notice-plist"></a>
 
-### Notice Entry 442
+### Notice Entry 445
 
 **Used by component(s):**
 - `plist@1.10.5` (cargo, file: `LICENCE`)
@@ -33520,7 +33639,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 443
+### Notice Entry 446
 
 **Used by component(s):**
 - `png@0.17.16` (cargo, file: `LICENSE-MIT`)
@@ -33554,7 +33673,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 444
+### Notice Entry 447
 
 **Used by component(s):**
 - `poly1305@0.8.0` (cargo, file: `LICENSE-MIT`)
@@ -33587,7 +33706,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 445
+### Notice Entry 448
 
 **Used by component(s):**
 - `poly1305@0.9.1` (cargo, file: `LICENSE-MIT`)
@@ -33620,7 +33739,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 446
+### Notice Entry 449
 
 **Used by component(s):**
 - `polyval@0.6.2` (cargo, file: `LICENSE-MIT`)
@@ -33655,7 +33774,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="notice-positioned-io"></a>
 
-### Notice Entry 447
+### Notice Entry 450
 
 **Used by component(s):**
 - `positioned-io@0.3.5` (cargo, file: `LICENSE-MIT`)
@@ -33686,7 +33805,7 @@ THE SOFTWARE.
 
 <a id="notice-posix-acl"></a>
 
-### Notice Entry 448
+### Notice Entry 451
 
 **Used by component(s):**
 - `posix-acl@1.2.0` (cargo, file: `LICENSE`)
@@ -33715,7 +33834,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 449
+### Notice Entry 452
 
 **Used by component(s):**
 - `postcard@1.1.3` (cargo, file: `LICENSE-MIT`)
@@ -33751,7 +33870,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="notice-powerfmt"></a>
 
-### Notice Entry 450
+### Notice Entry 453
 
 **Used by component(s):**
 - `powerfmt@0.2.1` (cargo, file: `LICENSE-Apache`)
@@ -33960,7 +34079,7 @@ Apache License
    limitations under the License.
 ```
 
-### Notice Entry 451
+### Notice Entry 454
 
 **Used by component(s):**
 - `powerfmt@0.2.1` (cargo, file: `LICENSE-MIT`)
@@ -33989,7 +34108,7 @@ SOFTWARE.
 
 <a id="notice-ppmd-rust"></a>
 
-### Notice Entry 452
+### Notice Entry 455
 
 **Used by component(s):**
 - `ppmd-rust@1.6.0` (cargo, file: `LICENSE-CC0.md`)
@@ -34116,7 +34235,7 @@ party to this document and has no duty or obligation with respect to
 this CC0 or use of the Work.
 ```
 
-### Notice Entry 453
+### Notice Entry 456
 
 **Used by component(s):**
 - `ppmd-rust@1.6.0` (cargo, file: `LICENSE-MIT-0.md`)
@@ -34142,7 +34261,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 <a id="notice-ppv-lite86"></a>
 
-### Notice Entry 454
+### Notice Entry 457
 
 **Used by component(s):**
 - `ppv-lite86@0.2.21` (cargo, file: `LICENSE-APACHE`)
@@ -34351,7 +34470,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-### Notice Entry 455
+### Notice Entry 458
 
 **Used by component(s):**
 - `ppv-lite86@0.2.21` (cargo, file: `LICENSE-MIT`)
@@ -34386,7 +34505,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="notice-precomputed-hash"></a>
 
-### Notice Entry 456
+### Notice Entry 459
 
 **Used by component(s):**
 - `precomputed-hash@0.1.1` (cargo, file: `LICENSE`)
@@ -34415,7 +34534,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 457
+### Notice Entry 460
 
 **Used by component(s):**
 - `primal-check@0.3.4` (cargo, file: `LICENSE-MIT`)
@@ -34450,7 +34569,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="notice-prismjs"></a>
 
-### Notice Entry 458
+### Notice Entry 461
 
 **Used by component(s):**
 - `prismjs@1.30.0` (npm, file: `LICENSE`)
@@ -34481,7 +34600,7 @@ THE SOFTWARE.
 
 <a id="notice-proc-macro-error"></a>
 
-### Notice Entry 459
+### Notice Entry 462
 
 **Used by component(s):**
 - `proc-macro-error@0.4.12` (cargo, file: `LICENSE-APACHE`)
@@ -34690,7 +34809,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-### Notice Entry 460
+### Notice Entry 463
 
 **Used by component(s):**
 - `proc-macro-error@0.4.12` (cargo, file: `LICENSE-MIT`)
@@ -34721,7 +34840,7 @@ SOFTWARE.
 
 <a id="notice-proc-macro-error-attr"></a>
 
-### Notice Entry 461
+### Notice Entry 464
 
 **Used by component(s):**
 - `proc-macro-error@1.0.4` (cargo, file: `LICENSE-APACHE`)
@@ -34932,7 +35051,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-### Notice Entry 462
+### Notice Entry 465
 
 **Used by component(s):**
 - `proc-macro-error@1.0.4` (cargo, file: `LICENSE-MIT`)
@@ -34963,7 +35082,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 463
+### Notice Entry 466
 
 **Used by component(s):**
 - `proc-macro-hack@0.5.20+deprecated` (cargo, file: `LICENSE-MIT`)
@@ -34998,7 +35117,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="notice-prometheus"></a>
 
-### Notice Entry 464
+### Notice Entry 467
 
 **Used by component(s):**
 - `prometheus@0.14.0` (cargo, file: `LICENSE`)
@@ -35217,7 +35336,7 @@ Apache License
 <a id="notice-snafu"></a>
 <a id="notice-snafu-derive"></a>
 
-### Notice Entry 465
+### Notice Entry 468
 
 **Used by component(s):**
 - `proxy-protocol@0.5.0` (cargo, file: `LICENCE-APACHE-2.0`)
@@ -35432,7 +35551,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-### Notice Entry 466
+### Notice Entry 469
 
 **Used by component(s):**
 - `proxy-protocol@0.5.0` (cargo, file: `LICENCE-MIT`)
@@ -35463,7 +35582,7 @@ SOFTWARE.
 
 <a id="notice-qrcode.react"></a>
 
-### Notice Entry 467
+### Notice Entry 470
 
 **Used by component(s):**
 - `qrcode.react@4.2.0` (npm, file: `LICENSE`)
@@ -35490,7 +35609,7 @@ This product bundles QR Code Generator, which is available under a
 "MIT" license. For details, see src/third-party/qrcodegen.
 ```
 
-### Notice Entry 468
+### Notice Entry 471
 
 **Used by component(s):**
 - `quick-error@2.0.1` (cargo, file: `LICENSE-MIT`)
@@ -35519,7 +35638,7 @@ SOFTWARE.
 
 <a id="notice-quick-xml"></a>
 
-### Notice Entry 469
+### Notice Entry 472
 
 **Used by component(s):**
 - `quick-xml@0.42.0` (cargo, file: `LICENSE-MIT.md`)
@@ -35553,7 +35672,7 @@ THE SOFTWARE.
 
 <a id="notice-radium"></a>
 
-### Notice Entry 470
+### Notice Entry 473
 
 **Used by component(s):**
 - `radium@0.7.0` (cargo, file: `LICENSE.txt`)
@@ -35582,7 +35701,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 471
+### Notice Entry 474
 
 **Used by component(s):**
 - `rand@0.10.5` (cargo, file: `COPYRIGHT`)
@@ -35610,7 +35729,7 @@ published under these same licenses.
 
 <a id="notice-rand"></a>
 
-### Notice Entry 472
+### Notice Entry 475
 
 **Used by component(s):**
 - `rand@0.10.5` (cargo, file: `LICENSE-APACHE`)
@@ -35816,7 +35935,7 @@ END OF TERMS AND CONDITIONS
 
 <a id="notice-rand-core"></a>
 
-### Notice Entry 473
+### Notice Entry 476
 
 **Used by component(s):**
 - `rand@0.10.5` (cargo, file: `LICENSE-MIT`)
@@ -35861,7 +35980,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 474
+### Notice Entry 477
 
 **Used by component(s):**
 - `rand@0.8.8` (cargo, file: `COPYRIGHT`)
@@ -35892,7 +36011,7 @@ The Rand project includes code from the Rust project
 published under these same licenses.
 ```
 
-### Notice Entry 475
+### Notice Entry 478
 
 **Used by component(s):**
 - `rand_core@0.10.1` (cargo, file: `COPYRIGHT`)
@@ -35911,7 +36030,7 @@ licensed under the Apache License, Version 2.0 <LICENSE-APACHE> or
 
 <a id="notice-rand-pcg"></a>
 
-### Notice Entry 476
+### Notice Entry 479
 
 **Used by component(s):**
 - `rand_core@0.10.1` (cargo, file: `LICENSE-APACHE`)
@@ -36109,7 +36228,7 @@ APPENDIX: How to apply the Apache License to your work.
    identification within third-party archives.
 ```
 
-### Notice Entry 477
+### Notice Entry 480
 
 **Used by component(s):**
 - `rand_core@0.10.1` (cargo, file: `LICENSE-MIT`)
@@ -36142,7 +36261,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 478
+### Notice Entry 481
 
 **Used by component(s):**
 - `rand_pcg@0.10.3` (cargo, file: `LICENSE-MIT`)
@@ -36176,7 +36295,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 479
+### Notice Entry 482
 
 **Used by component(s):**
 - `range-collections@0.4.6` (cargo, file: `LICENSE-MIT.md`)
@@ -36210,7 +36329,7 @@ SOFTWARE.
 <a id="notice-ratatui-crossterm"></a>
 <a id="notice-ratatui-widgets"></a>
 
-### Notice Entry 480
+### Notice Entry 483
 
 **Used by component(s):**
 - `ratatui@0.30.2` (cargo, file: `LICENSE`)
@@ -36245,7 +36364,7 @@ SOFTWARE.
 
 <a id="notice-ratatui-macros"></a>
 
-### Notice Entry 481
+### Notice Entry 484
 
 **Used by component(s):**
 - `ratatui-macros@0.7.2` (cargo, file: `LICENSE`)
@@ -36273,7 +36392,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 482
+### Notice Entry 485
 
 **Used by component(s):**
 - `raw-window-handle@0.6.2` (cargo, file: `LICENSE-MIT.md`)
@@ -36302,7 +36421,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 483
+### Notice Entry 486
 
 **Used by component(s):**
 - `raw-window-handle@0.6.2` (cargo, file: `LICENSE-ZLIB.md`)
@@ -36323,7 +36442,7 @@ Permission is granted to anyone to use this software for any purpose, including 
 
 <a id="notice-rcgen"></a>
 
-### Notice Entry 484
+### Notice Entry 487
 
 **Used by component(s):**
 - `rcgen@0.14.12` (cargo, file: `LICENSE`)
@@ -36549,7 +36668,7 @@ Apache License, version 2.0
 <a id="notice-react-dom"></a>
 <a id="notice-scheduler"></a>
 
-### Notice Entry 485
+### Notice Entry 488
 
 **Used by component(s):**
 - `react@18.3.1` (npm, file: `LICENSE`)
@@ -36582,7 +36701,7 @@ SOFTWARE.
 
 <a id="notice-react-markdown"></a>
 
-### Notice Entry 486
+### Notice Entry 489
 
 **Used by component(s):**
 - `react-markdown@10.1.0` (npm, file: `license`)
@@ -36613,7 +36732,7 @@ SOFTWARE.
 
 <a id="notice-react-virtuoso"></a>
 
-### Notice Entry 487
+### Notice Entry 490
 
 **Used by component(s):**
 - `react-virtuoso@4.18.28` (npm, file: `LICENSE`)
@@ -36642,7 +36761,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 488
+### Notice Entry 491
 
 **Used by component(s):**
 - `redb@3.1.3` (cargo, file: `LICENSE-MIT`)
@@ -36672,7 +36791,7 @@ SOFTWARE.
 
 <a id="notice-redox-syscall"></a>
 
-### Notice Entry 489
+### Notice Entry 492
 
 **Used by component(s):**
 - `redox_syscall@0.2.16` (cargo, file: `LICENSE`)
@@ -36705,7 +36824,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 <a id="notice-redox-users"></a>
 
-### Notice Entry 490
+### Notice Entry 493
 
 **Used by component(s):**
 - `redox_users@0.4.6` (cargo, file: `LICENSE`)
@@ -36737,7 +36856,7 @@ SOFTWARE.
 
 <a id="notice-reed-solomon-erasure"></a>
 
-### Notice Entry 491
+### Notice Entry 494
 
 **Used by component(s):**
 - `reed-solomon-erasure@6.0.0` (cargo, file: `LICENSE`)
@@ -36770,7 +36889,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 492
+### Notice Entry 495
 
 **Used by component(s):**
 - `regex-syntax@0.8.12` (cargo, file: `src/unicode_tables/LICENSE-UNICODE`)
@@ -36838,7 +36957,7 @@ written authorization of the copyright holder.
 <a id="notice-remark-parse"></a>
 <a id="notice-remark-stringify"></a>
 
-### Notice Entry 493
+### Notice Entry 496
 
 **Used by component(s):**
 - `remark-parse@11.0.0` (npm, file: `license`)
@@ -36870,7 +36989,7 @@ THE SOFTWARE.
 
 <a id="notice-reqwest"></a>
 
-### Notice Entry 494
+### Notice Entry 497
 
 **Used by component(s):**
 - `reqwest@0.13.5` (cargo, file: `LICENSE-APACHE`)
@@ -37079,7 +37198,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-### Notice Entry 495
+### Notice Entry 498
 
 **Used by component(s):**
 - `reqwest@0.13.5` (cargo, file: `LICENSE-MIT`)
@@ -37108,7 +37227,7 @@ THE SOFTWARE.
 
 <a id="notice-rfd"></a>
 
-### Notice Entry 496
+### Notice Entry 499
 
 **Used by component(s):**
 - `rfd@0.16.1` (cargo, file: `LICENSE`)
@@ -37137,7 +37256,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 497
+### Notice Entry 500
 
 **Used by component(s):**
 - `ring@0.17.14` (cargo, file: `LICENSE`)
@@ -37227,7 +37346,7 @@ for the license to code that was sourced from the once_cell project.
 
 <a id="notice-ring"></a>
 
-### Notice Entry 498
+### Notice Entry 501
 
 **Used by component(s):**
 - `ring@0.17.14` (cargo, file: `LICENSE-BoringSSL`)
@@ -37506,7 +37625,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### Notice Entry 499
+### Notice Entry 502
 
 **Used by component(s):**
 - `ring@0.17.14` (cargo, file: `LICENSE-other-bits`)
@@ -37527,7 +37646,7 @@ OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN
 CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
 ```
 
-### Notice Entry 500
+### Notice Entry 503
 
 **Used by component(s):**
 - `ring@0.17.14` (cargo, file: `src/polyfill/once_cell/LICENSE-MIT`)
@@ -37559,7 +37678,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 501
+### Notice Entry 504
 
 **Used by component(s):**
 - `rustdct@0.7.1` (cargo, file: `LICENSE-MIT`)
@@ -37588,7 +37707,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 502
+### Notice Entry 505
 
 **Used by component(s):**
 - `rustix@1.1.7` (cargo, file: `COPYRIGHT`)
@@ -37625,7 +37744,7 @@ is licensed under:
 at your option.
 ```
 
-### Notice Entry 503
+### Notice Entry 506
 
 **Used by component(s):**
 - `rustix-linux-procfs@0.1.1` (cargo, file: `COPYRIGHT`)
@@ -37662,7 +37781,7 @@ is licensed under:
 at your option.
 ```
 
-### Notice Entry 504
+### Notice Entry 507
 
 **Used by component(s):**
 - `rustls-native-certs@0.8.5` (cargo, file: `LICENSE`)
@@ -37681,7 +37800,7 @@ of these licenses, at your option.
 
 <a id="notice-rustls-pki-types"></a>
 
-### Notice Entry 505
+### Notice Entry 508
 
 **Used by component(s):**
 - `rustls-pki-types@1.16.0` (cargo, file: `LICENSE-APACHE`)
@@ -37890,7 +38009,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-### Notice Entry 506
+### Notice Entry 509
 
 **Used by component(s):**
 - `rustls-pki-types@1.16.0` (cargo, file: `LICENSE-MIT`)
@@ -37923,7 +38042,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 507
+### Notice Entry 510
 
 **Used by component(s):**
 - `rustls-platform-verifier@0.7.1` (cargo, file: `LICENSE-MIT`)
@@ -37954,7 +38073,7 @@ SOFTWARE.
 
 <a id="notice-rustls-webpki"></a>
 
-### Notice Entry 508
+### Notice Entry 511
 
 **Used by component(s):**
 - `rustls-webpki@0.103.17` (cargo, file: `LICENSE`)
@@ -37986,7 +38105,7 @@ The files under third-party/chromium are licensed as described in
 third-party/chromium/LICENSE.
 ```
 
-### Notice Entry 509
+### Notice Entry 512
 
 **Used by component(s):**
 - `salsa20@0.10.2` (cargo, file: `LICENSE-MIT`)
@@ -38019,7 +38138,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 510
+### Notice Entry 513
 
 **Used by component(s):**
 - `salsa20@0.11.0` (cargo, file: `LICENSE-MIT`)
@@ -38053,7 +38172,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 511
+### Notice Entry 514
 
 **Used by component(s):**
 - `same-file@1.0.6` (cargo, file: `LICENSE-MIT`)
@@ -38085,7 +38204,7 @@ THE SOFTWARE.
 
 <a id="notice-schannel"></a>
 
-### Notice Entry 512
+### Notice Entry 515
 
 **Used by component(s):**
 - `schannel@0.1.30` (cargo, file: `LICENSE.md`)
@@ -38103,7 +38222,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 <a id="notice-schemars"></a>
 <a id="notice-schemars-derive"></a>
 
-### Notice Entry 513
+### Notice Entry 516
 
 **Used by component(s):**
 - `schemars@0.8.22` (cargo, file: `LICENSE`)
@@ -38134,7 +38253,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 514
+### Notice Entry 517
 
 **Used by component(s):**
 - `scopeguard@1.2.0` (cargo, file: `LICENSE-MIT`)
@@ -38167,7 +38286,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 515
+### Notice Entry 518
 
 **Used by component(s):**
 - `sec1@0.7.3` (cargo, file: `LICENSE-MIT`)
@@ -38200,7 +38319,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 516
+### Notice Entry 519
 
 **Used by component(s):**
 - `secrecy@0.10.3` (cargo, file: `LICENSE-MIT`)
@@ -38229,7 +38348,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 517
+### Notice Entry 520
 
 **Used by component(s):**
 - `secrecy@0.8.0` (cargo, file: `LICENSE-MIT`)
@@ -38258,7 +38377,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 518
+### Notice Entry 521
 
 **Used by component(s):**
 - `security-framework@2.11.1` (cargo, file: `LICENSE-MIT`)
@@ -38288,7 +38407,7 @@ IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
 CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 519
+### Notice Entry 522
 
 **Used by component(s):**
 - `security-framework@2.11.1` (cargo, file: `THIRD_PARTY`)
@@ -38402,7 +38521,7 @@ The Original Code and all software distributed under the License are distributed
 
 <a id="notice-serde-error"></a>
 
-### Notice Entry 520
+### Notice Entry 523
 
 **Used by component(s):**
 - `serde-error@0.1.3` (cargo, file: `LICENSE`)
@@ -38430,7 +38549,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 <a id="notice-serde-value"></a>
 
-### Notice Entry 521
+### Notice Entry 524
 
 **Used by component(s):**
 - `serde-value@0.7.0` (cargo, file: `COPYING`)
@@ -38459,7 +38578,7 @@ THE SOFTWARE.
 
 <a id="notice-serde-bencode"></a>
 
-### Notice Entry 522
+### Notice Entry 525
 
 **Used by component(s):**
 - `serde_bencode@0.2.5` (cargo, file: `LICENSE.md`)
@@ -38490,7 +38609,7 @@ SOFTWARE.
 
 <a id="notice-serde-json-canonicalizer"></a>
 
-### Notice Entry 523
+### Notice Entry 526
 
 **Used by component(s):**
 - `serde_json_canonicalizer@0.4.1` (cargo, file: `LICENSE`)
@@ -38520,7 +38639,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 524
+### Notice Entry 527
 
 **Used by component(s):**
 - `serde_urlencoded@0.7.1` (cargo, file: `LICENSE-MIT`)
@@ -38553,7 +38672,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 525
+### Notice Entry 528
 
 **Used by component(s):**
 - `serdect@0.2.0` (cargo, file: `LICENSE-MIT`)
@@ -38583,7 +38702,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 526
+### Notice Entry 529
 
 **Used by component(s):**
 - `serdect@0.4.3` (cargo, file: `LICENSE-MIT`)
@@ -38612,7 +38731,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 527
+### Notice Entry 530
 
 **Used by component(s):**
 - `serial2@0.2.39` (cargo, file: `LICENSE-APACHE`)
@@ -38635,7 +38754,7 @@ limitations under the License.
 
 <a id="notice-serial2"></a>
 
-### Notice Entry 528
+### Notice Entry 531
 
 **Used by component(s):**
 - `serial2@0.2.39` (cargo, file: `LICENSE-BSD`)
@@ -38667,7 +38786,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### Notice Entry 529
+### Notice Entry 532
 
 **Used by component(s):**
 - `serialize-to-javascript@0.1.2` (cargo, file: `LICENSE-MIT`)
@@ -38697,7 +38816,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 530
+### Notice Entry 533
 
 **Used by component(s):**
 - `sha1-checked@0.10.0` (cargo, file: `LICENSE-MIT`)
@@ -38732,7 +38851,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="notice-sha1-smol"></a>
 
-### Notice Entry 531
+### Notice Entry 534
 
 **Used by component(s):**
 - `sha1_smol@1.0.1` (cargo, file: `LICENSE`)
@@ -38800,7 +38919,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 532
+### Notice Entry 535
 
 **Used by component(s):**
 - `sha3@0.10.9` (cargo, file: `LICENSE-MIT`)
@@ -38836,7 +38955,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 533
+### Notice Entry 536
 
 **Used by component(s):**
 - `sha3@0.12.0` (cargo, file: `LICENSE-MIT`)
@@ -38873,7 +38992,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 534
+### Notice Entry 537
 
 **Used by component(s):**
 - `shake@0.1.0` (cargo, file: `LICENSE-MIT`)
@@ -38909,7 +39028,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="notice-sharded-slab"></a>
 
-### Notice Entry 535
+### Notice Entry 538
 
 **Used by component(s):**
 - `sharded-slab@0.1.7` (cargo, file: `LICENSE`)
@@ -38936,7 +39055,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-### Notice Entry 536
+### Notice Entry 539
 
 **Used by component(s):**
 - `shared_library@0.1.9` (cargo, file: `LICENSE-MIT`)
@@ -38971,7 +39090,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="notice-shell-words"></a>
 
-### Notice Entry 537
+### Notice Entry 540
 
 **Used by component(s):**
 - `shell-words@1.1.1` (cargo, file: `LICENSE-APACHE`)
@@ -39181,7 +39300,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-### Notice Entry 538
+### Notice Entry 541
 
 **Used by component(s):**
 - `shell-words@1.1.1` (cargo, file: `LICENSE-MIT`)
@@ -39214,7 +39333,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 539
+### Notice Entry 542
 
 **Used by component(s):**
 - `shlex@1.3.0` (cargo, file: `LICENSE-APACHE`)
@@ -39238,7 +39357,7 @@ limitations under the License.
 
 <a id="notice-shlex"></a>
 
-### Notice Entry 540
+### Notice Entry 543
 
 **Used by component(s):**
 - `shlex@1.3.0` (cargo, file: `LICENSE-MIT`)
@@ -39268,7 +39387,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-### Notice Entry 541
+### Notice Entry 544
 
 **Used by component(s):**
 - `signal-hook@0.3.18` (cargo, file: `LICENSE-MIT`)
@@ -39304,7 +39423,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 542
+### Notice Entry 545
 
 **Used by component(s):**
 - `sigstore@0.16.0` (cargo, file: `COPYRIGHT.txt`)
@@ -39327,7 +39446,7 @@ limitations under the License.
 
 <a id="notice-simd-adler32"></a>
 
-### Notice Entry 543
+### Notice Entry 546
 
 **Used by component(s):**
 - `simd-adler32@0.3.10` (cargo, file: `LICENSE.md`)
@@ -39358,7 +39477,7 @@ SOFTWARE.
 
 <a id="notice-simple-dns"></a>
 
-### Notice Entry 544
+### Notice Entry 547
 
 **Used by component(s):**
 - `simple-dns@0.12.0` (cargo, file: `LICENSE`)
@@ -39390,7 +39509,7 @@ SOFTWARE.
 
 <a id="notice-simple-asn1"></a>
 
-### Notice Entry 545
+### Notice Entry 548
 
 **Used by component(s):**
 - `simple_asn1@0.6.4` (cargo, file: `LICENSE`)
@@ -39411,7 +39530,7 @@ TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
 THIS SOFTWARE.
 ```
 
-### Notice Entry 546
+### Notice Entry 549
 
 **Used by component(s):**
 - `siphasher@1.0.4` (cargo, file: `COPYING`)
@@ -39428,7 +39547,7 @@ option.
 
 <a id="notice-slotmap"></a>
 
-### Notice Entry 547
+### Notice Entry 550
 
 **Used by component(s):**
 - `slotmap@1.1.1` (cargo, file: `LICENSE`)
@@ -39455,7 +39574,7 @@ the following restrictions:
  3. This notice may not be removed or altered from any source distribution.
 ```
 
-### Notice Entry 548
+### Notice Entry 551
 
 **Used by component(s):**
 - `smallvec@1.16.6` (cargo, file: `LICENSE-MIT`)
@@ -39488,7 +39607,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 549
+### Notice Entry 552
 
 **Used by component(s):**
 - `snafu@0.6.10` (cargo, file: `LICENSE-MIT`)
@@ -39526,7 +39645,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 550
+### Notice Entry 553
 
 **Used by component(s):**
 - `sntrup-kem@0.1.0-rc.0` (cargo, file: `LICENSE-MIT`)
@@ -39555,7 +39674,7 @@ SOFTWARE.
 
 <a id="notice-softbuffer"></a>
 
-### Notice Entry 551
+### Notice Entry 554
 
 **Used by component(s):**
 - `softbuffer@0.4.8` (cargo, file: `LICENSE-APACHE`)
@@ -39764,7 +39883,7 @@ Apache License
    limitations under the License.
 ```
 
-### Notice Entry 552
+### Notice Entry 555
 
 **Used by component(s):**
 - `softbuffer@0.4.8` (cargo, file: `LICENSE-MIT`)
@@ -39793,7 +39912,7 @@ SOFTWARE.
 
 <a id="notice-spez"></a>
 
-### Notice Entry 553
+### Notice Entry 556
 
 **Used by component(s):**
 - `spez@0.1.2` (cargo, file: `LICENSE`)
@@ -39828,7 +39947,7 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 <a id="notice-spin"></a>
 <a id="notice-zip"></a>
 
-### Notice Entry 554
+### Notice Entry 557
 
 **Used by component(s):**
 - `spin@0.10.1` (cargo, file: `LICENSE`)
@@ -39862,7 +39981,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 555
+### Notice Entry 558
 
 **Used by component(s):**
 - `ssh-derive@0.4.2` (cargo, file: `LICENSE-MIT`)
@@ -39895,7 +40014,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 556
+### Notice Entry 559
 
 **Used by component(s):**
 - `stable_deref_trait@1.2.1` (cargo, file: `LICENSE-MIT`)
@@ -39930,7 +40049,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="notice-state-local"></a>
 
-### Notice Entry 557
+### Notice Entry 560
 
 **Used by component(s):**
 - `state-local@1.0.7` (npm, file: `LICENSE`)
@@ -39959,7 +40078,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 558
+### Notice Entry 561
 
 **Used by component(s):**
 - `static_assertions@1.1.0` (cargo, file: `LICENSE-MIT`)
@@ -39990,7 +40109,7 @@ SOFTWARE.
 
 <a id="notice-strsim"></a>
 
-### Notice Entry 559
+### Notice Entry 562
 
 **Used by component(s):**
 - `strsim@0.11.1` (cargo, file: `LICENSE`)
@@ -40024,7 +40143,7 @@ SOFTWARE.
 <a id="notice-strum"></a>
 <a id="notice-strum-macros"></a>
 
-### Notice Entry 560
+### Notice Entry 563
 
 **Used by component(s):**
 - `strum@0.28.0` (cargo, file: `LICENSE`)
@@ -40056,7 +40175,7 @@ SOFTWARE.
 
 <a id="notice-style-to-js"></a>
 
-### Notice Entry 561
+### Notice Entry 564
 
 **Used by component(s):**
 - `style-to-js@1.1.21` (npm, file: `LICENSE`)
@@ -40088,7 +40207,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 <a id="notice-style-to-object"></a>
 
-### Notice Entry 562
+### Notice Entry 565
 
 **Used by component(s):**
 - `style-to-object@1.0.14` (npm, file: `LICENSE`)
@@ -40120,7 +40239,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 <a id="notice-subtle"></a>
 
-### Notice Entry 563
+### Notice Entry 566
 
 **Used by component(s):**
 - `subtle@2.6.1` (cargo, file: `LICENSE`)
@@ -40160,7 +40279,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 <a id="notice-swift-rs"></a>
 
-### Notice Entry 564
+### Notice Entry 567
 
 **Used by component(s):**
 - `swift-rs@1.0.9` (cargo, file: `LICENSE-APACHE`)
@@ -40369,7 +40488,7 @@ Apache License
    limitations under the License.
 ```
 
-### Notice Entry 565
+### Notice Entry 568
 
 **Used by component(s):**
 - `swift-rs@1.0.9` (cargo, file: `LICENSE-MIT`)
@@ -40398,7 +40517,7 @@ SOFTWARE.
 
 <a id="notice-synstructure"></a>
 
-### Notice Entry 566
+### Notice Entry 569
 
 **Used by component(s):**
 - `synstructure@0.13.2` (cargo, file: `LICENSE`)
@@ -40414,7 +40533,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 567
+### Notice Entry 570
 
 **Used by component(s):**
 - `system-configuration@0.8.0` (cargo, file: `LICENSE-MIT`)
@@ -40448,7 +40567,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 568
+### Notice Entry 571
 
 **Used by component(s):**
 - `tao@0.35.3` (cargo, file: `LICENSE.spdx`)
@@ -40474,7 +40593,7 @@ PackageDownloadLocation: git+ssh://github.com/tauri-apps/tao.git
 Creator: Person: Daniel Thompson-Yvetot
 ```
 
-### Notice Entry 569
+### Notice Entry 572
 
 **Used by component(s):**
 - `tao-macros@0.1.4` (cargo, file: `LICENSE-MIT`)
@@ -40503,7 +40622,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 570
+### Notice Entry 573
 
 **Used by component(s):**
 - `tao-macros@0.1.4` (cargo, file: `LICENSE.spdx`)
@@ -40532,7 +40651,7 @@ Creator: Person: Daniel Thompson-Yvetot
 
 <a id="notice-tap"></a>
 
-### Notice Entry 571
+### Notice Entry 574
 
 **Used by component(s):**
 - `tap@1.0.1` (cargo, file: `LICENSE.txt`)
@@ -40561,7 +40680,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 572
+### Notice Entry 575
 
 **Used by component(s):**
 - `tar@0.4.47` (cargo, file: `LICENSE-MIT`)
@@ -40594,7 +40713,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 573
+### Notice Entry 576
 
 **Used by component(s):**
 - `tauri-plugin-single-instance@2.4.5` (cargo, file: `LICENSE_MIT`)
@@ -40625,7 +40744,7 @@ SOFTWARE.
 
 <a id="notice-tauri-winres"></a>
 
-### Notice Entry 574
+### Notice Entry 577
 
 **Used by component(s):**
 - `tauri-winres@0.3.7` (cargo, file: `LICENSE`)
@@ -40661,7 +40780,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 575
+### Notice Entry 578
 
 **Used by component(s):**
 - `tauri-winrt-notification@0.7.3` (cargo, file: `LICENSE.spdx`)
@@ -40688,7 +40807,7 @@ PackageDownloadLocation: git+ssh://github.com/tauri-apps/winrt-notification.git
 Creator: Person: Daniel Thompson-Yvetot
 ```
 
-### Notice Entry 576
+### Notice Entry 579
 
 **Used by component(s):**
 - `tempfile@3.27.0` (cargo, file: `LICENSE-MIT`)
@@ -40722,7 +40841,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 577
+### Notice Entry 580
 
 **Used by component(s):**
 - `tendril@0.5.1` (cargo, file: `LICENSE-MIT`)
@@ -40757,7 +40876,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="notice-tiff"></a>
 
-### Notice Entry 578
+### Notice Entry 581
 
 **Used by component(s):**
 - `tiff@0.11.3` (cargo, file: `LICENSE`)
@@ -40786,7 +40905,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 579
+### Notice Entry 582
 
 **Used by component(s):**
 - `time@0.3.55` (cargo, file: `LICENSE-MIT`)
@@ -40817,7 +40936,7 @@ SOFTWARE.
 
 <a id="notice-tlsh2"></a>
 
-### Notice Entry 580
+### Notice Entry 583
 
 **Used by component(s):**
 - `tlsh2@1.1.0` (cargo, file: `LICENSE`)
@@ -41107,7 +41226,7 @@ SOFTWARE.
    (stdin)= 11e8757af16132dd60979eacd73a525a40ff31f0
 ```
 
-### Notice Entry 581
+### Notice Entry 584
 
 **Used by component(s):**
 - `tlsh2@1.1.0` (cargo, file: `NOTICE.txt`)
@@ -41156,7 +41275,7 @@ SOFTWARE.
 <a id="notice-tokio-stream"></a>
 <a id="notice-tokio-util"></a>
 
-### Notice Entry 582
+### Notice Entry 585
 
 **Used by component(s):**
 - `tokio@1.54.2` (cargo, file: `LICENSE`)
@@ -41189,7 +41308,7 @@ SOFTWARE.
 
 <a id="notice-tokio-macros"></a>
 
-### Notice Entry 583
+### Notice Entry 586
 
 **Used by component(s):**
 - `tokio-macros@2.7.2` (cargo, file: `LICENSE`)
@@ -41226,7 +41345,7 @@ SOFTWARE.
 <a id="notice-tracing-log"></a>
 <a id="notice-tracing-subscriber"></a>
 
-### Notice Entry 584
+### Notice Entry 587
 
 **Used by component(s):**
 - `tokio-native-tls@0.3.1` (cargo, file: `LICENSE`)
@@ -41276,7 +41395,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="notice-tokio-rustls"></a>
 
-### Notice Entry 585
+### Notice Entry 588
 
 **Used by component(s):**
 - `tokio-rustls@0.26.6` (cargo, file: `LICENSE-APACHE`)
@@ -41485,7 +41604,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-### Notice Entry 586
+### Notice Entry 589
 
 **Used by component(s):**
 - `tokio-rustls@0.26.6` (cargo, file: `LICENSE-MIT`)
@@ -41520,7 +41639,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="notice-tokio-websockets"></a>
 
-### Notice Entry 587
+### Notice Entry 590
 
 **Used by component(s):**
 - `tokio-websockets@0.13.3` (cargo, file: `LICENSE`)
@@ -41549,7 +41668,7 @@ THE SOFTWARE.
 
 <a id="notice-totp-rs"></a>
 
-### Notice Entry 588
+### Notice Entry 591
 
 **Used by component(s):**
 - `totp-rs@5.7.2` (cargo, file: `LICENSE`)
@@ -41582,7 +41701,7 @@ SOFTWARE.
 <a id="notice-tower-layer"></a>
 <a id="notice-tower-service"></a>
 
-### Notice Entry 589
+### Notice Entry 592
 
 **Used by component(s):**
 - `tower@0.5.3` (cargo, file: `LICENSE`)
@@ -41620,7 +41739,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="notice-tower-http"></a>
 
-### Notice Entry 590
+### Notice Entry 593
 
 **Used by component(s):**
 - `tower-http@0.6.11` (cargo, file: `LICENSE`)
@@ -41655,7 +41774,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="notice-transpose"></a>
 
-### Notice Entry 591
+### Notice Entry 594
 
 **Used by component(s):**
 - `transpose@0.2.3` (cargo, file: `LICENSE-APACHE`)
@@ -41864,7 +41983,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-### Notice Entry 592
+### Notice Entry 595
 
 **Used by component(s):**
 - `transpose@0.2.3` (cargo, file: `LICENSE-MIT`)
@@ -41899,7 +42018,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="notice-trash"></a>
 
-### Notice Entry 593
+### Notice Entry 596
 
 **Used by component(s):**
 - `trash@5.4.0` (cargo, file: `LICENSE.txt`)
@@ -41923,7 +42042,7 @@ DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE,
 OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 594
+### Notice Entry 597
 
 **Used by component(s):**
 - `tray-icon@0.23.1` (cargo, file: `LICENSE.spdx`)
@@ -41952,7 +42071,7 @@ Creator: Person: Daniel Thompson-Yvetot
 
 <a id="notice-trough"></a>
 
-### Notice Entry 595
+### Notice Entry 598
 
 **Used by component(s):**
 - `trough@2.2.0` (npm, file: `license`)
@@ -41983,7 +42102,7 @@ THE SOFTWARE.
 
 <a id="notice-try-lock"></a>
 
-### Notice Entry 596
+### Notice Entry 599
 
 **Used by component(s):**
 - `try-lock@0.2.5` (cargo, file: `LICENSE`)
@@ -42011,7 +42130,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-### Notice Entry 597
+### Notice Entry 600
 
 **Used by component(s):**
 - `twofish@0.7.1` (cargo, file: `LICENSE-MIT`)
@@ -42044,7 +42163,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 598
+### Notice Entry 601
 
 **Used by component(s):**
 - `typenum@1.20.1` (cargo, file: `LICENSE`)
@@ -42055,7 +42174,7 @@ MIT OR Apache-2.0
 
 <a id="notice-typenum"></a>
 
-### Notice Entry 599
+### Notice Entry 602
 
 **Used by component(s):**
 - `typenum@1.20.1` (cargo, file: `LICENSE-APACHE`)
@@ -42264,7 +42383,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ```
 
-### Notice Entry 600
+### Notice Entry 603
 
 **Used by component(s):**
 - `typenum@1.20.1` (cargo, file: `LICENSE-MIT`)
@@ -42295,7 +42414,7 @@ SOFTWARE.
 
 <a id="notice-uds-windows"></a>
 
-### Notice Entry 601
+### Notice Entry 604
 
 **Used by component(s):**
 - `uds_windows@1.2.1` (cargo, file: `LICENSE`)
@@ -42324,7 +42443,7 @@ MIT License
     SOFTWARE
 ```
 
-### Notice Entry 602
+### Notice Entry 605
 
 **Used by component(s):**
 - `uds_windows@1.2.1` (cargo, file: `THIRDPARTYNOTICES`)
@@ -42405,7 +42524,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 603
+### Notice Entry 606
 
 **Used by component(s):**
 - `unicode-ident@1.0.27` (cargo, file: `LICENSE-UNICODE`)
@@ -42453,7 +42572,7 @@ dealings in these Data Files or Software without prior written
 authorization of the copyright holder.
 ```
 
-### Notice Entry 604
+### Notice Entry 607
 
 **Used by component(s):**
 - `unicode-normalization@0.1.26` (cargo, file: `COPYRIGHT`)
@@ -42472,7 +42591,7 @@ notice may not be copied, modified, or distributed except
 according to those terms.
 ```
 
-### Notice Entry 605
+### Notice Entry 608
 
 **Used by component(s):**
 - `unicode-truncate@2.0.1` (cargo, file: `LICENSE-MIT`)
@@ -42508,7 +42627,7 @@ DEALINGS IN THE SOFTWARE.
 <a id="notice-unified"></a>
 <a id="notice-vfile"></a>
 
-### Notice Entry 606
+### Notice Entry 609
 
 **Used by component(s):**
 - `unified@11.0.5` (npm, file: `license`)
@@ -42542,7 +42661,7 @@ THE SOFTWARE.
 
 <a id="notice-unist-util-is"></a>
 
-### Notice Entry 607
+### Notice Entry 610
 
 **Used by component(s):**
 - `unist-util-is@6.0.1` (npm, file: `license`)
@@ -42574,7 +42693,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 <a id="notice-unit-prefix"></a>
 
-### Notice Entry 608
+### Notice Entry 611
 
 **Used by component(s):**
 - `unit-prefix@0.5.2` (cargo, file: `LICENSE`)
@@ -42603,7 +42722,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 609
+### Notice Entry 612
 
 **Used by component(s):**
 - `universal-hash@0.5.1` (cargo, file: `LICENSE-MIT`)
@@ -42636,7 +42755,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 610
+### Notice Entry 613
 
 **Used by component(s):**
 - `universal-hash@0.6.1` (cargo, file: `LICENSE-MIT`)
@@ -42671,7 +42790,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="exception-unrar-sys"></a>
 
-### Notice Entry 611
+### Notice Entry 614
 
 **Used by component(s):**
 - `unrar_sys@0.5.8` (cargo, file: `vendor/unrar/license.txt`)
@@ -42725,7 +42844,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="notice-untrusted"></a>
 
-### Notice Entry 612
+### Notice Entry 615
 
 **Used by component(s):**
 - `untrusted@0.7.1` (cargo, file: `LICENSE.txt`)
@@ -42753,7 +42872,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="notice-urlencoding"></a>
 
-### Notice Entry 613
+### Notice Entry 616
 
 **Used by component(s):**
 - `urlencoding@2.1.3` (cargo, file: `LICENSE`)
@@ -42783,7 +42902,7 @@ THE SOFTWARE.
 
 <a id="notice-urlpattern"></a>
 
-### Notice Entry 614
+### Notice Entry 617
 
 **Used by component(s):**
 - `urlpattern@0.3.0` (cargo, file: `LICENSE`)
@@ -42813,7 +42932,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 615
+### Notice Entry 618
 
 **Used by component(s):**
 - `utf8_iter@1.1.0` (cargo, file: `COPYRIGHT`)
@@ -42863,7 +42982,7 @@ licensed under the Apache License, Version 2.0 <LICENSE-APACHE> or
 <LICENSE-MIT> or <http://opensource.org/licenses/MIT>, at your option.
 ```
 
-### Notice Entry 616
+### Notice Entry 619
 
 **Used by component(s):**
 - `utf8parse@0.2.2` (cargo, file: `LICENSE-MIT`)
@@ -42896,7 +43015,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 617
+### Notice Entry 620
 
 **Used by component(s):**
 - `utf_types@1.0.0` (cargo, file: `COPYRIGHT`)
@@ -42924,7 +43043,7 @@ Test code is dedicated to the Public Domain when so designated (see
 the individual files for PD/CC0-dedicated sections).
 ```
 
-### Notice Entry 618
+### Notice Entry 621
 
 **Used by component(s):**
 - `uuid@1.30.0` (cargo, file: `LICENSE-MIT`)
@@ -42958,7 +43077,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 619
+### Notice Entry 622
 
 **Used by component(s):**
 - `vcpkg@0.2.15` (cargo, file: `LICENSE-MIT`)
@@ -42993,7 +43112,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="notice-version-compare"></a>
 
-### Notice Entry 620
+### Notice Entry 623
 
 **Used by component(s):**
 - `version-compare@0.2.1` (cargo, file: `LICENSE`)
@@ -43020,7 +43139,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 621
+### Notice Entry 624
 
 **Used by component(s):**
 - `version_check@0.9.5` (cargo, file: `LICENSE-MIT`)
@@ -43050,7 +43169,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 <a id="notice-vswhom"></a>
 <a id="notice-vswhom-sys"></a>
 
-### Notice Entry 622
+### Notice Entry 625
 
 **Used by component(s):**
 - `vswhom@0.1.0` (cargo, file: `LICENSE`)
@@ -43082,7 +43201,7 @@ SOFTWARE.
 
 <a id="notice-want"></a>
 
-### Notice Entry 623
+### Notice Entry 626
 
 **Used by component(s):**
 - `want@0.3.2` (cargo, file: `LICENSE`)
@@ -43111,7 +43230,7 @@ THE SOFTWARE.
 
 <a id="notice-web-time"></a>
 
-### Notice Entry 624
+### Notice Entry 627
 
 **Used by component(s):**
 - `web-time@1.1.0` (cargo, file: `LICENSE-APACHE`)
@@ -43320,7 +43439,7 @@ Apache License
    limitations under the License.
 ```
 
-### Notice Entry 625
+### Notice Entry 628
 
 **Used by component(s):**
 - `web-time@1.1.0` (cargo, file: `LICENSE-MIT`)
@@ -43351,7 +43470,7 @@ SOFTWARE.
 
 <a id="notice-webkit2gtk"></a>
 
-### Notice Entry 626
+### Notice Entry 629
 
 **Used by component(s):**
 - `webkit2gtk@2.0.2` (cargo, file: `LICENSE`)
@@ -43381,7 +43500,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 <a id="notice-webkit2gtk-sys"></a>
 
-### Notice Entry 627
+### Notice Entry 630
 
 **Used by component(s):**
 - `webkit2gtk-sys@2.0.2` (cargo, file: `LICENSE`)
@@ -43410,7 +43529,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 <a id="notice-webpki-root-certs"></a>
 <a id="notice-webpki-roots"></a>
 
-### Notice Entry 628
+### Notice Entry 631
 
 **Used by component(s):**
 - `webpki-root-certs@1.0.12` (cargo, file: `LICENSE`)
@@ -43482,7 +43601,7 @@ of Data, including for example machine learning models and models'
 insights.
 ```
 
-### Notice Entry 629
+### Notice Entry 632
 
 **Used by component(s):**
 - `weezl@0.1.12` (cargo, file: `LICENSE-MIT`)
@@ -43513,7 +43632,7 @@ SOFTWARE.
 
 <a id="notice-which"></a>
 
-### Notice Entry 630
+### Notice Entry 633
 
 **Used by component(s):**
 - `which@8.0.7` (cargo, file: `LICENSE.txt`)
@@ -43542,7 +43661,7 @@ THE SOFTWARE.
 
 <a id="notice-whisper-rs"></a>
 
-### Notice Entry 631
+### Notice Entry 634
 
 **Used by component(s):**
 - `whisper-rs@0.16.0` (cargo, file: `LICENSE`)
@@ -43575,7 +43694,7 @@ OTHER DEALINGS IN THE SOFTWARE.
 For more information, please refer to <https://unlicense.org>
 ```
 
-### Notice Entry 632
+### Notice Entry 635
 
 **Used by component(s):**
 - `whisper-rs-sys@0.15.0` (cargo, file: `whisper.cpp/LICENSE`)
@@ -43614,7 +43733,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 633
+### Notice Entry 636
 
 **Used by component(s):**
 - `winapi@0.3.9` (cargo, file: `LICENSE-MIT`)
@@ -43641,7 +43760,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 634
+### Notice Entry 637
 
 **Used by component(s):**
 - `window-vibrancy@0.6.0` (cargo, file: `LICENSE-MIT`)
@@ -43670,7 +43789,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 635
+### Notice Entry 638
 
 **Used by component(s):**
 - `window-vibrancy@0.6.0` (cargo, file: `LICENSE.spdx`)
@@ -43697,7 +43816,7 @@ PackageDownloadLocation: git+ssh://github.com/tauri-apps/window-vibrancy.git
 Creator: Person: Daniel Thompson-Yvetot
 ```
 
-### Notice Entry 636
+### Notice Entry 639
 
 **Used by component(s):**
 - `windows@0.58.0` (cargo, file: `license-apache-2.0`)
@@ -43977,7 +44096,7 @@ Apache License
 
 <a id="notice-winnow"></a>
 
-### Notice Entry 637
+### Notice Entry 640
 
 **Used by component(s):**
 - `winnow@0.5.40` (cargo, file: `LICENSE-MIT`)
@@ -44010,7 +44129,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 <a id="notice-winreg"></a>
 
-### Notice Entry 638
+### Notice Entry 641
 
 **Used by component(s):**
 - `winreg@0.10.1` (cargo, file: `LICENSE`)
@@ -44045,7 +44164,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
-### Notice Entry 639
+### Notice Entry 642
 
 **Used by component(s):**
 - `wnaf@0.14.1` (cargo, file: `LICENSE-MIT`)
@@ -44079,7 +44198,7 @@ IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
 DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 640
+### Notice Entry 643
 
 **Used by component(s):**
 - `wry@0.55.1` (cargo, file: `LICENSE-MIT`)
@@ -44108,7 +44227,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 641
+### Notice Entry 644
 
 **Used by component(s):**
 - `wry@0.55.1` (cargo, file: `LICENSE.spdx`)
@@ -44136,7 +44255,7 @@ PackageDownloadLocation: git+ssh://github.com/tauri-apps/wry.git
 Creator: Person: Daniel Thompson-Yvetot
 ```
 
-### Notice Entry 642
+### Notice Entry 645
 
 **Used by component(s):**
 - `x11rb@0.13.2` (cargo, file: `LICENSE-MIT`)
@@ -44172,7 +44291,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="notice-x25519-dalek"></a>
 
-### Notice Entry 643
+### Notice Entry 646
 
 **Used by component(s):**
 - `x25519-dalek@2.0.1` (cargo, file: `LICENSE`)
@@ -44216,7 +44335,7 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 <a id="notice-xml-rs"></a>
 
-### Notice Entry 644
+### Notice Entry 647
 
 **Used by component(s):**
 - `xml-rs@0.8.29` (cargo, file: `LICENSE`)
@@ -44247,7 +44366,7 @@ SOFTWARE.
 
 <a id="notice-xmltree"></a>
 
-### Notice Entry 645
+### Notice Entry 648
 
 **Used by component(s):**
 - `xmltree@0.10.3` (cargo, file: `LICENSE`)
@@ -44263,7 +44382,7 @@ The above copyright notice and this permission notice shall be included in all c
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
 
-### Notice Entry 646
+### Notice Entry 649
 
 **Used by component(s):**
 - `yasna@0.6.0` (cargo, file: `LICENSE-MIT`)
@@ -44284,7 +44403,7 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 <a id="notice-zvariant"></a>
 <a id="notice-zvariant-derive"></a>
 
-### Notice Entry 647
+### Notice Entry 650
 
 **Used by component(s):**
 - `zbus@5.19.3` (cargo, file: `LICENSE`)
@@ -44323,7 +44442,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="notice-zcheapstr"></a>
 
-### Notice Entry 648
+### Notice Entry 651
 
 **Used by component(s):**
 - `zcheapstr@1.4.0` (cargo, file: `LICENSE`)
@@ -44359,7 +44478,7 @@ DEALINGS IN THE SOFTWARE.
 <a id="notice-zerocopy"></a>
 <a id="notice-zerocopy-derive"></a>
 
-### Notice Entry 649
+### Notice Entry 652
 
 **Used by component(s):**
 - `zerocopy@0.8.66` (cargo, file: `LICENSE-APACHE`)
@@ -44577,7 +44696,7 @@ Apache License
    limitations under the License.
 ```
 
-### Notice Entry 650
+### Notice Entry 653
 
 **Used by component(s):**
 - `zerocopy@0.8.66` (cargo, file: `LICENSE-BSD`)
@@ -44610,7 +44729,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### Notice Entry 651
+### Notice Entry 654
 
 **Used by component(s):**
 - `zerocopy@0.8.66` (cargo, file: `LICENSE-MIT`)
@@ -44646,7 +44765,7 @@ DEALINGS IN THE SOFTWARE.
 
 <a id="notice-zlib-rs"></a>
 
-### Notice Entry 652
+### Notice Entry 655
 
 **Used by component(s):**
 - `zlib-rs@0.6.9` (cargo, file: `LICENSE`)
@@ -44675,7 +44794,7 @@ freely, subject to the following restrictions:
 
 <a id="notice-zopfli"></a>
 
-### Notice Entry 653
+### Notice Entry 656
 
 **Used by component(s):**
 - `zopfli@0.8.4` (cargo, file: `COPYING`)
@@ -44888,7 +45007,7 @@ Apache License
 <a id="notice-zstd-safe"></a>
 <a id="notice-zstd-sys"></a>
 
-### Notice Entry 654
+### Notice Entry 657
 
 **Used by component(s):**
 - `zstd@0.14.6` (cargo, file: `LICENSE`)
@@ -44926,7 +45045,7 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### Notice Entry 655
+### Notice Entry 658
 
 **Used by component(s):**
 - `zstd-sys@2.2.1+zstd.1.6.0` (cargo, file: `LICENSE.BSD-2-Clause`)
@@ -44963,7 +45082,7 @@ THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### Notice Entry 656
+### Notice Entry 659
 
 **Used by component(s):**
 - `zstd-sys@2.2.1+zstd.1.6.0` (cargo, file: `LICENSE.BSD-3-Clause`)
@@ -45003,7 +45122,7 @@ ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### Notice Entry 657
+### Notice Entry 660
 
 **Used by component(s):**
 - `zstd-sys@2.2.1+zstd.1.6.0` (cargo, file: `zstd/LICENSE`)
@@ -45042,7 +45161,7 @@ ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
 SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ```
 
-### Notice Entry 658
+### Notice Entry 661
 
 **Used by component(s):**
 - `zune-core@0.5.4` (cargo, file: `LICENSE-MIT`)
@@ -45072,7 +45191,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Notice Entry 659
+### Notice Entry 662
 
 **Used by component(s):**
 - `zune-core@0.5.4` (cargo, file: `LICENSE-ZLIB`)
@@ -46271,6 +46390,7 @@ That's all there is to it!
 <a id="notice-dlopen2-derive"></a>
 <a id="notice-genawaiter"></a>
 <a id="notice-lazy-regex-proc-macros"></a>
+<a id="notice-libwebp-sys"></a>
 <a id="notice-netlink-packet-core"></a>
 <a id="notice-netlink-proto"></a>
 <a id="notice-netlink-sys"></a>
@@ -46364,6 +46484,8 @@ Authors for the following components as listed in package manifests or reviewed 
   - No copyright notice is shipped in the package
 - `libappindicator-sys@0.9.0` - SPDX: `Apache-2.0 OR MIT` (authors: Mikkel Hougesen)
   - No copyright notice is shipped in the package
+- `libwebp-sys@0.14.5` - SPDX: `MIT` (authors: XianYou <xianyou.cyq@alibaba-inc.com>, Kornel Lesiński <kornel@geekhood.net>)
+  - Notice file shipped: vendor/PATENTS
 - `mac-notification-sys@0.6.15` - SPDX: `MIT/Apache-2.0` (authors: Felix Döring <development@felixdoering.com>, Hendrik Sollich <hendrik@hoodie.de>)
   - No copyright notice is shipped in the package
 - `n0-error-macros@1.0.1` - SPDX: `MIT OR Apache-2.0` (authors: Frando <franz@n0.computer>, n0 team)

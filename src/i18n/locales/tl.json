@@ -4540,7 +4540,8 @@
                     "cropRatioFree": "Malaya",
                     "cropRatioOriginal": "Orihinal",
                     "rotateCcw90Short": "90° pakaliwa",
-                    "rotateCw90Short": "90° pakanan"
+                    "rotateCw90Short": "90° pakanan",
+                    "webpLimit": "Ang lossy WebP ay sumusuporta hanggang 16,383 pixel bawat gilid. Piliin ang Walang lugi o baguhin ang laki ng imahe."
                 },
                 "toggleTransparencyBg": "Background ng transparency (i-cycle)"
             },

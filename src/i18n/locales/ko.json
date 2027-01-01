@@ -4540,7 +4540,8 @@
                     "cropRatioFree": "자유",
                     "cropRatioOriginal": "원본",
                     "rotateCcw90Short": "반시계 방향 90°",
-                    "rotateCw90Short": "시계 방향 90°"
+                    "rotateCw90Short": "시계 방향 90°",
+                    "webpLimit": "손실 WebP는 한 변당 최대 16,383픽셀까지 지원합니다. 무손실을 선택하거나 이미지 크기를 조정하세요."
                 },
                 "toggleTransparencyBg": "투명도 배경 (전환)"
             },

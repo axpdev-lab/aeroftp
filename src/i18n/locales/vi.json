@@ -4540,7 +4540,8 @@
                     "cropRatioFree": "Tự do",
                     "cropRatioOriginal": "Bản gốc",
                     "rotateCcw90Short": "90° sang trái",
-                    "rotateCw90Short": "90° sang phải"
+                    "rotateCw90Short": "90° sang phải",
+                    "webpLimit": "WebP mất dữ liệu hỗ trợ tối đa 16.383 pixel mỗi cạnh. Chọn Không mất dữ liệu hoặc thay đổi kích thước ảnh."
                 },
                 "toggleTransparencyBg": "Nền trong suốt (xoay vòng)"
             },

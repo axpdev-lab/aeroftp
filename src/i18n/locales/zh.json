@@ -4540,7 +4540,8 @@
                     "cropRatioFree": "自由",
                     "cropRatioOriginal": "原始",
                     "rotateCcw90Short": "逆时针 90°",
-                    "rotateCw90Short": "顺时针 90°"
+                    "rotateCw90Short": "顺时针 90°",
+                    "webpLimit": "有损 WebP 每边最多支持 16,383 像素。请选择无损或调整图像大小。"
                 },
                 "toggleTransparencyBg": "透明背景（循环切换）"
             },

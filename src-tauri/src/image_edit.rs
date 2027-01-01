@@ -3,7 +3,7 @@
 
 // ─── AeroImage: Image editing pipeline ──────────────────────────────────────
 //
-// Provides a single `process_image` command that accepts a pipeline of
+// Provides a `process_image` command that accepts a pipeline of
 // operations (crop, resize, rotate, flip, color adjustments, filters)
 // and saves the result to the specified output path and format.
 
@@ -65,9 +65,63 @@ pub struct ImageResult {
     pub format: String,
 }
 
+/// Inspect the file, including the bitstream inside extended WebP containers.
+/// No pixels are decoded to choose the save dialog's defaults.
+#[tauri::command]
+pub async fn image_source_format(input_path: String) -> Result<&'static str, String> {
+    validate_path(&input_path)?;
+    tokio::task::spawn_blocking(move || source_format(Path::new(&input_path)))
+        .await
+        .map_err(|e| format!("Image inspection failed: {e}"))?
+}
+
+fn source_format(path: &Path) -> Result<&'static str, String> {
+    use image::ImageFormat;
+    use std::io::{BufRead, BufReader};
+    if !path.is_file() {
+        return Err("Not a regular image file".into());
+    }
+    let file = std::fs::File::open(path).map_err(|e| format!("Cannot open image: {e}"))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("Cannot inspect image: {e}"))?;
+    check_image_size(meta.len())?;
+    let mut reader = BufReader::new(file);
+    let header = reader
+        .fill_buf()
+        .map_err(|e| format!("Cannot read image: {e}"))?;
+    Ok(match image::guess_format(header) {
+        Ok(ImageFormat::WebP) => {
+            let mut webp = image_webp::WebPDecoder::new(reader)
+                .map_err(|e| format!("Cannot inspect WebP: {e}"))?;
+            // AeroImage exports a still of the first frame. Avoid introducing
+            // another lossy generation by default for a mixed animation.
+            match (webp.is_lossy(), webp.is_animated()) {
+                (true, true) => "webp-animated-lossy",
+                (true, false) => "webp-lossy",
+                _ => "webp-lossless",
+            }
+        }
+        Ok(ImageFormat::Jpeg) => "jpg",
+        Ok(ImageFormat::Png) => "png",
+        Ok(ImageFormat::Gif) => "gif",
+        Ok(ImageFormat::Bmp) => "bmp",
+        Ok(ImageFormat::Tiff) => "tiff",
+        _ => "other",
+    })
+}
+
+fn check_image_size(bytes: u64) -> Result<(), String> {
+    if bytes > 100 * 1024 * 1024 {
+        return Err("Image exceeds 100 MB limit".to_string());
+    }
+    Ok(())
+}
+
 /// Process an image through a pipeline of operations and save the result.
 ///
 /// Operations are applied in the order they appear in the `operations` vec.
+/// A supplied `webp_quality` selects lossy WebP. Omit it for lossless.
 /// For JPEG output, `jpeg_quality` controls compression (1-100, default 90).
 #[tauri::command]
 pub async fn process_image(
@@ -75,6 +129,7 @@ pub async fn process_image(
     output_path: String,
     operations: Vec<ImageOperation>,
     jpeg_quality: Option<u8>,
+    webp_quality: Option<u8>,
 ) -> Result<ImageResult, String> {
     process_image_with_guard_and_hook(
         crate::sync_run_lease::admit(None),
@@ -82,6 +137,7 @@ pub async fn process_image(
         output_path,
         operations,
         jpeg_quality,
+        webp_quality,
         || {},
     )
     .await
@@ -93,6 +149,7 @@ async fn process_image_with_guard_and_hook<H>(
     output_path: String,
     operations: Vec<ImageOperation>,
     jpeg_quality: Option<u8>,
+    webp_quality: Option<u8>,
     on_before_persist: H,
 ) -> Result<ImageResult, String>
 where
@@ -109,9 +166,7 @@ where
     let input_meta = tokio::fs::metadata(&input_path)
         .await
         .map_err(|e| format!("Cannot read file: {e}"))?;
-    if input_meta.len() > 100 * 1024 * 1024 {
-        return Err("Image exceeds 100 MB limit".to_string());
-    }
+    check_image_size(input_meta.len())?;
 
     // Load image (blocking: spawn on rayon / blocking thread)
     let input = input_path.clone();
@@ -155,7 +210,13 @@ where
 
         // Each save owns an exclusive staging file in the destination directory.
         // Persist only after encoding and flushing; failure drops just this file.
-        let staged = stage_image(&img, Path::new(&output), output_format, quality)?;
+        let staged = stage_image(
+            &img,
+            Path::new(&output),
+            output_format,
+            quality,
+            webp_quality,
+        )?;
         on_before_persist();
         staged
             .persist(&output)
@@ -186,6 +247,7 @@ fn stage_image(
     output: &Path,
     format: image::ImageFormat,
     quality: u8,
+    webp_quality: Option<u8>,
 ) -> Result<tempfile::NamedTempFile, String> {
     let parent = output.parent().unwrap_or(Path::new("."));
     let mut staged = tempfile::Builder::new()
@@ -194,7 +256,7 @@ fn stage_image(
         .tempfile_in(parent)
         .map_err(|e| format!("Failed to create output file: {e}"))?;
     {
-        // Both encoders use the owned file handle; reopening a staging path can
+        // All encoders use the owned file handle; reopening a staging path can
         // truncate another save's file or follow a substituted path.
         let mut writer = BufWriter::new(staged.as_file_mut());
         if format == image::ImageFormat::Jpeg {
@@ -206,6 +268,8 @@ fn stage_image(
             writer
                 .write_all(&encode_png(img)?)
                 .map_err(|e| format!("Failed to save image: {e}"))?;
+        } else if let (image::ImageFormat::WebP, Some(q)) = (format, webp_quality) {
+            write_lossy_webp(img, q, &mut writer)?;
         } else {
             img.write_to(&mut writer, format)
                 .map_err(|e| format!("Failed to save image: {e}"))?;
@@ -217,6 +281,56 @@ fn stage_image(
     Ok(staged)
 }
 
+/// Only the lossy encoder crosses the FFI boundary. Decoding and lossless
+/// output continue to use the Rust image codecs.
+fn write_lossy_webp(
+    img: &DynamicImage,
+    quality: u8,
+    writer: &mut impl Write,
+) -> Result<(), String> {
+    let (width, height) = img.dimensions();
+    if !(1..=16_383).contains(&width) || !(1..=16_383).contains(&height) {
+        return Err("Lossy WebP supports up to 16,383 pixels per side. Choose lossless WebP or resize the image.".into());
+    }
+    let stride = (width as i32).checked_mul(4).ok_or("Invalid WebP stride")?;
+    let size = (stride as usize)
+        .checked_mul(height as usize)
+        .ok_or("Invalid WebP size")?;
+    let rgba = img.to_rgba8();
+    if rgba.len() != size {
+        return Err("Invalid WebP pixel buffer".into());
+    }
+    struct WebpBuffer(*mut u8);
+    impl Drop for WebpBuffer {
+        fn drop(&mut self) {
+            // SAFETY: this is the unique owner of the pointer returned by
+            // WebPEncodeRGBA. WebPFree also accepts null on encoder failure.
+            unsafe { libwebp_sys::WebPFree(self.0.cast()) }
+        }
+    }
+    let mut output = WebpBuffer(std::ptr::null_mut());
+    // SAFETY: the checked dimensions fit i32 and rgba owns height complete
+    // rows of stride bytes for the synchronous call. libwebp owns the output
+    // allocation until WebPFree, including when writing the staged file fails.
+    unsafe {
+        let len = libwebp_sys::WebPEncodeRGBA(
+            rgba.as_ptr(),
+            width as i32,
+            height as i32,
+            stride,
+            f32::from(quality.clamp(1, 100)),
+            &mut output.0,
+        );
+        if output.0.is_null() || len == 0 || len > isize::MAX as usize {
+            Err("Failed to encode lossy WebP".into())
+        } else {
+            writer
+                .write_all(std::slice::from_raw_parts(output.0, len))
+                .map_err(|e| format!("Failed to save WebP: {e}"))
+        }
+    }
+}
+
 /// Encodes a PNG in the ways a photo, a screenshot and a picture of few colors
 /// each want, and keeps the smallest. The `image` crate compresses for speed by
 /// default and never writes a palette, so a crop could outgrow its original
@@ -226,8 +340,8 @@ fn stage_image(
 /// default level gives up much, and an original that did not would be smaller
 /// than its crop. On a large photo that takes ten seconds and gains 3%.
 ///
-/// A huge picture is encoded once: each way holds a result of its own, which
-/// can be as large as the pixels.
+/// Above 50 MP only one full-size result is held. An optional palette
+/// attempt packs rows directly into a size-limited stream.
 fn encode_png(img: &DynamicImage) -> Result<Vec<u8>, String> {
     const SMALL: u64 = 1_000_000;
     const HUGE: u64 = 50_000_000;
@@ -238,23 +352,26 @@ fn encode_png(img: &DynamicImage) -> Result<Vec<u8>, String> {
     } else {
         CompressionType::Default
     };
-    let encode = |level, filter| {
+    let encode = |img: &DynamicImage, level, filter| {
         let mut out = Vec::new();
         img.write_with_encoder(PngEncoder::new_with_quality(&mut out, level, filter))
             .map_err(|e| format!("Failed to encode PNG: {e}"))?;
         Ok::<_, String>(out)
     };
     if pixels > HUGE {
-        return encode(thorough, PngFilter::Adaptive);
+        let original = encode(img, thorough, PngFilter::Adaptive)?;
+        return Ok(
+            encode_palette_png(img, Some(original.len().saturating_sub(1)))?.unwrap_or(original),
+        );
     }
     let (adaptive, plain) = std::thread::scope(|scope| {
-        let adaptive = scope.spawn(|| encode(thorough, PngFilter::Adaptive));
-        let plain = encode(CompressionType::Default, PngFilter::NoFilter);
+        let adaptive = scope.spawn(|| encode(img, thorough, PngFilter::Adaptive));
+        let plain = encode(img, CompressionType::Default, PngFilter::NoFilter);
         (adaptive.join(), plain)
     });
     let adaptive = adaptive.map_err(|_| "Failed to encode PNG".to_string())??;
     let mut smallest = adaptive;
-    for other in [Some(plain?), encode_palette_png(img)?]
+    for other in [Some(plain?), encode_palette_png(img, None)?]
         .into_iter()
         .flatten()
     {
@@ -262,13 +379,34 @@ fn encode_png(img: &DynamicImage) -> Result<Vec<u8>, String> {
             smallest = other;
         }
     }
+    // Retain the original encoding if the smaller pixel layout compresses worse.
+    if let Some(reduced) = reduced_color_layout(img) {
+        let other = encode(&reduced, thorough, PngFilter::Adaptive)?;
+        if other.len() < smallest.len() {
+            smallest = other;
+        }
+    }
     Ok(smallest)
+}
+
+fn reduced_color_layout(img: &DynamicImage) -> Option<DynamicImage> {
+    let gray = |p: &[u8]| p[0] == p[1] && p[1] == p[2];
+    match img {
+        DynamicImage::ImageRgba8(rgba) if rgba.pixels().all(|p| p[3] == 255) => {
+            if !rgba.pixels().all(|p| gray(&p.0)) {
+                return Some(DynamicImage::ImageRgb8(img.to_rgb8()));
+            }
+        }
+        DynamicImage::ImageRgb8(rgb) if rgb.pixels().all(|p| gray(&p.0)) => {}
+        _ => return None,
+    }
+    Some(DynamicImage::ImageLuma8(img.to_luma8()))
 }
 
 /// The picture with a palette, when it has at most 256 colors: decoding turned
 /// the palette of the original into full colors, several times its size. Up to
 /// 16 colors, several pixels share a byte.
-fn encode_palette_png(img: &DynamicImage) -> Result<Option<Vec<u8>>, String> {
+fn encode_palette_png(img: &DynamicImage, limit: Option<usize>) -> Result<Option<Vec<u8>>, String> {
     if img.color().bytes_per_pixel() > img.color().channel_count() {
         return Ok(None); // more than 8 bits for a channel
     }
@@ -289,7 +427,9 @@ fn encode_palette_png(img: &DynamicImage) -> Result<Option<Vec<u8>>, String> {
                 index
             }
         };
-        indexes.push(index);
+        if limit.is_none() {
+            indexes.push(index);
+        }
     }
     let (depth, bits) = match alpha.len() {
         0..=2 => (png::BitDepth::One, 1),
@@ -297,6 +437,46 @@ fn encode_palette_png(img: &DynamicImage) -> Result<Option<Vec<u8>>, String> {
         5..=16 => (png::BitDepth::Four, 4),
         _ => (png::BitDepth::Eight, 8),
     };
+    let configure = |out| {
+        let mut encoder = png::Encoder::new(out, width, height);
+        encoder.set_color(png::ColorType::Indexed);
+        encoder.set_depth(depth);
+        encoder.set_palette(palette);
+        if alpha.iter().any(|a| *a != u8::MAX) {
+            encoder.set_trns(alpha);
+        }
+        encoder.set_compression(png::Compression::Balanced);
+        encoder.set_filter(png::Filter::NoFilter);
+        encoder
+    };
+    if let Some(limit) = limit {
+        // Fixed-size sink: never retain a second full image or a full index
+        // buffer. If the optional attempt fills the sink, keep the original.
+        let mut out = vec![0; limit.min(8 * 1024 * 1024)];
+        let mut sink = out.as_mut_slice();
+        let result = (|| -> Result<(), png::EncodingError> {
+            let mut writer = configure(&mut sink as &mut dyn Write).write_header()?;
+            let mut stream = writer.stream_writer()?;
+            let mut row = vec![0u8; (width as usize * bits).div_ceil(8)];
+            for y in 0..height {
+                row.fill(0);
+                for x in 0..width {
+                    let index = index_of[&img.get_pixel(x, y).0];
+                    let bit = x as usize * bits;
+                    row[bit / 8] |= index << (8 - bits - bit % 8);
+                }
+                stream.write_all(&row)?;
+            }
+            stream.finish()?;
+            writer.finish()
+        })();
+        if result.is_err() {
+            return Ok(None);
+        }
+        let remaining = sink.len();
+        out.truncate(out.len() - remaining);
+        return Ok(Some(out));
+    }
     // Each line starts on a new byte, its first pixel in the high bits.
     let packed: Vec<u8> = indexes
         .chunks(width as usize)
@@ -309,16 +489,7 @@ fn encode_palette_png(img: &DynamicImage) -> Result<Option<Vec<u8>>, String> {
         })
         .collect();
     let mut out = Vec::new();
-    let mut encoder = png::Encoder::new(&mut out, width, height);
-    encoder.set_color(png::ColorType::Indexed);
-    encoder.set_depth(depth);
-    encoder.set_palette(palette);
-    if alpha.iter().any(|a| *a != u8::MAX) {
-        encoder.set_trns(alpha);
-    }
-    encoder.set_compression(png::Compression::Balanced);
-    encoder.set_filter(png::Filter::NoFilter);
-    encoder
+    configure(&mut out as &mut dyn Write)
         .write_header()
         .and_then(|mut writer| writer.write_image_data(&packed))
         .map_err(|e| format!("Failed to encode PNG: {e}"))?;
@@ -439,6 +610,339 @@ fn apply_operation(img: DynamicImage, op: &ImageOperation) -> Result<DynamicImag
 mod tests {
     use super::*;
     use image::ImageEncoder;
+    fn webp_fixture(lossy: bool, alpha: bool, extended: bool) -> Vec<u8> {
+        let pixels = image::RgbaImage::from_fn(160, 96, |x, y| {
+            let v = (x * 29 + y * 31 + x * y) as u8;
+            image::Rgba([v, x as u8, y as u8, if alpha { (x + y) as u8 } else { 255 }])
+        });
+        let mut bytes = Vec::new();
+        let mut encoder = image_webp::WebPEncoder::new(&mut bytes);
+        let mut params = image_webp::EncoderParams::default();
+        params.use_lossy = lossy;
+        params.lossy_quality = 80;
+        encoder.set_params(params);
+        if extended {
+            encoder.set_xmp_metadata(b"VP8 VP8L".to_vec());
+        }
+        if alpha {
+            encoder
+                .encode(&pixels, 160, 96, image_webp::ColorType::Rgba8)
+                .unwrap();
+        } else {
+            let rgb = DynamicImage::ImageRgba8(pixels).to_rgb8();
+            encoder
+                .encode(&rgb, 160, 96, image_webp::ColorType::Rgb8)
+                .unwrap();
+        }
+        bytes
+    }
+
+    #[test]
+    fn webp_source_uses_bitstream_even_with_extended_header_or_wrong_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("photo.jpg");
+        for lossy in [true, false] {
+            for extended in [true, false] {
+                let bytes = webp_fixture(lossy, false, extended);
+                if extended {
+                    assert_eq!(&bytes[12..16], b"VP8X");
+                }
+                std::fs::write(&file, bytes).unwrap();
+                assert_eq!(
+                    source_format(&file).unwrap(),
+                    if lossy { "webp-lossy" } else { "webp-lossless" }
+                );
+            }
+        }
+        let png = dir.path().join("photo.webp");
+        DynamicImage::new_rgb8(3, 2)
+            .save_with_format(&png, image::ImageFormat::Png)
+            .unwrap();
+        assert_eq!(source_format(&png).unwrap(), "png");
+    }
+
+    #[test]
+    fn webp_crops_preserve_alpha_and_the_selected_compression() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("copy.webp");
+        for (lossy, alpha) in [(true, false), (true, true), (false, true)] {
+            let original = webp_fixture(lossy, alpha, false);
+            let crop = image::load_from_memory(&original)
+                .unwrap()
+                .crop_imm(3, 2, 80, 90);
+            let staged = stage_image(
+                &crop,
+                &path,
+                image::ImageFormat::WebP,
+                90,
+                lossy.then_some(80),
+            )
+            .unwrap();
+            let bytes = std::fs::read(staged.path()).unwrap();
+            let decoded = image::load_from_memory(&bytes).unwrap().to_rgba8();
+            assert_eq!(decoded.dimensions(), crop.dimensions());
+            assert!(decoded
+                .pixels()
+                .zip(crop.to_rgba8().pixels())
+                .all(|(a, b)| a[3] == b[3]));
+            if lossy {
+                assert!(
+                    bytes.len() < original.len(),
+                    "{} >= {}",
+                    bytes.len(),
+                    original.len()
+                );
+                assert_eq!(source_format(staged.path()).unwrap(), "webp-lossy");
+                let low =
+                    stage_image(&crop, &path, image::ImageFormat::WebP, 90, Some(15)).unwrap();
+                assert_ne!(std::fs::read(low.path()).unwrap(), bytes);
+            } else {
+                assert_eq!(decoded, crop.to_rgba8());
+                assert_eq!(source_format(staged.path()).unwrap(), "webp-lossless");
+            }
+        }
+    }
+
+    #[test]
+    fn lossy_webp_refuses_oversize_without_publishing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("large.webp");
+        for (w, h) in [(16384, 1), (1, 16384)] {
+            let err = stage_image(
+                &DynamicImage::new_rgb8(w, h),
+                &path,
+                image::ImageFormat::WebP,
+                90,
+                Some(80),
+            )
+            .unwrap_err();
+            assert!(err.contains("16,383") && err.contains("lossless"), "{err}");
+        }
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    fn assert_reduced_png(img: DynamicImage) {
+        let baseline = |level, filter| {
+            let mut out = Vec::new();
+            img.write_with_encoder(PngEncoder::new_with_quality(&mut out, level, filter))
+                .unwrap();
+            out.len()
+        };
+        let level = if img.width() * img.height() > 1_000_000 {
+            CompressionType::Default
+        } else {
+            CompressionType::Best
+        };
+        let mut old_min = baseline(level, PngFilter::Adaptive)
+            .min(baseline(CompressionType::Default, PngFilter::NoFilter));
+        if let Some(palette) = encode_palette_png(&img, None).unwrap() {
+            old_min = old_min.min(palette.len());
+        }
+        let encoded = encode_png(&img).unwrap();
+        assert!(encoded.len() < old_min, "{} >= {old_min}", encoded.len());
+        assert_eq!(
+            image::load_from_memory(&encoded).unwrap().to_rgba8(),
+            img.to_rgba8()
+        );
+    }
+
+    #[test]
+    fn bounded_palette_packs_partial_rows_and_honors_the_output_cap() {
+        for n in [2, 4, 16, 128] {
+            let img = DynamicImage::ImageRgba8(image::RgbaImage::from_fn(137, 15, |x, y| {
+                let v = ((x + y) % n) as u8;
+                image::Rgba([v, v, 0, 255 - v])
+            }));
+            let bytes = encode_palette_png(&img, Some(4096)).unwrap().unwrap();
+            assert_eq!(
+                image::load_from_memory(&bytes).unwrap().to_rgba8(),
+                img.to_rgba8()
+            );
+            assert!(encode_palette_png(&img, Some(bytes.len() - 1))
+                .unwrap()
+                .is_none());
+        }
+        let many = DynamicImage::ImageRgb8(image::RgbImage::from_fn(257, 1, |x, _| {
+            image::Rgb([x as u8, (x >> 8) as u8, 0])
+        }));
+        assert!(encode_palette_png(&many, Some(4096)).unwrap().is_none());
+    }
+
+    #[test]
+    fn encode_png_reduces_opaque_rgba8_with_many_colors() {
+        // Over 256 distinct non-gray colors with every alpha at 255: palette is
+        // out, and dropping the unused alpha channel must shrink the file.
+        let mut state = 0x1234_5678_u32;
+        let rgba = image::RgbaImage::from_fn(360, 280, |_, _| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let r = (state >> 24) as u8;
+            let g = (state >> 16) as u8;
+            let b = (state >> 8) as u8;
+            image::Rgba([r, if g == r { g.wrapping_add(1) } else { g }, b, 255])
+        });
+        let distinct: std::collections::HashSet<_> = rgba.pixels().collect();
+        assert!(distinct.len() > 256);
+        let img = DynamicImage::ImageRgba8(rgba);
+
+        assert_reduced_png(img);
+    }
+
+    #[test]
+    fn encode_png_reduces_equal_channel_rgb8_to_grayscale() {
+        let rgb = image::RgbImage::from_fn(360, 280, |x, y| {
+            let v = ((x / 3 + y / 3) % 256) as u8;
+            image::Rgb([v, v, v])
+        });
+        let img = DynamicImage::ImageRgb8(rgb);
+
+        assert_reduced_png(img);
+    }
+
+    #[test]
+    fn encode_png_reduces_opaque_gray_rgba8_to_grayscale() {
+        let rgba = image::RgbaImage::from_fn(360, 280, |x, y| {
+            let v = ((x / 3 + y / 3) % 256) as u8;
+            image::Rgba([v, v, v, 255])
+        });
+        let img = DynamicImage::ImageRgba8(rgba);
+
+        assert_reduced_png(img);
+    }
+
+    #[test]
+    fn encode_png_reduces_gray_rgba8_above_one_megapixel() {
+        // 1024x1024 is over 1 MP: reductions are allowed there too, but Best
+        // compression is not. Equal-channel opaque RGBA8 must still find L8.
+        let rgba = image::RgbaImage::from_fn(1024, 1024, |x, y| {
+            let v = ((x / 3 + y / 3) % 256) as u8;
+            image::Rgba([v, v, v, 255])
+        });
+        let img = DynamicImage::ImageRgba8(rgba);
+
+        assert_reduced_png(img);
+    }
+
+    #[test]
+    fn encode_png_preserves_transparency_on_many_color_rgba8() {
+        let mut state = 7_777_777_u32;
+        let rgba = image::RgbaImage::from_fn(320, 240, |x, y| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let r = (state >> 24) as u8;
+            let g = (state >> 16) as u8;
+            let b = (state >> 8) as u8;
+            let a = match (x + y) % 5 {
+                0 => 0,
+                1 => 1,
+                2 => 128,
+                3 => 254,
+                _ => 255,
+            };
+            image::Rgba([r, if g == r { g.wrapping_add(1) } else { g }, b, a])
+        });
+        let distinct: std::collections::HashSet<_> = rgba.pixels().collect();
+        assert!(distinct.len() > 256);
+        let img = DynamicImage::ImageRgba8(rgba);
+
+        let encoded = encode_png(&img).expect("encode png");
+        // IHDR color type byte (8 signature + 4 len + 4 type + 4 width +
+        // 4 height): 6 is RGBA, so the alpha channel was not dropped. With over
+        // 256 colors a palette is not an option.
+        assert_eq!(encoded[25], 6, "alpha channel must survive encoding");
+        let decoded = image::load_from_memory(&encoded).expect("decode png");
+        assert_eq!(decoded.to_rgba8(), img.to_rgba8());
+    }
+
+    #[test]
+    fn encode_png_preserves_16_bit_depth_even_when_gray_or_opaque() {
+        let rgb16 = image::ImageBuffer::<image::Rgb<u16>, Vec<u16>>::from_fn(96, 64, |x, y| {
+            let v = ((x * 977 + y * 131) % 65536) as u16;
+            image::Rgb([v, v, v])
+        });
+        let rgba16 = image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::from_fn(96, 64, |x, y| {
+            let v = ((x * 613 + y * 397) % 65536) as u16;
+            image::Rgba([v, v, v, u16::MAX])
+        });
+        for img in [
+            DynamicImage::ImageRgb16(rgb16),
+            DynamicImage::ImageRgba16(rgba16),
+        ] {
+            let encoded = encode_png(&img).expect("encode 16-bit png");
+            // PNG signature (8) + chunk length (4) + "IHDR" (4) + width (4)
+            // + height (4) = byte 24 holds the bit depth.
+            assert_eq!(
+                encoded[24], 16,
+                "16-bit channels must not be downconverted to 8-bit"
+            );
+            let decoded = image::load_from_memory(&encoded).expect("decode 16-bit png");
+            assert_eq!(decoded.to_rgba16(), img.to_rgba16());
+        }
+    }
+
+    #[tokio::test]
+    async fn webp_command_crops_lossy_in_place_and_preserves_input_on_guard_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("input.webp");
+        let path = file.to_string_lossy().into_owned();
+        let original = webp_fixture(true, true, false);
+        std::fs::write(&file, &original).unwrap();
+        assert_eq!(
+            image_source_format(path.clone()).await.unwrap(),
+            "webp-lossy"
+        );
+        process_image(
+            path.clone(),
+            path.clone(),
+            vec![ImageOperation::Crop {
+                x: 2,
+                y: 3,
+                width: 80,
+                height: 90,
+            }],
+            None,
+            Some(80),
+        )
+        .await
+        .unwrap();
+        let saved = std::fs::read(&file).unwrap();
+        assert!(saved.len() < original.len());
+        assert_eq!(source_format(&file).unwrap(), "webp-lossy");
+        let expected = image::load_from_memory(&original)
+            .unwrap()
+            .crop_imm(2, 3, 80, 90);
+        let actual = image::open(&file).unwrap();
+        assert_eq!(actual.dimensions(), expected.dimensions());
+        assert!(actual
+            .pixels()
+            .zip(expected.pixels())
+            .all(|(a, b)| a.2[3] == b.2[3]));
+
+        let err = process_image(
+            path.clone(),
+            path.clone(),
+            vec![ImageOperation::Resize {
+                width: 16385,
+                height: 10,
+            }],
+            None,
+            Some(80),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("16384"), "{err}");
+        assert_eq!(std::fs::read(&file).unwrap(), saved);
+        std::fs::File::create(&file)
+            .unwrap()
+            .set_len(100 * 1024 * 1024 + 1)
+            .unwrap();
+        assert!(image_source_format(path.clone())
+            .await
+            .unwrap_err()
+            .contains("100 MB"));
+        assert!(process_image(path.clone(), path, vec![], None, None)
+            .await
+            .unwrap_err()
+            .contains("100 MB"));
+    }
 
     #[test]
     fn overlapping_stages_keep_their_own_images_and_leave_existing_files_untouched() {
@@ -459,7 +963,7 @@ mod tests {
                 image::Rgba(color),
             ));
             let output = dir.path().join(format!("output.{ext}"));
-            let staged = stage_image(&img, &output, format, 85).expect("stage image");
+            let staged = stage_image(&img, &output, format, 85, None).expect("stage image");
             let bytes = std::fs::read(staged.path()).expect("staged bytes");
             pending.push((staged, output, format, width, color, bytes));
         }
@@ -505,6 +1009,7 @@ mod tests {
             &input,
             image::ImageFormat::Png,
             90,
+            None,
         )
         .expect("another pending save");
         let other_bytes = std::fs::read(other_stage.path()).expect("other stage bytes");
@@ -512,6 +1017,7 @@ mod tests {
             input.to_string_lossy().into_owned(),
             output.to_string_lossy().into_owned(),
             Vec::new(),
+            None,
             None,
         )
         .await
@@ -582,6 +1088,7 @@ mod tests {
                         height: 3,
                     }],
                     Some(85),
+                    None,
                 )
                 .await
                 .unwrap_or_else(|err| panic!("{ext}, replace={replace}: {err}"));
@@ -654,7 +1161,7 @@ mod tests {
         ] {
             let picture = DynamicImage::ImageRgba8(picture);
             let original = if name.starts_with("few") {
-                encode_palette_png(&picture)
+                encode_palette_png(&picture, None)
                     .expect("palette")
                     .expect("at most 256 colors")
             } else {
@@ -680,6 +1187,7 @@ mod tests {
                     width: SIDE - 39,
                     height: SIDE - 40,
                 }],
+                None,
                 None,
             )
             .await
@@ -817,6 +1325,7 @@ mod tests {
             output.to_string_lossy().to_string(),
             Vec::new(),
             None,
+            None,
             || panic!("must not encode when admission fails"),
         )
         .await
@@ -849,10 +1358,18 @@ mod tests {
         let in_str = input.to_string_lossy().to_string();
         let out_str = output.to_string_lossy().to_string();
         let handle = tokio::spawn(async move {
-            process_image_with_guard_and_hook(admit, in_str, out_str, Vec::new(), None, move || {
-                entered_c.wait();
-                release_c.wait();
-            })
+            process_image_with_guard_and_hook(
+                admit,
+                in_str,
+                out_str,
+                Vec::new(),
+                None,
+                None,
+                move || {
+                    entered_c.wait();
+                    release_c.wait();
+                },
+            )
             .await
         });
 

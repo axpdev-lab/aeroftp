@@ -4540,7 +4540,8 @@
                     "cropRatioFree": "Librea",
                     "cropRatioOriginal": "Jatorrizkoa",
                     "rotateCcw90Short": "90° erlojuaren aurka",
-                    "rotateCw90Short": "90° erlojuaren norabidean"
+                    "rotateCw90Short": "90° erlojuaren norabidean",
+                    "webpLimit": "Galerarekin WebP-k alde bakoitzean gehienez 16.383 pixel onartzen ditu. Aukeratu Galerarik gabe edo aldatu irudiaren tamaina."
                 },
                 "toggleTransparencyBg": "Gardentasun atzeko planoa (txandakatu)"
             },

@@ -57,7 +57,9 @@ afterEach(async () => {
 
 it('confirms only a completed native save, not a pending one, and dismisses after 1.5 seconds', async () => {
     let resolveSave!: (result: ImageResult) => void;
-    spies.invoke.mockReturnValue(new Promise<ImageResult>(resolve => { resolveSave = resolve; }));
+    spies.invoke.mockImplementation((cmd: string) => cmd === 'image_source_format'
+        ? Promise.resolve('png')
+        : new Promise<ImageResult>(resolve => { resolveSave = resolve; }));
     await saveCopy();
     expect(notice()).toBeNull();
     expect(saved).not.toHaveBeenCalled();
@@ -72,7 +74,9 @@ it('confirms only a completed native save, not a pending one, and dismisses afte
 });
 
 it('keeps errors in the dialog without a success notice or panel refresh', async () => {
-    spies.invoke.mockRejectedValue(new Error('disk full'));
+    spies.invoke.mockImplementation((cmd: string) => cmd === 'image_source_format'
+        ? Promise.resolve('png')
+        : Promise.reject(new Error('disk full')));
     await saveCopy();
     expect(host.querySelector('[role="dialog"]')?.textContent).toContain('disk full');
     expect(notice()).toBeNull();
@@ -80,7 +84,9 @@ it('keeps errors in the dialog without a success notice or panel refresh', async
 });
 
 it('gives a repeated save a fresh 1.5-second confirmation', async () => {
-    spies.invoke.mockResolvedValueOnce({ ...result }).mockResolvedValueOnce({ ...result });
+    spies.invoke.mockImplementation((cmd: string) => cmd === 'image_source_format'
+        ? Promise.resolve('png')
+        : Promise.resolve({ ...result }));
     await saveCopy();
     await act(async () => vi.advanceTimersByTime(1000));
     await saveCopy();
@@ -92,7 +98,9 @@ it('gives a repeated save a fresh 1.5-second confirmation', async () => {
 });
 
 it('does not carry the previous image confirmation into the next gallery image', async () => {
-    spies.invoke.mockResolvedValue({ ...result });
+    spies.invoke.mockImplementation((cmd: string) => cmd === 'image_source_format'
+        ? Promise.resolve('png')
+        : Promise.resolve({ ...result }));
     await saveCopy();
     expect(notice()).not.toBeNull();
     await mount({ ...file, name: 'next.png', path: '/pictures/next.png', blobUrl: 'blob:next' });

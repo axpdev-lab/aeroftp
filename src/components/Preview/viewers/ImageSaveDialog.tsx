@@ -11,7 +11,16 @@
 import React, { useState, useMemo, useCallback, useEffect } from 'react';
 import { X, Loader2 } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
-import { EditState, ImageResult, OUTPUT_FORMATS, buildOperations, formatLossKind, isLossyReencode } from '../types';
+import {
+    EditState,
+    ImageResult,
+    OUTPUT_FORMATS,
+    WEBP_LOSSY_MAX_SIDE,
+    buildOperations,
+    canonicalImageFormat,
+    isLossyReencode,
+    formatLossKind,
+} from '../types';
 import { useI18n } from '../../../i18n';
 import { useDraggableModal } from '../../../hooks/useDraggableModal';
 import { useGuardedClose } from '../../../hooks/useGuardedClose';
@@ -70,33 +79,57 @@ export const ImageSaveDialog: React.FC<ImageSaveDialogProps> = ({
     const directory = filePath.substring(0, filePath.lastIndexOf('/'));
     const baseName = fileName.replace(/\.[^.]+$/, '');
     const originalExt = (fileName.split('.').pop() ?? 'png').toLowerCase();
-    const defaultFormat = OUTPUT_FORMATS.find(f => f.value === originalExt)?.value
-        ?? OUTPUT_FORMATS.find(f => f.value === 'jpg' && originalExt === 'jpeg')?.value
+    const defaultFormat = OUTPUT_FORMATS.find(f => f.value === canonicalImageFormat(originalExt))?.value
         ?? 'png';
 
     const [name, setName] = useState(baseName);
     const [format, setFormat] = useState<string>(defaultFormat);
     const [quality, setQuality] = useState(90);
+    const [webpQuality, setWebpQuality] = useState(80);
+    const [webpLossless, setWebpLossless] = useState(true);
+    const [sourceFormat, setSourceFormat] = useState<string | null>(null);
+    const [probeError, setProbeError] = useState<string | null>(null);
     const [saving, setSaving] = useState<'copy' | 'replace' | null>(null);
     const [error, setError] = useState<string | null>(null);
     const [ackReencode, setAckReencode] = useState(false);
 
-    // Reset state when dialog opens with a new file
+    // Reset state and probe the real source encoding on each open. A cleanup
+    // flag drops late replies from a closed dialog or a superseded file.
     useEffect(() => {
-        if (isOpen) {
-            setName(baseName);
-            setFormat(defaultFormat);
-            setQuality(90);
-            setSaving(null);
-            setError(null);
-            setAckReencode(false);
-        }
-    }, [isOpen, baseName, defaultFormat]);
+        if (!isOpen) return;
+        let active = true;
+        setName(baseName);
+        setFormat(defaultFormat);
+        setQuality(90);
+        setWebpQuality(80);
+        setWebpLossless(true);
+        setSourceFormat(null);
+        setProbeError(null);
+        setSaving(null);
+        setError(null);
+        setAckReencode(false);
 
-    // A change of target format invalidates any prior acknowledgement.
+        Promise.resolve()
+            .then(() => invoke<string>('image_source_format', { inputPath: filePath }))
+            .then(result => {
+                if (!active) return;
+                const probed = typeof result === 'string' && result ? result : 'other';
+                setSourceFormat(probed);
+                setWebpLossless(probed !== 'webp-lossy');
+            })
+            .catch(err => {
+                if (!active) return;
+                setProbeError(String(err));
+            });
+
+        return () => { active = false; };
+    }, [isOpen, filePath, baseName, defaultFormat]);
+
+    // A change of target format or WebP lossy mode invalidates any prior
+    // acknowledgement.
     useEffect(() => {
         setAckReencode(false);
-    }, [format]);
+    }, [format, webpLossless]);
 
     // A save in flight writes the file after a close: the backdrop is inert
     // while it runs, and the X and ESC ask first (Discussion #1527).
@@ -109,7 +142,24 @@ export const ImageSaveDialog: React.FC<ImageSaveDialogProps> = ({
         [originalDimensions, editState],
     );
 
+    const isWebpOutput = format === 'webp';
+    const lossyWebpOutput = isWebpOutput && !webpLossless;
+    const losslessOutput = formatLossKind(format, webpLossless) === 'lossless';
+    const probeReady = sourceFormat !== null && probeError === null;
+    const lossyReencode = probeReady && isLossyReencode(sourceFormat, format, webpLossless);
+    const webpLimitExceeded = lossyWebpOutput
+        && (outputDims.width > WEBP_LOSSY_MAX_SIDE || outputDims.height > WEBP_LOSSY_MAX_SIDE);
+    // Replace overwrites the original path and therefore its extension; only
+    // a matching (or canonical alias) format may write back into it.
+    const replaceFormatMismatch = canonicalImageFormat(format) !== canonicalImageFormat(originalExt);
+    const saveBlocked = saving !== null || !probeReady || webpLimitExceeded
+        || (lossyReencode && !ackReencode);
+    const copyBlocked = saveBlocked || !name.trim();
+    const replaceBlocked = saveBlocked || replaceFormatMismatch;
+
+    const sliderQuality = lossyWebpOutput ? webpQuality : quality;
     const save = useCallback(async (mode: 'copy' | 'replace') => {
+        if (mode === 'copy' ? copyBlocked : replaceBlocked) return;
         setSaving(mode);
         setError(null);
         const outputPath = mode === 'replace'
@@ -121,6 +171,7 @@ export const ImageSaveDialog: React.FC<ImageSaveDialogProps> = ({
                 outputPath,
                 operations: buildOperations(editState),
                 jpegQuality: format === 'jpg' ? quality : null,
+                webpQuality: lossyWebpOutput ? webpQuality : null,
             });
             onSaved(result);
         } catch (err) {
@@ -128,16 +179,15 @@ export const ImageSaveDialog: React.FC<ImageSaveDialogProps> = ({
         } finally {
             setSaving(null);
         }
-    }, [filePath, directory, name, format, quality, editState, onSaved]);
+    }, [
+        copyBlocked, replaceBlocked, filePath, directory, name, baseName, format,
+        quality, lossyWebpOutput, webpQuality, editState, onSaved,
+    ]);
 
     if (!isOpen) return null;
 
     const label = (key: string, fallback: string) =>
         t(`preview.image.edit.${key}` as never) || fallback;
-
-    // Lossy source re-encoded into a different lossy format stacks a second
-    // generation of loss: gate the save behind an explicit acknowledgement.
-    const lossyReencode = isLossyReencode(originalExt, format);
 
     return (
         <div
@@ -148,7 +198,7 @@ export const ImageSaveDialog: React.FC<ImageSaveDialogProps> = ({
         >
             <div
                 {...modalDrag.panelProps}
-                className="bg-[var(--color-bg-secondary)] rounded-lg shadow-2xl border border-[var(--color-border)] p-6 w-[420px] max-w-[90vw] animate-scale-in"
+                className="bg-[var(--color-bg-secondary)] rounded-lg shadow-2xl border border-[var(--color-border)] p-6 w-[420px] max-w-[90vw] max-h-[90vh] overflow-y-auto animate-scale-in"
             >
                 {/* Header (drag handle) */}
                 <div
@@ -189,37 +239,36 @@ export const ImageSaveDialog: React.FC<ImageSaveDialogProps> = ({
                 </div>
 
                 {/* Lossless / lossy nature of the chosen output format (#270) */}
-                {(() => {
-                    const lossless = formatLossKind(format) === 'lossless';
-                    return (
-                        <div
-                            className={`flex items-start gap-2 mb-3 rounded-lg border px-3 py-2 ${
-                                lossless
-                                    ? 'border-green-500/30 bg-green-500/10'
-                                    : 'border-amber-500/30 bg-amber-500/10'
-                            }`}
-                        >
-                            <span
-                                className={`shrink-0 px-1.5 py-px rounded text-[9px] font-semibold uppercase tracking-wide border ${
-                                    lossless
-                                        ? 'bg-green-500/15 text-green-300 border-green-500/40'
-                                        : 'bg-amber-500/15 text-amber-300 border-amber-500/40'
-                                }`}
-                            >
-                                {lossless ? label('lossless', 'Lossless') : label('lossy', 'Lossy')}
-                            </span>
-                            <p className="text-xs text-[var(--color-text-secondary)] leading-snug">
-                                {lossless
-                                    ? label('formatLosslessNote', 'Lossless format: pixels are stored exactly. Lossy edits above still change the image.')
-                                    : label('formatLossyNote', 'Lossy format: re-encoding discards some image data, including any lossless edits.')}
-                            </p>
-                        </div>
-                    );
-                })()}
+                <div
+                    className={`flex items-start gap-2 mb-3 rounded-lg border px-3 py-2 ${
+                        losslessOutput
+                            ? 'border-green-500/30 bg-green-500/10'
+                            : 'border-amber-500/30 bg-amber-500/10'
+                    }`}
+                >
+                    <span
+                        data-testid="format-loss-badge"
+                        className={`shrink-0 px-1.5 py-px rounded text-[9px] font-semibold uppercase tracking-wide border ${
+                            losslessOutput
+                                ? 'bg-green-500/15 text-green-300 border-green-500/40'
+                                : 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                        }`}
+                    >
+                        {losslessOutput ? label('lossless', 'Lossless') : label('lossy', 'Lossy')}
+                    </span>
+                    <p className="text-xs text-[var(--color-text-secondary)] leading-snug">
+                        {losslessOutput
+                            ? label('formatLosslessNote', 'Lossless format: pixels are stored exactly. Lossy edits above still change the image.')
+                            : label('formatLossyNote', 'Lossy format: re-encoding discards some image data, including any lossless edits.')}
+                    </p>
+                </div>
 
                 {/* Lossy -> lossy re-encode: require an explicit acknowledgement */}
                 {lossyReencode && (
-                    <div className="flex flex-col gap-2 mb-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2">
+                    <div
+                        data-testid="reencode-warning"
+                        className="flex flex-col gap-2 mb-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2"
+                    >
                         <p className="text-xs text-amber-300 font-semibold leading-snug">
                             {label('reencodeWarnTitle', 'Lossy to lossy conversion')}
                         </p>
@@ -232,6 +281,7 @@ export const ImageSaveDialog: React.FC<ImageSaveDialogProps> = ({
                         <label className="flex items-start gap-2 cursor-pointer text-xs text-[var(--color-text-primary)]">
                             <input
                                 type="checkbox"
+                                data-testid="reencode-ack"
                                 checked={ackReencode}
                                 onChange={e => setAckReencode(e.target.checked)}
                                 className="mt-0.5 accent-amber-500"
@@ -241,17 +291,44 @@ export const ImageSaveDialog: React.FC<ImageSaveDialogProps> = ({
                     </div>
                 )}
 
-                {/* Quality (JPEG only) */}
-                {format === 'jpg' && (
+                {/* WebP Lossless switch */}
+                {isWebpOutput && (
+                    <div className="flex items-center mb-3">
+                        <label className="flex items-center gap-2 cursor-pointer text-sm text-[var(--color-text-primary)]">
+                            <input
+                                type="checkbox"
+                                role="switch"
+                                data-testid="webp-lossless-toggle"
+                                checked={webpLossless}
+                                disabled={!probeReady || saving !== null}
+                                onChange={e => setWebpLossless(e.target.checked)}
+                                className="accent-blue-500"
+                            />
+                            <span>{label('lossless', 'Lossless')}</span>
+                        </label>
+                    </div>
+                )}
+
+                {/* Quality (JPEG or lossy WebP, independent defaults) */}
+                {(format === 'jpg' || lossyWebpOutput) && (
                     <div className="flex items-center gap-2 mb-3">
                         <span className="text-sm text-[var(--color-text-secondary)] w-20 shrink-0">{label('saveQuality', 'Quality')}</span>
                         <input
-                            type="range" min={1} max={100} value={quality}
-                            onChange={e => setQuality(Number(e.target.value))}
+                            type="range" min={1} max={100} value={sliderQuality}
+                            aria-label={label('saveQuality', 'Quality')}
+                            data-testid={lossyWebpOutput ? 'webp-quality-slider' : 'jpeg-quality-slider'}
+                            onChange={e => (lossyWebpOutput ? setWebpQuality : setQuality)(Number(e.target.value))}
                             className="flex-1 accent-blue-500"
                         />
-                        <span className="text-sm text-[var(--color-text-primary)] w-8 text-right">{quality}</span>
+                        <span className="text-sm text-[var(--color-text-primary)] w-8 text-right">{sliderQuality}</span>
                     </div>
+                )}
+
+                {/* Lossy WebP dimension ceiling */}
+                {webpLimitExceeded && (
+                    <p data-testid="webp-limit-warning" className="text-xs text-amber-400 mb-3 leading-snug">
+                        {label('webpLimit', 'Lossy WebP supports up to 16,383 pixels per side. Choose Lossless or resize the image.')}
+                    </p>
                 )}
 
                 {/* Output dimensions */}
@@ -263,7 +340,8 @@ export const ImageSaveDialog: React.FC<ImageSaveDialogProps> = ({
                 <div className="flex gap-3 mb-2">
                     <button
                         onClick={() => save('copy')}
-                        disabled={saving !== null || !name.trim() || (lossyReencode && !ackReencode)}
+                        disabled={copyBlocked}
+                        data-testid="save-copy-button"
                         className="flex-1 flex items-center justify-center gap-2 bg-[var(--color-accent)] hover:bg-[var(--color-accent-hover)] disabled:opacity-50 text-white px-4 py-2 rounded-lg text-sm font-medium transition-colors"
                     >
                         {saving === 'copy' && <Loader2 size={14} className="animate-spin" />}
@@ -271,7 +349,8 @@ export const ImageSaveDialog: React.FC<ImageSaveDialogProps> = ({
                     </button>
                     <button
                         onClick={() => save('replace')}
-                        disabled={saving !== null || (lossyReencode && !ackReencode)}
+                        disabled={replaceBlocked}
+                        data-testid="save-replace-button"
                         className="flex-1 flex items-center justify-center gap-2 bg-[var(--color-bg-tertiary)] hover:bg-[var(--color-surface-hover)] disabled:opacity-50 text-[var(--color-text-primary)] px-4 py-2 rounded-lg text-sm font-medium transition-colors"
                     >
                         {saving === 'replace' && <Loader2 size={14} className="animate-spin" />}
@@ -284,7 +363,10 @@ export const ImageSaveDialog: React.FC<ImageSaveDialogProps> = ({
                     {label('saveReplaceConfirm', 'This will overwrite the original file')}
                 </p>
 
-                {/* Error message */}
+                {/* Source probe or save error message */}
+                {probeError && (
+                    <p data-testid="source-probe-error" className="text-xs text-red-400 mt-2 break-words">{probeError}</p>
+                )}
                 {error && (
                     <p className="text-xs text-red-400 mt-2 break-words">{error}</p>
                 )}

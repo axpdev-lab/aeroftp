@@ -4540,7 +4540,8 @@
                     "cropRatioFree": "मुक्त",
                     "cropRatioOriginal": "मूल",
                     "rotateCcw90Short": "90° वामावर्त",
-                    "rotateCw90Short": "90° दक्षिणावर्त"
+                    "rotateCw90Short": "90° दक्षिणावर्त",
+                    "webpLimit": "हानिपूर्ण WebP प्रति भुजा अधिकतम 16,383 पिक्सेल समर्थित करता है। बिना हानि चुनें या छवि का आकार बदलें।"
                 },
                 "toggleTransparencyBg": "पारदर्शिता पृष्ठभूमि (चक्र)"
             },

@@ -4540,7 +4540,8 @@
                     "cropRatioFree": "Rhydd",
                     "cropRatioOriginal": "Gwreiddiol",
                     "rotateCcw90Short": "90° gwrthglocwedd",
-                    "rotateCw90Short": "90° clocwedd"
+                    "rotateCw90Short": "90° clocwedd",
+                    "webpLimit": "Mae WebP colledus yn cefnogi hyd at 16,383 picsel bob ochr. Dewiswch Di-golled neu ailfeintiwch y ddelwedd."
                 },
                 "toggleTransparencyBg": "Cefndir tryloywder (cylchdroi)"
             },

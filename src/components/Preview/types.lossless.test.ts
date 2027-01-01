@@ -65,24 +65,52 @@ describe('isLossyReencode', () => {
     expect(isLossyReencode('jpg', 'gif')).toBe(true);
     expect(isLossyReencode('gif', 'jpg')).toBe(true);
     expect(isLossyReencode('jpeg', 'gif')).toBe(true);
+    expect(isLossyReencode('gif', 'jpeg')).toBe(true);
   });
 
-  it('does not guard a pass-through save to the same format', () => {
+  it('guards JPEG or GIF to lossy WebP and lossy WebP back to JPEG or GIF', () => {
+    expect(isLossyReencode('jpg', 'webp', false)).toBe(true);
+    expect(isLossyReencode('jpeg', 'webp', false)).toBe(true);
+    expect(isLossyReencode('gif', 'webp', false)).toBe(true);
+    expect(isLossyReencode('webp-lossy', 'jpg')).toBe(true);
+    expect(isLossyReencode('webp-lossy', 'jpeg')).toBe(true);
+    expect(isLossyReencode('webp-lossy', 'gif')).toBe(true);
+    expect(isLossyReencode('webp-animated-lossy', 'gif')).toBe(true);
+  });
+
+  it('never guards WebP to WebP even from lossy WebP to lossy WebP', () => {
+    expect(isLossyReencode('webp-lossy', 'webp', false)).toBe(false);
+    expect(isLossyReencode('webp-lossy', 'webp')).toBe(false);
+    expect(isLossyReencode('webp-animated-lossy', 'webp', false)).toBe(false);
+    expect(isLossyReencode('webp-lossless', 'webp', false)).toBe(false);
+    expect(isLossyReencode('webp', 'webp', false)).toBe(false);
+    expect(isLossyReencode('WEBP', 'webp', false)).toBe(false);
+  });
+
+  it('does not guard a pass-through save to the same format or its aliases', () => {
     expect(isLossyReencode('jpg', 'jpg')).toBe(false);
-    expect(isLossyReencode('JPG', 'jpg')).toBe(false); // case-insensitive
+    expect(isLossyReencode('JPG', 'jpg')).toBe(false);
     expect(isLossyReencode('jpeg', 'jpg')).toBe(false);
     expect(isLossyReencode('jpg', 'jpeg')).toBe(false);
+    expect(isLossyReencode('JPEG', 'jpeg')).toBe(false);
     expect(isLossyReencode('gif', 'gif')).toBe(false);
+    expect(isLossyReencode('GIF', 'gif')).toBe(false);
+    expect(isLossyReencode('tif', 'tiff')).toBe(false);
   });
 
-  it('does not guard a lossless target (no new loss)', () => {
-    expect(isLossyReencode('jpg', 'png')).toBe(false);
+  it('does not guard a lossless WebP target or other lossless target', () => {
+    expect(isLossyReencode('jpg', 'webp')).toBe(false);
     expect(isLossyReencode('gif', 'webp')).toBe(false);
+    expect(isLossyReencode('gif', 'webp', true)).toBe(false);
+    expect(isLossyReencode('jpg', 'png')).toBe(false);
+    expect(isLossyReencode('webp-lossy', 'webp', true)).toBe(false);
+    expect(isLossyReencode('webp-lossy', 'bmp')).toBe(false);
     expect(isLossyReencode('webp', 'bmp')).toBe(false);
   });
 
   it('does not guard a lossless source (informational note only, per scope)', () => {
     expect(isLossyReencode('png', 'jpg')).toBe(false);
     expect(isLossyReencode('bmp', 'gif')).toBe(false);
+    expect(isLossyReencode('webp-lossless', 'jpg')).toBe(false);
   });
 });

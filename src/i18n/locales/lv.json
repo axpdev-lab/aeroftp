@@ -4540,7 +4540,8 @@
                     "cropRatioFree": "Brīvs",
                     "cropRatioOriginal": "Oriģināls",
                     "rotateCcw90Short": "90° pretēji pulksteņrādītājam",
-                    "rotateCw90Short": "90° pulksteņrādītāja virzienā"
+                    "rotateCw90Short": "90° pulksteņrādītāja virzienā",
+                    "webpLimit": "WebP ar zudumiem atbalsta līdz 16 383 pikseļiem katrā pusē. Izvēlieties Bez zudumiem vai mainiet attēla izmēru."
                 },
                 "toggleTransparencyBg": "Caurspīdīguma fons (pārslēgt)"
             },

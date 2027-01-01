@@ -4522,7 +4522,7 @@
                     "saveSaving": "Збереження...",
                     "saveSaved": "Зображення успішно збережено",
                     "saveFailed": "Не вдалося зберегти зображення",
-                    "lossless": "Bez vtrat",
+                    "lossless": "Без втрат",
                     "lossy": "Z vtratamy",
                     "losslessHint": "Oborotno: pikseli zberigayutsya tochno pri zberezhenni u formati bez vtrat",
                     "lossyHint": "Zminyuye pikseli: zminu nemozhlyvo tochno skasuvaty",
@@ -4540,7 +4540,8 @@
                     "cropRatioFree": "Довільно",
                     "cropRatioOriginal": "Оригінал",
                     "rotateCcw90Short": "90° ліворуч",
-                    "rotateCw90Short": "90° праворуч"
+                    "rotateCw90Short": "90° праворуч",
+                    "webpLimit": "WebP із втратами підтримує до 16 383 пікселів на сторону. Виберіть Без втрат або змініть розмір зображення."
                 },
                 "toggleTransparencyBg": "Тло прозорості (перемкнути)"
             },
