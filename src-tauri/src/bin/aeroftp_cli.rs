@@ -109360,6 +109360,57 @@ mod tests {
         assert!(plan.to_upload.is_empty(), "{:?}", plan.to_upload);
     }
 
+    #[test]
+    fn a_stored_reconcile_plan_never_carries_saved_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reconcile.json");
+        std::fs::write(
+            &path,
+            serde_json::json!({
+                "groups": {
+                    "match": [],
+                    "differ": [
+                        {"path": ".aeroversions/a~20270101-100000.txt", "local_size": 2, "remote_size": 3},
+                        {"path": "changed.txt", "local_size": 2, "remote_size": 3}
+                    ],
+                    "missing_remote": [
+                        {"path": "cloud/.aeroversions/docs/b~20270101-100000.txt", "local_size": 4},
+                        {"path": "local.txt", "local_size": 4}
+                    ],
+                    "missing_local": [
+                        {"path": ".aeroversions/old.txt", "remote_size": 5},
+                        {"path": "remote.txt", "remote_size": 5}
+                    ]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let excludes = compile_sync_excludes(&[], OutputFormat::Json).unwrap();
+        for direction in ["upload", "download"] {
+            let plan = load_sync_plan_from_reconcile(
+                dir.path(),
+                path.to_str().unwrap(),
+                direction,
+                true,
+                None,
+                &excludes,
+            )
+            .unwrap();
+            if direction == "upload" {
+                assert_eq!(plan.to_upload, vec!["changed.txt", "local.txt"]);
+                assert!(plan.to_download.is_empty());
+                assert!(plan.to_delete_local.is_empty());
+                assert_eq!(plan.to_delete_remote, vec!["remote.txt"]);
+            } else {
+                assert!(plan.to_upload.is_empty());
+                assert_eq!(plan.to_download, vec!["changed.txt", "remote.txt"]);
+                assert_eq!(plan.to_delete_local, vec!["local.txt"]);
+                assert!(plan.to_delete_remote.is_empty());
+            }
+        }
+    }
+
     // -----------------------------------------------------------------------
     // sync --watch tests
     // -----------------------------------------------------------------------
@@ -109565,6 +109616,24 @@ mod tests {
         assert!(result.is_empty()); // excluded by glob
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_incremental_watch_scan_never_reports_a_saved_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(".aeroversions/a~20270101-100000.txt");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"saved version").unwrap();
+        let matcher = compile_sync_excludes(&[], OutputFormat::Json).unwrap();
+
+        let result = incremental_local_scan(
+            dir.path(),
+            std::slice::from_ref(&file),
+            &WatchLocalSnapshot::default(),
+            &watch_test_filter(&matcher),
+        );
+
+        assert!(result.entries.is_empty(), "{:?}", result.entries);
     }
 
     #[test]
@@ -121450,6 +121519,194 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
         assert_eq!(kept, vec!["old"]);
     }
 
+    const SAVED_ROOT: &str = ".aeroversions/a~20270101-100000.txt";
+    const SAVED_NESTED: &str = "cloud/.aeroversions/docs/b~20270101-100000.txt";
+
+    fn local_saved_versions(fixture: &FilesFromFixture) -> String {
+        let local = fixture.local();
+        for (name, bytes) in [(SAVED_ROOT, &b"root"[..]), (SAVED_NESTED, &b"nested"[..])] {
+            let path = Path::new(&local).join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .and_then(|file| {
+                    file.set_modified(
+                        std::time::UNIX_EPOCH
+                            + std::time::Duration::from_secs(FIXTURE_MTIME_EPOCH_SECS),
+                    )
+                })
+                .unwrap();
+        }
+        local
+    }
+
+    #[test]
+    fn a_download_with_deletions_preserves_saved_versions_byte_for_byte() {
+        let fixture = FilesFromFixture::new();
+        let local = local_saved_versions(&fixture);
+        fixture.local_file("cloud/orphan.txt", 4);
+        // A server with no file at all stops the deletions before they start.
+        fixture.local_file("keep.txt", 4);
+        let mut remote = MemTreeProvider::tree(&[("keep.txt", 4)]);
+        remote.mutable = true;
+        let cli = Cli {
+            quiet: true,
+            ..test_cli()
+        };
+
+        let stats = run_sync_with_delete(remote, &local, "download", false, &cli, None, None);
+
+        assert_eq!((stats.exit_code, stats.deleted), (0, 1));
+        assert_eq!(
+            std::fs::read(Path::new(&local).join(SAVED_ROOT)).unwrap(),
+            b"root"
+        );
+        assert_eq!(
+            std::fs::read(Path::new(&local).join(SAVED_NESTED)).unwrap(),
+            b"nested"
+        );
+        assert!(!Path::new(&local).join("cloud/orphan.txt").exists());
+        assert!(Path::new(&local).join("cloud").is_dir());
+        assert!(stats.dirs_kept.iter().any(|dir| dir.path == "cloud"));
+    }
+
+    #[test]
+    fn uploads_and_bidirectional_syncs_never_send_saved_versions() {
+        for direction in ["upload", "both"] {
+            let fixture = FilesFromFixture::new();
+            let local = local_saved_versions(&fixture);
+            fixture.local_file("ordinary.txt", 4);
+            let remote = SharedTreeProvider::default();
+            let cli = Cli {
+                quiet: true,
+                ..test_cli()
+            };
+            let rule = if direction == "both" {
+                NEWER_WINS
+            } else {
+                SOURCE_WINS
+            };
+
+            let stats = run_sync_shared_with(
+                &remote,
+                &local,
+                SharedSyncRun {
+                    direction,
+                    rule,
+                    ..SharedSyncRun::default()
+                },
+                &cli,
+            );
+
+            assert_eq!(stats.exit_code, 0, "{direction}");
+            let held = remote.files.lock().unwrap();
+            assert_eq!(
+                held.get("/root/ordinary.txt").map(Vec::as_slice),
+                Some(&b"xxxx"[..])
+            );
+            assert!(
+                held.keys().all(|path| !path.contains(".aeroversions")),
+                "{direction}: {held:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_upload_with_deletions_preserves_server_saved_versions() {
+        let fixture = FilesFromFixture::new();
+        fixture.local_file("keep.txt", 4);
+        let local = fixture.local();
+        let remote = SharedTreeProvider::with_files(&[
+            ("keep.txt", b"xxxx"),
+            ("orphan.txt", b"old"),
+            (".aeroversions/old.txt", b"saved"),
+        ]);
+        let cli = Cli {
+            quiet: true,
+            ..test_cli()
+        };
+
+        let stats = run_sync_shared_with(
+            &remote,
+            &local,
+            SharedSyncRun {
+                direction: "upload",
+                delete: true,
+                max_delete: Some("1000"),
+                ..SharedSyncRun::default()
+            },
+            &cli,
+        );
+
+        assert_eq!((stats.exit_code, stats.deleted), (0, 1));
+        let held = remote.files.lock().unwrap();
+        assert_eq!(
+            held.get("/root/.aeroversions/old.txt").map(Vec::as_slice),
+            Some(&b"saved"[..])
+        );
+        assert!(!held.contains_key("/root/orphan.txt"));
+    }
+
+    #[test]
+    fn bisync_history_never_authorizes_deleting_saved_versions() {
+        for (case, local_saved, remote_saved) in [
+            ("server only", false, true),
+            ("local only", true, false),
+            ("neither side", false, false),
+        ] {
+            let fixture = FilesFromFixture::new();
+            fixture.local_file("gone.txt", 4);
+            let local = fixture.local();
+            if local_saved {
+                let path = Path::new(&local).join(SAVED_ROOT);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, b"root").unwrap();
+                std::fs::File::options()
+                    .write(true)
+                    .open(&path)
+                    .and_then(|file| {
+                        file.set_modified(
+                            std::time::UNIX_EPOCH
+                                + std::time::Duration::from_secs(FIXTURE_MTIME_EPOCH_SECS),
+                        )
+                    })
+                    .unwrap();
+            }
+            std::fs::write(
+                Path::new(&local).join(BISYNC_SNAPSHOT_FILE),
+                format!(
+                    r#"{{"synced_at":"2020-01-01T00:00:00Z","files":{{"{SAVED_ROOT}":[4,"{FIXTURE_MTIME}"],"gone.txt":[4,"{FIXTURE_MTIME}"]}}}}"#
+                ),
+            )
+            .unwrap();
+            let remote_files: &[(&str, u64)] = if remote_saved {
+                &[(SAVED_ROOT, 4)]
+            } else {
+                &[]
+            };
+            let mut remote = MemTreeProvider::tree(remote_files);
+            remote.mutable = true;
+            let deletes = Arc::clone(&remote.delete_attempts);
+            let cli = Cli {
+                quiet: true,
+                ..test_cli()
+            };
+
+            let stats = run_sync_with_delete(remote, &local, "both", false, &cli, None, None);
+
+            assert_eq!((stats.exit_code, stats.deleted), (0, 1), "{case}");
+            assert!(!Path::new(&local).join("gone.txt").exists(), "{case}");
+            assert_eq!(
+                Path::new(&local).join(SAVED_ROOT).exists(),
+                local_saved,
+                "{case}"
+            );
+            assert!(deletes.lock().unwrap().is_empty(), "{case}");
+        }
+    }
+
     /// A dry run removes no directory: it lists the candidates and stops.
     #[test]
     fn a_dry_run_removes_no_directory() {
@@ -123468,6 +123725,33 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                 "{root}: {found:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn the_cli_doctor_never_counts_saved_versions_on_either_side() {
+        let local = tempfile::tempdir().unwrap();
+        for path in [SAVED_ROOT, SAVED_NESTED] {
+            let file = local.path().join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, b"saved").unwrap();
+        }
+        let mut remote = MemTreeProvider::tree(&[(SAVED_ROOT, 5), (SAVED_NESTED, 5)]);
+        let excludes = compile_sync_excludes(&[], OutputFormat::Json).unwrap();
+
+        let local_scan = scan_sync_local(
+            local.path().to_str().unwrap(),
+            &SyncLocalFilter {
+                max_depth: 100,
+                exclude: &excludes,
+            },
+        );
+        let (remote_files, remote_scan) =
+            scan_doctor_remote_tree(&mut remote, "/root", &excludes, 100, 100).await;
+
+        assert!(local_scan.entries.is_empty(), "{:?}", local_scan.entries);
+        assert!(local_scan.completeness.is_complete());
+        assert!(remote_files.is_empty(), "{remote_files:?}");
+        assert!(remote_scan.is_complete());
     }
 
     fn requested54_alias_collision_remote() -> MemTreeProvider {

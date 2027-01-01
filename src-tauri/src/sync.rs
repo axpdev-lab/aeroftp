@@ -16973,6 +16973,41 @@ mod tests {
         idx
     }
 
+    #[test]
+    fn the_indexed_compare_never_returns_saved_versions() {
+        let path = ".aeroversions/a~20270101-100000.txt";
+        let now = DateTime::<Utc>::from_timestamp(1_700_000_000, 0).unwrap();
+        for direction in [
+            CompareDirection::Bidirectional,
+            CompareDirection::LocalToRemote,
+            CompareDirection::RemoteToLocal,
+        ] {
+            for presence in ["local only", "remote only", "neither side"] {
+                let mut local = HashMap::new();
+                let mut remote = HashMap::new();
+                if presence == "local only" {
+                    local.insert(path.to_string(), mk_file_info(path, 4, Some(now)));
+                } else if presence == "remote only" {
+                    remote.insert(path.to_string(), mk_file_info(path, 4, Some(now)));
+                }
+                let index = index_with(&[path], 4, now);
+                let options = CompareOptions {
+                    direction,
+                    exclude_patterns: Vec::new(),
+                    ..CompareOptions::default()
+                };
+
+                let rows =
+                    build_comparison_results_with_index(local, remote, &options, Some(&index));
+
+                assert!(
+                    rows.iter().all(|row| row.relative_path != path),
+                    "{direction:?}, {presence}: {rows:?}"
+                );
+            }
+        }
+    }
+
     /// A pre-change index stored the remote spelling. After pairing, the local
     /// file is the other spelling and the remote copy is gone. The legacy key
     /// is unique, so the deletion still propagates. Another remote file stays,

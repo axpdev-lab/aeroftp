@@ -9597,6 +9597,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn agent_doctor_and_reconcile_never_list_saved_versions() {
+        let local = tempfile::tempdir().unwrap();
+        for (name, bytes) in [
+            (".aeroversions/a~20270101-100000.txt", &b"root"[..]),
+            (
+                "cloud/.aeroversions/docs/b~20270101-100000.txt",
+                &b"nested"[..],
+            ),
+            ("keep.txt", &b"keep"[..]),
+        ] {
+            let path = local.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        let mut backend = FakeBackend::sample();
+        backend.tree = std::collections::HashMap::from([
+            (
+                "/root".into(),
+                vec![
+                    entry("/root/keep.txt", false, 4),
+                    entry("/root/.aeroversions", true, 0),
+                    entry("/root/cloud", true, 0),
+                ],
+            ),
+            (
+                "/root/.aeroversions".into(),
+                vec![entry("/root/.aeroversions/old.txt", false, 5)],
+            ),
+            (
+                "/root/cloud".into(),
+                vec![entry("/root/cloud/.aeroversions", true, 0)],
+            ),
+            (
+                "/root/cloud/.aeroversions".into(),
+                vec![entry("/root/cloud/.aeroversions/remote.txt", false, 6)],
+            ),
+        ]);
+        let ctx = test_ctx(Arc::new(backend));
+        let args = json!({
+            "server": "srv",
+            "remote_dir": "/root",
+            "local_dir": local.path(),
+        });
+
+        let doctor = sync_doctor(&ctx, &args).await.unwrap();
+        let reconciled = reconcile(&ctx, &args).await.unwrap();
+
+        assert_eq!(doctor["summary"]["local_files"], 1, "{doctor}");
+        assert_eq!(doctor["summary"]["remote_files"], 1, "{doctor}");
+        assert_eq!(reconciled["status"], "ok", "{reconciled}");
+        assert_eq!(reconciled["summary"]["match_count"], 1, "{reconciled}");
+        assert!(
+            !reconciled.to_string().contains(".aeroversions"),
+            "{reconciled}"
+        );
+    }
+
+    #[tokio::test]
     async fn requested54_agent_reconcile_matches_local_relative_names() {
         for (root, spelled) in [
             ("docs", "/home/u/docs"),

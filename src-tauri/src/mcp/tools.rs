@@ -4476,6 +4476,82 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn mcp_tree_compare_and_download_never_touch_saved_versions() {
+        use crate::providers::{probe_fake::ProbeFake, StorageProvider};
+        use crate::sync_core::{
+            compare_trees, scan_local_tree_checked, scan_remote_tree_checked, sync_tree_core,
+            NoopProgressSink, ScanOptions, SyncDirection, SyncOptions,
+        };
+
+        let local = tempfile::tempdir().unwrap();
+        for (name, bytes) in [
+            (".aeroversions/a~20270101-100000.txt", &b"root"[..]),
+            (
+                "cloud/.aeroversions/docs/b~20270101-100000.txt",
+                &b"nested"[..],
+            ),
+            ("keep.txt", &b"keep"[..]),
+            ("orphan.txt", &b"old"[..]),
+        ] {
+            let path = local.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        let fake = ProbeFake::new()
+            .with_file("/remote/keep.txt", 4)
+            .with_file("/remote/.aeroversions/old.txt", 5);
+        let mut provider: Box<dyn StorageProvider> = Box::new(fake);
+        let scan = ScanOptions::default();
+
+        let (locals, local_scan, _) =
+            scan_local_tree_checked(local.path().to_str().unwrap(), &scan);
+        let (remotes, remote_scan, _) =
+            scan_remote_tree_checked(&mut provider, "/remote", &scan).await;
+        let diff = compare_trees(&locals, &remotes, false);
+
+        assert!(local_scan.is_complete());
+        assert!(remote_scan.is_complete());
+        assert!(diff
+            .matches
+            .iter()
+            .chain(diff.differ.iter())
+            .chain(diff.missing_local.iter())
+            .chain(diff.missing_remote.iter())
+            .all(|entry| !entry.rel_path.contains(".aeroversions")));
+
+        let options = SyncOptions {
+            direction: SyncDirection::Download,
+            delete_orphans: true,
+            ..SyncOptions::default()
+        };
+        let report = sync_tree_core(
+            &mut provider,
+            local.path().to_str().unwrap(),
+            "/remote",
+            &options,
+            &mut NoopProgressSink,
+        )
+        .await;
+
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.deleted, 1);
+        assert_eq!(
+            std::fs::read(local.path().join(".aeroversions/a~20270101-100000.txt")).unwrap(),
+            b"root"
+        );
+        assert_eq!(
+            std::fs::read(
+                local
+                    .path()
+                    .join("cloud/.aeroversions/docs/b~20270101-100000.txt")
+            )
+            .unwrap(),
+            b"nested"
+        );
+        assert!(!local.path().join("orphan.txt").exists());
+    }
+
     #[test]
     fn registry_exposes_parity_tools() {
         let tools = tool_definitions();

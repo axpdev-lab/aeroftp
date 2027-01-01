@@ -229,8 +229,8 @@ fn count_mirror_files(source: &Path, excludes: &crate::sync_exclude::ExcludeMatc
 /// `DEFAULT_MIN_FILE_SIZE` (1 MiB) go through `LocalDeltaTransport` unless
 /// `no_delta` is set; smaller files fall back to plain copy.
 #[tauri::command]
-pub async fn local_sync_run(
-    app: AppHandle,
+pub async fn local_sync_run<R: tauri::Runtime>(
+    app: AppHandle<R>,
     request: LocalSyncRequest,
 ) -> Result<LocalSyncReport, String> {
     let source = PathBuf::from(&request.source);
@@ -545,6 +545,63 @@ mod tests {
         std::fs::write(root.join("web/app.js"), b"x").unwrap();
         let excludes = crate::sync::compile_excludes(&[]).unwrap();
         assert_eq!(count_mirror_files(root, &excludes), 1);
+    }
+
+    #[tokio::test]
+    async fn a_local_mirror_neither_copies_nor_replaces_saved_versions() {
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        // The copy of an earlier version, or one made by hand: under the name
+        // the source has, and under one it does not have.
+        let held = [
+            ".aeroversions/a~20270101-100000.txt",
+            ".aeroversions/only-here.txt",
+        ];
+        std::fs::create_dir(destination.path().join(".aeroversions")).unwrap();
+        for name in held {
+            std::fs::write(destination.path().join(name), "already here").unwrap();
+        }
+        for (name, bytes) in [
+            (".aeroversions/a~20270101-100000.txt", &b"root"[..]),
+            (
+                "cloud/.aeroversions/docs/b~20270101-100000.txt",
+                &b"nested"[..],
+            ),
+            ("ordinary.txt", &b"ordinary"[..]),
+        ] {
+            let path = source.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        let app = tauri::test::mock_app();
+
+        let report = local_sync_run(
+            app.handle().clone(),
+            LocalSyncRequest {
+                source: source.path().to_string_lossy().into_owned(),
+                destination: destination.path().to_string_lossy().into_owned(),
+                exclude: Vec::new(),
+                no_delta: true,
+                dry_run: false,
+                speed_mode: None,
+                verify_policy: None,
+                upload_limit_kbps: None,
+                download_limit_kbps: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!((report.uploaded, report.errors), (1, 0));
+        assert_eq!(
+            std::fs::read(destination.path().join("ordinary.txt")).unwrap(),
+            b"ordinary"
+        );
+        for name in held {
+            let there = std::fs::read_to_string(destination.path().join(name));
+            assert_eq!(there.unwrap(), "already here", "{name}");
+        }
+        assert!(!destination.path().join("cloud/.aeroversions").exists());
     }
 
     /// The mirror's temporary was `<dst>.aerotmp`: a file of the user with that
