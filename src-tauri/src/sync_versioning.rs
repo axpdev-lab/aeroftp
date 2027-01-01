@@ -172,6 +172,18 @@ fn is_stage(folder: &Path) -> bool {
         })
 }
 
+/// Remove the folder of a copy that was stopped ([`is_stage`]), once it is too
+/// old to be in use. `false` if it is still there.
+fn remove_stopped(stage: &Path) -> bool {
+    let stopped = std::fs::symlink_metadata(stage)
+        .and_then(|meta| meta.modified())
+        .is_ok_and(|made| made.elapsed().is_ok_and(|age| age > STAGE_KEPT_FOR));
+    if stopped {
+        let _ = std::fs::remove_file(stage.join(UNFINISHED));
+    }
+    stopped && std::fs::remove_dir(stage).is_ok()
+}
+
 /// Versioning strategy for archived files.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -495,6 +507,9 @@ impl SyncVersioning {
             });
         }
 
+        if self.is_enabled() {
+            self.remove_stopped_restores();
+        }
         match &self.strategy {
             VersioningStrategy::Disabled => Ok(CleanupStats {
                 deleted_count: 0,
@@ -505,6 +520,27 @@ impl SyncVersioning {
                 self.cleanup_by_count(*max_copies, Utc::now())
             }
             VersioningStrategy::Staggered => self.cleanup_staggered(),
+        }
+    }
+
+    /// Remove what a killed restore left: its copy is made next to the file, so
+    /// in a folder with a file that has versions.
+    fn remove_stopped_restores(&self) {
+        let mut folders = std::collections::HashSet::new();
+        let _ = self.walk_versions(|path, _| {
+            if let Some((original, _)) = self.read_archive_path(path) {
+                let file = self.sync_root.join(original);
+                folders.extend(file.parent().map(Path::to_path_buf));
+            }
+        });
+        for folder in folders {
+            for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
+                // Not what a link points to.
+                let folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
+                if folder && is_stage(&entry.path()) {
+                    remove_stopped(&entry.path());
+                }
+            }
         }
     }
 
@@ -702,14 +738,7 @@ impl SyncVersioning {
                 // Not of what a link points to.
                 let folder = entry.file_type().is_ok_and(|kind| kind.is_dir());
                 if folder && is_stage(&path) {
-                    let stopped = entry
-                        .metadata()
-                        .and_then(|meta| meta.modified())
-                        .is_ok_and(|made| made.elapsed().is_ok_and(|age| age > STAGE_KEPT_FOR));
-                    if stopped {
-                        let _ = std::fs::remove_file(path.join(UNFINISHED));
-                    }
-                    if !stopped || std::fs::remove_dir(&path).is_err() {
+                    if !remove_stopped(&path) {
                         all_empty = false;
                     }
                 } else if folder {
@@ -1174,6 +1203,47 @@ mod tests {
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A restore that is killed leaves its copy next to the file, out of the
+    /// versions and under a name the sync skips: the cleanup finds it there.
+    #[test]
+    fn a_cleanup_removes_what_a_killed_restore_left() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let versioning =
+            SyncVersioning::new(root, VersioningStrategy::TrashCan { max_age_days: 30 });
+        for name in ["docs/a.txt", "b.txt"] {
+            write_file(&root.join(name), name);
+            versioning.archive(&root.join(name)).unwrap();
+        }
+        let long_ago = std::time::SystemTime::now() - 2 * STAGE_KEPT_FOR;
+        let left = |folder: &str, file: &str, old: bool| {
+            let folder = root.join(folder);
+            write_file(&folder.join(file), "half");
+            if old {
+                filetime::set_file_mtime(&folder, long_ago.into()).unwrap();
+            }
+            folder
+        };
+        let killed = [
+            left(&format!("docs/{STAGE_PREFIX}aaaaaa"), UNFINISHED, true),
+            left(&format!("{STAGE_PREFIX}bbbbbb"), UNFINISHED, true),
+        ];
+        let kept = [
+            left(&format!("docs/{STAGE_PREFIX}cccccc"), UNFINISHED, false),
+            left(&format!("docs/{STAGE_PREFIX}dddddd"), "mine.txt", true),
+            left("docs/plain", UNFINISHED, true),
+        ];
+        versioning.cleanup().unwrap();
+        for folder in &killed {
+            assert!(!folder.exists(), "{} was left", folder.display());
+        }
+        for folder in &kept {
+            assert!(folder.exists(), "{} was removed", folder.display());
+        }
+        assert!(root.join("docs/a.txt").exists() && root.join("b.txt").exists());
+        assert_eq!(versioning.list_versions("docs/a.txt").unwrap().len(), 1);
     }
 
     /// A cleanup between two copies of the same second frees no number for the
