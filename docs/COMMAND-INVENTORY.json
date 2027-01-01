@@ -1330,13 +1330,14 @@
       "speedtest_cancel",
       "speedtest_history_record",
       "speedtest_history_summary",
+      "image_source_format",
       "process_image",
       "infinicloud_discover",
       "infinicloud_quota",
       "checkpoint_endpoints",
       "checkpoint_forget_endpoint"
     ],
-    "name_unmatched_count": 361,
+    "name_unmatched_count": 362,
     "note": "Name-based structural diff, not a semantic one. `name_matched` are Tauri commands whose token set matches a CLI/MCP/agent command (a LOWER bound on real coverage, since differently-named equivalents are missed). `name_unmatched` is the remainder: an UPPER bound for manual triage, dominated by GUI, OS-integration and internal commands with no command-line meaning, plus real capabilities named differently. Neither figure is a capability-gap count; curating genuine gaps stays manual (tracker #9)."
   },
   "schema_version": 1,
@@ -2163,6 +2164,7 @@
       "speedtest_cancel",
       "speedtest_history_record",
       "speedtest_history_summary",
+      "image_source_format",
       "process_image",
       "infinicloud_discover",
       "infinicloud_quota",
@@ -2185,6 +2187,6 @@
       "checkpoint_endpoints",
       "checkpoint_forget_endpoint"
     ],
-    "count": 842
+    "count": 843
   }
 }
