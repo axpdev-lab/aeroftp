@@ -576,6 +576,9 @@ pub struct CloudService {
     /// which a watcher plan is checked against before it runs.
     connection_account: Option<i64>,
     revoked_receipts: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// Rows a transfer was attempted for: their server time is asked again in
+    /// the next cycle, also when their receipt stays.
+    attempted_transfers: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     /// Keys whose on-disk baseline was dropped before a KeepBoth rename and
     /// whose download did not land with the original local path left absent.
     /// Error writeback (`save_unsettled_into`) strips these from the planning
@@ -868,6 +871,7 @@ impl CloudService {
             connection_endpoint: None,
             connection_account: None,
             revoked_receipts: Arc::default(),
+            attempted_transfers: Arc::default(),
             dropped_baselines: Arc::default(),
             keepboth_landed: Arc::default(),
             keepboth_landed_owned: Arc::default(),
@@ -2137,6 +2141,9 @@ impl CloudService {
     /// that fails in every cycle would leave a whole copy each time. One that
     /// cannot be archived is kept, and the row withheld. Archiving a
     /// large file takes time, so the move looks at the destination after it.
+    ///
+    /// The receipt of the file goes right before the move, and not earlier: a
+    /// file that no download touched is still the one that was transferred.
     fn place_download(
         &self,
         config: &CloudConfig,
@@ -2169,6 +2176,7 @@ impl CloudService {
         let placed = if only_its_beginning {
             Ok(false)
         } else {
+            self.revoke_cloud_receipt(row);
             download_stage::publish(staged, local_path, before)
         };
         if !matches!(placed, Ok(true)) {
@@ -2314,6 +2322,9 @@ impl CloudService {
         }
         if let Ok(mut revoked) = self.revoked_receipts.lock() {
             revoked.clear();
+        }
+        if let Ok(mut attempted) = self.attempted_transfers.lock() {
+            attempted.clear();
         }
         if let Ok(mut dropped) = self.dropped_baselines.lock() {
             dropped.clear();
@@ -2783,7 +2794,10 @@ impl CloudService {
             .then_some(prior)
     }
 
-    /// Mutation attempts retire metadata observations even if the write failed.
+    /// Mutation attempts retire metadata observations even if the write failed,
+    /// and so does a transfer that stopped before it: the server's file can have
+    /// changed without a new time in the listing, and a kept time would then
+    /// refuse the same transfer in every cycle.
     fn retain_remote_observations(
         &self,
         mut observations: HashMap<String, CloudRemoteObservation>,
@@ -2792,12 +2806,16 @@ impl CloudService {
         let Ok(revoked) = self.revoked_receipts.lock() else {
             return HashMap::new();
         };
+        let Ok(attempted) = self.attempted_transfers.lock() else {
+            return HashMap::new();
+        };
         for row in rows {
             let local = row
                 .local_relative_path
                 .as_deref()
                 .unwrap_or(&row.relative_path);
             if revoked.contains(local)
+                || attempted.contains(&row.relative_path)
                 || row
                     .baseline_key
                     .as_ref()
@@ -6578,6 +6596,9 @@ impl CloudService {
         {
             return Ok(true);
         }
+        if let Ok(mut attempted) = self.attempted_transfers.lock() {
+            attempted.insert(comparison.relative_path.clone());
+        }
         let local_rel = comparison
             .local_relative_path
             .as_deref()
@@ -6935,7 +6956,6 @@ impl CloudService {
                         &staged,
                     )
                     .await;
-                    self.revoke_cloud_receipt(comparison);
                     let packaged_destination = if self.use_packaged_download_guard() {
                         // Packaged (MSIX) path: carry the ORIGINAL planning/scan
                         // destination proof (including Absent = None) all the way
@@ -6992,6 +7012,8 @@ impl CloudService {
                         } else {
                             None
                         };
+                        // As in `place_download`, right before the first change.
+                        self.revoke_cloud_receipt(comparison);
                         let backup_path = replacing_existing.then(|| {
                             local_path.with_file_name(format!(
                                 ".aeroftp_bak_{}.aerotmp",
@@ -20238,12 +20260,20 @@ pub(crate) mod baseline_tests {
                 assert!(!run.errors.is_empty());
                 assert_eq!(if upload { run.uploaded } else { run.downloaded }, 1);
                 let after = svc.load_index(&config).unwrap();
-                assert_eq!(after.cloud_receipts.len(), 1);
-                assert_eq!(
-                    serde_json::to_value(after.cloud_receipts.get("keep")).unwrap(),
-                    serde_json::to_value(prior.cloud_receipts.get("keep")).unwrap()
-                );
-                assert!(!after.cloud_receipts.contains_key("touched"));
+                // A failed upload can have written to its destination. A failed
+                // download ends in a folder of its own, away from the file.
+                let untouched: &[&str] = if upload {
+                    &["keep"]
+                } else {
+                    &["keep", "touched"]
+                };
+                assert_eq!(after.cloud_receipts.len(), untouched.len());
+                for key in untouched {
+                    assert_eq!(
+                        serde_json::to_value(after.cloud_receipts.get(*key)).unwrap(),
+                        serde_json::to_value(prior.cloud_receipts.get(*key)).unwrap()
+                    );
+                }
                 assert!(!after.cloud_receipts.contains_key("unknown"));
                 svc.connection_identity = Some(Some("known".into()));
                 provider.fail_upload_path = None;
@@ -22620,6 +22650,177 @@ pub(crate) mod baseline_tests {
                 }
             }
             assert!(wrong.is_empty(), "{wrong:#?}");
+        });
+    }
+
+    /// In one-way Update a file whose copy cannot be saved stays with its
+    /// receipt: gone from the server before the next cycle, it goes here too.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_file_whose_version_cannot_be_saved_keeps_its_receipt() {
+        with_scratch_index(async {
+            let mut wrong = Vec::new();
+            for packaged in [false, true] {
+                let _store = packaged.then(StoreProofs::hold);
+                let local = tempfile::tempdir().unwrap();
+                let mut provider = MemoryProvider::default();
+                let config = CloudConfig {
+                    sync_direction: CompareDirection::RemoteToLocal,
+                    preserve_remote_deletes: false,
+                    update_only: true,
+                    ..setup_config(local.path(), Some("one"))
+                };
+                for name in ["keep.txt", "note.txt"] {
+                    provider.put(&format!("{GONE_REMOTE}/{name}"), b"sent");
+                }
+                let first = full_cycle_as(&mut provider, config.clone(), packaged).await;
+                assert!(first.errors.is_empty(), "{:?}", first.errors);
+
+                let here = local.path().join("note.txt");
+                let there = format!("{GONE_REMOTE}/note.txt");
+                let versions = local.path().join(".aeroversions");
+                std::fs::write(&versions, b"in the way").unwrap();
+                let later = Utc::now() + chrono::Duration::hours(1);
+                provider.put_at(&there, b"changed on the server", later);
+                let blocked = full_cycle_as(&mut provider, config.clone(), packaged).await;
+                assert!(blocked.errors.is_empty(), "{:?}", blocked.errors);
+                assert_eq!(std::fs::read(&here).unwrap(), b"sent", "{packaged}");
+                let told = blocked
+                    .skipped_details
+                    .iter()
+                    .any(|row| row.path == "note.txt" && row.reason.contains("could not be saved"));
+                assert!(told, "{packaged}: {:?}", blocked.skipped_details);
+
+                std::fs::remove_file(&versions).unwrap();
+                provider.stored.remove(&there).unwrap();
+                let next = full_cycle_as(&mut provider, config, packaged).await;
+                assert!(next.errors.is_empty(), "{:?}", next.errors);
+                if here.exists() || next.deleted != 1 {
+                    wrong.push(format!(
+                        "Store: {packaged}: still here, {:?}",
+                        next.skipped_details
+                    ));
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        });
+    }
+
+    /// In one-way Update a download that stopped before the file asks the server
+    /// for the time again: a file that changed once more within the minute the
+    /// listing shows is downloaded, not refused in every cycle.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_stopped_download_does_not_keep_the_old_server_time() {
+        with_scratch_index(async {
+            let mut wrong = Vec::new();
+            for (packaged, fails) in [(false, false), (false, true), (true, false)] {
+                let _store = packaged.then(StoreProofs::hold);
+                let local = tempfile::tempdir().unwrap();
+                let mut provider = MemoryProvider::default();
+                let config = CloudConfig {
+                    sync_direction: CompareDirection::RemoteToLocal,
+                    update_only: true,
+                    ..setup_config(local.path(), Some("one"))
+                };
+                let there = format!("{GONE_REMOTE}/note.txt");
+                provider.put(&there, b"sent");
+                let first = full_cycle_as(&mut provider, config.clone(), packaged).await;
+                assert!(first.errors.is_empty(), "{:?}", first.errors);
+
+                let minute = Utc::now() + chrono::Duration::hours(1);
+                provider
+                    .list_time_overrides
+                    .insert(there.clone(), minute.to_rfc3339());
+                provider.put_at(&there, b"new1", minute + chrono::Duration::seconds(5));
+                let here = local.path().join("note.txt");
+                let versions = local.path().join(".aeroversions");
+                if fails {
+                    provider.fail_download_path = Some(there.clone());
+                } else {
+                    std::fs::write(&versions, b"in the way").unwrap();
+                }
+                let stopped = full_cycle_as(&mut provider, config.clone(), packaged).await;
+                assert_eq!(stopped.downloaded, 0);
+                assert_eq!(std::fs::read(&here).unwrap(), b"sent");
+
+                provider.fail_download_path = None;
+                let _ = std::fs::remove_file(&versions);
+                provider.put_at(&there, b"new2", minute + chrono::Duration::seconds(40));
+                let next = full_cycle_as(&mut provider, config, packaged).await;
+                if std::fs::read(&here).unwrap() != b"new2" {
+                    wrong.push(format!(
+                        "Store: {packaged}, failed download: {fails}, {:?}",
+                        next.errors
+                    ));
+                }
+            }
+            assert!(wrong.is_empty(), "{wrong:#?}");
+        });
+    }
+
+    /// In one-way Update the receipt goes as soon as a download begins to take
+    /// the place of the file, even if it fails there: the file can have changed,
+    /// so it is not deleted once it is gone from the server.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_download_that_fails_on_the_file_drops_its_receipt() {
+        use std::os::unix::fs::PermissionsExt;
+        if !a_folder_can_be_closed() {
+            return;
+        }
+        with_scratch_index(async {
+            for packaged in [false, true] {
+                let _store = packaged.then(StoreProofs::hold);
+                let local = tempfile::tempdir().unwrap();
+                let mut provider = MemoryProvider::default();
+                let config = CloudConfig {
+                    sync_direction: CompareDirection::RemoteToLocal,
+                    preserve_remote_deletes: false,
+                    update_only: true,
+                    ..setup_config(local.path(), Some("one"))
+                };
+                for name in ["keep.txt", "note.txt"] {
+                    provider.put(&format!("{GONE_REMOTE}/{name}"), b"sent");
+                }
+                let first = full_cycle_as(&mut provider, config.clone(), packaged).await;
+                assert!(first.errors.is_empty(), "{:?}", first.errors);
+                let here = local.path().join("note.txt");
+                let there = format!("{GONE_REMOTE}/note.txt");
+                let later = Utc::now() + chrono::Duration::hours(1);
+                provider.put_at(&there, b"changed on the server", later);
+
+                let mut svc = CloudService::new();
+                let root = local.path().to_path_buf();
+                let mode = move |mode| {
+                    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(mode)).unwrap();
+                };
+                if packaged {
+                    svc.force_packaged_download_guard = true;
+                    svc.simulate_post_promote_verify_failure = true;
+                } else {
+                    let close = mode.clone();
+                    svc.after_local_archive = Some(Arc::new(move || close(0o555)));
+                }
+                svc.init(config.clone()).await;
+                let failed = svc.perform_full_sync_with_provider(&mut provider).await;
+                mode(0o755);
+                assert!(!failed.unwrap().errors.is_empty(), "Store: {packaged}");
+                let saved = svc.load_index(&config).unwrap().cloud_receipts;
+                assert!(saved.contains_key("keep.txt"), "Store: {packaged}");
+                assert!(!saved.contains_key("note.txt"), "Store: {packaged}");
+
+                provider.stored.remove(&there).unwrap();
+                let next = full_cycle_as(&mut provider, config, packaged).await;
+                assert_eq!(next.deleted, 0, "Store: {packaged}");
+                // The Store version fails once the new file is in place.
+                let holds: &[u8] = if packaged {
+                    b"changed on the server"
+                } else {
+                    b"sent"
+                };
+                assert_eq!(std::fs::read(&here).unwrap(), holds, "Store: {packaged}");
+            }
         });
     }
 

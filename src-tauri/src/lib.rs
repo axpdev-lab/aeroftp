@@ -29008,6 +29008,14 @@ fn restore_version_in(
     if climbs || !archive.starts_with(&versions_dir) {
         return Err("Invalid archive path: must be within .aeroversions/".to_string());
     }
+    // No version is a link, or behind one. `.aeroversions` itself can be.
+    let linked = archive
+        .ancestors()
+        .take_while(|path| *path != versions_dir)
+        .any(|path| path.symlink_metadata().is_ok_and(|meta| meta.is_symlink()));
+    if linked {
+        return Err("Invalid archive path: it goes through a link".to_string());
+    }
     // Security: validate original_relative does not escape local_folder (path traversal)
     let mut parts = std::path::Path::new(&original_relative)
         .components()
@@ -29073,6 +29081,49 @@ mod restore_version_tests {
             if restore(&archive, "taken.txt").is_ok() || root.join("taken.txt").exists() {
                 wrong.push(format!("restored from {}", archive.display()));
             }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// No version is behind a link in `.aeroversions`: it is refused. The folder
+    /// itself can be a link, to keep the versions on another disk, and so can a
+    /// folder of the sync.
+    #[cfg(unix)]
+    #[test]
+    fn a_version_behind_a_link_is_refused() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sync");
+        let versions = root.join(".aeroversions");
+        for folder in ["sync", "versions/docs", "outside", "photos"] {
+            std::fs::create_dir_all(dir.path().join(folder)).unwrap();
+        }
+        symlink(dir.path().join("versions"), &versions).unwrap();
+        symlink(dir.path().join("photos"), root.join("photos")).unwrap();
+        let name = "a~20260101-120000.txt";
+        std::fs::write(dir.path().join("outside").join(name), "secret").unwrap();
+        std::fs::write(versions.join("docs").join(name), "old").unwrap();
+        symlink(dir.path().join("outside"), versions.join("link")).unwrap();
+        symlink(dir.path().join("outside").join(name), versions.join(name)).unwrap();
+        let restore = |archive: &str, original: &str| {
+            let config = cloud_config::CloudConfig {
+                local_folder: root.clone(),
+                ..Default::default()
+            };
+            let archive = versions.join(archive).display().to_string();
+            restore_version_in(config, archive, original.into())
+        };
+        let mut wrong = Vec::new();
+        for archive in [format!("link/{name}"), name.to_string()] {
+            if restore(&archive, "taken.txt").is_ok() || root.join("taken.txt").exists() {
+                wrong.push(format!("restored from {archive}"));
+            }
+            let _ = std::fs::remove_file(root.join("taken.txt"));
+        }
+        let good = restore(&format!("docs/{name}"), "photos/a.txt");
+        let now = std::fs::read_to_string(dir.path().join("photos/a.txt")).ok();
+        if good.is_err() || now.as_deref() != Some("old") {
+            wrong.push(format!("through the user's own links: {good:?}, {now:?}"));
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }

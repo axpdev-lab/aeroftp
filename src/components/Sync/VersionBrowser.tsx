@@ -40,7 +40,7 @@ export const VersionBrowser: React.FC<VersionBrowserProps> = ({ filePath, onClos
     const [diskUsage, setDiskUsage] = useState<number>(0);
     const [cleanupResult, setCleanupResult] = useState<CleanupStats | null>(null);
     // The last restore that failed: the file is still the one that was there.
-    const [restoreError, setRestoreError] = useState<string | null>(null);
+    const [restoreError, setRestoreError] = useState<{ file: string; reason: string } | null>(null);
     // Restores and cleanups can overlap: the guard counts every pending
     // request, so the first one to finish cannot drop it while another runs.
     const [pendingOps, setPendingOps] = useState(0);
@@ -89,9 +89,12 @@ export const VersionBrowser: React.FC<VersionBrowserProps> = ({ filePath, onClos
                 archivePath: version.archive_path,
                 originalRelative: version.original_relative,
             });
+            // Restores overlap: an earlier one of the same file can have failed
+            // since this one began. Of another file, it still has to be seen.
+            setRestoreError(failed => failed?.file === version.original_relative ? null : failed);
             loadVersions();
         } catch (e) {
-            setRestoreError(`${version.original_relative}: ${e instanceof Error ? e.message : String(e)}`);
+            setRestoreError({ file: version.original_relative, reason: e instanceof Error ? e.message : String(e) });
         } finally {
             setPendingOps(c => c - 1);
         }
@@ -133,7 +136,7 @@ export const VersionBrowser: React.FC<VersionBrowserProps> = ({ filePath, onClos
 
 function VersionBrowserContent({ filePath, diskUsage, versions, loading, cleanupResult, restoreError, onRestore, onCleanup, loadVersions }: {
     filePath?: string; diskUsage: number; versions: VersionEntry[]; loading: boolean;
-    cleanupResult: CleanupStats | null; restoreError: string | null; onRestore: (v: VersionEntry) => void; onCleanup: () => void; loadVersions: () => void;
+    cleanupResult: CleanupStats | null; restoreError: { file: string; reason: string } | null; onRestore: (v: VersionEntry) => void; onCleanup: () => void; loadVersions: () => void;
 }) {
     const t = useTranslation();
     return (
@@ -187,7 +190,7 @@ function VersionBrowserContent({ filePath, diskUsage, versions, loading, cleanup
 
             {restoreError && (
                 <div role="alert" className="text-xs text-red-600 dark:text-red-400 bg-red-500/10 px-2 py-1 rounded break-words">
-                    {t('syncPanel.rollbackRestoreFailed', { error: restoreError })}
+                    {t('syncPanel.rollbackRestoreFailed', { error: `${restoreError.file}: ${restoreError.reason}` })}
                 </div>
             )}
 
