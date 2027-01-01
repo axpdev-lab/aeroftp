@@ -2750,6 +2750,7 @@ fn finish_exit_on_main_thread(app: &tauri::AppHandle) {
             warn!("Cloud Filter cleanup on exit: {}", e);
         }
     }
+    system_clipboard::clear_pending_secret_on_exit();
     app.exit(0);
 }
 
@@ -4416,6 +4417,43 @@ async fn copy_to_clipboard(text: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn copy_secret_to_clipboard(
+    app: tauri::AppHandle,
+    text: String,
+    clear_after_secs: Option<u64>,
+) -> Result<u64, String> {
+    system_clipboard::note_app_handle(&app);
+    tokio::task::spawn_blocking(move || {
+        system_clipboard::write_secret_with_clear(text, clear_after_secs)
+    })
+    .await
+    .unwrap_or_else(|err| Err(format!("copy_secret_to_clipboard task failed: {err}")))
+}
+
+#[tauri::command]
+async fn cancel_secret_clipboard_clear(expected_generation: Option<u64>) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        system_clipboard::cancel_pending_secret_clear(expected_generation)
+    })
+    .await
+    .unwrap_or_else(|err| Err(format!("cancel_secret_clipboard_clear task failed: {err}")))
+}
+
+#[tauri::command]
+async fn track_secret_clipboard(
+    app: tauri::AppHandle,
+    text: String,
+    clear_after_secs: Option<u64>,
+) -> Result<u64, String> {
+    system_clipboard::note_app_handle(&app);
+    tokio::task::spawn_blocking(move || {
+        system_clipboard::track_secret_clipboard(text, clear_after_secs)
+    })
+    .await
+    .unwrap_or_else(|err| Err(format!("track_secret_clipboard task failed: {err}")))
+}
+
+#[tauri::command]
 async fn resolve_hostname(hostname: String, port: u16) -> Result<String, String> {
     let addr = format!("{}:{}", hostname, port);
     let mut addrs = tokio::net::lookup_host(&addr)
@@ -4997,6 +5035,7 @@ async fn install_appimage_update(
 #[tauri::command]
 fn restart_app(app: tauri::AppHandle) {
     tauri_plugin_single_instance::destroy(&app);
+    system_clipboard::clear_pending_secret_on_exit();
     app.restart();
 }
 
@@ -44460,6 +44499,9 @@ pub fn run() {
             is_autostart_launch,
             portable_info,
             copy_to_clipboard,
+            copy_secret_to_clipboard,
+            cancel_secret_clipboard_clear,
+            track_secret_clipboard,
             local_panel_watcher::local_panel_watch,
             local_panel_watcher::local_panel_watch_stop,
             resolve_hostname,
@@ -45364,6 +45406,12 @@ pub fn run() {
         .build(tauri::tauri_build_context!())
         .expect("error while building tauri application")
         .run(|_app, _event| {
+            if let tauri::RunEvent::Exit = &_event {
+                // Safety net for any exit path (window close, app.exit, restart,
+                // OS quit) that did not already run finish_exit_on_main_thread.
+                // Idempotent with the exit-time clear in finish_exit_on_main_thread.
+                system_clipboard::clear_pending_secret_on_exit();
+            }
             // macOS hands files to a running app as an open event, not argv:
             // a Finder double-click, "Open With" or a registered URL scheme
             // lands here, cold or warm.

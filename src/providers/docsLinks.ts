@@ -153,6 +153,7 @@ export function getProviderDocsUrl(
  */
 export const PROVIDER_ID_TO_GUIDE: Record<string, string> = {
     blomp: 'https://www.blomp.com/apps/aeroftp/',
+    storj: 'https://storj.dev/dcs/third-party-tools/aeroftp',
 };
 
 /** The provider's own page about AeroFTP, or undefined when it has none. */

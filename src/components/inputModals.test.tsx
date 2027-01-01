@@ -47,7 +47,7 @@ vi.mock('../hooks/useHumanizedLog', () => {
     const log = { logRaw: () => 'log-1', updateEntry: () => undefined };
     return { useHumanizedLog: () => log };
 });
-vi.mock('../utils/clipboard', () => ({ copyText: vi.fn(async () => undefined) }));
+vi.mock('../utils/clipboard', () => ({ copyText: vi.fn(async () => undefined), copySecret: vi.fn(async () => undefined) }));
 vi.mock('../utils/pickPath', () => ({ pickFile: vi.fn(async () => null), pickSave: mocks.pickSave }));
 vi.mock('../utils/aeroShare', async (original) => ({
     ...(await original<typeof import('../utils/aeroShare')>()),

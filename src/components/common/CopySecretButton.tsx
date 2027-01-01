@@ -13,6 +13,8 @@ interface CopySecretButtonProps {
     className?: string;
     /** Reached with Tab too. Off by default: in a sign-in form Tab goes from field to field. */
     tabStop?: boolean;
+    /** Auto-clear after 30s (default true). Pass false for public values such as an OAuth client ID. */
+    secret?: boolean;
 }
 
 /**
@@ -23,9 +25,9 @@ interface CopySecretButtonProps {
  * says only "Copy". The field it sits in is read-only, and a read-only field in
  * WebKitGTK is selectable but easy to miss, so the button is the reliable path.
  */
-export const CopySecretButton: React.FC<CopySecretButtonProps> = ({ value, size = 16, className = '', tabStop = false }) => {
+export const CopySecretButton: React.FC<CopySecretButtonProps> = ({ value, size = 16, className = '', tabStop = false, secret = true }) => {
     const t = useTranslation();
-    const { copied, copy } = useClipboardCopy();
+    const { copied, copy } = useClipboardCopy(2000, { secret });
 
     return (
         <button

@@ -12,7 +12,7 @@ import { pickFile } from '../utils/pickPath';
 import { KeyRound, Loader2, Plus, RefreshCw, Trash2, X } from 'lucide-react';
 import { useTranslation } from '../i18n';
 import { useDraggableModal } from '../hooks/useDraggableModal';
-import { copyText } from '../utils/clipboard';
+import { copySecret } from '../utils/clipboard';
 import {
     AeroCryptSetAsideConsent,
     MarkerReplaceMode,
@@ -536,7 +536,7 @@ export const AeroCryptKeyslotsModal: React.FC<Props> = ({
                                     <button
                                         type="button"
                                         onClick={() => {
-                                            void copyText(shownRecoveryCode)
+                                            void copySecret(shownRecoveryCode)
                                                 .catch(() => undefined);
                                         }}
                                         className="px-2 py-1 text-xs rounded bg-amber-600 text-white hover:bg-amber-700"
