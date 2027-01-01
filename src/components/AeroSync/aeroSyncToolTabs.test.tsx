@@ -114,7 +114,7 @@ it('places the three named tools after Compare/Plan with one divider and mounts 
 });
 
 it('clears visited panes after closing and resets their data on a profile change', async () => {
-    const journalReads = () => vi.mocked(invoke).mock.calls.length;
+    const journalReads = () => vi.mocked(invoke).mock.calls.filter(([command]) => command === 'list_sync_journals_cmd').length;
     await render(); await choose('Sync journals');
     const firstReads = journalReads();
     expect(firstReads).toBeGreaterThan(0);

@@ -132,7 +132,7 @@ export interface AeroSyncContext {
     /**
      * Optional rich-sync context (SLICE 3+). When the dialog is opened
      * against a connected remote, these fields enable the tool
-     * tabs (Templates, Multi-Path, Rollback, Journals, Scheduler) and the Verify /
+     * tabs (Templates, Rollback, Journals) and the Verify /
      * Speed-mode controls in the Plan tab. They are populated by
      * App.tsx based on the active remote profile; for local-only or
      * disconnected sessions they remain undefined and the tool tabs
