@@ -4478,14 +4478,17 @@ mod tests {
         assert_eq!(stream.early_bytes, 0);
     }
 
-    #[tokio::test]
+    /// The command ends while the last send waits for russh's own queue and not
+    /// for room: the close is seen first, and the send still goes through. One
+    /// thread, so the session cannot empty the queue before the test awaits.
+    #[tokio::test(flavor = "current_thread")]
     async fn write_succeeds_when_close_arrives_at_early_limit_and_last_send_completes() {
         let host_key =
             russh::keys::PrivateKey::random(&mut rand_010::rng(), Algorithm::Ed25519).unwrap();
         let config = Arc::new({
             let mut config = russh::server::Config::default();
             config.keys = vec![host_key];
-            // Room is available for the final 1000-byte write even as the peer closes.
+            // Room for every byte below: only the queue makes the send wait.
             config.window_size = 4_096;
             config
         });
@@ -4522,8 +4525,20 @@ mod tests {
         tokio::time::timeout(REFUSAL_LIMIT, stream.channel.as_mut().unwrap().2.wait())
             .await
             .expect("peer close must arrive");
-        // Enter `write_piece` at the limit (`early_bytes >= early_limit`) with
-        // `closed` already ready while the 1000-byte send can still finish.
+        // Fill the queue to the session, which russh 0.67 makes ten messages
+        // long. Nothing here yields, so it is still full at the first poll of
+        // the send in `write_piece`, which finds the close ready instead.
+        let outgoing = &stream.channel.as_ref().unwrap().1;
+        let mut queued = 0;
+        while queued < 100 {
+            tokio::select! {
+                biased;
+                sent = outgoing.data_bytes(vec![0]) => sent.expect("the session is there"),
+                _ = std::future::ready(()) => break,
+            }
+            queued += 1;
+        }
+        assert!(queued < 100, "the queue never filled");
         stream.early_bytes = stream.early_limit;
         tokio::time::timeout(REFUSAL_LIMIT, stream.write_bytes(&[7; 1_000]))
             .await
