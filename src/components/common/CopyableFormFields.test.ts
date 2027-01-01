@@ -165,3 +165,43 @@ describe('CopyableFormFields secret registration without hover history', () => {
         expect(mocks.invoke).not.toHaveBeenCalledWith('copy_to_clipboard', expect.anything());
     });
 });
+
+describe('CopyableFormFields data-clipboard-secret across remount', () => {
+    it('keeps revealed type=text overlay secrets classified as secrets after full unmount/remount', async () => {
+        // Simulate collapse/reopen remount of a form where reveal state survived
+        // (input mounts directly as type="text" with data-clipboard-secret) and
+        // CopyableFormFields gets a brand-new WeakSet instance on remount.
+        await act(async () => root.render(React.createElement(CopyableFormFields, {
+            enabled: true, className: 'relative',
+            children: React.createElement('div', null,
+                React.createElement('input', {
+                    type: 'text', readOnly: true, value: 'overlay-pw-remount', 'data-clipboard-secret': 'true',
+                }),
+            ),
+        })));
+        const input = container.querySelector('input')!;
+        await hover(input);
+        await act(async () => copyButton()!.click());
+        expect(mocks.invoke).toHaveBeenCalledWith('copy_secret_to_clipboard', { text: 'overlay-pw-remount', clearAfterSecs: 30 });
+    });
+
+    it('survives a fresh root remount with zero prior hover or password-type observation', async () => {
+        await act(async () => root.unmount());
+        container.remove();
+        container = document.createElement('div');
+        document.body.append(container);
+        root = createRoot(container);
+        mocks.invoke.mockClear();
+
+        await act(async () => root.render(React.createElement(CopyableFormFields, {
+            enabled: true, className: 'relative',
+            children: React.createElement('input', {
+                type: 'text', readOnly: true, value: 'salt-after-remount', 'data-clipboard-secret': 'true',
+            }),
+        })));
+        await hover(container.querySelector('input')!);
+        await act(async () => copyButton()!.click());
+        expect(mocks.invoke).toHaveBeenCalledTimes(1);
+        expect(mocks.invoke).toHaveBeenCalledWith('copy_secret_to_clipboard', { text: 'salt-after-remount', clearAfterSecs: 30 });
+    });
+});

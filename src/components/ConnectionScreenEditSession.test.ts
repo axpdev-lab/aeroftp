@@ -54,6 +54,8 @@ describe('ConnectionScreen edit sessions', () => {
         const passwordInputs = source.match(/type=\{showPassword \? 'text' : 'password'\}\n[ \t]*data-clipboard-secret="true"/g) ?? [];
         expect(passwordInputs.length).toBeGreaterThanOrEqual(15);
         expect(source).toMatch(/type=\{showFilenApiKey \? 'text' : 'password'\}\n\s*data-clipboard-secret="true"/);
+        expect(source.match(/type=\{showAeroCryptPassword \? 'text' : 'password'\}\n\s*data-clipboard-secret="true"/g) ?? []).toHaveLength(2);
+        expect(source).toMatch(/type=\{showAeroCryptSalt \? 'text' : 'password'\}\n\s*data-clipboard-secret="true"/);
     });
 
     it('hands every sign-in that swapped the backend to App or reports it', () => {

@@ -4421,7 +4421,7 @@ async fn copy_secret_to_clipboard(
     app: tauri::AppHandle,
     text: String,
     clear_after_secs: Option<u64>,
-) -> Result<(), String> {
+) -> Result<u64, String> {
     system_clipboard::note_app_handle(&app);
     tokio::task::spawn_blocking(move || {
         system_clipboard::write_secret_with_clear(text, clear_after_secs)
@@ -4431,10 +4431,12 @@ async fn copy_secret_to_clipboard(
 }
 
 #[tauri::command]
-async fn cancel_secret_clipboard_clear() -> Result<(), String> {
-    tokio::task::spawn_blocking(system_clipboard::cancel_pending_secret_clear)
-        .await
-        .unwrap_or_else(|err| Err(format!("cancel_secret_clipboard_clear task failed: {err}")))
+async fn cancel_secret_clipboard_clear(expected_generation: Option<u64>) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        system_clipboard::cancel_pending_secret_clear(expected_generation)
+    })
+    .await
+    .unwrap_or_else(|err| Err(format!("cancel_secret_clipboard_clear task failed: {err}")))
 }
 
 #[tauri::command]
@@ -5019,6 +5021,7 @@ async fn install_appimage_update(
 #[tauri::command]
 fn restart_app(app: tauri::AppHandle) {
     tauri_plugin_single_instance::destroy(&app);
+    system_clipboard::clear_pending_secret_on_exit();
     app.restart();
 }
 

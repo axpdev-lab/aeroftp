@@ -120,6 +120,9 @@ describe('CryptoLabTab request invalidation and output classification', () => {
         await act(async () => first.resolve('stale-cipher'));
         expect(container.querySelector('code')?.textContent).toBe('fresh-plaintext');
         expect(executeButton().disabled).toBe(false);
+        await act(async () => copyButton().click());
+        expect(mocks.copySecret).toHaveBeenCalledWith('fresh-plaintext');
+        expect(mocks.copyText).not.toHaveBeenCalled();
     });
 
     it('routes decrypted output to copySecret and encrypted output to copyText', async () => {

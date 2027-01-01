@@ -3533,6 +3533,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                             since a disabled field cannot be selected. */}
                                         <input
                                             type={showAeroCryptPassword ? 'text' : 'password'}
+                                            data-clipboard-secret="true"
                                             value={overlayFieldsLocked ? (showAeroCryptPassword ? (revealedCrypt.pw ?? '') : '') : aeroCryptPassword}
                                             disabled={overlayFieldsLocked && !(showAeroCryptPassword && revealedCrypt.pw)}
                                             readOnly={overlayFieldsLocked}
@@ -3601,6 +3602,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                         <div className="relative">
                                             <input
                                                 type={showAeroCryptPassword ? 'text' : 'password'}
+                                                data-clipboard-secret="true"
                                                 value={aeroCryptConfirm}
                                                 onChange={(e) => setAeroCryptConfirm(e.target.value)}
                                                 placeholder={t('password.confirmPlaceholder')}
@@ -3789,6 +3791,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                             <div className="relative">
                                                 <input
                                                     type={showAeroCryptSalt ? 'text' : 'password'}
+                                                    data-clipboard-secret="true"
                                                     value={overlayFieldsLocked ? (showAeroCryptSalt ? (revealedCrypt.salt ?? '') : '') : aeroCryptSalt}
                                                     disabled={overlayFieldsLocked && !(showAeroCryptSalt && revealedCrypt.salt)}
                                                     readOnly={overlayFieldsLocked}
