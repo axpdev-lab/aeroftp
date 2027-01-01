@@ -93,7 +93,9 @@ use crate::aerorsync::streaming_writer::{
 use crate::aerorsync::transport::{
     CancelHandle, RawRemoteShellTransport, RemoteShellTransport, TransportProbe,
 };
-use crate::aerorsync::types::{AerorsyncError, TransferError, TransferReport};
+use crate::aerorsync::types::{
+    AerorsyncError, AerorsyncErrorKind, TransferError, TransferReport, TransportErrorClass,
+};
 
 /// Display name surfaced by `DeltaTransport::name()`.
 pub(crate) const AERORSYNC_TRANSPORT_NAME: &str = "aerorsync-proto-31";
@@ -632,7 +634,8 @@ where
     // B3/B2: `-X`/`-A` ride on the same switches as local metadata I/O.
     let spec = RemoteCommandSpec::upload(remote_path)
         .with_xattrs(preserve_xattrs)
-        .with_acls(preserve_acls);
+        .with_acls(preserve_acls)
+        .with_install_confirmation(true);
     let drive_res = driver
         .drive_upload_through_delta_streaming(
             spec,
@@ -650,22 +653,21 @@ where
             committed: driver.committed(),
         });
     }
-    if let Err(e) = driver.finish_session(&mut collector).await {
+    let finished = driver.finish_session(&mut collector).await;
+    if finished.is_err() {
         driver.close_stream().await;
-        return Err(TransferError::Native {
-            error: e,
-            committed: driver.committed(),
-        });
     }
-
-    let duration_ms = start.elapsed().as_millis() as u64;
-    let warnings = drain_warnings(warnings);
-    Ok(TransferReport {
+    let (upload_proof, remark) = driver.upload_result();
+    let mut report = TransferReport {
         session: driver.session_stats().clone(),
         total_size: file_size,
-        duration_ms,
-        warnings,
-    })
+        duration_ms: start.elapsed().as_millis() as u64,
+        warnings: drain_warnings(warnings),
+        upload_proof,
+    };
+    let remark = remark.map(|remark| format!("the file arrived, but {remark}"));
+    report.warnings.extend(remark);
+    finish_upload(finished, report, driver.committed())
 }
 
 /// Y-RSC.4: upload a local symlink as a symlink (never its target's
@@ -755,7 +757,9 @@ where
         let warnings = new_warnings_sink();
         let mut collector = build_warning_collector(warnings.clone());
 
-        let spec = RemoteCommandSpec::upload(remote_path).with_xattrs(preserve_xattrs);
+        let spec = RemoteCommandSpec::upload(remote_path)
+            .with_xattrs(preserve_xattrs)
+            .with_install_confirmation(true);
         // Symlink entries carry no ACL model even when the transport
         // opted into -A; the command flag stays off here because this
         // file is a link-only transfer.
@@ -769,22 +773,21 @@ where
                 committed: driver.committed(),
             });
         }
-        if let Err(e) = driver.finish_session(&mut collector).await {
+        let finished = driver.finish_session(&mut collector).await;
+        if finished.is_err() {
             driver.close_stream().await;
-            return Err(TransferError::Native {
-                error: e,
-                committed: driver.committed(),
-            });
         }
-
-        let duration_ms = start.elapsed().as_millis() as u64;
-        let warnings = drain_warnings(warnings);
-        Ok(TransferReport {
+        let (upload_proof, remark) = driver.upload_result();
+        let mut report = TransferReport {
             session: driver.session_stats().clone(),
             total_size: target_len,
-            duration_ms,
-            warnings,
-        })
+            duration_ms: start.elapsed().as_millis() as u64,
+            warnings: drain_warnings(warnings),
+            upload_proof,
+        };
+        let remark = remark.map(|remark| format!("the file arrived, but {remark}"));
+        report.warnings.extend(remark);
+        finish_upload(finished, report, driver.committed())
     }
 }
 
@@ -911,6 +914,39 @@ impl AerorsyncDeltaTransport {
 /// could take the temp in between and have it removed here.
 pub(crate) async fn discard_streaming_temp(writer: StreamingAtomicWriter) {
     writer.discard().await;
+}
+
+/// What an upload whose session came to an end reports.
+fn finish_upload(
+    finished: Result<(), AerorsyncError>,
+    report: TransferReport,
+    committed: bool,
+) -> Result<TransferReport, TransferError> {
+    match finished {
+        Ok(()) => Ok(report),
+        Err(error) if error.kind == AerorsyncErrorKind::RemoteCommandFailed => {
+            Err(TransferError::Unconfirmed { error })
+        }
+        Err(error) => Err(TransferError::Native { error, committed }),
+    }
+}
+
+/// The error of a download that did not reach its end. A link the server was
+/// sending never goes to the classic download: that one follows it, and would
+/// save the content of its target as a regular file.
+fn download_broke_off(
+    error: AerorsyncError,
+    committed: bool,
+    entry: Option<&FileListEntry>,
+) -> TransferError {
+    if error.kind != AerorsyncErrorKind::Cancelled
+        && entry.is_some_and(|entry| is_symlink_mode(entry.mode))
+    {
+        return TransferError::Hard {
+            detail: format!("the symbolic link was not downloaded: {}", error.detail),
+        };
+    }
+    TransferError::Native { error, committed }
 }
 
 /// Audit S1: is a peer-supplied symlink target safe to materialise on a
@@ -1500,24 +1536,26 @@ where
         // that SAME deterministic path with `create_new(true)` and would
         // fail with `AlreadyExists`. Discard the temp so the fallback can
         // proceed; the original `local_path` is untouched (no rename).
-        let mapped = TransferError::Native {
-            error: e,
-            committed: driver.committed(),
-        };
+        let mapped = download_broke_off(e, driver.committed(), driver.downloaded_entry());
         driver.close_stream().await;
         discard_streaming_temp(writer).await;
         return Err(mapped);
     }
+    // The server's exit status is judged after the checks below: rsync gives
+    // the same one for a file it could not read and for an attribute alone.
+    let mut remote_end = None;
+    let mut remote_warning = None;
     if let Err(e) = driver.finish_session(&mut collector).await {
-        // Same abandon-path reasoning as the `drive_res` arm above: clear
-        // the orphan temp before the classic fallback re-opens it.
-        let mapped = TransferError::Native {
-            error: e,
-            committed: driver.committed(),
-        };
-        driver.close_stream().await;
-        discard_streaming_temp(writer).await;
-        return Err(mapped);
+        if e.kind == AerorsyncErrorKind::RemoteCommandFailed {
+            remote_end = Some(e);
+        } else {
+            // Same abandon-path reasoning as the `drive_res` arm above: clear
+            // the orphan temp before the classic fallback re-opens it.
+            let mapped = download_broke_off(e, driver.committed(), driver.downloaded_entry());
+            driver.close_stream().await;
+            discard_streaming_temp(writer).await;
+            return Err(mapped);
+        }
     }
 
     let file_size = writer.bytes_written();
@@ -1532,6 +1570,12 @@ where
         if is_symlink_mode(entry.mode) {
             let stats_snapshot = driver.session_stats().clone();
             discard_streaming_temp(writer).await;
+            // No checksum vouches for a link: the exit status alone does.
+            if let Some(e) = remote_end {
+                if e.transport_class != Some(TransportErrorClass::NoExitStatus) {
+                    return Err(download_broke_off(e, driver.committed(), Some(entry)));
+                }
+            }
             create_symlink_atomic(entry, local_path, remote_path).await?;
             let duration_ms = start.elapsed().as_millis() as u64;
             let warnings = drain_warnings(warnings);
@@ -1540,6 +1584,7 @@ where
                 total_size: entry.size.max(0) as u64,
                 duration_ms,
                 warnings,
+                upload_proof: None,
             });
         }
     }
@@ -1723,6 +1768,20 @@ where
         }
     }
 
+    if let Some(error) = remote_end {
+        let no_status = error.transport_class == Some(TransportErrorClass::NoExitStatus);
+        // Every mismatch has returned above: a checksum that came did match.
+        if !no_status && driver.received_file_checksum().is_none() {
+            let committed = driver.committed();
+            discard_streaming_temp(writer).await;
+            return Err(TransferError::Native { error, committed });
+        }
+        // Some servers close without a status, and the content is verified.
+        if !no_status {
+            remote_warning = Some(format!("the file arrived, but {}", error.detail));
+        }
+    }
+
     // B3 / X.4: xattrs must land on the temp file before rename so a
     // kill-9 never leaves a visible target without its metadata.
     let apply_xattrs = match remote_entry.as_ref().and_then(|e| e.xattrs.as_ref()) {
@@ -1775,11 +1834,13 @@ where
     let duration_ms = start.elapsed().as_millis() as u64;
     let mut warnings = drain_warnings(warnings);
     warnings.extend(xattr_warnings);
+    warnings.extend(remote_warning);
     Ok(TransferReport {
         session: driver.session_stats().clone(),
         total_size: file_size,
         duration_ms,
         warnings,
+        upload_proof: None,
     })
 }
 
@@ -2596,7 +2657,9 @@ pub(crate) fn map_write_atomic_error(err: WriteAtomicError) -> TransferError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::aerorsync::real_wire::{encode_ndx, MuxHeader, MuxTag, NdxState};
     use crate::aerorsync::streaming_writer::{write_atomic_chunked, write_atomic_chunked_sparse};
+    use crate::aerorsync::transport::CommandOutcome;
     use std::io::Write;
     use std::path::PathBuf;
     use std::time::Duration;
@@ -2910,6 +2973,491 @@ mod tests {
                 let flag = shutdown.as_ref().expect("the stream was opened");
                 assert!(*flag.lock().unwrap(), "left open: {case}");
             }
+        }
+    }
+
+    /// The ends of a remote command that are not a success: what the server
+    /// did, and what the error has to say about it.
+    fn bad_ends() -> Vec<(CommandOutcome, &'static str)> {
+        let mut denied = CommandOutcome::exited(23);
+        denied.add_stderr(b"rsync: mkstemp failed:\x1b[31m Permission denied (13)\n");
+        let mut killed = CommandOutcome::default();
+        killed.signal = Some("KILL".to_string());
+        vec![
+            (
+                denied,
+                "remote rsync exited with code 23: rsync: mkstemp failed:[31m Permission denied (13)",
+            ),
+            (killed, "remote rsync was ended by signal KILL"),
+            (
+                CommandOutcome::default(),
+                "remote rsync ended without an exit status",
+            ),
+        ]
+    }
+
+    /// rsync closes the protocol in good order also when it could not write
+    /// the file. Only its exit status tells, for a file and for a link.
+    #[tokio::test]
+    async fn an_upload_the_server_did_not_finish_well_is_not_a_success() {
+        use crate::aerorsync::mock::{MockRemoteShellTransport, MockTransportConfig};
+
+        let dir = fresh_tempdir();
+        let file = dir.path().join("source.bin");
+        std::fs::write(&file, b"some bytes").unwrap();
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut sources = vec![file];
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink("source.bin", &link).unwrap();
+            sources.push(link);
+        }
+        for source in sources {
+            for (outcome, words) in bad_ends() {
+                let known = outcome.is_known();
+                let transport = MockRemoteShellTransport::new(
+                    MockTransportConfig::healthy_upload()
+                        .with_raw_end(noop_upload_session_inbound(5), outcome),
+                );
+                let result = do_upload(
+                    transport,
+                    CancelHandle::inert(),
+                    &source,
+                    "/remote/target.bin",
+                    0,
+                    PreambleProfile::default(),
+                    None,
+                    false,
+                    false,
+                )
+                .await;
+                let Err(TransferError::Unconfirmed { error }) = result else {
+                    panic!("{}, {words}: {result:?}", source.display());
+                };
+                assert_eq!(error.kind, AerorsyncErrorKind::RemoteCommandFailed);
+                assert_eq!(error.detail, words);
+                assert_eq!(
+                    error.transport_class,
+                    (!known).then_some(TransportErrorClass::NoExitStatus)
+                );
+            }
+        }
+    }
+
+    /// The server side of an upload of one file, or link, with index `ndx`:
+    /// what it asks for, `frames`, and `markers` of the five that close the
+    /// protocol.
+    fn upload_session_inbound(
+        ndx: i32,
+        is_link: bool,
+        frames: &[(MuxTag, Vec<u8>)],
+        markers: usize,
+    ) -> Vec<u8> {
+        let mut all = vec![(MuxTag::Data, asked_of_upload(ndx, is_link))];
+        all.extend_from_slice(frames);
+        all.push((MuxTag::Data, vec![0; markers]));
+        framed_upload_session(&all)
+    }
+
+    /// The request of the server for the file, or its item for the link.
+    fn asked_of_upload(ndx: i32, is_link: bool) -> Vec<u8> {
+        let mut asked = encode_ndx(ndx, &mut NdxState::new());
+        // Transferred, or a new item that the list already describes.
+        let iflags: u16 = if is_link { 0x2000 } else { 0xA000 };
+        asked.extend_from_slice(&iflags.to_le_bytes());
+        if !is_link {
+            asked.extend_from_slice(&[0; 16]);
+        }
+        asked
+    }
+
+    /// A server greeting, then `frames`.
+    fn framed_upload_session(frames: &[(MuxTag, Vec<u8>)]) -> Vec<u8> {
+        let mut inbound = upload_greeting();
+        for (tag, payload) in frames {
+            let length = payload.len() as u32;
+            inbound.extend_from_slice(&MuxHeader { tag: *tag, length }.encode());
+            inbound.extend_from_slice(payload);
+        }
+        inbound
+    }
+
+    /// Run [`do_upload`] of `source` against `transport`.
+    async fn upload_to(
+        transport: crate::aerorsync::mock::MockRemoteShellTransport,
+        source: &Path,
+    ) -> Result<TransferReport, TransferError> {
+        let (cancel, profile) = (CancelHandle::inert(), PreambleProfile::default());
+        do_upload(
+            transport,
+            cancel,
+            source,
+            "/remote/t",
+            0,
+            profile,
+            None,
+            false,
+            false,
+        )
+        .await
+    }
+
+    /// A file and, where there are links, a link to it.
+    fn upload_sources(dir: &tempfile::TempDir) -> Vec<(std::path::PathBuf, bool)> {
+        let file = dir.path().join("source.bin");
+        std::fs::write(&file, b"some bytes").unwrap();
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut sources = vec![(file, false)];
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link");
+            std::os::unix::fs::symlink("source.bin", &link).unwrap();
+            sources.push((link, true));
+        }
+        sources
+    }
+
+    /// The message of the receiver about the one file is the proof, if it is
+    /// exactly that; without it the command must end well. What the proof was
+    /// is in the report, and the local source is never touched.
+    #[tokio::test]
+    async fn an_upload_rests_on_the_confirmation_or_on_a_clean_end() {
+        use crate::aerorsync::mock::{MockRemoteShellTransport, MockTransportConfig};
+        use crate::aerorsync::types::UploadProof::{self, Confirmed, ExitStatus};
+
+        const NDX: i32 = 1;
+        let message = |payload: &[u8]| (MuxTag::Success, payload.to_vec());
+        let yes = || message(&NDX.to_le_bytes());
+        let ended = |status: Option<u32>, words: &str| {
+            let mut end = status.map_or_else(CommandOutcome::default, CommandOutcome::exited);
+            end.add_stderr(words.as_bytes());
+            end
+        };
+        const WORDS: &str = "rsync: lsetxattr failed";
+        // label, messages, markers, end, proof, whether something is said
+        type Case = (
+            &'static str,
+            Vec<(MuxTag, Vec<u8>)>,
+            usize,
+            CommandOutcome,
+            Option<UploadProof>,
+            bool,
+        );
+        let mut cases: Vec<Case> = vec![
+            (
+                "confirmed",
+                vec![yes()],
+                5,
+                ended(Some(0), ""),
+                Some(Confirmed),
+                false,
+            ),
+            (
+                "attribute refused",
+                vec![yes()],
+                5,
+                ended(Some(23), WORDS),
+                Some(Confirmed),
+                true,
+            ),
+            (
+                "confirmed, no status",
+                vec![yes()],
+                5,
+                ended(None, ""),
+                Some(Confirmed),
+                false,
+            ),
+            (
+                "confirmed, then lost",
+                vec![yes()],
+                2,
+                ended(None, ""),
+                Some(Confirmed),
+                true,
+            ),
+            (
+                "not confirmed",
+                vec![],
+                5,
+                ended(Some(0), ""),
+                Some(ExitStatus),
+                false,
+            ),
+            (
+                "not confirmed, words",
+                vec![],
+                5,
+                ended(Some(0), WORDS),
+                None,
+                true,
+            ),
+            ("refused", vec![], 5, ended(Some(23), WORDS), None, true),
+            ("no status", vec![], 5, ended(None, ""), None, true),
+            ("lost", vec![], 2, ended(None, ""), None, true),
+        ];
+        let not_ours = [
+            ("empty", vec![message(&[])]),
+            ("short", vec![message(&[1, 0, 0])]),
+            ("long", vec![message(&[1, 0, 0, 0, 0])]),
+            ("another file", vec![message(&2i32.to_le_bytes())]),
+            ("twice", vec![yes(), yes()]),
+            ("ours and another", vec![yes(), message(&[2, 0, 0, 0])]),
+        ];
+        for (label, messages) in not_ours {
+            let refused = ended(Some(23), WORDS);
+            cases.push((label, messages.clone(), 5, refused, None, true));
+            cases.push((
+                label,
+                messages,
+                5,
+                ended(Some(0), ""),
+                Some(ExitStatus),
+                false,
+            ));
+        }
+
+        let dir = fresh_tempdir();
+        for (source, is_link) in upload_sources(&dir) {
+            for (label, messages, markers, end, proof, said) in &cases {
+                let inbound = upload_session_inbound(NDX, is_link, messages, *markers);
+                let transport = MockRemoteShellTransport::new(
+                    MockTransportConfig::healthy_upload().with_raw_end(inbound, end.clone()),
+                );
+                let result = upload_to(transport, &source).await;
+                let label = format!("{label}, link {is_link}, {end:?}");
+                match (&result, proof) {
+                    (Ok(report), Some(_)) => {
+                        assert_eq!(report.upload_proof, *proof, "{label}");
+                        assert_eq!(!report.warnings.is_empty(), *said, "{label}: {report:?}");
+                    }
+                    (Err(_), None) => {}
+                    _ => panic!("{label}: {result:?}"),
+                }
+                assert_eq!(std::fs::read(&source).unwrap(), b"some bytes", "{label}");
+                let kind = std::fs::symlink_metadata(&source).unwrap().file_type();
+                assert_eq!(kind.is_symlink(), is_link, "{label}");
+            }
+        }
+
+        // A link that was there already is confirmed without being named.
+        #[cfg(unix)]
+        for (index, proof) in [(1i32, Confirmed), (0, ExitStatus)] {
+            let inbound = framed_upload_session(&[
+                (MuxTag::Data, vec![0; 4]),
+                message(&index.to_le_bytes()),
+                (MuxTag::Data, vec![0]),
+            ]);
+            let transport = MockRemoteShellTransport::new(
+                MockTransportConfig::healthy_upload().with_raw_end(inbound, ended(Some(0), "")),
+            );
+            let report = upload_to(transport, &dir.path().join("link"))
+                .await
+                .unwrap();
+            assert_eq!(report.upload_proof, Some(proof), "index {index}");
+        }
+
+        // Before the file was sent, the message cannot be about it.
+        let early = framed_upload_session(&[
+            yes(),
+            (MuxTag::Data, asked_of_upload(NDX, false)),
+            (MuxTag::Data, vec![0; 5]),
+        ]);
+        let transport = MockRemoteShellTransport::new(
+            MockTransportConfig::healthy_upload().with_raw_end(early, ended(Some(23), WORDS)),
+        );
+        let result = upload_to(transport, &dir.path().join("source.bin")).await;
+        assert!(
+            matches!(result, Err(TransferError::Unconfirmed { .. })),
+            "{result:?}"
+        );
+    }
+
+    /// A server that does not take the option ends before it greets: the
+    /// upload starts once more without it, and the next ones do not ask. Any
+    /// other end is no reason for a second command.
+    #[tokio::test]
+    async fn a_server_that_refuses_to_confirm_is_asked_once() {
+        use crate::aerorsync::mock::{
+            MockRemoteShellTransport, MockTransportConfig, OpenRawStreamBehavior::Ends,
+        };
+        use crate::aerorsync::types::UploadProof;
+
+        let dir = fresh_tempdir();
+        for (source, is_link) in upload_sources(&dir) {
+            let good = || Ends {
+                inbound: upload_session_inbound(1, is_link, &[], 5),
+                outcome: CommandOutcome::exited(0),
+            };
+            let text = b"this account runs only its own rsync\n".to_vec();
+            let greeted = upload_greeting();
+            let only_version = greeted[..4].to_vec();
+            // label, what comes, how it ends, whether it is tried again
+            let first = [
+                ("unknown option", vec![], CommandOutcome::exited(1), true),
+                ("forced command", text, CommandOutcome::exited(255), true),
+                ("no rsync", vec![], CommandOutcome::exited(127), false),
+                ("no status", vec![], CommandOutcome::default(), false),
+                ("status 0", vec![], CommandOutcome::exited(0), false),
+                (
+                    "its version",
+                    only_version,
+                    CommandOutcome::exited(1),
+                    false,
+                ),
+                (
+                    "after the greeting",
+                    greeted,
+                    CommandOutcome::exited(1),
+                    false,
+                ),
+            ];
+            for (n, (label, inbound, outcome, again)) in first.into_iter().enumerate() {
+                let user = format!("refuses-{is_link}-{n}");
+                let run = |script| {
+                    MockRemoteShellTransport::new(
+                        MockTransportConfig::healthy_upload()
+                            .with_raw_open_script(script)
+                            .with_endpoint("confirm.test", 22, &user),
+                    )
+                };
+                let asks = |history: &Arc<std::sync::Mutex<Vec<_>>>| {
+                    let history: Vec<crate::aerorsync::transport::RemoteExecRequest> =
+                        history.lock().unwrap().clone();
+                    let asks = |arg: &String| arg == "--remove-source-files";
+                    let asked = history.iter().map(|request| request.args.iter().any(asks));
+                    asked.collect::<Vec<_>>()
+                };
+                let transport = run(vec![Ends { inbound, outcome }, good()]);
+                let history = transport.raw_exec_history.clone();
+                let result = upload_to(transport, &source).await;
+                if !again {
+                    assert!(result.is_err(), "{label}: {result:?}");
+                    assert_eq!(asks(&history), [true], "{label}");
+                    continue;
+                }
+                let report = result.unwrap_or_else(|e| panic!("{label}: {e:?}"));
+                assert_eq!(report.upload_proof, Some(UploadProof::ExitStatus));
+                assert_eq!(asks(&history), [true, false], "{label}");
+
+                let transport = run(vec![good()]);
+                let history = transport.raw_exec_history.clone();
+                upload_to(transport, &source).await.unwrap();
+                assert_eq!(asks(&history), [false], "{label}: the next upload");
+            }
+        }
+    }
+
+    /// The status decides only when nothing else does: content that matches
+    /// its checksum arrived, whatever went wrong after it.
+    #[tokio::test]
+    async fn a_verified_download_survives_a_bad_exit_status() {
+        use crate::aerorsync::mock::{MockRemoteShellTransport, MockTransportConfig};
+        use md5::{Digest, Md5};
+
+        let content = b"content that arrives whole";
+        for (outcome, words) in bad_ends() {
+            let known = outcome.is_known();
+            let dir = fresh_tempdir();
+            let local = dir.path().join("target.bin");
+            let inbound =
+                download_session_inbound(content, "md5", Md5::digest(content).to_vec(), 0);
+            let report = do_download(
+                MockRemoteShellTransport::new(
+                    MockTransportConfig::healthy_upload().with_raw_end(inbound, outcome),
+                ),
+                CancelHandle::inert(),
+                "/remote/target.bin",
+                &local,
+                PreambleProfile::default(),
+                None,
+                false,
+                false,
+                false,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{words}: {e:?}"));
+            assert_eq!(std::fs::read(&local).unwrap(), content);
+            let expected = known.then(|| format!("the file arrived, but {words}"));
+            assert_eq!(report.warnings, Vec::from_iter(expected), "{words}");
+        }
+    }
+
+    /// A download the server broke off tells why in the server's words, and
+    /// leaves the local file as it was.
+    #[tokio::test]
+    async fn a_download_that_breaks_off_reports_what_the_server_said() {
+        use crate::aerorsync::mock::{MockRemoteShellTransport, MockTransportConfig};
+
+        let dir = fresh_tempdir();
+        let local = dir.path().join("target.bin");
+        std::fs::write(&local, b"the old content").unwrap();
+        let mut outcome = CommandOutcome::exited(23);
+        outcome.add_stderr(b"rsync: change_dir failed: No such file or directory (2)\n");
+        let mut inbound = noop_upload_session_inbound(1);
+        inbound.truncate(inbound.len() - 5);
+        let result = do_download(
+            MockRemoteShellTransport::new(
+                MockTransportConfig::healthy_upload().with_raw_end(inbound, outcome),
+            ),
+            CancelHandle::inert(),
+            "/remote/target.bin",
+            &local,
+            PreambleProfile::default(),
+            None,
+            false,
+            false,
+            false,
+        )
+        .await;
+        let Err(TransferError::Native { error, .. }) = result else {
+            panic!("{result:?}");
+        };
+        assert_eq!(error.kind, AerorsyncErrorKind::RemoteCommandFailed);
+        assert!(error.detail.contains("No such file"), "{}", error.detail);
+        assert_eq!(std::fs::read(&local).unwrap(), b"the old content");
+        assert_eq!(temporaries_of(&local), Vec::<std::ffi::OsString>::new());
+    }
+
+    /// No checksum vouches for a link, and the classic download would follow
+    /// it: an error that stays one, and nothing changes here. Whether the
+    /// server fails at the end or breaks off after it has named the link.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_the_server_did_not_finish_well_is_a_hard_error() {
+        use crate::aerorsync::mock::{MockRemoteShellTransport, MockTransportConfig};
+
+        let whole = symlink_download_session_inbound("down.lnk", "tgt.bin");
+        let cut = whole[..whole.len() - 5].to_vec();
+        for (inbound, outcome) in [
+            (whole, CommandOutcome::exited(23)),
+            (cut.clone(), CommandOutcome::exited(23)),
+            (cut[..cut.len() - 8].to_vec(), CommandOutcome::default()),
+        ] {
+            let dir = fresh_tempdir();
+            let local = dir.path().join("down.lnk");
+            std::fs::write(&local, b"the old content").unwrap();
+            let result = do_download(
+                MockRemoteShellTransport::new(
+                    MockTransportConfig::healthy_upload().with_raw_end(inbound, outcome.clone()),
+                ),
+                CancelHandle::inert(),
+                "/remote/down.lnk",
+                &local,
+                PreambleProfile::default(),
+                None,
+                false,
+                false,
+                false,
+            )
+            .await;
+            assert!(
+                matches!(result, Err(TransferError::Hard { .. })),
+                "{outcome:?}: {result:?}"
+            );
+            assert_eq!(std::fs::read(&local).unwrap(), b"the old content");
+            assert_eq!(temporaries_of(&local), Vec::<std::ffi::OsString>::new());
         }
     }
 
@@ -4460,25 +5008,19 @@ mod tests {
 
     /// The same session cut after the first `markers` of them.
     fn noop_upload_session_inbound(markers: usize) -> Vec<u8> {
-        use crate::aerorsync::real_wire::{
-            encode_server_preamble, MuxHeader, MuxTag, ServerPreamble,
-        };
-        let mut inbound = encode_server_preamble(&ServerPreamble {
+        framed_upload_session(&[(MuxTag::Data, vec![0; markers])])
+    }
+
+    fn upload_greeting() -> Vec<u8> {
+        use crate::aerorsync::real_wire::{encode_server_preamble, ServerPreamble};
+        encode_server_preamble(&ServerPreamble {
             protocol_version: 31,
             compat_flags: 0x87,
             checksum_algos: "md5".to_string(),
             compression_algos: "none zstd".to_string(),
             checksum_seed: 0xDEAD_BEEF,
             consumed: 0,
-        });
-        let payload = vec![0x00u8; markers];
-        let header = MuxHeader {
-            tag: MuxTag::Data,
-            length: payload.len() as u32,
-        };
-        inbound.extend_from_slice(&header.encode());
-        inbound.extend_from_slice(&payload);
-        inbound
+        })
     }
 
     #[cfg(unix)]
@@ -4549,6 +5091,224 @@ mod tests {
         assert!(
             detail.contains("AeroFTP uploads symlinks with UTF-8 targets only"),
             "the refusal names the product policy, not the wire: {detail}"
+        );
+    }
+
+    /// The two SSH stacks an upload can go over, as the product opens them:
+    /// one file on libssh2, a batch on russh.
+    #[cfg(all(ci_lane3, unix))]
+    async fn lane3_upload_both_ways(
+        key_path: &Path,
+        local: &Path,
+        remote: &str,
+    ) -> [Result<TransferReport, TransferError>; 2] {
+        use crate::aerorsync::ssh_transport::SshRemoteShellTransport;
+
+        let single = do_upload(
+            SshRemoteShellTransport::new(lane3_ssh_config(key_path.to_path_buf())),
+            CancelHandle::inert(),
+            local,
+            remote,
+            0,
+            PreambleProfile::default(),
+            None,
+            true,
+            false,
+        )
+        .await;
+        let transport = AerorsyncDeltaTransport::new(lane3_ssh_config(key_path.to_path_buf()), 0)
+            .with_xattrs(true);
+        let batch = transport.open_batch().await.expect("russh connects");
+        [single, batch.upload_file(local, remote).await]
+    }
+
+    /// Stock rsync closes the protocol in good order when it cannot write the
+    /// file and when it refuses an attribute, and exits with 23 both times.
+    /// Each is an unconfirmed upload with the server's words, on both stacks,
+    /// and the destination shows the difference. In a batch only the refused
+    /// file fails.
+    #[cfg(all(ci_lane3, unix))]
+    #[tokio::test]
+    async fn refused_uploads_live_lane_3_are_not_a_success() {
+        use crate::aerorsync::types::UploadProof;
+
+        if tokio::net::TcpStream::connect("127.0.0.1:2224")
+            .await
+            .is_err()
+        {
+            crate::aerorsync::lane3_skip(format_args!(
+                "[lane3-refused] harness not reachable on 127.0.0.1:2224: skipping"
+            ));
+            return;
+        }
+        let Some(key_path) = lane3_key_path() else {
+            return;
+        };
+        let server = |command: String| lane3_ssh_testuser(&key_path, &command);
+        let refused = |result: Result<TransferReport, TransferError>, words: &str| match result {
+            Err(TransferError::Unconfirmed { error }) => {
+                assert!(error.detail.contains("exited with code 23"), "{error}");
+                assert!(error.detail.contains(words), "{error}");
+            }
+            other => panic!("{other:?}"),
+        };
+
+        let dir = fresh_tempdir();
+        let local = dir.path().join("new.bin");
+        let content = vec![0x5A; 300_000];
+        std::fs::write(&local, &content).unwrap();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = format!("/workspace/lane3-refused-{nanos}");
+        server(format!(
+            "mkdir -p {root}/closed {root}/open && echo old > {root}/closed/old && chmod 555 {root}/closed"
+        ));
+
+        for name in ["new", "old"] {
+            let remote = format!("{root}/closed/{name}");
+            for result in lane3_upload_both_ways(&key_path, &local, &remote).await {
+                refused(result, "Permission denied");
+            }
+        }
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink("new.bin", &link).unwrap();
+        let remote = format!("{root}/closed/link");
+        for result in lane3_upload_both_ways(&key_path, &link, &remote).await {
+            refused(result, "Permission denied");
+        }
+        assert_eq!(server(format!("ls {root}/closed")), "old");
+        assert_eq!(server(format!("cat {root}/closed/old")), "old");
+
+        // New, in the place of another, and into a folder that is not there.
+        server(format!("echo old > {root}/open/old"));
+        for name in ["new", "old"] {
+            let remote = format!("{root}/open/{name}");
+            for result in lane3_upload_both_ways(&key_path, &local, &remote).await {
+                let report = result.expect("nothing is in the way");
+                assert_eq!(report.upload_proof, Some(UploadProof::Confirmed), "{name}");
+                assert_eq!(report.warnings, Vec::<String>::new(), "{name}");
+            }
+            let remote = format!("{root}/open/{name}-link");
+            for result in lane3_upload_both_ways(&key_path, &link, &remote).await {
+                let report = result.expect("nothing is in the way");
+                assert_eq!(report.upload_proof, Some(UploadProof::Confirmed), "{name}");
+            }
+            assert_eq!(server(format!("readlink {remote}")), "new.bin");
+        }
+        assert_eq!(std::fs::read(&local).unwrap(), content);
+        assert_eq!(std::fs::read_link(&link).unwrap(), Path::new("new.bin"));
+        let remote = format!("{root}/gone/new");
+        for result in lane3_upload_both_ways(&key_path, &local, &remote).await {
+            let error = result.expect_err("rsync makes no parent folder");
+            let soft =
+                crate::aerorsync::fallback_policy::FallbackVerdict::AttemptClassicSftpFallback;
+            assert_eq!(error.verdict(), Some(soft), "{error:?}");
+            assert!(
+                !matches!(error, TransferError::Unconfirmed { .. }),
+                "{error:?}"
+            );
+        }
+        server(format!("rm {root}/open/*"));
+
+        // tmpfs takes an attribute that the disk of the server does not. The
+        // workspace can be a tmpfs of this machine too, the home cannot.
+        let roomy = tempfile::tempdir_in("/dev/shm").unwrap();
+        let marked = roomy.path().join("marked.bin");
+        std::fs::write(&marked, &content).unwrap();
+        lane3_local_set_user_xattr(&marked, "user.aerorsync.big", &[b'x'; 20_000]);
+        let remote = format!("/home/testuser/marked-{nanos}");
+        let mut attribute_told = 0;
+        for result in lane3_upload_both_ways(&key_path, &marked, &remote).await {
+            // The content is in its place: the server confirms it and exits
+            // with 23 for the attribute.
+            let report = result.expect("the file arrives");
+            assert_eq!(report.upload_proof, Some(UploadProof::Confirmed));
+            attribute_told += usize::from(report.warnings.iter().any(|w| w.contains("xattr")));
+        }
+        assert!(
+            attribute_told > 0,
+            "the server's words were never there in time"
+        );
+        let arrived = server(format!("sha256sum < {remote}; rm {remote}"));
+        let sent = lane3_local_sha256(&marked);
+        assert!(arrived.starts_with(&sent), "{arrived}");
+
+        let transport = AerorsyncDeltaTransport::new(lane3_ssh_config(key_path.clone()), 0);
+        let batch = transport.open_batch().await.expect("russh connects");
+        for (name, arrives) in [("open/1", true), ("closed/2", false), ("open/3", true)] {
+            let result = batch.upload_file(&local, &format!("{root}/{name}")).await;
+            assert_eq!(result.is_ok(), arrives, "{name}: {result:?}");
+        }
+        assert_eq!(server(format!("ls {root}/open")), "1\n3");
+        let stats = Box::new(batch).batch_totals().await;
+        assert_eq!((stats.session_count, stats.files_transferred), (1, 2));
+        server(format!("chmod 755 {root}/closed && rm -r {root}"));
+    }
+
+    /// A download of something the server cannot read fails with the server's
+    /// words, and the file that was here stays as it was.
+    #[cfg(all(ci_lane3, unix))]
+    #[tokio::test]
+    async fn refused_downloads_live_lane_3_keep_the_local_file() {
+        use crate::aerorsync::ssh_transport::SshRemoteShellTransport;
+
+        if tokio::net::TcpStream::connect("127.0.0.1:2224")
+            .await
+            .is_err()
+        {
+            crate::aerorsync::lane3_skip(format_args!(
+                "[lane3-refused] harness not reachable on 127.0.0.1:2224: skipping"
+            ));
+            return;
+        }
+        let Some(key_path) = lane3_key_path() else {
+            return;
+        };
+        let dir = fresh_tempdir();
+        let local = dir.path().join("here.bin");
+        std::fs::write(&local, b"the old content").unwrap();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = format!("/workspace/lane3-unread-{nanos}");
+        lane3_ssh_testuser(
+            &key_path,
+            &format!("mkdir {root} && echo secret > {root}/closed && chmod 000 {root}/closed"),
+        );
+        for (name, words) in [("missing", "No such file"), ("closed", "Permission denied")] {
+            let remote = format!("{root}/{name}");
+            let single = do_download(
+                SshRemoteShellTransport::new(lane3_ssh_config(key_path.clone())),
+                CancelHandle::inert(),
+                &remote,
+                &local,
+                PreambleProfile::default(),
+                None,
+                false,
+                false,
+                false,
+            )
+            .await;
+            let transport = AerorsyncDeltaTransport::new(lane3_ssh_config(key_path.clone()), 0);
+            let batch = transport.open_batch().await.expect("russh connects");
+            let batched = batch.download_file(&remote, &local).await;
+            for result in [single, batched] {
+                match result {
+                    Err(TransferError::Native { error, .. }) => {
+                        assert!(error.detail.contains(words), "{name}: {error}");
+                    }
+                    other => panic!("{name}: {other:?}"),
+                }
+                assert_eq!(std::fs::read(&local).unwrap(), b"the old content");
+                assert_eq!(temporaries_of(&local), Vec::<std::ffi::OsString>::new());
+            }
+        }
+        lane3_ssh_testuser(
+            &key_path,
+            &format!("chmod 644 {root}/closed && rm -r {root}"),
         );
     }
 

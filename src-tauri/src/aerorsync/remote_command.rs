@@ -196,6 +196,14 @@ fn without_compress_letter(bundle: &str) -> String {
     }
 }
 
+/// With this option a receiving rsync tells the sender about each file it has
+/// installed (`MSG_SUCCESS`), so that a stock sender can delete its source.
+/// This module only records the message and deletes nothing.
+///
+/// On a server that SENDS, the same option deletes the files of the user on
+/// that server. It must never be in a command with `--sender`.
+const CONFIRM_INSTALL_OPTION: &str = "--remove-source-files";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoteCommandFlavor {
     WrapperParity,
@@ -244,6 +252,8 @@ pub struct RemoteCommandSpec {
     /// transport switches to [`ArgvCompression::NewCompress`] for a peer
     /// known to predate rsync 3.2.
     pub compression: ArgvCompression,
+    /// See [`RemoteCommandSpec::with_install_confirmation`].
+    confirm_install: bool,
     /// Compact-flag family. Production constructors pin [`CompactFlagProfile::Product`].
     flag_profile: CompactFlagProfile,
 }
@@ -258,6 +268,7 @@ impl RemoteCommandSpec {
             preserve_acls: false,
             preserve_xattrs: false,
             compression: ArgvCompression::Negotiated,
+            confirm_install: false,
             flag_profile: CompactFlagProfile::Product,
         }
     }
@@ -271,6 +282,7 @@ impl RemoteCommandSpec {
             preserve_acls: false,
             preserve_xattrs: false,
             compression: ArgvCompression::Negotiated,
+            confirm_install: false,
             flag_profile: CompactFlagProfile::Product,
         }
     }
@@ -301,6 +313,7 @@ impl RemoteCommandSpec {
             preserve_acls: false,
             preserve_xattrs: false,
             compression: ArgvCompression::Negotiated,
+            confirm_install: false,
             flag_profile: CompactFlagProfile::Product,
         }
     }
@@ -314,6 +327,7 @@ impl RemoteCommandSpec {
             preserve_acls: false,
             preserve_xattrs: false,
             compression: ArgvCompression::Negotiated,
+            confirm_install: false,
             flag_profile: CompactFlagProfile::Product,
         }
     }
@@ -337,6 +351,31 @@ impl RemoteCommandSpec {
         self
     }
 
+    /// Ask the receiving server to confirm each file it has installed, with
+    /// [`CONFIRM_INSTALL_OPTION`]. Only a remote receiver is ever asked, see
+    /// there.
+    pub(crate) fn with_install_confirmation(mut self, confirm_install: bool) -> Self {
+        self.confirm_install = confirm_install;
+        self
+    }
+
+    /// Whether the command carries [`CONFIRM_INSTALL_OPTION`].
+    pub(crate) fn confirms_install(&self) -> bool {
+        self.role_options().1.is_some()
+    }
+
+    /// `--sender`, or the option that asks a receiver for confirmations. The
+    /// role picks one of the two: no command has both.
+    fn role_options(&self) -> (Option<&'static str>, Option<&'static str>) {
+        match (self.remote_role, self.flavor) {
+            (SessionRole::Sender, _) => (Some("--sender"), None),
+            (SessionRole::Receiver, RemoteCommandFlavor::WrapperParity) => {
+                (None, self.confirm_install.then_some(CONFIRM_INSTALL_OPTION))
+            }
+            (SessionRole::Receiver, RemoteCommandFlavor::AerorsyncServe) => (None, None),
+        }
+    }
+
     pub(crate) fn requested_metadata_flags(&self) -> EffectiveMetadataFlags {
         match self.flag_profile {
             CompactFlagProfile::Product => {
@@ -353,11 +392,10 @@ impl RemoteCommandSpec {
     pub fn to_args(&self) -> Vec<String> {
         match self.flavor {
             RemoteCommandFlavor::WrapperParity => {
-                let mut args: Vec<String> = Vec::with_capacity(6);
+                let (sender, confirm_install) = self.role_options();
+                let mut args: Vec<String> = Vec::with_capacity(7);
                 args.push("--server".to_string());
-                if self.remote_role == SessionRole::Sender {
-                    args.push("--sender".to_string());
-                }
+                args.extend(sender.map(str::to_string));
                 // Live-tuning escape hatch: `AEROFTP_RSYNC_SERVER_FLAGS`
                 // overrides the byte-pinned compact flag string so a
                 // non-stock remote `rsync --server` wrapper whose
@@ -384,6 +422,7 @@ impl RemoteCommandSpec {
                 if self.emit_stats {
                     args.push("--stats".to_string());
                 }
+                args.extend(confirm_install.map(str::to_string));
                 args.push(REMOTE_WORKDIR_PLACEHOLDER.to_string());
                 args.push(self.remote_target.clone());
                 args
@@ -443,6 +482,63 @@ mod tests {
             .skip(1)
             .map(str::to_string)
             .collect()
+    }
+
+    /// On a server that sends, the option that confirms installed files
+    /// deletes the files of the user. Whatever a spec is made of, also after
+    /// its role is changed, `--sender` and the option are never together.
+    #[test]
+    fn a_sending_server_is_never_told_to_remove_its_files() {
+        let builders: [fn(&str) -> RemoteCommandSpec; 6] = [
+            |t| RemoteCommandSpec::upload(t),
+            |t| RemoteCommandSpec::download(t),
+            |t| RemoteCommandSpec::capture_upload(t),
+            |t| RemoteCommandSpec::capture_download(t),
+            |t| RemoteCommandSpec::aerorsync_upload(t),
+            |t| RemoteCommandSpec::aerorsync_download(t),
+        ];
+        let (mut with, mut without) = (0, 0);
+        for (n, build) in builders.into_iter().enumerate() {
+            for bits in 0..32u32 {
+                for role in [None, Some(SessionRole::Sender), Some(SessionRole::Receiver)] {
+                    let on = |bit: u32| bits & (1 << bit) != 0;
+                    let mut spec = build("/t")
+                        .with_install_confirmation(on(0))
+                        .with_acls(on(1))
+                        .with_xattrs(on(2));
+                    if on(3) {
+                        spec = spec.with_compression(ArgvCompression::NewCompress);
+                    }
+                    spec.emit_stats = on(4);
+                    spec.remote_role = role.unwrap_or(spec.remote_role);
+                    let args = spec.to_exec_request().args;
+                    let removes = args.iter().any(|arg| arg.starts_with("--remove"));
+                    let receives = spec.remote_role == SessionRole::Receiver;
+                    let stock = spec.flavor == RemoteCommandFlavor::WrapperParity;
+                    assert_eq!(removes, on(0) && receives && stock, "builder {n}: {args:?}");
+                    assert_eq!(removes, spec.confirms_install());
+                    if args
+                        .iter()
+                        .any(|arg| arg == "--sender" || arg == "download")
+                    {
+                        assert!(!removes, "builder {n}: {args:?}");
+                        without += 1;
+                    }
+                    with += usize::from(removes);
+                }
+            }
+        }
+        assert!(with > 0 && without > 0);
+    }
+
+    /// The place a stock client gives the option, seen with a 3.5.2 one.
+    #[test]
+    fn the_confirmation_option_follows_the_stats() {
+        let spec = RemoteCommandSpec::upload("/t").with_install_confirmation(true);
+        assert_eq!(
+            spec.to_args().join(" "),
+            "--server -ltprIze.iLsfxCIvu --stats --remove-source-files . /t"
+        );
     }
 
     #[test]

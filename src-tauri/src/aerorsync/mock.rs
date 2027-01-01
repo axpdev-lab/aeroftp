@@ -18,10 +18,11 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use crate::aerorsync::transport::{
-    BidirectionalByteStream, RawByteStream, RawRemoteShellTransport, RemoteCommandOutput,
-    RemoteExecRequest, RemoteShellTransport, TransportProbe,
+    BidirectionalByteStream, CommandOutcome, RawByteStream, RawRemoteShellTransport,
+    RemoteCommandOutput, RemoteExecRequest, RemoteShellTransport, TransportProbe,
 };
 use crate::aerorsync::types::{AerorsyncError, ProtocolVersion};
 
@@ -76,6 +77,11 @@ pub enum OpenRawStreamBehavior {
     Success {
         inbound: Vec<u8>,
     },
+    /// Like `Success`, but the command ends with `outcome`.
+    Ends {
+        inbound: Vec<u8>,
+        outcome: CommandOutcome,
+    },
     Fail(String),
     /// Fail with this exact error, kind included.
     FailWith(AerorsyncError),
@@ -118,6 +124,13 @@ impl MockTransportConfig {
     /// byte buffer. Use for `open_raw_stream` happy-path tests.
     pub fn with_raw_inbound(mut self, inbound: Vec<u8>) -> Self {
         self.raw_stream_behavior = Some(OpenRawStreamBehavior::Success { inbound });
+        self
+    }
+
+    /// Like [`Self::with_raw_inbound`], and the command then ends with
+    /// `outcome`.
+    pub fn with_raw_end(mut self, inbound: Vec<u8>, outcome: CommandOutcome) -> Self {
+        self.raw_stream_behavior = Some(OpenRawStreamBehavior::Ends { inbound, outcome });
         self
     }
 
@@ -316,10 +329,11 @@ pub struct MockRawStream {
     /// Optional flag consulted on each read/write. When it flips to
     /// `true` the operation returns `AerorsyncError::Cancelled`.
     cancel_flag: Option<Arc<AtomicBool>>,
+    outcome: CommandOutcome,
 }
 
 impl MockRawStream {
-    fn new(inbound: Vec<u8>) -> (Self, RawOutboundBuffer, ShutdownFlag) {
+    fn new(inbound: Vec<u8>, outcome: CommandOutcome) -> (Self, RawOutboundBuffer, ShutdownFlag) {
         let outbound: RawOutboundBuffer = Arc::new(Mutex::new(Vec::new()));
         let shutdown: ShutdownFlag = Arc::new(Mutex::new(false));
         let stream = Self {
@@ -328,6 +342,7 @@ impl MockRawStream {
             outbound: outbound.clone(),
             shutdown_called: shutdown.clone(),
             cancel_flag: None,
+            outcome,
         };
         (stream, outbound, shutdown)
     }
@@ -387,6 +402,11 @@ impl RawByteStream for MockRawStream {
         *guard = true;
         Ok(())
     }
+
+    async fn wait_end(&mut self, _limit: Duration) -> Result<CommandOutcome, AerorsyncError> {
+        self.check_cancel("wait_end")?;
+        Ok(self.outcome.clone())
+    }
 }
 
 impl MockRemoteShellTransport {
@@ -424,8 +444,15 @@ impl RawRemoteShellTransport for MockRemoteShellTransport {
             .as_ref()
             .or(self.config.raw_stream_behavior.as_ref())
         {
-            Some(OpenRawStreamBehavior::Success { inbound }) => {
-                let (stream, outbound, shutdown) = MockRawStream::new(inbound.clone());
+            Some(
+                behavior @ (OpenRawStreamBehavior::Success { inbound }
+                | OpenRawStreamBehavior::Ends { inbound, .. }),
+            ) => {
+                let outcome = match behavior {
+                    OpenRawStreamBehavior::Ends { outcome, .. } => outcome.clone(),
+                    _ => CommandOutcome::exited(0),
+                };
+                let (stream, outbound, shutdown) = MockRawStream::new(inbound.clone(), outcome);
                 *self.last_raw_outbound.lock().unwrap() = Some(outbound);
                 *self.last_raw_shutdown.lock().unwrap() = Some(shutdown);
                 Ok(stream)

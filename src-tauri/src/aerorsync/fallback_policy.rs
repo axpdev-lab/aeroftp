@@ -83,7 +83,8 @@ pub fn classify_fallback(err: &AerorsyncError, committed: bool) -> FallbackVerdi
         AerorsyncErrorKind::UnsupportedVersion
         | AerorsyncErrorKind::NegotiationFailed
         | AerorsyncErrorKind::TransportFailure
-        | AerorsyncErrorKind::RemoteError => FallbackVerdict::AttemptClassicSftpFallback,
+        | AerorsyncErrorKind::RemoteError
+        | AerorsyncErrorKind::RemoteCommandFailed => FallbackVerdict::AttemptClassicSftpFallback,
 
         // Security: never fall back after a host key mismatch: that's
         // exactly the condition where a silent retry would defeat the

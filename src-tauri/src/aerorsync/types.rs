@@ -9,6 +9,7 @@
 use std::fmt;
 
 use crate::aerorsync::fallback_policy::{classify_fallback, FallbackVerdict};
+use crate::aerorsync::transport::CommandOutcome;
 
 use serde::{Deserialize, Serialize};
 
@@ -161,6 +162,13 @@ pub enum AerorsyncErrorKind {
     /// account, the key or the server's rules changed since the session
     /// logged in. Never fall back.
     PinnedLoginRefused,
+    /// The protocol ran to its end or broke off, and the remote command did
+    /// not end well: a nonzero exit status, a signal, or no status at all
+    /// ([`TransportErrorClass::NoExitStatus`]). rsync exits with the same
+    /// status (23) whether the file was not written or only an attribute was
+    /// refused, so this says that the transfer is not confirmed, not that it
+    /// failed. The detail carries the end of the command's stderr.
+    RemoteCommandFailed,
     Internal,
 }
 
@@ -168,7 +176,7 @@ impl AerorsyncErrorKind {
     /// Every kind, in declaration order, for the tests that go through all
     /// of them.
     #[cfg(test)]
-    pub(crate) const ALL: [Self; 14] = [
+    pub(crate) const ALL: [Self; 15] = [
         Self::UnsupportedVersion,
         Self::InvalidFrame,
         Self::TransportFailure,
@@ -182,6 +190,7 @@ impl AerorsyncErrorKind {
         Self::PinnedKeyMismatch,
         Self::PinnedPasswordMismatch,
         Self::PinnedLoginRefused,
+        Self::RemoteCommandFailed,
         Self::Internal,
     ];
 
@@ -208,6 +217,7 @@ impl AerorsyncErrorKind {
             | Self::RemoteError
             | Self::UnexpectedMessage
             | Self::Cancelled
+            | Self::RemoteCommandFailed
             | Self::Internal => false,
         }
     }
@@ -227,6 +237,10 @@ pub enum TransportErrorClass {
     /// on the libssh2 leg, or a scripted inbound exhaustion on the mock
     /// transports. Carries no indication of data loss by itself.
     CleanEof,
+    /// The remote command ended, or the wait for its end did, and the server
+    /// never said with which status. Only on
+    /// [`AerorsyncErrorKind::RemoteCommandFailed`].
+    NoExitStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -322,6 +336,14 @@ impl AerorsyncError {
 
     pub fn pinned_login_refused(detail: impl Into<String>) -> Self {
         Self::new(AerorsyncErrorKind::PinnedLoginRefused, detail)
+    }
+
+    /// The remote command did not end well, or nobody knows how it ended.
+    pub fn remote_command_failed(outcome: &CommandOutcome) -> Self {
+        Self {
+            transport_class: (!outcome.is_known()).then_some(TransportErrorClass::NoExitStatus),
+            ..Self::new(AerorsyncErrorKind::RemoteCommandFailed, outcome.describe())
+        }
     }
 
     /// Translate a terminal out-of-band `AerorsyncEvent` into the
@@ -492,6 +514,10 @@ pub enum TransferError {
         error: AerorsyncError,
         committed: bool,
     },
+    /// An upload that went through whole, to a remote command that did not
+    /// end well ([`AerorsyncErrorKind::RemoteCommandFailed`]) and did not
+    /// confirm the file. It may be there or not.
+    Unconfirmed { error: AerorsyncError },
 }
 
 impl TransferError {
@@ -509,6 +535,7 @@ impl TransferError {
             TransferError::Hard { .. } => "Hard",
             TransferError::Io(_) => "Io",
             TransferError::TooSmall { .. } => "TooSmall",
+            TransferError::Unconfirmed { .. } => "Unconfirmed",
             TransferError::Native { error, .. } => match error.kind {
                 AerorsyncErrorKind::UnsupportedVersion => "Native(UnsupportedVersion)",
                 AerorsyncErrorKind::InvalidFrame => "Native(InvalidFrame)",
@@ -523,6 +550,7 @@ impl TransferError {
                 AerorsyncErrorKind::PinnedKeyMismatch => "Native(PinnedKeyMismatch)",
                 AerorsyncErrorKind::PinnedPasswordMismatch => "Native(PinnedPasswordMismatch)",
                 AerorsyncErrorKind::PinnedLoginRefused => "Native(PinnedLoginRefused)",
+                AerorsyncErrorKind::RemoteCommandFailed => "Native(RemoteCommandFailed)",
                 AerorsyncErrorKind::Internal => "Native(Internal)",
             },
         }
@@ -538,6 +566,7 @@ impl TransferError {
             TransferError::Native { error, committed } => {
                 Some(classify_fallback(error, *committed))
             }
+            TransferError::Unconfirmed { error } => Some(classify_fallback(error, false)),
             _ => None,
         }
     }
@@ -590,8 +619,11 @@ impl TransferError {
             // A hard rejection is never retried on its text: the
             // application only ever inspected the envelope tag on this
             // path, so a "broken pipe" inside a hard detail stays hard.
-            // A size gate is not a failure to retry at all.
-            TransferError::Hard { .. } | TransferError::TooSmall { .. } => false,
+            // A size gate is not a failure to retry at all, and an upload
+            // that went through whole would only meet the same refusal.
+            TransferError::Hard { .. }
+            | TransferError::TooSmall { .. }
+            | TransferError::Unconfirmed { .. } => false,
         }
     }
 }
@@ -608,6 +640,7 @@ impl fmt::Display for TransferError {
             TransferError::Native { error, committed } => {
                 write!(f, "native ({error}), committed={committed}")
             }
+            TransferError::Unconfirmed { error } => write!(f, "unconfirmed ({error})"),
         }
     }
 }
@@ -624,6 +657,18 @@ pub struct TransferReport {
     pub total_size: u64,
     pub duration_ms: u64,
     pub warnings: Vec<String>,
+    /// How it is known that an upload arrived. `None` for every other
+    /// transfer, and for an upload that is not known to have arrived.
+    pub upload_proof: Option<UploadProof>,
+}
+
+/// What a successful upload rests on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UploadProof {
+    /// The receiving rsync said that it installed this file.
+    Confirmed,
+    /// It did not say so, but it ended with status 0 and no complaint.
+    ExitStatus,
 }
 
 #[cfg(test)]
@@ -631,7 +676,7 @@ mod tests {
     use super::*;
     use crate::aerorsync::events::AerorsyncEvent;
 
-    const ALL_KINDS: [AerorsyncErrorKind; 14] = AerorsyncErrorKind::ALL;
+    const ALL_KINDS: [AerorsyncErrorKind; 15] = AerorsyncErrorKind::ALL;
 
     /// The retry decision, case by case, inherited from the application
     /// classifier this predicate replaced.

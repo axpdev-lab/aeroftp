@@ -59,7 +59,7 @@ use crate::aerorsync::types::{AerorsyncError, AerorsyncErrorKind, SessionRole};
 /// incremental recursion, so segments arrive interleaved with the items
 /// and the first entry of the initial list is ndx 1, not 0 (a segment
 /// boundary always leaves a gap).
-const CF_INC_RECURSE: i32 = 1;
+pub(super) const CF_INC_RECURSE: i32 = 1;
 /// `CF_ID0_NAMES` from rsync `compat.c`/`rsync.h`: id lists carry a name
 /// for id 0 after the zero terminator.
 const CF_ID0_NAMES: i32 = 1 << 8;
@@ -2641,6 +2641,10 @@ pub struct TreeDownloadOutcome {
     /// lose (`fail_on_metadata_loss` off), one line each, as the
     /// single-file transport returns them in its `TransferReport`.
     pub warnings: Vec<String>,
+    /// Set when the remote rsync did not end well, or never said how it
+    /// ended. It has one exit status for the whole tree: this does not say
+    /// which entries it is about, `results` says what arrived.
+    pub remote_end: Option<AerorsyncError>,
 }
 
 /// iflags of a file item request, from the p9-dl-inc capture (0xa000 =
@@ -3652,7 +3656,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         let command_spec = command_spec
             .with_acls(options.preserve_acls)
             .with_xattrs(options.preserve_xattrs);
-        let outcome = async {
+        let mut outcome = async {
             self.session_role = Some(SessionRole::Receiver);
             self.remote_command_flavor = command_spec.flavor;
             self.open_and_negotiate(&command_spec).await?;
@@ -3660,6 +3664,17 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 .await
         }
         .await;
+        outcome = match outcome {
+            Ok(mut done) => match self.check_remote_end().await {
+                Ok(()) => Ok(done),
+                Err(e) if e.kind == AerorsyncErrorKind::RemoteCommandFailed => {
+                    done.remote_end = Some(e);
+                    Ok(done)
+                }
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(self.failed(e).await),
+        };
         self.close_stream().await;
         self.phase = match &outcome {
             Ok(_) => AerorsyncSessionPhase::Complete,
@@ -4049,6 +4064,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             summary,
             io_error: state.io_error,
             warnings,
+            remote_end: None,
         })
     }
 
@@ -6053,6 +6069,13 @@ mod tests {
         async fn shutdown(&mut self) -> Result<(), AerorsyncError> {
             self.inner.shutdown().await
         }
+
+        async fn wait_end(
+            &mut self,
+            limit: std::time::Duration,
+        ) -> Result<crate::aerorsync::transport::CommandOutcome, AerorsyncError> {
+            self.inner.wait_end(limit).await
+        }
     }
 
     #[cfg(ci_lane3)]
@@ -6231,6 +6254,7 @@ mod tests {
             act_slot.lock().unwrap().is_none(),
             "the basis was changed while its request was out"
         );
+        assert!(outcome.remote_end.is_none(), "{:?}", outcome.remote_end);
         for (ndx, result) in &outcome.results {
             assert_eq!(*result, EntryResult::Committed, "entry {ndx}");
         }

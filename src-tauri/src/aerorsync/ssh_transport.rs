@@ -35,7 +35,7 @@ use std::io::Write;
 
 use crate::aerorsync::frame_io::{read_length_prefixed_frame, write_length_prefixed_frame};
 use crate::aerorsync::transport::{
-    BidirectionalByteStream, CancelHandle, RawByteStream, RawRemoteShellTransport,
+    BidirectionalByteStream, CancelHandle, CommandOutcome, RawByteStream, RawRemoteShellTransport,
     RemoteCommandOutput, RemoteExecRequest, RemoteShellTransport, TransportProbe,
 };
 use crate::aerorsync::types::{AerorsyncError, AerorsyncErrorKind, ProtocolVersion};
@@ -278,6 +278,14 @@ impl SshTransportConfig {
     /// non-batch transfers. Probe and single-shot upload/download share
     /// this predicate so leg selection is consistent across the call
     /// sites in `delta_transport_impl.rs`.
+    ///
+    /// On the libssh2 leg a command that ended with status 0 cannot be told
+    /// from one whose status never came. An upload is then a success only when
+    /// the server confirms the file: on a server that refuses to be asked for
+    /// confirmations every single upload ends as
+    /// [`TransferError::Unconfirmed`](crate::aerorsync::types::TransferError::Unconfirmed),
+    /// also when the file arrived. Use the batch, which always runs on russh,
+    /// or any login other than a key file, for such a server.
     pub fn prefers_russh_leg(&self) -> bool {
         self.usable_password().is_some()
             || self.auth_agent
@@ -900,6 +908,8 @@ enum RawWorkerCommand {
     Write(Vec<u8>, oneshot::Sender<Result<(), RawWorkerError>>),
     Read(usize, oneshot::Sender<Result<Vec<u8>, RawWorkerError>>),
     Shutdown(oneshot::Sender<Result<(), RawWorkerError>>),
+    /// Wait this long for the command to end.
+    End(Duration, oneshot::Sender<CommandOutcome>),
     #[allow(dead_code)] // reserved hard-stop path for worker teardown
     Terminate,
 }
@@ -1040,6 +1050,16 @@ impl RawByteStream for SshRawStream {
             .map_err(|_| AerorsyncError::transport("ssh raw worker dropped shutdown reply"))?;
         outcome.map_err(|e| self.map_worker_error(e))
     }
+    async fn wait_end(&mut self, limit: Duration) -> Result<CommandOutcome, AerorsyncError> {
+        let (tx, rx) = oneshot::channel();
+        // A worker that is gone has nothing more to say about the command.
+        let outcome = match self.sender.send(RawWorkerCommand::End(limit, tx)) {
+            Ok(()) => rx.await.unwrap_or_default(),
+            Err(_) => CommandOutcome::default(),
+        };
+        self.check_cancel("wait_end")?;
+        Ok(outcome)
+    }
 }
 
 #[async_trait]
@@ -1137,6 +1157,8 @@ fn spawn_raw_worker(
         let mut channel = channel;
         let _tcp_guard = tcp_for_worker;
         let _raw_cleanup = cleanup_guard;
+        // How the command ended, once a read has seen it.
+        let mut ended: Option<CommandOutcome> = None;
         loop {
             if cancel_flag.load(Ordering::SeqCst) {
                 let _ = channel.close();
@@ -1144,6 +1166,14 @@ fn spawn_raw_worker(
                 break;
             }
             match receiver.recv_timeout(idle_poll) {
+                Ok(RawWorkerCommand::End(limit, reply)) => {
+                    let outcome = ended
+                        .get_or_insert_with(|| {
+                            wait_command_end(&session, &mut channel, limit, &cancel_flag)
+                        })
+                        .clone();
+                    let _ = reply.send(outcome);
+                }
                 Ok(RawWorkerCommand::Write(bytes, reply)) => {
                     // Do NOT call `channel.flush()` after write.
                     //
@@ -1178,17 +1208,22 @@ fn spawn_raw_worker(
                 }
                 Ok(RawWorkerCommand::Read(max, reply)) => {
                     let mut buf = vec![0u8; max];
-                    let mut eof = false;
                     let result = match channel.read(&mut buf) {
                         Ok(n) => {
                             buf.truncate(n);
                             if n == 0 {
-                                eof = true;
                                 let mut stderr = Vec::new();
                                 let _ = channel.stderr().read_to_end(&mut stderr);
                                 let close_error = channel.wait_close().err().map(|e| e.to_string());
                                 let status = channel.exit_status().unwrap_or(-1);
                                 let signal = channel.exit_signal().ok().and_then(|s| s.exit_signal);
+                                let mut outcome = CommandOutcome::default();
+                                if close_error.is_none() && signal.is_none() {
+                                    outcome.status = Some(status as u32);
+                                }
+                                outcome.signal = signal.clone();
+                                outcome.add_stderr(&stderr);
+                                ended = Some(outcome);
                                 Err(classify_remote_close(
                                     close_error.as_deref(),
                                     signal.as_deref(),
@@ -1203,9 +1238,6 @@ fn spawn_raw_worker(
                         Err(e) => Err(RawWorkerError::Other(format!("read_bytes: {e}"))),
                     };
                     let _ = reply.send(result);
-                    if eof {
-                        break;
-                    }
                 }
                 Ok(RawWorkerCommand::Shutdown(reply)) => {
                     let result = channel
@@ -1233,6 +1265,50 @@ fn spawn_raw_worker(
         }
     });
     Ok(())
+}
+
+/// Discard what the command still writes, keep the end of its stderr, and wait
+/// until it has ended or `limit` is over.
+fn wait_command_end(
+    session: &ssh2::Session,
+    channel: &mut ssh2::Channel,
+    limit: Duration,
+    cancel_flag: &AtomicBool,
+) -> CommandOutcome {
+    const PAUSE: Duration = Duration::from_millis(2);
+    let mut outcome = CommandOutcome::default();
+    let until = Instant::now() + limit;
+    let mut buf = [0u8; 16 * 1024];
+    let mut closing = false;
+    session.set_blocking(false);
+    while Instant::now() < until && !cancel_flag.load(Ordering::SeqCst) {
+        let mut moved = false;
+        if let Ok(n) = channel.stderr().read(&mut buf) {
+            outcome.add_stderr(&buf[..n]);
+            moved |= n > 0;
+        }
+        moved |= matches!(channel.read(&mut buf), Ok(n) if n > 0);
+        if moved {
+            continue;
+        }
+        if channel.eof() {
+            // The server sends the status before its close.
+            closing = closing || channel.close().is_ok();
+            if closing && channel.wait_close().is_ok() {
+                outcome.signal = channel.exit_signal().ok().and_then(|s| s.exit_signal);
+                if outcome.signal.is_none() {
+                    // libssh2 also answers 0 when the server sent no status,
+                    // and `ssh2` does not say which it was.
+                    let status = channel.exit_status().ok();
+                    outcome.status = status.filter(|s| *s != 0).map(|s| s as u32);
+                }
+                break;
+            }
+        }
+        thread::sleep(PAUSE);
+    }
+    session.set_blocking(true);
+    outcome
 }
 
 /// Parse the protocol version from `rsync --version` output.
