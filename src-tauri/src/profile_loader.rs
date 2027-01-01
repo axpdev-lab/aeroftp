@@ -2019,6 +2019,44 @@ mod tests {
     }
 
     #[test]
+    fn akamai_preset_resolves_region_path_style_and_endpoint() {
+        // Akamai Cloud (Linode): `https://{region}.linodeobjects.com`, where
+        // the label is the S3 endpoint id, not the Akamai region id.
+        let mut extra = HashMap::new();
+        let endpoint = apply_s3_profile_defaults(&mut extra, Some("linode-object-storage"), "");
+        assert_eq!(
+            endpoint.as_deref(),
+            Some("https://us-iad-18.linodeobjects.com")
+        );
+        assert_eq!(extra.get("region").map(String::as_str), Some("us-iad-18"));
+        assert_eq!(extra.get("path_style").map(String::as_str), Some("true"));
+
+        // Every alias answers as the preset.
+        for alias in ["akamai", "akamai-cloud", "akamai-object-storage", "linode"] {
+            let mut explicit = HashMap::new();
+            explicit.insert("region".to_string(), "de-fra-1".to_string());
+            let endpoint = apply_s3_profile_defaults(&mut explicit, Some(alias), "");
+            assert_eq!(
+                endpoint.as_deref(),
+                Some("https://de-fra-1.linodeobjects.com"),
+                "{alias}"
+            );
+        }
+
+        let mut imported = HashMap::new();
+        apply_s3_profile_defaults(
+            &mut imported,
+            Some("linode-object-storage"),
+            "https://fr-par-1.linodeobjects.com",
+        );
+        assert_eq!(imported.get("region").map(String::as_str), Some("fr-par-1"));
+        assert_eq!(
+            imported.get(S3_REGION_SOURCE_META_KEY).map(String::as_str),
+            Some("endpoint")
+        );
+    }
+
+    #[test]
     fn dosya_preset_resolves_static_endpoint_region_and_path_style() {
         // Dosya: one static endpoint `https://api.dosya.dev/s3`, region
         // us-east-1, path-style. No template, so no region is read back
@@ -2332,6 +2370,21 @@ mod tests {
             ("scaleway", "https://s3.fr-par.scw.cloud", Some("fr-par")),
             ("scaleway", "s3.nl-ams.scw.cloud/bucket", Some("nl-ams")),
             ("scaleway", "https://bucket.s3.fr-par.scw.cloud", None),
+            (
+                "linode-object-storage",
+                "https://de-fra-1.linodeobjects.com",
+                Some("de-fra-1"),
+            ),
+            (
+                "linode-object-storage",
+                "US-ORD-10.linodeobjects.com:443/bucket",
+                Some("us-ord-10"),
+            ),
+            (
+                "linode-object-storage",
+                "https://bucket.de-fra-1.linodeobjects.com",
+                None,
+            ),
             // Static presets have no template: nothing to read back.
             ("dosya-s3", "https://api.dosya.dev/s3", None),
             ("edge-storage", "https://storage.edge.network", None),

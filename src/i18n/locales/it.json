@@ -873,7 +873,8 @@
             "discoverDosyaSftp": "Dosya via SFTP con una chiave API (5 GB gratis, senza carta)",
             "dosyaDesc": "Archiviazione cloud con cestino, versioni e link di condivisione (5 GB gratis, senza carta)",
             "dosyaTooltip": "API nativa di Dosya: connettiti con una chiave API dos_ da Profilo > Chiavi API",
-            "discoverDosyaApi": "Dosya tramite la sua API nativa con una chiave API: cestino, versioni e link di condivisione (5 GB gratis, senza carta)"
+            "discoverDosyaApi": "Dosya tramite la sua API nativa con una chiave API: cestino, versioni e link di condivisione (5 GB gratis, senza carta)",
+            "discoverAkamaiCloud": "Akamai Cloud Object Storage (ex Linode): storage compatibile S3 in Europa, nelle Americhe e in Asia (piano a pagamento)"
         },
         "browser": {
             "remote": "Remoto",

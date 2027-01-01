@@ -64,7 +64,10 @@ pub(crate) fn map_s3_provider(provider: &str) -> &'static str {
         "digitalocean" | "digitaloceanspaces" => "digitalocean-spaces",
         "wasabi" => "wasabi",
         "backblaze" | "b2" => "backblaze",
-        "linode" | "linodeobjectstorage" => "linode-object-storage",
+        // rclone names Akamai Cloud Object Storage `Linode`.
+        "linode" | "linodeobjectstorage" | "akamai" | "akamai-cloud" | "akamai-object-storage" => {
+            "linode-object-storage"
+        }
         "scaleway" => "scaleway",
         "stackpath" => "stackpath",
         "storj" => "storj",
@@ -2725,6 +2728,19 @@ mod tests {
     }
 
     #[test]
+    fn s3_provider_tokens_of_akamai_map_to_the_preset() {
+        for token in [
+            "Linode",
+            "LinodeObjectStorage",
+            "Akamai",
+            "akamai-cloud",
+            "akamai-object-storage",
+        ] {
+            assert_eq!(map_s3_provider(token), "linode-object-storage", "{token}");
+        }
+    }
+
+    #[test]
     fn s3_provider_from_endpoint_fastly_uses_a_domain_boundary() {
         for endpoint in [
             "https://eu-central-1.object.fastlystorage.app",
@@ -2819,6 +2835,14 @@ mod tests {
             ("https://u3.altare.global", "altare-u3"),
             ("https://s3.fr-par.scw.cloud", "scaleway"),
             ("s3.nl-ams.scw.cloud/bucket", "scaleway"),
+            (
+                "https://de-fra-1.linodeobjects.com",
+                "linode-object-storage",
+            ),
+            (
+                "https://backblaze-backups.us-iad-18.linodeobjects.com",
+                "linode-object-storage",
+            ),
         ] {
             assert_eq!(
                 map_s3_provider_from_endpoint(endpoint),

@@ -49,7 +49,7 @@ AeroFTP is an FTP client first. Full encryption support with configurable TLS mo
 
 ## Integrations
 
-<h3 align="center">78 storage backends, 89 connection methods</h3>
+<h3 align="center">79 storage backends, 90 connection methods</h3>
 
 <p align="center">
   <img src="https://img.shields.io/badge/support-multi--protocol-green" alt="Multi-protocol support" />
@@ -59,7 +59,7 @@ AeroFTP organizes integrations on three tiers. The figures below are generated i
 
 1. **Transport protocols (8):** native wire-level support for FTP, FTPS, SFTP, SCP, WebDAV, S3, Azure Blob, OpenStack Swift. SCP reaches SSH servers without SFTP, including OpenWrt routers; SFTP profiles fall back to SCP on the same connection by default (see [SCP support and limits](docs/PROTOCOL-FEATURES.md#scp-ssh-servers-without-sftp)). Plus **portable devices over MTP / WPD** - attached phones, cameras and media players that the OS never assigns a drive letter, saved as profiles keyed to a stable device fingerprint (see [Portable devices](docs/PROTOCOL-FEATURES.md#portable-devices-mtp--wpd)).
 2. **Native provider integrations (27):** dedicated OAuth2 / API key / SDK code paths per provider, so each one's specific features (sharing, native delta sync, server-side copy, large-file chunking, media-CDN transformations) are first-class instead of best-effort. Includes the dedicated **media services** tier (ImageKit, Uploadcare, Cloudinary, Immich, PixelUnion).
-3. **Pre-configured presets (65):** the form arrives already filled in, server URL, port, base path and password-generation deep-link, for a named service on top of the protocols above (S3-compatible endpoints from MEGA S4 to FileLu S5 to MinIO, WebDAV-compatible servers including Nextcloud, TAB.DIGITAL, Felicloud, Seafile, InfiniCLOUD, etc.). A form with nothing pre-filled is not a preset: the two generic ones (Custom S3, WebDAV Server) exist precisely for when no preset applies.
+3. **Pre-configured presets (66):** the form arrives already filled in, server URL, port, base path and password-generation deep-link, for a named service on top of the protocols above (S3-compatible endpoints from MEGA S4 to FileLu S5 to MinIO, WebDAV-compatible servers including Nextcloud, TAB.DIGITAL, Felicloud, Seafile, InfiniCLOUD, etc.). A form with nothing pre-filled is not a preset: the two generic ones (Custom S3, WebDAV Server) exist precisely for when no preset applies.
 
 <!-- BEGIN PROVIDERS-GRID -->
 
@@ -123,42 +123,45 @@ AeroFTP organizes integrations on three tiers. The figures below are generated i
   </tr>
   <tr>
     <td align="center"><a href="https://docs.aeroftp.app/providers/scaleway"><picture><source media="(prefers-color-scheme: dark)" srcset="public/icons/providers/grid/scaleway-dark.png"><img src="public/icons/providers/grid/scaleway.png" width="108" height="36" alt="Scaleway" /></picture></a><br><sub>Scaleway</sub></td>
+    <td align="center"><a href="https://docs.aeroftp.app/providers/linode-object-storage"><picture><source media="(prefers-color-scheme: dark)" srcset="public/icons/providers/grid/linode-object-storage-dark.png"><img src="public/icons/providers/grid/linode-object-storage.png" width="108" height="36" alt="Akamai Cloud" /></picture></a><br><sub>Akamai Cloud</sub></td>
     <td align="center"><a href="https://docs.aeroftp.app/providers/minio"><img src="public/icons/providers/grid/minio.png" width="108" height="36" alt="MinIO" /></a><br><sub>MinIO</sub></td>
     <td align="center"><a href="https://docs.aeroftp.app/protocols/swift"><img src="public/icons/providers/grid/openstack-swift.svg" width="108" height="36" alt="OpenStack Swift" /></a><br><sub>OpenStack Swift</sub></td>
     <td align="center"><a href="https://docs.aeroftp.app/providers/yandex-object-storage"><img src="public/icons/providers/grid/yandexcloud.png" width="108" height="36" alt="Yandex Object Storage" /></a><br><sub>Yandex Object Storage</sub></td>
     <td align="center"><a href="https://docs.aeroftp.app/providers/s3drive"><img src="public/icons/providers/grid/s3drive.png" width="108" height="36" alt="S3Drive" /></a><br><sub>S3Drive</sub></td>
-    <td align="center"><a href="https://docs.aeroftp.app/providers/quotaless"><picture><source media="(prefers-color-scheme: dark)" srcset="public/icons/providers/grid/quotaless.png"><img src="public/icons/providers/grid/quotaless-light.png" width="108" height="36" alt="Quotaless" /></picture></a><br><sub>Quotaless</sub></td>
   </tr>
   <tr>
+    <td align="center"><a href="https://docs.aeroftp.app/providers/quotaless"><picture><source media="(prefers-color-scheme: dark)" srcset="public/icons/providers/grid/quotaless.png"><img src="public/icons/providers/grid/quotaless-light.png" width="108" height="36" alt="Quotaless" /></picture></a><br><sub>Quotaless</sub></td>
     <td align="center"><a href="https://docs.aeroftp.app/providers/ibm-cloud-object-storage" title="IBM Cloud Object Storage"><img src="public/icons/providers/grid/ibm-cloud.png" width="108" height="36" alt="IBM COS" /></a><br><sub>IBM COS</sub></td>
     <td align="center"><a href="https://docs.aeroftp.app/providers/nextcloud"><img src="public/icons/providers/grid/nextcloud.png" width="108" height="36" alt="Nextcloud" /></a><br><sub>Nextcloud</sub></td>
     <td align="center"><a href="https://docs.aeroftp.app/providers/felicloud"><img src="public/icons/providers/grid/felicloud.png" width="108" height="36" alt="Felicloud" /></a><br><sub>Felicloud</sub></td>
     <td align="center"><a href="https://docs.aeroftp.app/providers/murena"><img src="public/icons/providers/grid/murena.png" width="108" height="36" alt="Murena" /></a><br><sub>Murena</sub></td>
     <td align="center"><a href="https://docs.aeroftp.app/providers/tabdigital"><img src="public/icons/providers/grid/tabdigital.png" width="108" height="36" alt="TAB.DIGITAL" /></a><br><sub>TAB.DIGITAL</sub></td>
-    <td align="center"><a href="https://docs.aeroftp.app/providers/cloudme"><picture><source media="(prefers-color-scheme: dark)" srcset="public/icons/providers/grid/cloudme.png"><img src="public/icons/providers/grid/cloudme-light.png" width="108" height="36" alt="CloudMe" /></picture></a><br><sub>CloudMe</sub></td>
   </tr>
   <tr>
+    <td align="center"><a href="https://docs.aeroftp.app/providers/cloudme"><picture><source media="(prefers-color-scheme: dark)" srcset="public/icons/providers/grid/cloudme.png"><img src="public/icons/providers/grid/cloudme-light.png" width="108" height="36" alt="CloudMe" /></picture></a><br><sub>CloudMe</sub></td>
     <td align="center"><a href="https://docs.aeroftp.app/providers/puter"><img src="public/icons/providers/grid/puter.png" width="108" height="36" alt="Puter" /></a><br><sub>Puter</sub></td>
     <td align="center"><a href="https://docs.aeroftp.app/providers/infinicloud"><img src="public/icons/providers/grid/infiniCloud.png" width="108" height="36" alt="InfiniCloud" /></a><br><sub>InfiniCloud</sub></td>
     <td align="center"><a href="https://docs.aeroftp.app/providers/jianguoyun"><img src="public/icons/providers/grid/jianguoyun.png" width="108" height="36" alt="Jianguoyun" /></a><br><sub>Jianguoyun</sub></td>
     <td align="center"><a href="https://docs.aeroftp.app/providers/seafile"><img src="public/icons/providers/grid/seafile.png" width="108" height="36" alt="Seafile" /></a><br><sub>Seafile</sub></td>
     <td align="center"><a href="https://docs.aeroftp.app/providers/drivehq"><img src="public/icons/providers/grid/drivehq.png" width="108" height="36" alt="DriveHQ" /></a><br><sub>DriveHQ</sub></td>
-    <td align="center"><a href="https://docs.aeroftp.app/providers/mailru-cloud"><img src="public/icons/providers/grid/mailru-cloud.png" width="108" height="36" alt="Mail.ru Cloud" /></a><br><sub>Mail.ru Cloud</sub></td>
   </tr>
   <tr>
+    <td align="center"><a href="https://docs.aeroftp.app/providers/mailru-cloud"><img src="public/icons/providers/grid/mailru-cloud.png" width="108" height="36" alt="Mail.ru Cloud" /></a><br><sub>Mail.ru Cloud</sub></td>
     <td align="center"><a href="https://docs.aeroftp.app/providers/gmx"><img src="public/icons/providers/grid/gmx.png" width="108" height="36" alt="GMX" /></a><br><sub>GMX</sub></td>
     <td align="center"><a href="https://docs.aeroftp.app/providers/mailcom"><img src="public/icons/providers/grid/mailcom.png" width="108" height="36" alt="mail.com" /></a><br><sub>mail.com</sub></td>
     <td align="center"><a href="https://docs.aeroftp.app/providers/lifetimecloud"><img src="public/icons/providers/grid/lifetimecloud.png" width="108" height="36" alt="LifetimeCloud" /></a><br><sub>LifetimeCloud</sub></td>
     <td align="center"><a href="https://docs.aeroftp.app/providers/hetzner-storage-box"><img src="public/icons/providers/grid/hetzner.png" width="108" height="36" alt="Hetzner Storage Box" /></a><br><sub>Hetzner Storage Box</sub></td>
     <td align="center"><a href="https://docs.aeroftp.app/providers/github"><picture><source media="(prefers-color-scheme: dark)" srcset="public/icons/providers/grid/github.png"><img src="public/icons/providers/grid/github-light.png" width="108" height="36" alt="GitHub" /></picture></a><br><sub>GitHub</sub></td>
-    <td align="center"><a href="https://docs.aeroftp.app/providers/gitlab"><img src="public/icons/providers/grid/gitlab.png" width="108" height="36" alt="GitLab" /></a><br><sub>GitLab</sub></td>
   </tr>
   <tr>
+    <td align="center"><a href="https://docs.aeroftp.app/providers/gitlab"><img src="public/icons/providers/grid/gitlab.png" width="108" height="36" alt="GitLab" /></a><br><sub>GitLab</sub></td>
     <td align="center"><a href="https://docs.aeroftp.app/providers/sourceforge"><img src="public/icons/providers/grid/sourceforge.png" width="108" height="36" alt="SourceForge" /></a><br><sub>SourceForge</sub></td>
     <td align="center"><a href="https://docs.aeroftp.app/providers/immich"><img src="public/icons/providers/grid/immich.png" width="108" height="36" alt="Immich" /></a><br><sub>Immich</sub></td>
     <td align="center"><a href="https://docs.aeroftp.app/providers/pixelunion"><img src="public/icons/providers/grid/pixelunion.png" width="108" height="36" alt="PixelUnion" /></a><br><sub>PixelUnion</sub></td>
     <td align="center"><a href="https://docs.aeroftp.app/providers/imagekit"><img src="public/icons/providers/grid/imagekit.png" width="108" height="36" alt="ImageKit" /></a><br><sub>ImageKit</sub></td>
     <td align="center"><a href="https://docs.aeroftp.app/providers/uploadcare"><img src="public/icons/providers/grid/uploadcare.png" width="108" height="36" alt="Uploadcare" /></a><br><sub>Uploadcare</sub></td>
+  </tr>
+  <tr>
     <td align="center"><a href="https://docs.aeroftp.app/providers/cloudinary"><img src="public/icons/providers/grid/cloudinary.png" width="108" height="36" alt="Cloudinary" /></a><br><sub>Cloudinary</sub></td>
   </tr>
 </table>
@@ -187,6 +190,7 @@ AeroFTP organizes integrations on three tiers. The figures below are generated i
 | Provider | HQ | Free tier | Connection methods |
 | --- | --- | --- | --- |
 | 4shared | VG | 15 GB | OAuth, WebDAV |
+| Akamai Cloud | US | paid plan | S3* |
 | Alibaba OSS | CN | new-user trial, overseas | S3* |
 | Altare | US | 10 GB (5 buckets) | S3 |
 | Amazon Web Services (AWS) | US | 12-month trial | S3* |
@@ -259,7 +263,7 @@ AeroFTP organizes integrations on three tiers. The figures below are generated i
 | Yandex Object Storage | RU | 1 GB (always-free, card req.) | S3* |
 | Zoho WorkDrive | IN | 5 GB | OAuth |
 
-<sub>72 providers, 89 connection methods. `*` marks a paid / credit-card-gated plan. HQ is the ISO 3166-1 alpha-2 of the company HQ (EU = pan-European). Free-tier sizes are approximate: verify with the provider.</sub>
+<sub>73 providers, 90 connection methods. `*` marks a paid / credit-card-gated plan. HQ is the ISO 3166-1 alpha-2 of the company HQ (EU = pan-European). Free-tier sizes are approximate: verify with the provider.</sub>
 
 <!-- END PROVIDERS-TABLE -->
 

@@ -1529,24 +1529,15 @@ fn map_remote(
             // (the endpoint label, Frankfurt by default), and the presets
             // that arrive as `Other` with only an endpoint (Coritan, Dosya,
             // STRG, Telnyx, Edge Storage, Altare U3) or under their own
-            // token (Scaleway). For those the region is the endpoint's label
+            // token (Scaleway, Akamai as `Linode`). For those the region is the endpoint's label
             // when the preset's template names one, else the preset's
             // default, never a blind `us-east-1` their region list does not
             // hold.
             let region = match get_str("region") {
                 Some(region)
-                    if !matches!(
-                        provider_id,
-                        "tigris"
-                            | "fastly"
-                            | "coritan"
-                            | "dosya-s3"
-                            | "strg"
-                            | "telnyx"
-                            | "edge-storage"
-                            | "altare-u3"
-                            | "scaleway"
-                    ) || !region.trim().is_empty() =>
+                    if (!matches!(provider_id, "tigris" | "fastly" | "coritan")
+                        && !signs_with_preset_region(provider_id))
+                        || !region.trim().is_empty() =>
                 {
                     region.to_string()
                 }
@@ -1555,17 +1546,7 @@ fn map_remote(
                     crate::profile_loader::s3_region_from_endpoint("fastly", &endpoint)
                         .unwrap_or_else(|| "eu-central-1".to_string())
                 }
-                _ if matches!(
-                    provider_id,
-                    "coritan"
-                        | "dosya-s3"
-                        | "strg"
-                        | "telnyx"
-                        | "edge-storage"
-                        | "altare-u3"
-                        | "scaleway"
-                ) =>
-                {
+                _ if provider_id == "coritan" || signs_with_preset_region(provider_id) => {
                     let mut preset = HashMap::new();
                     crate::profile_loader::apply_s3_profile_defaults(
                         &mut preset,
@@ -4535,6 +4516,22 @@ fn materialize_rclone_inherited_fields(
     Ok((effective, unresolved))
 }
 
+/// Path-style S3 presets whose region rclone must be told, because its blind
+/// `us-east-1` is not one they sign with: the endpoint's label when the
+/// preset's template names one, else the preset's default.
+fn signs_with_preset_region(provider_id: &str) -> bool {
+    matches!(
+        provider_id,
+        "dosya-s3"
+            | "strg"
+            | "telnyx"
+            | "edge-storage"
+            | "altare-u3"
+            | "scaleway"
+            | "linode-object-storage"
+    )
+}
+
 pub fn import_rclone(config_path: &Path) -> Result<RcloneImportResult, String> {
     // Read through the cap, not after a size check: a file that grows between
     // the caller's metadata check and this read cannot get past it.
@@ -6463,17 +6460,7 @@ pub fn export_rclone(
                         .map(|endpoint| {
                             crate::bridge_shared::map_s3_provider_from_endpoint(&endpoint)
                         })
-                        .filter(|preset| {
-                            matches!(
-                                *preset,
-                                "dosya-s3"
-                                    | "strg"
-                                    | "telnyx"
-                                    | "edge-storage"
-                                    | "altare-u3"
-                                    | "scaleway"
-                            )
-                        })
+                        .filter(|preset| signs_with_preset_region(preset))
                         .unwrap_or(provider_id),
                     preset => preset,
                 };
@@ -6536,16 +6523,9 @@ pub fn export_rclone(
                         // is no region: it gets the preset's value written
                         // below. Fastly and the bundle presets choose their
                         // region below, where the endpoint's label wins.
-                        if !matches!(
-                            provider_id,
-                            "fastly"
-                                | "dosya-s3"
-                                | "strg"
-                                | "telnyx"
-                                | "edge-storage"
-                                | "altare-u3"
-                                | "scaleway"
-                        ) && !(provider_id == "tigris" && region.trim().is_empty())
+                        if provider_id != "fastly"
+                            && !signs_with_preset_region(provider_id)
+                            && !(provider_id == "tigris" && region.trim().is_empty())
                         {
                             body.push_str(&format!("region = {}\n", region));
                             region_written = true;
@@ -6613,34 +6593,31 @@ pub fn export_rclone(
                 // which wins over a mismatched stored value, then the stored
                 // region, then the preset's manifest default, read through the
                 // same resolver so the manifest stays the only owner.
-                let bundle_region = matches!(
-                    provider_id,
-                    "dosya-s3" | "strg" | "telnyx" | "edge-storage" | "altare-u3" | "scaleway"
-                )
-                .then(|| {
-                    resolved_endpoint
-                        .as_deref()
-                        .and_then(|e| {
-                            crate::profile_loader::s3_region_from_endpoint(provider_id, e)
-                        })
-                        .or_else(|| {
-                            options
-                                .and_then(|opts| opts.get("region"))
-                                .and_then(|v| v.as_str())
-                                .filter(|region| !region.trim().is_empty())
-                                .map(str::to_string)
-                        })
-                        .or_else(|| {
-                            let mut probe: HashMap<String, String> = HashMap::new();
-                            crate::profile_loader::apply_s3_profile_defaults(
-                                &mut probe,
-                                Some(provider_id),
-                                "",
-                            );
-                            probe.get("region").cloned()
-                        })
-                })
-                .flatten();
+                let bundle_region = signs_with_preset_region(provider_id)
+                    .then(|| {
+                        resolved_endpoint
+                            .as_deref()
+                            .and_then(|e| {
+                                crate::profile_loader::s3_region_from_endpoint(provider_id, e)
+                            })
+                            .or_else(|| {
+                                options
+                                    .and_then(|opts| opts.get("region"))
+                                    .and_then(|v| v.as_str())
+                                    .filter(|region| !region.trim().is_empty())
+                                    .map(str::to_string)
+                            })
+                            .or_else(|| {
+                                let mut probe: HashMap<String, String> = HashMap::new();
+                                crate::profile_loader::apply_s3_profile_defaults(
+                                    &mut probe,
+                                    Some(provider_id),
+                                    "",
+                                );
+                                probe.get("region").cloned()
+                            })
+                    })
+                    .flatten();
 
                 let exported_endpoint = resolved_endpoint.clone();
                 if let Some(endpoint) = resolved_endpoint {
@@ -6699,16 +6676,13 @@ pub fn export_rclone(
                     ));
                 }
 
-                // Dosya, STRG, Telnyx, Edge Storage, Altare U3 and Scaleway
-                // are path-style presets whose region rclone would otherwise
+                // Dosya, STRG, Telnyx, Edge Storage, Altare U3, Scaleway and
+                // Akamai are path-style presets whose region rclone would otherwise
                 // default to `us-east-1`, which none of them signs with. Say
                 // the region and the addressing out loud, as for Tigris and
                 // Fastly; a stored choice wins, and a stored `false` is
                 // written by the general rule below.
-                if matches!(
-                    provider_id,
-                    "dosya-s3" | "strg" | "telnyx" | "edge-storage" | "altare-u3" | "scaleway"
-                ) {
+                if signs_with_preset_region(provider_id) {
                     if !region_written {
                         if let Some(region) = &bundle_region {
                             body.push_str(&format!("region = {region}\n"));
@@ -10870,6 +10844,21 @@ access_key_id = AK
 secret_access_key = SK
 endpoint = https://s3.fr-par.scw.cloud
 region = pl-waw
+
+[akamai-no-region]
+type = s3
+provider = Linode
+access_key_id = AK
+secret_access_key = SK
+endpoint = fr-par-1.linodeobjects.com
+
+[akamai-other-blank-region]
+type = s3
+provider = Other
+access_key_id = AK
+secret_access_key = SK
+endpoint = https://de-fra-1.linodeobjects.com
+region =
 "#;
         let tmp = std::env::temp_dir().join("aeroftp-test-rclone-b1-s3.conf");
         {
@@ -10896,6 +10885,13 @@ region = pl-waw
             ("scaleway-apex-endpoint", "scaleway", "fr-par"),
             // A stored region that differs from the endpoint's survives.
             ("scaleway-stored-region", "scaleway", "pl-waw"),
+            // Akamai's own rclone guide says `Other` and an empty region.
+            ("akamai-no-region", "linode-object-storage", "fr-par-1"),
+            (
+                "akamai-other-blank-region",
+                "linode-object-storage",
+                "de-fra-1",
+            ),
         ] {
             let server = result
                 .servers
@@ -10965,6 +10961,12 @@ region = pl-waw
                 "https://s3.fr-par.scw.cloud",
                 "fr-par",
             ),
+            (
+                "linode-object-storage",
+                "Linode",
+                "https://us-iad-18.linodeobjects.com",
+                "us-iad-18",
+            ),
         ] {
             let conf = export(preset, serde_json::json!({ "bucket": "photos" }));
             let section = section_of(&conf, preset);
@@ -10999,7 +11001,12 @@ region = pl-waw
                 "{preset}:\n{conf}"
             );
         }
-        for preset in ["telnyx", "edge-storage", "scaleway"] {
+        for preset in [
+            "telnyx",
+            "edge-storage",
+            "scaleway",
+            "linode-object-storage",
+        ] {
             let conf = export(preset, serde_json::json!({ "bucket": "photos" }));
             assert!(
                 !section_of(&conf, preset).contains("no_check_bucket"),

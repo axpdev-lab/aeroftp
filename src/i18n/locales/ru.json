@@ -2334,7 +2334,8 @@
             "dosyaDesc": "Облачное хранилище с корзиной, версиями и ссылками для общего доступа (5 GB бесплатно, карта не требуется)",
             "dosyaTooltip": "Нативный API Dosya: подключение с API-ключом dos_ из раздела Профиль > API-ключи",
             "discoverDosyaApi": "Dosya через нативный API с API-ключом: корзина, версии и ссылки для общего доступа (5 GB бесплатно, карта не требуется)",
-            "sponsorProgram": "{provider} поддерживает AeroFTP в рамках программы {program}."
+            "sponsorProgram": "{provider} поддерживает AeroFTP в рамках программы {program}.",
+            "discoverAkamaiCloud": "Akamai Cloud Object Storage (ранее Linode): S3-совместимое хранилище в Европе, Северной и Южной Америке и Азии (платный тариф)"
         },
         "shortcuts": {
             "title": "Горячие клавиши",

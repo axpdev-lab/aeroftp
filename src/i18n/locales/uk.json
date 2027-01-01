@@ -2334,7 +2334,8 @@
             "dosyaDesc": "Хмарне сховище з кошиком, версіями та посиланнями для спільного доступу (5 GB безкоштовно, картка не потрібна)",
             "dosyaTooltip": "Нативний API Dosya: підключення з API-ключем dos_ з розділу Профіль > API-ключі",
             "discoverDosyaApi": "Dosya через нативний API з API-ключем: кошик, версії та посилання для спільного доступу (5 GB безкоштовно, картка не потрібна)",
-            "sponsorProgram": "{provider} підтримує AeroFTP у межах програми {program}."
+            "sponsorProgram": "{provider} підтримує AeroFTP у межах програми {program}.",
+            "discoverAkamaiCloud": "Akamai Cloud Object Storage (раніше Linode): S3-сумісне сховище в Європі, Північній і Південній Америці та Азії (платний тариф)"
         },
         "shortcuts": {
             "title": "Грячі клавіші",

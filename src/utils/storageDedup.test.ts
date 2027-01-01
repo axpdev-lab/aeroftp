@@ -1174,6 +1174,7 @@ describe('storageDedup', () => {
         for (const [canonical, alias, host] of [
             ['fastly', 'fastly-object-storage', 'eu-central-1.object.fastlystorage.app'],
             ['backblaze', 'backblaze-b2', 's3.us-west-004.backblazeb2.com'],
+            ['linode-object-storage', 'linode', 'de-fra-1.linodeobjects.com'],
         ]) {
             const profiles = pair(canonical, alias, host);
             expect(getStorageDedupKey(profiles[1]), alias).toBe(getStorageDedupKey(profiles[0]));

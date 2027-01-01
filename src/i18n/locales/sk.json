@@ -2334,7 +2334,8 @@
             "dosyaDesc": "Cloudové úložisko s košom, verziami a odkazmi na zdieľanie (5 GB zadarmo, bez karty)",
             "dosyaTooltip": "Natívne API Dosya: pripojte sa pomocou API kľúča dos_ z Profil > API kľúče",
             "discoverDosyaApi": "Dosya cez natívne API s API kľúčom: kôš, verzie a odkazy na zdieľanie (5 GB zadarmo, bez karty)",
-            "sponsorProgram": "{provider} podporuje AeroFTP prostredníctvom programu {program}."
+            "sponsorProgram": "{provider} podporuje AeroFTP prostredníctvom programu {program}.",
+            "discoverAkamaiCloud": "Akamai Cloud Object Storage (predtým Linode): úložisko kompatibilné s S3 v Európe, Severnej a Južnej Amerike a Ázii (platený plán)"
         },
         "shortcuts": {
             "title": "Klávesové skratky",

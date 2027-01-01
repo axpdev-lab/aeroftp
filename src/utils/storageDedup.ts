@@ -118,6 +118,7 @@ const S3_PRESET_IDS = new Set<string>([
     'edge-storage',
     'altare-u3',
     'scaleway',
+    'linode-object-storage',
 ]);
 
 /** Lowercase, trim, strip scheme, userinfo, www., path, query and fragment. */

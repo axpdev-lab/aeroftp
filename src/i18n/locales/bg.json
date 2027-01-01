@@ -2334,7 +2334,8 @@
             "dosyaDesc": "Облачно хранилище с кошче, версии и връзки за споделяне (5 GB безплатно, без карта)",
             "dosyaTooltip": "Нативно API на Dosya: свържете се с API ключ dos_ от Профил > API ключове",
             "discoverDosyaApi": "Dosya чрез нативното му API с API ключ: кошче, версии и връзки за споделяне (5 GB безплатно, без карта)",
-            "sponsorProgram": "{provider} подкрепя AeroFTP чрез {program}."
+            "sponsorProgram": "{provider} подкрепя AeroFTP чрез {program}.",
+            "discoverAkamaiCloud": "Akamai Cloud Object Storage (преди Linode): S3-съвместимо хранилище в Европа, Северна и Южна Америка и Азия (платен план)"
         },
         "shortcuts": {
             "title": "Клавишни комбинации",

@@ -177,6 +177,7 @@ export const DISCOVER_DESC_KEYS: Record<string, string> = {
     'edge-storage': 'protocol.discoverEdgeStorage',
     'altare-u3': 'protocol.discoverAltareU3',
     'scaleway': 'protocol.discoverScaleway',
+    'linode-object-storage': 'protocol.discoverAkamaiCloud',
     'yandex-storage': 'protocol.discoverYandexStorage',
     'digitalocean-spaces': 'protocol.discoverDigitalOceanSpaces',
     'oracle-cloud': 'protocol.discoverOracleCloud',
@@ -328,8 +329,8 @@ export function buildDiscoverCategories(): DiscoverCategory[] {
                 'dosya-s3': 20, 'strg': 21, 'telnyx': 22, 'edge-storage': 23, 'altare-u3': 24,
                 // Asian providers
                 'alibaba-oss': 25, 'tencent-cos': 26, 'yandex-storage': 27,
-                // Trial-only / restricted signup: kept at the end
-                'quotaless-s3': 99, 'scaleway': 99,
+                // Paid, trial-only or restricted signup: kept at the end
+                'quotaless-s3': 99, 'scaleway': 99, 'linode-object-storage': 99,
             };
             const pa = priority[a.id] ?? 15;
             const pb = priority[b.id] ?? 15;

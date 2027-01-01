@@ -56,6 +56,7 @@ describe('s3OffersShareLinks', () => {
         for (const [id, server] of [
             ['amazon-s3', 'https://s3.amazonaws.com'],
             ['scaleway', 'https://s3.fr-par.scw.cloud'],
+            ['linode-object-storage', 'https://de-fra-1.linodeobjects.com'],
             ['custom-s3', 'https://nottelnyxcloudstorage.com'],
             ['custom-s3', 'https://telnyxcloudstorage.com.example.org'],
             [null, null],

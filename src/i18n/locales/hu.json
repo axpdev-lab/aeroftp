@@ -2334,7 +2334,8 @@
             "dosyaDesc": "Felhőtárhely lomtárral, verziókkal és megosztási linkekkel (5 GB ingyenes, kártya nélkül)",
             "dosyaTooltip": "Dosya natív API: csatlakozzon egy dos_ API-kulccsal a Profil > API-kulcsok menüből",
             "discoverDosyaApi": "Dosya a natív API-ján keresztül API-kulccsal: lomtár, verziók és megosztási linkek (5 GB ingyenes, kártya nélkül)",
-            "sponsorProgram": "A(z) {provider} a(z) {program} keretében támogatja az AeroFTP-t."
+            "sponsorProgram": "A(z) {provider} a(z) {program} keretében támogatja az AeroFTP-t.",
+            "discoverAkamaiCloud": "Akamai Cloud Object Storage (korábban Linode): S3-kompatibilis tárhely Európában, Észak- és Dél-Amerikában, valamint Ázsiában (fizetős csomag)"
         },
         "shortcuts": {
             "title": "Billentyűparancsok",

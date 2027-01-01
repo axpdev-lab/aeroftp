@@ -1235,6 +1235,78 @@ export const PROVIDERS: ProviderConfig[] = [
         signupUrl: 'https://console.scaleway.com/register',
     },
     {
+        id: 'linode-object-storage',
+        name: 'Akamai Cloud Object Storage',
+        description: 'S3-compatible object storage by Akamai Cloud, formerly Linode (paid plan)',
+        protocol: 's3',
+        category: 's3',
+        icon: 'Cloud',
+        color: '#009BDE',
+        stable: true,
+        fields: [
+            { ...COMMON_FIELDS.accessKeyId, helpText: 'Akamai Cloud Manager → Object Storage → Access Keys → Create Access Key' },
+            { ...COMMON_FIELDS.secretAccessKey, helpText: 'Shown once when the access key is created' },
+            { ...COMMON_FIELDS.bucket, helpText: 'A limited access key lists every bucket of its regions, but opens only the ones it was granted' },
+            {
+                key: 'region',
+                label: 'Region',
+                type: 'select',
+                required: true,
+                // The 32 endpoints Akamai publishes, with their endpoint type
+                // (E0 to E3). The value is the id in the endpoint host, which
+                // is not always the region id of the console (Frankfurt 2 is
+                // region de-fra-2, endpoint de-fra-1). akamaiRegions.test.ts
+                // pins the list.
+                options: [
+                    // Open to new customers.
+                    { value: 'us-iad-18', label: 'Washington, DC 2 (us-iad-18, E3)' },
+                    { value: 'us-ord-10', label: 'Chicago (us-ord-10, E3)' },
+                    { value: 'us-lax-4', label: 'Los Angeles (us-lax-4, E3)' },
+                    { value: 'us-sea-1', label: 'Seattle (us-sea-1, E1)' },
+                    { value: 'br-gru-1', label: 'Sao Paulo (br-gru-1, E1)' },
+                    { value: 'de-fra-1', label: 'Frankfurt 2 (de-fra-1, E3)' },
+                    { value: 'gb-lon-1', label: 'London 2 (gb-lon-1, E3)' },
+                    { value: 'fr-par-1', label: 'Paris (fr-par-1, E1)' },
+                    { value: 'in-maa-5', label: 'Chennai (in-maa-5, E3)' },
+                    { value: 'id-cgk-1', label: 'Jakarta (id-cgk-1, E1)' },
+                    { value: 'jp-osa-3', label: 'Osaka (jp-osa-3, E3)' },
+                    { value: 'jp-tyo-1', label: 'Tokyo 3 (jp-tyo-1, E3)' },
+                    { value: 'sg-sin-1', label: 'Singapore 2 (sg-sin-1, E3)' },
+                    // Limited availability: kept for existing buckets and imported profiles.
+                    { value: 'fr-par-13', label: 'Paris 2 (fr-par-13, E3)' },
+                    { value: 'eu-central-1', label: 'Frankfurt (eu-central-1, E0)' },
+                    { value: 'it-mil-1', label: 'Milan (it-mil-1, E1)' },
+                    { value: 'es-mad-1', label: 'Madrid (es-mad-1, E1)' },
+                    { value: 'nl-ams-1', label: 'Amsterdam (nl-ams-1, E1)' },
+                    { value: 'se-sto-1', label: 'Stockholm (se-sto-1, E1)' },
+                    { value: 'us-sea-9', label: 'Seattle (us-sea-9, E3)' },
+                    { value: 'us-ord-1', label: 'Chicago (us-ord-1, E1)' },
+                    { value: 'us-lax-1', label: 'Los Angeles (us-lax-1, E1)' },
+                    { value: 'us-iad-1', label: 'Washington, DC (us-iad-1, E1)' },
+                    { value: 'us-iad-10', label: 'Washington, DC (us-iad-10, E1)' },
+                    { value: 'us-mia-1', label: 'Miami (us-mia-1, E1)' },
+                    { value: 'us-east-1', label: 'Newark (us-east-1, E0)' },
+                    { value: 'us-southeast-1', label: 'Atlanta (us-southeast-1, E0)' },
+                    { value: 'in-maa-1', label: 'Chennai (in-maa-1, E1)' },
+                    { value: 'jp-osa-1', label: 'Osaka (jp-osa-1, E1)' },
+                    { value: 'in-bom-1', label: 'Mumbai 2 (in-bom-1, E3)' },
+                    { value: 'ap-south-1', label: 'Singapore (ap-south-1, E0)' },
+                    { value: 'au-mel-1', label: 'Melbourne (au-mel-1, E2)' },
+                ],
+                group: 'server',
+                helpText: 'The id in the endpoint of the bucket, such as de-fra-1 in de-fra-1.linodeobjects.com. An access key works only in the regions chosen when it was created',
+            },
+        ],
+        features: {
+            shareLink: true,
+            sync: true,
+        },
+        // An S3 endpoint of type E3 answers 405 to HEAD; the public region list answers 200.
+        healthCheckUrl: 'https://api.linode.com/v4/regions',
+        helpUrl: 'https://techdocs.akamai.com/cloud-computing/docs/object-storage',
+        signupUrl: 'https://login.linode.com/signup',
+    },
+    {
         id: 'storj',
         name: 'Storj',
         description: 'Decentralized S3-compatible cloud storage',

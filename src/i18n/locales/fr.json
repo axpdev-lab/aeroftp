@@ -2334,7 +2334,8 @@
             "dosyaDesc": "Stockage cloud avec corbeille, versions et liens de partage (5 GB gratuits, sans carte)",
             "dosyaTooltip": "API native de Dosya : connectez-vous avec une clé API dos_ depuis Profil > Clés API",
             "discoverDosyaApi": "Dosya via son API native avec une clé API : corbeille, versions et liens de partage (5 GB gratuits, sans carte)",
-            "sponsorProgram": "{provider} soutient AeroFTP dans le cadre du {program}."
+            "sponsorProgram": "{provider} soutient AeroFTP dans le cadre du {program}.",
+            "discoverAkamaiCloud": "Akamai Cloud Object Storage (anciennement Linode) : stockage compatible S3 en Europe, dans les Amériques et en Asie (offre payante)"
         },
         "shortcuts": {
             "title": "Raccourcis clavier",

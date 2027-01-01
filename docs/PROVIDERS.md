@@ -18,6 +18,7 @@ aeroftp.app / docs.aeroftp.app provider tables mirror this list.
 | Provider | HQ | Free tier | Connection methods |
 | --- | --- | --- | --- |
 | 4shared | VG | 15 GB | OAuth, WebDAV |
+| Akamai Cloud | US | paid plan | S3* |
 | Alibaba OSS | CN | new-user trial, overseas | S3* |
 | Altare | US | 10 GB (5 buckets) | S3 |
 | Amazon Web Services (AWS) | US | 12-month trial | S3* |
@@ -90,7 +91,7 @@ aeroftp.app / docs.aeroftp.app provider tables mirror this list.
 | Yandex Object Storage | RU | 1 GB (always-free, card req.) | S3* |
 | Zoho WorkDrive | IN | 5 GB | OAuth |
 
-<sub>72 providers, 89 connection methods. `*` marks a paid / credit-card-gated plan. HQ is the ISO 3166-1 alpha-2 of the company HQ (EU = pan-European). Free-tier sizes are approximate: verify with the provider.</sub>
+<sub>73 providers, 90 connection methods. `*` marks a paid / credit-card-gated plan. HQ is the ISO 3166-1 alpha-2 of the company HQ (EU = pan-European). Free-tier sizes are approximate: verify with the provider.</sub>
 
 <!-- END PROVIDERS-TABLE -->
 

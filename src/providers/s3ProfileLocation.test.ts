@@ -200,6 +200,10 @@ describe('signing region read back from an explicit endpoint', () => {
         ['scaleway', 'https://s3.fr-par.scw.cloud', 'fr-par'],
         ['scaleway', 'https://s3.it-mil.scw.cloud', 'it-mil'],
         ['scaleway', 'https://bucket.s3.fr-par.scw.cloud', undefined],
+        // Akamai Cloud (Linode): the label is the S3 endpoint id.
+        ['linode-object-storage', 'https://de-fra-1.linodeobjects.com', 'de-fra-1'],
+        ['linode-object-storage', 'US-ORD-10.linodeobjects.com:443/bucket', 'us-ord-10'],
+        ['linode-object-storage', 'https://bucket.de-fra-1.linodeobjects.com', undefined],
         // The static presets have no template: an explicit endpoint reads back
         // no region and signs with the preset default.
         ['dosya-s3', 'https://api.dosya.dev/s3', undefined],

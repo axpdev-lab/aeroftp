@@ -322,6 +322,7 @@ pub fn is_s3_preset(provider_id: Option<&str>) -> bool {
                 | "edge-storage"
                 | "altare-u3"
                 | "scaleway"
+                | "linode-object-storage"
         )
     )
 }
@@ -1278,6 +1279,7 @@ mod tests {
             "edge-storage",
             "altare-u3",
             "scaleway",
+            "linode-object-storage",
         ] {
             assert!(is_s3_preset(Some(preset)), "{preset} must be an S3 preset");
         }
@@ -2269,6 +2271,11 @@ mod tests {
                 "backblaze",
                 "backblaze-b2",
                 "s3.us-west-004.backblazeb2.com",
+            ),
+            (
+                "linode-object-storage",
+                "linode",
+                "de-fra-1.linodeobjects.com",
             ),
         ] {
             let profiles = [

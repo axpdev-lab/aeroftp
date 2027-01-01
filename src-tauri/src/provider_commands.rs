@@ -30408,6 +30408,18 @@ mod tests {
                 "https://s3.nl-ams.scw.cloud",
                 "nl-ams",
             ),
+            (
+                "linode-object-storage",
+                None,
+                "https://us-iad-18.linodeobjects.com",
+                "us-iad-18",
+            ),
+            (
+                "linode-object-storage",
+                Some("fr-par-1"),
+                "https://fr-par-1.linodeobjects.com",
+                "fr-par-1",
+            ),
             ("altare-u3", None, "https://u3.altare.global", "auto"),
             ("dosya-s3", None, "https://api.dosya.dev/s3", "us-east-1"),
         ] {
