@@ -3,130 +3,26 @@
 
 import { invoke } from '@tauri-apps/api/core';
 
-interface PendingFallbackClear {
-    secret: string;
-    expiresAtMs: number;
-    timer: ReturnType<typeof setTimeout> | null;
-}
-
 /**
- * ONE single FIFO queue for every clipboard operation issued by this module:
- * `copyText`, `copySecret`, and web-fallback clear jobs all enqueue here and
- * run strictly one at a time, in enqueue order.
+ * ONE single FIFO queue for clipboard operations issued by this module
+ * (`copyText` and `copySecret`). Jobs run strictly one at a time in enqueue
+ * order and a rejected job never poisons `clipboardOpQueue`.
  *
- * Consequences that eliminate whole classes of races by construction:
- * - An older slow/late-failing native `invoke` cannot finish its browser
- *   fallback AFTER a newer copy already ran: newer copies only start once the
- *   older job (including its web fallback write and timer setup) has finished.
- * - A fallback clear job never runs concurrently with a write job, so it can
- *   never clear a value that committed while a native `invoke` was pending,
- *   nor interleave `readText` with a newer write.
- * - A failed job never poisons the queue: `queueTail` always resolves.
+ * Rust owns EVERY secret-clear timer (never a JS timer here), including after
+ * a browser `navigator.clipboard` fallback write, which registers with Rust
+ * via `track_secret_clipboard`.
  */
-let queueTail: Promise<unknown> = Promise.resolve();
+let clipboardOpQueue: Promise<unknown> = Promise.resolve();
 
 function enqueueClipboardTask<T>(task: () => Promise<T>): Promise<T> {
-    const next = queueTail.then(task, task);
-    queueTail = next.then(() => undefined, () => undefined);
+    const next = clipboardOpQueue.then(task, task);
+    clipboardOpQueue = next.then(() => undefined, () => undefined);
     return next;
 }
 
-let fallbackPending: PendingFallbackClear | null = null;
-let fallbackGeneration = 0;
 // Last generation returned by a successful native copy_secret_to_clipboard,
-// used to guard cancel_secret_clipboard_clear in Rust.
+// used to guard cancel_secret_clipboard_clear in Rust from `copyText`.
 let lastNativeSecretGeneration: number | undefined;
-
-function clearFallbackTimer(pending: PendingFallbackClear): void {
-    if (pending.timer !== null) {
-        clearTimeout(pending.timer);
-        pending.timer = null;
-    }
-}
-
-/** Must be called inside a FIFO job. */
-function cancelFallbackSecretClear(): void {
-    fallbackGeneration += 1;
-    if (fallbackPending) {
-        clearFallbackTimer(fallbackPending);
-        fallbackPending = null;
-    }
-}
-
-/**
- * Runs inside a FIFO job. `fallbackPending` stays set (truthy) for the whole
- * duration of async `readText` and `writeText('')`, and is only retired in the
- * `finally` block once the clear reaches a terminal outcome. Never blind-wipes
- * on a failed or unavailable `readText`.
- */
-async function runFallbackClear(pending: PendingFallbackClear, expectedGeneration: number): Promise<void> {
-    try {
-        if (fallbackPending !== pending || expectedGeneration !== fallbackGeneration) return;
-        const clip = typeof navigator !== 'undefined' ? navigator.clipboard : undefined;
-        if (!clip?.writeText || typeof clip.readText !== 'function') return;
-
-        let current: string;
-        try {
-            current = await clip.readText();
-        } catch {
-            return;
-        }
-        if (expectedGeneration !== fallbackGeneration || current !== pending.secret) return;
-        try {
-            await clip.writeText('');
-        } catch (err) {
-            // Never leave an unhandled rejection on a timer callback.
-            console.warn('Clipboard secret fallback clear failed', err);
-        }
-    } finally {
-        if (fallbackPending === pending) {
-            clearFallbackTimer(pending);
-            fallbackPending = null;
-        }
-    }
-}
-
-function armFallbackTimer(pending: PendingFallbackClear, delayMs: number): void {
-    clearFallbackTimer(pending);
-    const expectedGeneration = fallbackGeneration;
-    pending.timer = setTimeout(() => {
-        pending.timer = null;
-        if (fallbackPending !== pending || expectedGeneration !== fallbackGeneration) return;
-        void enqueueClipboardTask(() => runFallbackClear(pending, expectedGeneration)).catch(err => {
-            console.warn('Clipboard secret fallback clear failed', err);
-        });
-    }, Math.max(0, delayMs));
-}
-
-/** Must be called inside a FIFO job. */
-function scheduleFallbackSecretClear(secret: string, clearAfterSecs: number): void {
-    cancelFallbackSecretClear();
-    if (!secret) return;
-    const delayMs = Math.min(300, Math.max(1, Math.floor(clearAfterSecs || 30))) * 1000;
-    const pending: PendingFallbackClear = {
-        secret,
-        expiresAtMs: Date.now() + delayMs,
-        timer: null,
-    };
-    fallbackPending = pending;
-    armFallbackTimer(pending, delayMs);
-}
-
-/**
- * Pause the pending timer while this write job runs inside the queue. The
- * record is kept so a double failure (neither native nor web committed) can
- * resume the remaining clear; success replaces or cancels it.
- */
-function pausePendingFallbackTimer(): void {
-    fallbackGeneration += 1;
-    if (fallbackPending) clearFallbackTimer(fallbackPending);
-}
-
-function resumePausedFallbackTimerIfNeeded(): void {
-    if (fallbackPending && fallbackPending.timer === null) {
-        armFallbackTimer(fallbackPending, Math.max(0, fallbackPending.expiresAtMs - Date.now()));
-    }
-}
 
 /** Best-effort, generation-guarded supersede of a pending Rust secret timer. */
 async function cancelNativeSecretTimer(): Promise<void> {
@@ -142,16 +38,13 @@ async function cancelNativeSecretTimer(): Promise<void> {
 }
 
 /**
- * Put text on the system clipboard. The one way non-secret text is copied.
- *
- * Serialized through the single FIFO queue with `copySecret` and fallback
- * clears. Goes through `copy_to_clipboard` first and falls back to
- * `navigator.clipboard` only when native fails (also cancelling any web
- * fallback clear and superseding pending native secret timers).
+ * Put non-secret text (links, paths, filenames, logs, hashes) on the system
+ * clipboard, serialized on the FIFO queue. Goes through `copy_to_clipboard`
+ * first and falls back to `navigator.clipboard` only when native fails, in
+ * which case it also cancels any pending native secret timer via Rust.
  */
 export async function copyText(text: string): Promise<void> {
     return enqueueClipboardTask(async () => {
-        pausePendingFallbackTimer();
         let nativeOk = false;
         let nativeError: unknown;
         try {
@@ -161,36 +54,37 @@ export async function copyText(text: string): Promise<void> {
             nativeError = err;
         }
         if (nativeOk) {
-            cancelFallbackSecretClear();
+            // Native copy_to_clipboard already bumped the Rust generation and
+            // cleared the pending secret registration inside the same lock.
             return;
         }
         if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-            try {
-                await navigator.clipboard.writeText(text);
-            } catch (webError) {
-                resumePausedFallbackTimerIfNeeded();
-                throw webError;
-            }
-            cancelFallbackSecretClear();
+            await navigator.clipboard.writeText(text);
             await cancelNativeSecretTimer();
             return;
         }
-        resumePausedFallbackTimerIfNeeded();
         throw nativeError;
     });
 }
 
 /**
- * Copy a secret with a 30-second auto-clear timer (Rust-owned on native
- * success, module-level FIFO fallback timer on web fallback).
+ * Copy a secret with a 30-second Rust-owned auto-clear timer, serialized on
+ * the FIFO queue. NO JavaScript timer is ever started here.
  *
- * On web fallback, the active clear timer is armed IMMEDIATELY after
- * `navigator.clipboard.writeText` resolves, BEFORE awaiting anything else,
- * inside a FIFO job that newer copies cannot overtake.
+ * 1. Try native `copy_secret_to_clipboard` (Rust writes and arms its timer).
+ * 2. If native write fails, fall back to `navigator.clipboard.writeText(text)`.
+ *    - On browser write success, register with Rust via `track_secret_clipboard`
+ *      (writes nothing itself; takes a new generation, so it automatically
+ *      supersedes any older native timer; no `cancel_secret_clipboard_clear`).
+ *    - If `track_secret_clipboard` fails after the browser write succeeded,
+ *      try best-effort `navigator.clipboard.writeText('')` so the secret is not
+ *      left on the clipboard, swallow secondary clear errors, and rethrow so
+ *      the caller shows the copy as failed.
+ *    - If BOTH native and browser writes fail: nothing changed on the
+ *      clipboard, so any older native timer goes on untouched (no cancel call).
  */
 export async function copySecret(text: string, clearAfterSecs = 30): Promise<void> {
     return enqueueClipboardTask(async () => {
-        pausePendingFallbackTimer();
         let nativeOk = false;
         let nativeError: unknown;
         try {
@@ -203,21 +97,26 @@ export async function copySecret(text: string, clearAfterSecs = 30): Promise<voi
             nativeError = err;
         }
         if (nativeOk) {
-            cancelFallbackSecretClear();
             return;
         }
         if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+            await navigator.clipboard.writeText(text);
             try {
-                await navigator.clipboard.writeText(text);
-            } catch (webError) {
-                resumePausedFallbackTimerIfNeeded();
-                throw webError;
+                const trackedGen = await invoke<number | undefined>('track_secret_clipboard', { text, clearAfterSecs });
+                if (typeof trackedGen === 'number') {
+                    lastNativeSecretGeneration = trackedGen;
+                }
+            } catch (trackError) {
+                try {
+                    await navigator.clipboard.writeText('');
+                } catch {
+                    // Best-effort cleanup failed: swallow secondary error and
+                    // still reject with the original tracking failure.
+                }
+                throw trackError;
             }
-            scheduleFallbackSecretClear(text, clearAfterSecs);
-            await cancelNativeSecretTimer();
             return;
         }
-        resumePausedFallbackTimerIfNeeded();
         throw nativeError;
     });
 }

@@ -738,25 +738,35 @@ fn clear_tracked_secret(generation: u64) {
     }
 }
 
-fn run_exit_secret_clear<C>(
+fn run_exit_secret_clear<G, C>(
     slot: &std::sync::Mutex<Option<PendingSecret>>,
-    current_generation: u64,
+    current_generation: G,
     clear_if_ours: C,
 ) -> Result<bool, String>
 where
+    G: Fn() -> u64,
     C: FnOnce(&str) -> Result<bool, String>,
 {
-    let entry = slot
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .take();
-    let Some(entry) = entry else {
-        return Ok(false);
-    };
-    if entry.generation != current_generation || entry.secret.is_empty() {
-        return Ok(false);
+    // Take the pending entry FIRST, then read the generation AFTER the take.
+    // A secret copy that lands between take and generation read has put its
+    // newer entry in `slot` with a newer generation: loop once more to take
+    // that newest secret entry and clear it. A newer ordinary copy (copyText
+    // or cancel) empties `slot` and bumps generation: the re-take sees None
+    // and nothing is cleared. Bounded to 3 passes so exit never spins.
+    for _ in 0..3 {
+        let entry = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        let Some(entry) = entry else {
+            return Ok(false);
+        };
+        let generation_now = current_generation();
+        if entry.generation == generation_now && !entry.secret.is_empty() {
+            return clear_if_ours(entry.secret.as_str());
+        }
     }
-    clear_if_ours(entry.secret.as_str())
+    Ok(false)
 }
 
 /// On non-GTK exit paths (Windows/macOS or Linux without GTK), `Unavailable`
@@ -796,11 +806,11 @@ fn finish_exit_clear_result(result: Result<bool, String>, notify: impl FnOnce())
 ///    `NotText`/`Unavailable`. Errors go through `finish_exit_clear_result`
 ///    (static log + user notice), never `{err}` formatting.
 pub fn clear_pending_secret_on_exit() {
-    let current_generation = SECRET_CLEAR_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
+    let generation_now = || SECRET_CLEAR_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
 
     #[cfg(target_os = "linux")]
     if gtk::is_initialized() {
-        let result = run_exit_secret_clear(&PENDING_SECRET, current_generation, |secret| {
+        let result = run_exit_secret_clear(&PENDING_SECRET, generation_now, |secret| {
             let clipboard = gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD);
             clipboard.clear();
             if let Some(display) = clipboard.display() {
@@ -818,7 +828,7 @@ pub fn clear_pending_secret_on_exit() {
         return;
     }
 
-    let result = run_exit_secret_clear(&PENDING_SECRET, current_generation, |secret| {
+    let result = run_exit_secret_clear(&PENDING_SECRET, generation_now, |secret| {
         let read = read_with_arboard();
         if should_clear_from_read(secret, &read) {
             write_with_arboard(String::new())?;
@@ -832,47 +842,15 @@ pub fn clear_pending_secret_on_exit() {
     finish_exit_clear_result(result, notify_secret_clear_failed);
 }
 
-/// Write `text` on the clipboard and clear it after `clear_after_secs` unless
-/// it has been replaced or superseded by another copy.
-///
-/// The initial write uses `serialized_write_with_generation` (serialized with
-/// `CLIPBOARD_OP_LOCK`, using GTK for an active window on Linux so Wayland
-/// browsers can paste it). The delayed clear also acquires `CLIPBOARD_OP_LOCK`
-/// and writes via `clear_secret_clipboard_now` (arboard primary, verified GTK
-/// fallback when arboard fails on pure Wayland without XWayland), because by
-/// then the user is usually in another app and Wayland drops GTK writes from
-/// background windows.
-///
-/// The timer runs on the app async runtime and therefore outlives the window,
-/// modal, or tab that started it. It is detached (not tied to any component)
-/// and holds the secret only in `Zeroizing` memory, wiped when the task ends.
-/// A transient clear write failure is retried up to 3 attempts 1s apart; if it
-/// still fails it is logged and reported to the user via a native notification
-/// native desktop notification. On process exit
-/// `clear_pending_secret_on_exit` performs one exit clear pass so quitting
-/// before the timer does not leave the secret on the clipboard.
-pub fn write_secret_with_clear(text: String, clear_after_secs: Option<u64>) -> Result<u64, String> {
-    if text.is_empty() {
-        return write_text_returning_generation(text);
-    }
-    let secret = zeroize::Zeroizing::new(text.clone());
-    let slot_secret = zeroize::Zeroizing::new(text.clone());
-    let generation = serialized_write_with_generation(
-        &CLIPBOARD_OP_LOCK,
-        &SECRET_CLEAR_GENERATION,
-        || write_text_raw(text),
-        move |generation| {
-            // Updated under CLIPBOARD_OP_LOCK together with the generation
-            // assignment: a concurrent copy cannot interleave its slot update
-            // out of order with this one.
-            *PENDING_SECRET
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(PendingSecret {
-                generation,
-                secret: slot_secret,
-            });
-        },
-    )?;
+/// Shared secret-clear timer body used by BOTH `write_secret_with_clear` and
+/// `track_secret_clipboard`: sleeps `clear_after_secs` (normalized 1..=300),
+/// runs serialized clear checks with retries + static notices, and cleans the
+/// matching tracked pending entry. Never runs on the GTK main thread itself.
+fn arm_secret_clear_timer(
+    secret: zeroize::Zeroizing<String>,
+    generation: u64,
+    clear_after_secs: Option<u64>,
+) {
     let delay = std::time::Duration::from_secs(normalize_secret_clear_secs(clear_after_secs));
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(delay).await;
@@ -891,8 +869,7 @@ pub fn write_secret_with_clear(text: String, clear_after_secs: Option<u64>) -> R
                     )
                 },
                 |_| {
-                    // This runs on a spawn_blocking thread, where Handle::block_on
-                    // is allowed, and CLIPBOARD_OP_LOCK is not held during backoff.
+                    // Runs on a spawn_blocking thread; CLIPBOARD_OP_LOCK is not held.
                     tokio::runtime::Handle::current().block_on(tokio::time::sleep(
                         std::time::Duration::from_millis(SECRET_CLEAR_RETRY_BACKOFF_MS),
                     ));
@@ -909,6 +886,87 @@ pub fn write_secret_with_clear(text: String, clear_after_secs: Option<u64>) -> R
             notify_secret_clear_failed();
         }
     });
+}
+
+/// Write `text` on the clipboard and arm the shared Rust secret-clear timer.
+pub fn write_secret_with_clear(text: String, clear_after_secs: Option<u64>) -> Result<u64, String> {
+    if text.is_empty() {
+        return write_text_returning_generation(text);
+    }
+    let secret = zeroize::Zeroizing::new(text.clone());
+    let slot_secret = zeroize::Zeroizing::new(text.clone());
+    let generation = serialized_write_with_generation(
+        &CLIPBOARD_OP_LOCK,
+        &SECRET_CLEAR_GENERATION,
+        || write_text_raw(text),
+        move |generation| {
+            *PENDING_SECRET
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(PendingSecret {
+                generation,
+                secret: slot_secret,
+            });
+        },
+    )?;
+    arm_secret_clear_timer(secret, generation, clear_after_secs);
+    Ok(generation)
+}
+
+/// Register a tracked secret under `op_lock` with a fresh generation WITHOUT
+/// writing anything to the clipboard. Replaces any older pending secret entry.
+fn register_tracked_secret(
+    op_lock: &std::sync::Mutex<()>,
+    generation_counter: &std::sync::atomic::AtomicU64,
+    pending_slot: &std::sync::Mutex<Option<PendingSecret>>,
+    text: &str,
+) -> u64 {
+    let result = serialized_write_with_generation(
+        op_lock,
+        generation_counter,
+        || Ok(()),
+        |generation| {
+            *pending_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(PendingSecret {
+                generation,
+                secret: zeroize::Zeroizing::new(text.to_string()),
+            });
+        },
+    );
+    match result {
+        Ok(generation) => generation,
+        Err(_) => unreachable!("no-op registration write cannot fail"),
+    }
+}
+
+/// Arm a Rust-owned secret-clear timer for text that ALREADY sits on the
+/// clipboard (for example after a browser `navigator.clipboard` fallback write
+/// when the native write failed). Writes NOTHING to the clipboard, never logs
+/// `text`, supersedes older timers via a fresh generation, and uses the exact
+/// same timer body, retries, polling, and exit-clear path as
+/// `write_secret_with_clear`. Returns the new generation token.
+pub fn track_secret_clipboard(text: String, clear_after_secs: Option<u64>) -> Result<u64, String> {
+    if text.is_empty() {
+        let generation = serialized_write_with_generation(
+            &CLIPBOARD_OP_LOCK,
+            &SECRET_CLEAR_GENERATION,
+            || Ok(()),
+            |_| {
+                *PENDING_SECRET
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+            },
+        )?;
+        return Ok(generation);
+    }
+    let secret = zeroize::Zeroizing::new(text);
+    let generation = register_tracked_secret(
+        &CLIPBOARD_OP_LOCK,
+        &SECRET_CLEAR_GENERATION,
+        &PENDING_SECRET,
+        secret.as_str(),
+    );
+    arm_secret_clear_timer(secret, generation, clear_after_secs);
     Ok(generation)
 }
 
@@ -919,7 +977,7 @@ mod tests {
     use super::{
         classify_arboard_read, classify_gtk_probe, clear_on_unreadable_clipboard,
         clear_with_gtk_fallback_and_verify, finish_exit_clear_result, gtk_probe_decided,
-        normalize_secret_clear_secs, poll_after_gtk_release_and_clear,
+        normalize_secret_clear_secs, poll_after_gtk_release_and_clear, register_tracked_secret,
         run_cancel_pending_secret_clear, run_exit_secret_clear, run_secret_clear_check,
         run_secret_clear_with_retries, serialized_secret_clear_check,
         serialized_write_with_generation, should_clear_from_read, should_report_unverified_on_exit,
@@ -1664,17 +1722,23 @@ mod tests {
             generation: 9,
             secret: zeroize::Zeroizing::new("exit-pw".to_string()),
         }));
-        let first = run_exit_secret_clear(&slot, 9, |secret| {
-            if !should_clear_from_read(secret, &ClipboardRead::Text(secret.to_string())) {
-                return Ok(false);
-            }
-            Ok(true)
-        })
+        let first = run_exit_secret_clear(
+            &slot,
+            || 9,
+            |secret| {
+                if !should_clear_from_read(secret, &ClipboardRead::Text(secret.to_string())) {
+                    return Ok(false);
+                }
+                Ok(true)
+            },
+        )
         .unwrap();
         assert!(first);
-        let second = run_exit_secret_clear(&slot, 9, |_| -> Result<bool, String> {
-            panic!("no second exit clear")
-        })
+        let second = run_exit_secret_clear(
+            &slot,
+            || 9,
+            |_| -> Result<bool, String> { panic!("no second exit clear") },
+        )
         .unwrap();
         assert!(!second);
     }
@@ -1686,9 +1750,11 @@ mod tests {
             secret: zeroize::Zeroizing::new("pw".to_string()),
         }));
         assert_eq!(
-            run_exit_secret_clear(&stale, 9, |_| -> Result<bool, String> {
-                panic!("stale never clears")
-            }),
+            run_exit_secret_clear(
+                &stale,
+                || 9,
+                |_| -> Result<bool, String> { panic!("stale never clears") }
+            ),
             Ok(false)
         );
         for read in [ClipboardRead::Text("other".into()), ClipboardRead::NotText] {
@@ -1696,9 +1762,12 @@ mod tests {
                 generation: 9,
                 secret: zeroize::Zeroizing::new("pw".to_string()),
             }));
-            let outcome =
-                run_exit_secret_clear(&slot, 9, |secret| Ok(should_clear_from_read(secret, &read)))
-                    .unwrap();
+            let outcome = run_exit_secret_clear(
+                &slot,
+                || 9,
+                |secret| Ok(should_clear_from_read(secret, &read)),
+            )
+            .unwrap();
             assert!(!outcome);
         }
     }
@@ -1975,12 +2044,16 @@ mod tests {
             secret: zeroize::Zeroizing::new(secret.to_string()),
         }));
         // Simulate exit read matching Text(secret) and arboard clear write failing.
-        let result = run_exit_secret_clear(&slot, 7, |value| {
-            if value != secret {
-                return Ok(false);
-            }
-            Err(CLEAR_WRITE_FAILED_MSG.to_string())
-        });
+        let result = run_exit_secret_clear(
+            &slot,
+            || 7,
+            |value| {
+                if value != secret {
+                    return Ok(false);
+                }
+                Err(CLEAR_WRITE_FAILED_MSG.to_string())
+            },
+        );
         assert!(result.is_err());
 
         let notices = Cell::new(0);
@@ -2008,5 +2081,152 @@ mod tests {
                 assert!(!m.contains(pfx) && !m.contains(sfx) && !m.contains(secret));
             }
         }
+    }
+
+    #[test]
+    fn track_secret_registration_arms_slot_and_supersedes_older_timer() {
+        let lock = Mutex::new(());
+        let counter = AtomicU64::new(0);
+        let slot = Mutex::new(None);
+        let gen1 = register_tracked_secret(&lock, &counter, &slot, "tracked-first");
+        {
+            let guard = slot.lock().unwrap();
+            let entry = guard.as_ref().unwrap();
+            assert_eq!(entry.generation, gen1);
+            assert_eq!(entry.secret.as_str(), "tracked-first");
+        }
+        assert_eq!(counter.load(Ordering::SeqCst), gen1);
+
+        // Second track supersedes first without writing to clipboard.
+        let gen2 = register_tracked_secret(&lock, &counter, &slot, "tracked-second");
+        assert!(gen2 > gen1);
+        assert_eq!(counter.load(Ordering::SeqCst), gen2);
+
+        // Old native timer with gen1 is a no-op; gen2 timer is current.
+        let old_cleared = Cell::new(false);
+        let old_outcome = run_secret_clear_check(
+            gen1,
+            "tracked-first",
+            || counter.load(Ordering::SeqCst),
+            || ClipboardRead::Text("tracked-second".to_string()),
+            || {
+                old_cleared.set(true);
+                Ok(())
+            },
+            |_| -> Result<bool, String> { panic!("not unavailable") },
+        );
+        assert_eq!(old_outcome, Ok(false));
+        assert!(!old_cleared.get());
+
+        let new_cleared = Cell::new(false);
+        let new_outcome = run_secret_clear_check(
+            gen2,
+            "tracked-second",
+            || counter.load(Ordering::SeqCst),
+            || ClipboardRead::Text("tracked-second".to_string()),
+            || {
+                new_cleared.set(true);
+                Ok(())
+            },
+            |_| -> Result<bool, String> { panic!("not unavailable") },
+        );
+        assert_eq!(new_outcome, Ok(true));
+        assert!(new_cleared.get());
+    }
+
+    #[test]
+    fn tracked_secret_is_cleared_on_exit() {
+        let lock = Mutex::new(());
+        let counter = AtomicU64::new(10);
+        let slot = Mutex::new(None);
+        let gen = register_tracked_secret(&lock, &counter, &slot, "exit-tracked-pw");
+        let cleared_text = RefCell::new(String::new());
+        let outcome = run_exit_secret_clear(
+            &slot,
+            || counter.load(Ordering::SeqCst),
+            |secret| {
+                *cleared_text.borrow_mut() = secret.to_string();
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert!(outcome);
+        assert_eq!(cleared_text.borrow().as_str(), "exit-tracked-pw");
+        assert_eq!(gen, counter.load(Ordering::SeqCst));
+        assert!(slot.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn exit_gen_read_after_take_secret_committing_between_take_and_read_is_cleared() {
+        let lock = Mutex::new(());
+        let counter = AtomicU64::new(1);
+        let slot = Mutex::new(Some(PendingSecret {
+            generation: 1,
+            secret: zeroize::Zeroizing::new("earlier-secret".to_string()),
+        }));
+        let calls = Cell::new(0);
+        let cleared_text = RefCell::new(String::new());
+        let outcome = run_exit_secret_clear(
+            &slot,
+            || {
+                let n = calls.get();
+                calls.set(n + 1);
+                if n == 0 {
+                    // A secret copy commits right between the take and this generation read:
+                    // counter bumps to 2 and a newer slot entry is installed.
+                    register_tracked_secret(
+                        &lock,
+                        &counter,
+                        &slot,
+                        "secret-committed-between-take-and-read",
+                    );
+                }
+                counter.load(Ordering::SeqCst)
+            },
+            |secret| {
+                *cleared_text.borrow_mut() = secret.to_string();
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert!(outcome);
+        assert_eq!(
+            cleared_text.borrow().as_str(),
+            "secret-committed-between-take-and-read",
+            "the secret copy that committed between take and gen read is still cleared"
+        );
+        assert!(slot.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn exit_gen_read_after_take_newer_ordinary_copy_between_take_and_read_not_cleared() {
+        let lock = Mutex::new(());
+        let counter = AtomicU64::new(1);
+        let slot = Mutex::new(Some(PendingSecret {
+            generation: 1,
+            secret: zeroize::Zeroizing::new("taken-secret".to_string()),
+        }));
+        let calls = Cell::new(0);
+        let clear_called = Cell::new(false);
+        let outcome = run_exit_secret_clear(
+            &slot,
+            || {
+                let n = calls.get();
+                calls.set(n + 1);
+                if n == 0 {
+                    // Ordinary copy / cancel bumps generation and clears pending slot.
+                    run_cancel_pending_secret_clear(&lock, &counter, &slot, None);
+                }
+                counter.load(Ordering::SeqCst)
+            },
+            |_| {
+                clear_called.set(true);
+                Ok(true)
+            },
+        )
+        .unwrap();
+        assert!(!outcome);
+        assert!(!clear_called.get());
+        assert!(slot.lock().unwrap().is_none());
     }
 }

@@ -4440,6 +4440,20 @@ async fn cancel_secret_clipboard_clear(expected_generation: Option<u64>) -> Resu
 }
 
 #[tauri::command]
+async fn track_secret_clipboard(
+    app: tauri::AppHandle,
+    text: String,
+    clear_after_secs: Option<u64>,
+) -> Result<u64, String> {
+    system_clipboard::note_app_handle(&app);
+    tokio::task::spawn_blocking(move || {
+        system_clipboard::track_secret_clipboard(text, clear_after_secs)
+    })
+    .await
+    .unwrap_or_else(|err| Err(format!("track_secret_clipboard task failed: {err}")))
+}
+
+#[tauri::command]
 async fn resolve_hostname(hostname: String, port: u16) -> Result<String, String> {
     let addr = format!("{}:{}", hostname, port);
     let mut addrs = tokio::net::lookup_host(&addr)
@@ -44483,6 +44497,7 @@ pub fn run() {
             copy_to_clipboard,
             copy_secret_to_clipboard,
             cancel_secret_clipboard_clear,
+            track_secret_clipboard,
             local_panel_watcher::local_panel_watch,
             local_panel_watcher::local_panel_watch_stop,
             resolve_hostname,

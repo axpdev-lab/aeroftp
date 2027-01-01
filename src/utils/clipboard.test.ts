@@ -86,7 +86,7 @@ describe('clipboard writes', () => {
                 text
                     .split('\n')
                     .map((line, i) => ({ line, n: i + 1 }))
-                    .filter(({ line }) => /\binvoke\s*(<[^>]*>)?\s*\(\s*['"](?:copy_to_clipboard|copy_secret_to_clipboard)['"]/.test(line))
+                    .filter(({ line }) => /\binvoke\s*(<[^>]*>)?\s*\(\s*['"](?:copy_to_clipboard|copy_secret_to_clipboard|track_secret_clipboard)['"]/.test(line))
                     .map(({ n }) => `${path}:${n}`),
             );
         expect(offenders).toEqual([]);
@@ -122,18 +122,28 @@ describe('clipboard writes', () => {
         expect(code).toMatch(/if written\.is_err\(\) \{\s*\*kept = None;/);
     });
 
-    it('initializes clipboard reads, retries failed clears, clears on exit, and has a cancel command', () => {
+    it('initializes clipboard reads, runs Rust-owned timers and exit/restart clears, and registers track command', () => {
         const readFile = (p: string) => readFileSync(resolve(process.cwd(), p), 'utf8');
         const clip = withoutComments(readFile('src-tauri/src/system_clipboard.rs'));
-        // A GTK copy leaves the kept arboard connection None: read must initialize it,
-        // never early-return Unavailable without reading (which wipes newer content).
         const readFn = clip.slice(clip.indexOf('fn read_with_arboard('), clip.indexOf('fn read_clipboard_for_clear('));
         expect(readFn).toContain('with_kept_arboard(');
         expect(readFn).not.toContain('let Some(clipboard) = kept.as_mut()');
-        // Delayed clear retries failed clear writes and falls back to GTK clear.
-        const writer = clip.slice(clip.indexOf('pub fn write_secret_with_clear('));
-        expect(writer).toContain('run_secret_clear_with_retries(');
-        expect(writer).not.toMatch(/let _ = run_secret_clear_with_retries|let _ = serialized_secret_clear_check/);
+
+        // Shared timer helper used by BOTH write_secret_with_clear and track_secret_clipboard.
+        const armStart = clip.indexOf('fn arm_secret_clear_timer(');
+        const armFn = clip.slice(armStart, clip.indexOf('pub fn write_secret_with_clear(', armStart));
+        expect(armFn).toContain('run_secret_clear_with_retries(');
+        expect(armFn).not.toMatch(/let _ = run_secret_clear_with_retries|let _ = serialized_secret_clear_check/);
+        const writer = clip.slice(clip.indexOf('pub fn write_secret_with_clear('), clip.indexOf('fn register_tracked_secret('));
+        expect(writer).toContain('arm_secret_clear_timer(');
+        expect(writer).toMatch(/serialized_write_with_generation\([\s\S]*Some\(PendingSecret/);
+        const trackStart = clip.indexOf('pub fn track_secret_clipboard(');
+        const trackFn = clip.slice(trackStart, clip.indexOf('#[cfg(test)]', trackStart));
+        expect(trackFn).toContain('register_tracked_secret(');
+        expect(trackFn).toContain('arm_secret_clear_timer(');
+        expect(trackFn).not.toContain('write_text'); // writes NOTHING to the clipboard
+        expect(trackFn).not.toContain('tracing'); // never logs text
+
         const clearNow = clip.slice(clip.indexOf('fn clear_secret_clipboard_now('), clip.indexOf('const DEFAULT_SECRET_CLEAR_SECS'));
         expect(clearNow).toContain('clear_with_gtk_fallback_and_verify(');
         const gtkHelper = clip.slice(clip.indexOf('fn clear_with_gtk_fallback_and_verify'), clip.indexOf('fn clear_secret_clipboard_now('));
@@ -146,41 +156,19 @@ describe('clipboard writes', () => {
         expect(pollHelper).toContain('clear_arboard()');
         expect(pollHelper).toContain('sleep_step()');
         expect(pollHelper).toContain('CLEAR_WRITE_FAILED_MSG');
-        const notify = clip.slice(clip.indexOf('fn notify_secret_clear_failed('), clip.indexOf('fn run_secret_clear_with_retries('));
-        expect(notify).toContain('.notification()');
-        expect(notify).toContain('tracing::warn!');
+        expect(pollHelper).toContain('.map(|_| true)');
+        expect(pollHelper).toContain('Ok(false)');
 
-        const lib = readFile('src-tauri/src/lib.rs');
-        expect(lib).toContain('if let tauri::RunEvent::Exit =');
-        expect(lib).toContain('system_clipboard::clear_pending_secret_on_exit();');
-        expect(lib).toContain('cancel_secret_clipboard_clear,');
-        // Accepts function item spawn_blocking(system_clipboard::cancel_pending_secret_clear)
-        // as well as expression or block closure forms with optional generation arg.
-        const spawnCancelForms = [
-            /tokio::task::spawn_blocking\(\s*system_clipboard::cancel_pending_secret_clear\s*\)/,
-            /tokio::task::spawn_blocking\(\s*move \|\|\s*system_clipboard::cancel_pending_secret_clear\([^)]*\)\s*\)/,
-            /tokio::task::spawn_blocking\(\s*move \|\|\s*\{\s*system_clipboard::cancel_pending_secret_clear\([^)]*\)\s*\}\s*\)/,
-        ];
-        expect(lib).toMatch(/async fn cancel_secret_clipboard_clear\([^)]*\)[^{]*\{\s*tokio::task::spawn_blocking\(/);
-        expect(spawnCancelForms.some(re => re.test(lib))).toBe(true);
-        // Self-check regexes against both required forms explicitly.
-        expect(spawnCancelForms[0].test('tokio::task::spawn_blocking(system_clipboard::cancel_pending_secret_clear)')).toBe(true);
-        expect(spawnCancelForms[1].test('tokio::task::spawn_blocking(move || system_clipboard::cancel_pending_secret_clear())')).toBe(true);
-        expect(spawnCancelForms[1].test('tokio::task::spawn_blocking(move || system_clipboard::cancel_pending_secret_clear(expected_generation))')).toBe(true);
-        expect(spawnCancelForms[2].test('tokio::task::spawn_blocking(move || { system_clipboard::cancel_pending_secret_clear(expected_generation) })')).toBe(true);
-        // restart_app clears pending secret before restarting the app.
-        const restartIdx = lib.indexOf('fn restart_app(');
-        const restartBody = withoutComments(lib.slice(restartIdx, lib.indexOf('\n}', restartIdx) + 2));
-        expect(restartBody).toContain('system_clipboard::clear_pending_secret_on_exit()');
-        expect(restartBody.indexOf('clear_pending_secret_on_exit')).toBeLessThan(restartBody.indexOf('app.restart()'));
         // Option A: should_clear_from_read never authorizes arboard clear on Unavailable.
         const sfrStart = clip.indexOf('fn should_clear_from_read(');
         const sfrBody = clip.slice(sfrStart, clip.indexOf('\n}', sfrStart) + 2);
         expect(sfrBody).toContain('ClipboardRead::Text(current) if current == secret');
         expect(sfrBody).not.toContain('Unavailable');
-        // Linux GTK-main-thread exit path: GTK3 set_text leaves clipboard.owner() None,
-        // so never gate on owner(). Sequence must be GTK clear -> display sync ->
-        // arboard read -> arboard clear ONLY on matching Text(secret), never blind.
+
+        // Exit clear reads generation after take via closure, no dynamic {err}.
+        const exitTakeStart = clip.indexOf('fn run_exit_secret_clear');
+        const exitTakeFn = clip.slice(exitTakeStart, clip.indexOf('fn should_report_unverified_on_exit', exitTakeStart));
+        expect(exitTakeFn.indexOf('.take()')).toBeLessThan(exitTakeFn.indexOf('current_generation()'));
         const exitFn = clip.slice(clip.indexOf('pub fn clear_pending_secret_on_exit('), clip.indexOf('pub fn write_secret_with_clear('));
         const gtkBranch = exitFn.slice(exitFn.indexOf('if gtk::is_initialized() {'), exitFn.indexOf('\n        return;\n    }'));
         expect(gtkBranch).not.toContain('clipboard.owner()');
@@ -192,19 +180,44 @@ describe('clipboard writes', () => {
         ].map(marker => gtkBranch.indexOf(marker));
         for (let i = 0; i < order.length; i++) expect(order[i], `step ${i} present`).toBeGreaterThan(-1);
         for (let i = 1; i < order.length; i++) expect(order[i]).toBeGreaterThan(order[i - 1]);
-        expect(gtkBranch).not.toContain('should_clear_after_gtk_exit_release');
-        expect(pollHelper).toContain('.map(|_| true)');
-        expect(pollHelper).toContain('Ok(false)');
-        // Exit failure path notifies via static-only handler, never logs {err} dynamically.
         expect(exitFn).not.toContain('{err}');
         expect(exitFn).toContain('finish_exit_clear_result(result, notify_secret_clear_failed)');
         const finFn = clip.slice(clip.indexOf('fn finish_exit_clear_result('), clip.indexOf('pub fn clear_pending_secret_on_exit('));
         expect(finFn).toContain('result.is_err()');
         expect(finFn).toContain('notify()');
         expect(finFn).toContain('tracing::warn!');
-        // PENDING_SECRET for a secret copy is set inside serialized_write_with_generation update closure.
-        const secretWriter = clip.slice(clip.indexOf('pub fn write_secret_with_clear('));
-        expect(secretWriter).toMatch(/serialized_write_with_generation\([\s\S]*Some\(PendingSecret/);
+
+        const notify = clip.slice(clip.indexOf('fn notify_secret_clear_failed('), clip.indexOf('fn run_secret_clear_with_retries('));
+        expect(notify).toContain('.notification()');
+        expect(notify).toContain('tracing::warn!');
+        expect(notify).not.toContain('.emit(');
+
+        const lib = readFile('src-tauri/src/lib.rs');
+        expect(lib).toContain('if let tauri::RunEvent::Exit =');
+        expect(lib).toContain('system_clipboard::clear_pending_secret_on_exit();');
+        expect(lib).toContain('cancel_secret_clipboard_clear,');
+        expect(lib).toContain('track_secret_clipboard,');
+        const cancelCmdStart = lib.indexOf('async fn cancel_secret_clipboard_clear(');
+        const cancelCmd = withoutComments(lib.slice(cancelCmdStart, lib.indexOf('#[tauri::command]', cancelCmdStart)));
+        expect(cancelCmd).toContain('tokio::task::spawn_blocking');
+        const trackCmdStart = lib.indexOf('async fn track_secret_clipboard(');
+        const trackCmd = withoutComments(lib.slice(trackCmdStart, lib.indexOf('#[tauri::command]', trackCmdStart)));
+        expect(trackCmd).toContain('tokio::task::spawn_blocking');
+        expect(trackCmd).toContain('system_clipboard::track_secret_clipboard(text, clear_after_secs)');
+        const restartIdx = lib.indexOf('fn restart_app(');
+        const restartBody = withoutComments(lib.slice(restartIdx, lib.indexOf('\n}', restartIdx) + 2));
+        expect(restartBody).toContain('system_clipboard::clear_pending_secret_on_exit()');
+        expect(restartBody.indexOf('clear_pending_secret_on_exit')).toBeLessThan(restartBody.indexOf('app.restart()'));
+    });
+
+    it('keeps zero JavaScript secret timer machinery in clipboard.ts (Rust owns all timers)', () => {
+        const raw = readFileSync(resolve(process.cwd(), 'src/utils/clipboard.ts'), 'utf8');
+        const ts = withoutComments(raw);
+        expect(ts).not.toContain('setTimeout');
+        expect(ts).not.toContain('readText');
+        expect(ts).not.toContain('PendingFallbackClear');
+        expect(ts).not.toContain('fallbackPending');
+        expect(ts).toContain('clipboardOpQueue'); // FIFO queue preserved
     });
 
     it('reach the clipboard from AeroAgent through the same native write', () => {
@@ -216,23 +229,26 @@ describe('clipboard writes', () => {
     });
 });
 
-describe('copySecret and copyText commands', () => {
+describe('copySecret and copyText commands with Rust-owned timers', () => {
     beforeEach(() => {
         invokeMock.mockReset().mockResolvedValue(undefined);
         vi.stubGlobal('navigator', { clipboard: { writeText: vi.fn().mockResolvedValue(undefined) } });
     });
 
     afterEach(() => {
+        vi.useRealTimers();
         vi.unstubAllGlobals();
     });
 
-    it('copySecret invokes copy_secret_to_clipboard with a 30s default', async () => {
+    it('copySecret native success invokes copy_secret_to_clipboard with 30s default and never calls track or cancel', async () => {
         await copySecret('top-secret');
         expect(invokeMock).toHaveBeenCalledTimes(1);
         expect(invokeMock).toHaveBeenCalledWith('copy_secret_to_clipboard', { text: 'top-secret', clearAfterSecs: 30 });
+        expect(invokeMock).not.toHaveBeenCalledWith('track_secret_clipboard', expect.anything());
+        expect(invokeMock).not.toHaveBeenCalledWith('cancel_secret_clipboard_clear', expect.anything());
     });
 
-    it('copySecret forwards a custom clearAfterSecs', async () => {
+    it('copySecret forwards a custom clearAfterSecs to native', async () => {
         await copySecret('otp-code', 45);
         expect(invokeMock).toHaveBeenCalledWith('copy_secret_to_clipboard', { text: 'otp-code', clearAfterSecs: 45 });
     });
@@ -243,265 +259,127 @@ describe('copySecret and copyText commands', () => {
         expect(invokeMock).toHaveBeenCalledWith('copy_to_clipboard', { text: 'https://example.org/share' });
     });
 
-    it('copySecret falls back to the web clipboard and clears it after the delay if unchanged', async () => {
-        vi.useFakeTimers();
-        try {
-            invokeMock.mockRejectedValueOnce(new Error('native unavailable'));
+    it('fallback success calls track_secret_clipboard (30s default and custom secs), NOT cancel, and starts no JS timer', async () => {
+        for (const secs of [30, 45]) {
+            invokeMock.mockReset().mockImplementation((cmd: string) =>
+                cmd === 'copy_secret_to_clipboard'
+                    ? Promise.reject(new Error('native unavailable'))
+                    : Promise.resolve());
             const webWrite = vi.fn().mockResolvedValue(undefined);
-            const webRead = vi.fn().mockResolvedValue('fallback-secret');
+            const webRead = vi.fn();
             vi.stubGlobal('navigator', { clipboard: { writeText: webWrite, readText: webRead } });
-            await copySecret('fallback-secret', 30);
-            expect(invokeMock).toHaveBeenCalledWith('copy_secret_to_clipboard', { text: 'fallback-secret', clearAfterSecs: 30 });
-            expect(webWrite).toHaveBeenCalledWith('fallback-secret');
-            await vi.advanceTimersByTimeAsync(30_000);
-            expect(webRead).toHaveBeenCalledTimes(1);
-            expect(webWrite).toHaveBeenLastCalledWith('');
-        } finally {
-            vi.useRealTimers();
+            vi.useFakeTimers();
+            try {
+                await copySecret('fallback-secret', secs);
+                expect(webWrite).toHaveBeenCalledWith('fallback-secret');
+                expect(invokeMock).toHaveBeenCalledWith('track_secret_clipboard', { text: 'fallback-secret', clearAfterSecs: secs });
+                expect(invokeMock.mock.calls.some(c => c[0] === 'cancel_secret_clipboard_clear')).toBe(false);
+                // No JS timer ever clears it later: advancing 2 minutes triggers nothing from JS.
+                await vi.advanceTimersByTimeAsync(120_000);
+                expect(webWrite).not.toHaveBeenCalledWith('');
+                expect(webRead).not.toHaveBeenCalled();
+                expect(webWrite).toHaveBeenCalledTimes(1);
+            } finally {
+                vi.useRealTimers();
+            }
         }
     });
 
-    it('copySecret fallback preserves newer clipboard content when replaced before timer fires', async () => {
-        vi.useFakeTimers();
-        try {
-            invokeMock.mockRejectedValueOnce(new Error('native unavailable'));
-            const webWrite = vi.fn().mockResolvedValue(undefined);
-            const webRead = vi.fn().mockResolvedValue('https://example.org/other');
-            vi.stubGlobal('navigator', { clipboard: { writeText: webWrite, readText: webRead } });
-            await copySecret('fallback-secret', 30);
-            await vi.advanceTimersByTimeAsync(30_000);
-            expect(webWrite).toHaveBeenCalledTimes(1);
-        } finally {
-            vi.useRealTimers();
-        }
-    });
-
-    it('copySecret rejects when both native and web paths fail', async () => {
-        invokeMock.mockRejectedValueOnce(new Error('native unavailable'));
-        vi.stubGlobal('navigator', {});
-        await expect(copySecret('secret')).rejects.toThrow('native unavailable');
-    });
-
-    it('registers the native command and schedules the Rust secret writer', () => {
-        const lib = readFileSync(resolve(process.cwd(), 'src-tauri/src/lib.rs'), 'utf8');
-        expect(lib).toMatch(/async fn copy_secret_to_clipboard\(/);
-        expect(lib).toContain('system_clipboard::write_secret_with_clear(text, clear_after_secs)');
-        expect(lib).toMatch(/\n\s*copy_secret_to_clipboard,/);
-    });
-});
-
-describe('fallback timer ownership and cross-layer superseding', () => {
-    afterEach(() => {
-        vi.useRealTimers();
-        vi.unstubAllGlobals();
-    });
-
-    function setupWebClipboard(initialWrite = vi.fn().mockResolvedValue(undefined), initialRead = vi.fn().mockResolvedValue('')) {
-        const webWrite = initialWrite;
-        const webRead = initialRead;
-        vi.stubGlobal('navigator', { clipboard: { writeText: webWrite, readText: webRead } });
-        return { webWrite, webRead };
-    }
-
-    it('cancels a pending fallback timer when copyText writes the SAME value (not just content check)', async () => {
-        vi.useFakeTimers();
-        const { webWrite } = setupWebClipboard(
-            vi.fn().mockResolvedValue(undefined),
-            vi.fn().mockResolvedValue('same-value'),
-        );
-        // 1st native invoke (copy_secret) fails -> browser fallback arms timer.
-        invokeMock.mockReset()
-            .mockRejectedValueOnce(new Error('native unavailable'))
-            .mockResolvedValue(undefined);
-        await copySecret('same-value', 30);
-        expect(webWrite).toHaveBeenCalledTimes(1);
-
-        await copyText('same-value');
-        await vi.advanceTimersByTimeAsync(60_000);
-        expect(webWrite).not.toHaveBeenCalledWith('');
-        expect(webWrite).toHaveBeenCalledTimes(1);
-    });
-
-    it('cancels a pending fallback timer on copyText web fallback even without readText', async () => {
-        vi.useFakeTimers();
+    it('track_secret_clipboard failure after browser write succeeded attempts writeText(empty) and rethrows', async () => {
         const webWrite = vi.fn().mockResolvedValue(undefined);
-        // No readText at all on navigator.clipboard: only timer cancellation protects the new copy.
+        vi.stubGlobal('navigator', { clipboard: { writeText: webWrite } });
+        invokeMock.mockReset().mockImplementation((cmd: string) => {
+            if (cmd === 'copy_secret_to_clipboard') return Promise.reject(new Error('native write failed'));
+            if (cmd === 'track_secret_clipboard') return Promise.reject(new Error('track failed'));
+            return Promise.resolve();
+        });
+        await expect(copySecret('web-secret', 30)).rejects.toThrow('track failed');
+        expect(webWrite.mock.calls.map(c => c[0])).toEqual(['web-secret', '']);
+    });
+
+    it('track_secret_clipboard failure swallows secondary writeText(empty) failure and still rejects with track error', async () => {
+        const webWrite = vi.fn().mockImplementation((t: string) =>
+            t === '' ? Promise.reject(new Error('secondary clear failed')) : Promise.resolve());
         vi.stubGlobal('navigator', { clipboard: { writeText: webWrite } });
         invokeMock.mockReset().mockImplementation((cmd: string) =>
-            cmd === 'cancel_secret_clipboard_clear'
-                ? Promise.resolve()
-                : Promise.reject(new Error(`native down: ${cmd}`)));
-        await copySecret('fallback-secret', 30);
-        await copyText('newer non-secret');
-        expect(webWrite).toHaveBeenCalledWith('newer non-secret');
-        await vi.advanceTimersByTimeAsync(60_000);
-        expect(webWrite).not.toHaveBeenCalledWith('');
+            cmd === 'track_secret_clipboard'
+                ? Promise.reject(new Error('track failed'))
+                : Promise.reject(new Error('native write failed')));
+        await expect(copySecret('web-secret', 30)).rejects.toThrow('track failed');
+        expect(webWrite.mock.calls.map(c => c[0])).toEqual(['web-secret', '']);
     });
 
-    it('blocks a pending fallback timer from clearing a newer native write that commits while invoke is pending', async () => {
-        vi.useFakeTimers();
-        const { webWrite, webRead } = setupWebClipboard(
-            vi.fn().mockResolvedValue(undefined),
-            vi.fn().mockResolvedValue('old-fallback-secret'),
-        );
-        let resolveInvoke!: () => void;
-        const invokePending = new Promise<void>(res => { resolveInvoke = res; });
+    it('when BOTH native and browser writes fail, older native timer stays intact (no cancel call) and copy rejects', async () => {
+        // Simulate an older pending native timer that is only cleared by cancel_secret_clipboard_clear.
+        const nativeTimer = { pending: true };
+        const webWrite = vi.fn().mockRejectedValue(new Error('browser write failed'));
+        vi.stubGlobal('navigator', { clipboard: { writeText: webWrite } });
         invokeMock.mockReset().mockImplementation((cmd: string) => {
-            if (cmd === 'cancel_secret_clipboard_clear') return Promise.resolve();
-            if (cmd === 'copy_to_clipboard') return invokePending;
-            return Promise.reject(new Error(`native down: ${cmd}`));
-        });
-
-        await copySecret('old-fallback-secret', 30);
-        const laterCopy = copyText('newer-native-text');
-        await vi.advanceTimersByTimeAsync(30_000);
-        // Timer never ran its clear check while the native write was in flight.
-        expect(webRead).not.toHaveBeenCalled();
-        expect(webWrite).not.toHaveBeenCalledWith('');
-
-        resolveInvoke();
-        await laterCopy;
-        await vi.advanceTimersByTimeAsync(60_000);
-        expect(webWrite).not.toHaveBeenCalledWith('');
-    });
-
-    it('preserves the pending fallback clear when BOTH native and browser writes fail', async () => {
-        vi.useFakeTimers();
-        const webWrite = vi.fn().mockImplementation((text: string) =>
-            text === 'new-failing-copy' ? Promise.reject(new Error('web write failed')) : Promise.resolve());
-        const webRead = vi.fn().mockResolvedValue('old-secret');
-        setupWebClipboard(webWrite, webRead);
-        invokeMock.mockReset().mockImplementation((cmd: string) =>
-            cmd === 'cancel_secret_clipboard_clear'
-                ? Promise.resolve()
-                : Promise.reject(new Error('native unavailable')));
-
-        await copySecret('old-secret', 30);
-        await expect(copyText('new-failing-copy')).rejects.toThrow('web write failed');
-
-        // Nothing new was written, so the old secret still auto-clears.
-        await vi.advanceTimersByTimeAsync(30_000);
-        expect(webRead).toHaveBeenCalledTimes(1);
-        expect(webWrite).toHaveBeenLastCalledWith('');
-    });
-
-    it('also preserves the fallback clear when only native fails and web writeText is missing', async () => {
-        vi.useFakeTimers();
-        vi.stubGlobal('navigator', {});
-        invokeMock.mockReset()
-            .mockRejectedValueOnce(new Error('native unavailable'))
-            .mockRejectedValueOnce(new Error('native still unavailable'));
-        await expect(copySecret('secret', 30)).rejects.toThrow('native unavailable');
-        await expect(copyText('other')).rejects.toThrow('native still unavailable');
-        // No timer was armed because no secret ever reached any clipboard path.
-        await vi.advanceTimersByTimeAsync(60_000);
-        expect(invokeMock).toHaveBeenCalledTimes(2);
-    });
-
-    it('holds newer copy behind an in-flight FIFO fallback clear so newer copy is written last and never wiped', async () => {
-        vi.useFakeTimers();
-        let resolveRead!: (value: string) => void;
-        const readPromise = new Promise<string>(res => { resolveRead = res; });
-        const { webWrite } = setupWebClipboard(
-            vi.fn().mockResolvedValue(undefined),
-            vi.fn().mockReturnValue(readPromise),
-        );
-        invokeMock.mockReset().mockImplementation((cmd: string) =>
-            cmd === 'cancel_secret_clipboard_clear'
-                ? Promise.resolve()
-                : Promise.reject(new Error(`native down: ${cmd}`)));
-
-        await copySecret('stale-secret', 30);
-        await vi.advanceTimersByTimeAsync(30_000);
-
-        // Fallback clear is now running inside FIFO and awaiting readText.
-        const newerPromise = copyText('newer-copy');
-        await vi.advanceTimersByTimeAsync(0);
-        // Strict FIFO: newer copy has NOT run its web write while clear is unsettled.
-        expect(webWrite).not.toHaveBeenCalledWith('newer-copy');
-
-        resolveRead('stale-secret');
-        await newerPromise;
-        await vi.advanceTimersByTimeAsync(0);
-        await vi.advanceTimersByTimeAsync(60_000);
-
-        // Clear settled first, newer copy wrote after and stayed on clipboard.
-        expect(webWrite).toHaveBeenCalledWith('');
-        const clearCallIdx = webWrite.mock.calls.findIndex(c => c[0] === '');
-        expect(webWrite.mock.calls[webWrite.mock.calls.length - 1]?.[0]).toBe('newer-copy');
-        expect(clearCallIdx).toBeGreaterThanOrEqual(0);
-    });
-
-    it('makes a successful browser fallback copy supersede any pending native timer (copyText and copySecret)', async () => {
-        vi.useFakeTimers();
-        const simClipboard = { text: 'native-secret' };
-        let nativeTimerPending = true;
-        let invokeStartedNativeTimer = false;
-        const webWrite = vi.fn().mockImplementation(async (text: string) => { simClipboard.text = text; });
-        vi.stubGlobal('navigator', { clipboard: { writeText: webWrite, readText: vi.fn(async () => simClipboard.text) } });
-
-        invokeMock.mockReset().mockImplementation(async (cmd: string, args?: { text?: string }) => {
-            if (cmd === 'copy_secret_to_clipboard') {
-                simClipboard.text = args!.text!;
-                nativeTimerPending = true;
-                invokeStartedNativeTimer = true;
-                return undefined;
-            }
-            if (cmd === 'copy_to_clipboard') {
-                throw new Error('native write failed');
-            }
             if (cmd === 'cancel_secret_clipboard_clear') {
-                nativeTimerPending = false;
-                return undefined;
+                nativeTimer.pending = false;
+                return Promise.resolve();
             }
-            throw new Error(`unexpected command ${cmd}`);
+            if (cmd === 'track_secret_clipboard') return Promise.resolve();
+            return Promise.reject(new Error('native unavailable'));
+        });
+        await expect(copySecret('secret', 30)).rejects.toThrow('browser write failed');
+        expect(nativeTimer.pending).toBe(true);
+        expect(invokeMock.mock.calls.some(c => c[0] === 'cancel_secret_clipboard_clear')).toBe(false);
+        expect(invokeMock.mock.calls.some(c => c[0] === 'track_secret_clipboard')).toBe(false);
+
+        // Also when navigator.clipboard.writeText is missing entirely: rejects nativeError, no cancel.
+        vi.stubGlobal('navigator', {});
+        await expect(copySecret('secret2', 30)).rejects.toThrow('native unavailable');
+        expect(nativeTimer.pending).toBe(true);
+        expect(invokeMock.mock.calls.some(c => c[0] === 'cancel_secret_clipboard_clear')).toBe(false);
+    });
+
+    it('copyText still cancels native secret timer on browser fallback and passes expectedGeneration', async () => {
+        let nativeTimerPending = true;
+        let rustGeneration = 0;
+        const webWrite = vi.fn().mockResolvedValue(undefined);
+        vi.stubGlobal('navigator', { clipboard: { writeText: webWrite } });
+        invokeMock.mockReset().mockImplementation((cmd: string, args?: { expectedGeneration?: number }) => {
+            if (cmd === 'copy_secret_to_clipboard') {
+                rustGeneration += 1;
+                nativeTimerPending = true;
+                return Promise.resolve(rustGeneration);
+            }
+            if (cmd === 'copy_to_clipboard') return Promise.reject(new Error('native copy failed'));
+            if (cmd === 'cancel_secret_clipboard_clear') {
+                if (args?.expectedGeneration === undefined || args.expectedGeneration === rustGeneration) {
+                    nativeTimerPending = false;
+                }
+                return Promise.resolve();
+            }
+            return Promise.resolve();
         });
 
-        // 1. Native secret copy succeeds and starts the native timer.
-        await copySecret('native-secret');
-        expect(invokeStartedNativeTimer).toBe(true);
+        await copySecret('native-secret', 30);
         expect(nativeTimerPending).toBe(true);
 
-        // 2. Later copyText fails natively but succeeds via browser fallback.
-        await copyText('newer-browser-link');
-        expect(invokeMock).toHaveBeenCalledWith('cancel_secret_clipboard_clear');
+        await copyText('browser-link');
+        expect(invokeMock).toHaveBeenCalledWith('cancel_secret_clipboard_clear', { expectedGeneration: 1 });
         expect(nativeTimerPending).toBe(false);
-        expect(simClipboard.text).toBe('newer-browser-link');
-
-        // Simulate the old native timer firing later: it is no longer pending.
-        const runSimNativeTimer = () => { if (nativeTimerPending) simClipboard.text = ''; };
-        runSimNativeTimer();
-        expect(simClipboard.text).toBe('newer-browser-link');
-
-        // 3. Same for a copySecret that itself falls back to the browser.
-        nativeTimerPending = true;
-        invokeMock.mockRejectedValueOnce(new Error('native write failed 2'));
-        await copySecret('newer-browser-secret');
-        expect(nativeTimerPending).toBe(false);
-        expect(simClipboard.text).toBe('newer-browser-secret');
-        await vi.advanceTimersByTimeAsync(30_000);
+        expect(webWrite).toHaveBeenCalledWith('browser-link');
     });
 
-
-    it('executes concurrent copySecret and copyText invokes in strict FIFO order', async () => {
-        vi.useFakeTimers();
-        const webWrite = vi.fn().mockResolvedValue(undefined);
-        setupWebClipboard(webWrite, vi.fn().mockResolvedValue(''));
+    it('executes concurrent copySecret and copyText calls in strict FIFO order including track step', async () => {
         const order: string[] = [];
         let resolveFirst!: (v: unknown) => void;
         const firstInvoke = new Promise(res => { resolveFirst = res; });
+        const webWrite = vi.fn().mockResolvedValue(undefined);
+        vi.stubGlobal('navigator', { clipboard: { writeText: webWrite } });
         invokeMock.mockReset().mockImplementation((cmd: string, args?: { text?: string }) => {
-            if (cmd === 'cancel_secret_clipboard_clear') return Promise.resolve();
-            order.push(`${cmd}:${args?.text}`);
-            if (args?.text === 'first-secret') return firstInvoke;
+            order.push(`${cmd}:${args?.text ?? ''}`);
+            if (cmd === 'copy_secret_to_clipboard' && args?.text === 'first-secret') return firstInvoke;
             return Promise.resolve();
         });
 
         const p1 = copySecret('first-secret', 30);
         const p2 = copyText('second-link');
-        const p3 = copySecret('third-secret', 30);
-        await vi.advanceTimersByTimeAsync(0);
-        // Only the first job has started its native invoke; p2 and p3 are queued behind it.
+        const p3 = copySecret('third-secret', 45);
+        await new Promise(r => setTimeout(r, 10));
         expect(order).toEqual(['copy_secret_to_clipboard:first-secret']);
 
         resolveFirst(1);
@@ -511,157 +389,31 @@ describe('fallback timer ownership and cross-layer superseding', () => {
             'copy_to_clipboard:second-link',
             'copy_secret_to_clipboard:third-secret',
         ]);
-        expect(webWrite).not.toHaveBeenCalled();
-    });
 
-    it('late-failing older copySecret web fallback never leaves secret without timer or overwrites newer copy', async () => {
-        vi.useFakeTimers();
-        let clipboardValue = '';
-        const webWrite = vi.fn().mockImplementation(async (text: string) => { clipboardValue = text; });
-        const webRead = vi.fn().mockImplementation(async () => clipboardValue);
-        vi.stubGlobal('navigator', { clipboard: { writeText: webWrite, readText: webRead } });
-
-        let rejectOld!: (e: Error) => void;
-        const oldInvoke = new Promise<number>((_, rej) => { rejectOld = rej; });
+        // When secret native write fails and falls back: track runs in its job slot, copyText after,
+        // and copyText's own native-timer cancel runs last in its own job.
+        order.length = 0;
         invokeMock.mockReset().mockImplementation((cmd: string, args?: { text?: string }) => {
-            if (cmd === 'cancel_secret_clipboard_clear') return Promise.resolve();
-            if (cmd === 'copy_secret_to_clipboard' && args?.text === 'slow-secret') return oldInvoke;
-            if (cmd === 'copy_to_clipboard' && args?.text === 'newer-link') {
-                clipboardValue = args.text;
-                return Promise.resolve();
+            order.push(`${cmd}:${args?.text ?? ''}`);
+            if (cmd === 'copy_secret_to_clipboard' || cmd === 'copy_to_clipboard') {
+                return Promise.reject(new Error('native failed'));
             }
             return Promise.resolve();
         });
-
-        const olderSecret = copySecret('slow-secret', 30);
-        const newerLink = copyText('newer-link');
-        await vi.advanceTimersByTimeAsync(10_000);
-
-        // Older native invoke fails LATE: job 1 must run web fallback + arm timer BEFORE job 2 runs.
-        rejectOld(new Error('late native failure'));
-        await olderSecret;
-        await newerLink;
-
-        // Newer copy ran after older fallback: clipboard has the newer link, not the old secret.
-        expect(clipboardValue).toBe('newer-link');
-        const secretWebIdx = webWrite.mock.calls.findIndex(c => c[0] === 'slow-secret');
-        expect(secretWebIdx).toBeGreaterThanOrEqual(0);
-        expect(clipboardValue).not.toBe('slow-secret');
-        await vi.advanceTimersByTimeAsync(60_000);
-        expect(clipboardValue).toBe('newer-link');
+        await Promise.all([copySecret('slow-web', 30), copyText('later-link')]);
+        expect(order).toEqual([
+            'copy_secret_to_clipboard:slow-web',
+            'track_secret_clipboard:slow-web',
+            'copy_to_clipboard:later-link',
+            'cancel_secret_clipboard_clear:',
+        ]);
     });
 
-    it('late-failing older secret fallback timer still protects secret when newer write also fails', async () => {
-        vi.useFakeTimers();
-        let clipboardValue = '';
-        const webWrite = vi.fn().mockImplementation(async (text: string) => {
-            if (text === 'failing-new-link') throw new Error('web write failed');
-            clipboardValue = text;
-        });
-        const webRead = vi.fn().mockImplementation(async () => clipboardValue);
-        vi.stubGlobal('navigator', { clipboard: { writeText: webWrite, readText: webRead } });
-
-        let rejectOld!: (e: Error) => void;
-        const oldInvoke = new Promise<number>((_, rej) => { rejectOld = rej; });
-        invokeMock.mockReset().mockImplementation((cmd: string) => {
-            if (cmd === 'cancel_secret_clipboard_clear') return Promise.resolve();
-            if (cmd === 'copy_secret_to_clipboard') return oldInvoke;
-            if (cmd === 'copy_to_clipboard') return Promise.reject(new Error('native copy failed'));
-            return Promise.resolve();
-        });
-
-        const olderSecret = copySecret('protected-secret', 30);
-        const newerFailing = copyText('failing-new-link');
-        rejectOld(new Error('late native secret failure'));
-        await olderSecret;
-        await expect(newerFailing).rejects.toThrow('web write failed');
-
-        // Older fallback timer was armed in job 1 and resumed after job 2 failed: secret still auto-clears.
-        expect(clipboardValue).toBe('protected-secret');
-        await vi.advanceTimersByTimeAsync(60_000);
-        expect(clipboardValue).toBe('');
-    });
-
-    it('serializes fallback writeText clear inside FIFO so it settles before a newer copy begins', async () => {
-        vi.useFakeTimers();
-        let clipboardValue = 'fifo-secret';
-        let resolveClearWrite!: () => void;
-        const clearWritePending = new Promise<void>(res => { resolveClearWrite = res; });
-        const webWrite = vi.fn().mockImplementation((text: string) => {
-            if (text === '') return clearWritePending.then(() => { clipboardValue = ''; });
-            clipboardValue = text;
-            return Promise.resolve();
-        });
-        const webRead = vi.fn().mockImplementation(async () => clipboardValue);
-        vi.stubGlobal('navigator', { clipboard: { writeText: webWrite, readText: webRead } });
-        invokeMock.mockReset().mockImplementation((cmd: string) =>
-            cmd === 'cancel_secret_clipboard_clear' ? Promise.resolve() : Promise.reject(new Error('native down')));
-
-        await copySecret('fifo-secret', 30);
-        await vi.advanceTimersByTimeAsync(30_000);
-        // Clear job started writeText('') which is still pending: clipboard not yet cleared.
-        expect(webWrite).toHaveBeenCalledWith('');
-
-        const nextCopy = copyText('after-clear-link');
-        await vi.advanceTimersByTimeAsync(10);
-        // Newer write cannot start until the clear job settles.
-        expect(clipboardValue).toBe('fifo-secret');
-
-        resolveClearWrite();
-        await nextCopy;
-        await vi.advanceTimersByTimeAsync(60_000);
-        expect(clipboardValue).toBe('after-clear-link');
-    });
-
-    it('passes expectedGeneration to cancel_secret_clipboard_clear when native returns generation, guarding newer native timer', async () => {
-        const simClipboard = { text: '' };
-        let rustGeneration = 0;
-        const nativeTimer = { gen: 0, pending: false };
-        const webWrite = vi.fn().mockImplementation(async (t: string) => { simClipboard.text = t; });
-        vi.stubGlobal('navigator', { clipboard: { writeText: webWrite, readText: vi.fn(async () => simClipboard.text) } });
-
-        invokeMock.mockReset().mockImplementation(async (cmd: string, args?: { text?: string; expectedGeneration?: number }) => {
-            if (cmd === 'copy_secret_to_clipboard') {
-                if (args?.text === 'web-second' || args?.text === 'web-third') {
-                    throw new Error('native unavailable for fallback');
-                }
-                rustGeneration += 1;
-                simClipboard.text = args!.text!;
-                nativeTimer.gen = rustGeneration;
-                nativeTimer.pending = true;
-                return rustGeneration;
-            }
-            if (cmd === 'copy_to_clipboard') {
-                throw new Error('native unavailable');
-            }
-            if (cmd === 'cancel_secret_clipboard_clear') {
-                const exp = args?.expectedGeneration;
-                if (exp === undefined || exp === rustGeneration) {
-                    nativeTimer.pending = false;
-                    rustGeneration += 1;
-                }
-                return undefined;
-            }
-            return undefined;
-        });
-
-        await copySecret('native-first', 30);
-        // Native write failed for second copy, fallback runs with expectedGeneration=1 -> cancels gen 1 timer.
-        await copySecret('web-second', 30);
-        expect(invokeMock).toHaveBeenCalledWith('cancel_secret_clipboard_clear', { expectedGeneration: 1 });
-        expect(nativeTimer.pending).toBe(false);
-        expect(simClipboard.text).toBe('web-second');
-
-        // Now simulate a newer native timer already at generation 10 while TS last known is 2 (stale):
-        // Rust guard skips stale cancel so the newer native timer survives.
-        rustGeneration = 10;
-        nativeTimer.gen = 10;
-        nativeTimer.pending = true;
-        await copySecret('web-third', 30);
-        // web fallback timer armed for web-third, and stale native cancel was refused by Rust guard:
-        // the newer native timer (gen 10) was NOT cancelled.
-        expect(nativeTimer.pending).toBe(true);
-        expect(nativeTimer.gen).toBe(10);
-        expect(simClipboard.text).toBe('web-third');
+    it('registers track_secret_clipboard native command and schedules Rust writer for copy_secret', () => {
+        const lib = readFileSync(resolve(process.cwd(), 'src-tauri/src/lib.rs'), 'utf8');
+        expect(lib).toMatch(/async fn copy_secret_to_clipboard\(/);
+        expect(lib).toContain('system_clipboard::write_secret_with_clear(text, clear_after_secs)');
+        expect(lib).toMatch(/\n\s*copy_secret_to_clipboard,/);
+        expect(lib).toMatch(/\n\s*track_secret_clipboard,/);
     });
 });
