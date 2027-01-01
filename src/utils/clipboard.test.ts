@@ -101,7 +101,7 @@ describe('clipboard writes', () => {
         const command = withoutComments(lib.slice(start, lib.indexOf('#[tauri::command]', start)));
         expect(command).toContain('spawn_blocking(move || system_clipboard::write_text(text))\n        .await');
         const whole = withoutComments(read('system_clipboard.rs'));
-        expect(whole).not.toMatch(/thread::|\btokio::spawn\(|\.wait\(/);
+        expect(whole).not.toMatch(/thread::(?!sleep\()|\btokio::spawn\(|\.wait\(/);
         // On Linux the running app copies through GTK: a Wayland browser asks
         // for a text format that arboard announces and then refuses.
         expect(whole).toMatch(/if goes_through_gtk\(&text\) && gtk::is_initialized\(\) \{\s*match write_with_gtk\(text\)\?/);
@@ -162,7 +162,7 @@ describe('clipboard writes', () => {
         // Option A: should_clear_from_read never authorizes arboard clear on Unavailable.
         const sfrStart = clip.indexOf('fn should_clear_from_read(');
         const sfrBody = clip.slice(sfrStart, clip.indexOf('\n}', sfrStart) + 2);
-        expect(sfrBody).toContain('ClipboardRead::Text(current) if current == secret');
+        expect(sfrBody).toContain('ClipboardRead::Text(current) if is_copied_secret(secret, current)');
         expect(sfrBody).not.toContain('Unavailable');
 
         // Exit clear reads generation after take via closure, no dynamic {err}.
@@ -181,6 +181,8 @@ describe('clipboard writes', () => {
         for (let i = 0; i < order.length; i++) expect(order[i], `step ${i} present`).toBeGreaterThan(-1);
         for (let i = 1; i < order.length; i++) expect(order[i]).toBeGreaterThan(order[i - 1]);
         expect(exitFn).not.toContain('{err}');
+        expect(exitFn.indexOf('wait_for_copy_in_progress(')).toBeGreaterThan(-1);
+        expect(exitFn.indexOf('wait_for_copy_in_progress(')).toBeLessThan(exitFn.indexOf('run_exit_secret_clear('));
         expect(exitFn).toContain('finish_exit_clear_result(result, notify_secret_clear_failed)');
         const finFn = clip.slice(clip.indexOf('fn finish_exit_clear_result('), clip.indexOf('pub fn clear_pending_secret_on_exit('));
         expect(finFn).toContain('result.is_err()');

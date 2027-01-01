@@ -368,7 +368,7 @@ where
     for poll in 0..=max_attempts {
         let current = read_clipboard();
         match current {
-            ClipboardRead::Text(ref text) if text == secret => {
+            ClipboardRead::Text(ref text) if is_copied_secret(secret, text) => {
                 return clear_arboard()
                     .map(|_| true)
                     .map_err(|_| CLEAR_WRITE_FAILED_MSG.to_string());
@@ -461,7 +461,17 @@ fn should_clear_from_read(secret: &str, read: &ClipboardRead) -> bool {
     if secret.is_empty() {
         return false;
     }
-    matches!(read, ClipboardRead::Text(current) if current == secret)
+    matches!(read, ClipboardRead::Text(current) if is_copied_secret(secret, current))
+}
+
+/// Whether `current` is the copied `secret` as the clipboard hands it back.
+/// Windows and GTK end a text at its first NUL, so a secret holding one (Crypto
+/// Lab can decrypt such text) reads back as the part before it.
+fn is_copied_secret(secret: &str, current: &str) -> bool {
+    current == secret
+        || secret
+            .split_once('\0')
+            .is_some_and(|(readable, _)| !readable.is_empty() && current == readable)
 }
 
 /// Handle an `Unavailable` read for the 30s timer without ever blind-writing
@@ -577,10 +587,14 @@ where
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     write()?;
+    // Every writer holds `op_lock`. The tracked slot changes before the
+    // generation is published: exit may go on without the lock, and must find
+    // this copy.
     let generation = generation_counter
-        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        .load(std::sync::atomic::Ordering::SeqCst)
         .wrapping_add(1);
     update_tracked(generation);
+    generation_counter.store(generation, std::sync::atomic::Ordering::SeqCst);
     Ok(generation)
 }
 
@@ -738,35 +752,59 @@ fn clear_tracked_secret(generation: u64) {
     }
 }
 
+/// Wait on exit for a copy in progress, which is on the clipboard a moment
+/// before its secret is in the slot. The lock comes back with it, so no copy
+/// starts while exit clears. `None` when it did not end within `pauses`: exit
+/// goes on anyway, because a GTK copy needs the main loop, which exit holds.
+fn wait_for_copy_in_progress<S: FnMut()>(
+    op_lock: &std::sync::Mutex<()>,
+    pauses: u32,
+    mut pause: S,
+) -> Option<std::sync::MutexGuard<'_, ()>> {
+    for left in (0..=pauses).rev() {
+        match op_lock.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(err)) => return Some(err.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) if left > 0 => pause(),
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
+    }
+    None
+}
+
 fn run_exit_secret_clear<G, C>(
     slot: &std::sync::Mutex<Option<PendingSecret>>,
     current_generation: G,
-    clear_if_ours: C,
+    mut clear_if_ours: C,
 ) -> Result<bool, String>
 where
     G: Fn() -> u64,
-    C: FnOnce(&str) -> Result<bool, String>,
+    C: FnMut(&str) -> Result<bool, String>,
 {
     // Take the pending entry FIRST, then read the generation AFTER the take.
     // A secret copy that lands between take and generation read has put its
     // newer entry in `slot` with a newer generation: loop once more to take
     // that newest secret entry and clear it. A newer ordinary copy (copyText
     // or cancel) empties `slot` and bumps generation: the re-take sees None
-    // and nothing is cleared. Bounded to 3 passes so exit never spins.
+    // and nothing is cleared. The slot is read again after a check too, because
+    // a newer copy can land while the older one is checked. Bounded to 3 passes
+    // so exit never spins.
+    let mut cleared = false;
     for _ in 0..3 {
         let entry = slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         let Some(entry) = entry else {
-            return Ok(false);
+            return Ok(cleared);
         };
         let generation_now = current_generation();
-        if entry.generation == generation_now && !entry.secret.is_empty() {
-            return clear_if_ours(entry.secret.as_str());
+        // Newer than the published generation: a copy that is just completing.
+        if entry.generation >= generation_now && !entry.secret.is_empty() {
+            cleared |= clear_if_ours(entry.secret.as_str())?;
         }
     }
-    Ok(false)
+    Ok(cleared)
 }
 
 /// On non-GTK exit paths (Windows/macOS or Linux without GTK), `Unavailable`
@@ -790,8 +828,8 @@ fn finish_exit_clear_result(result: Result<bool, String>, notify: impl FnOnce())
 
 /// Best-effort exit-time clear of a still-pending copied secret, for quits that
 /// happen before the 30s timer fires (on Windows/macOS clipboard text survives
-/// process exit). Never touches `CLIPBOARD_OP_LOCK` and never blocks on GTK
-/// main-loop callbacks. Idempotent: the first call takes the pending entry.
+/// process exit). Waits at most 200 ms for a copy in progress and never blocks on
+/// GTK main-loop callbacks. Idempotent: the first call takes the pending entry.
 ///
 /// Linux on the GTK main thread:
 /// 1. `clipboard.clear()` unconditional plus `display.sync()` releases ONLY
@@ -807,6 +845,9 @@ fn finish_exit_clear_result(result: Result<bool, String>, notify: impl FnOnce())
 ///    (static log + user notice), never `{err}` formatting.
 pub fn clear_pending_secret_on_exit() {
     let generation_now = || SECRET_CLEAR_GENERATION.load(std::sync::atomic::Ordering::SeqCst);
+    let _no_copy_meanwhile = wait_for_copy_in_progress(&CLIPBOARD_OP_LOCK, 10, || {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    });
 
     #[cfg(target_os = "linux")]
     if gtk::is_initialized() {
@@ -981,9 +1022,9 @@ mod tests {
         run_cancel_pending_secret_clear, run_exit_secret_clear, run_secret_clear_check,
         run_secret_clear_with_retries, serialized_secret_clear_check,
         serialized_write_with_generation, should_clear_from_read, should_report_unverified_on_exit,
-        ClipboardRead, PendingSecret, CLEAR_FAILURE_NOTICE, CLEAR_UNVERIFIED_MSG,
-        CLEAR_WRITE_FAILED_MSG, DEFAULT_SECRET_CLEAR_SECS, POST_GTK_RELEASE_POLL_INTERVALS,
-        SECRET_CLEAR_GENERATION,
+        wait_for_copy_in_progress, ClipboardRead, PendingSecret, CLEAR_FAILURE_NOTICE,
+        CLEAR_UNVERIFIED_MSG, CLEAR_WRITE_FAILED_MSG, DEFAULT_SECRET_CLEAR_SECS,
+        POST_GTK_RELEASE_POLL_INTERVALS, SECRET_CLEAR_GENERATION,
     };
     use std::cell::{Cell, RefCell};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1007,6 +1048,131 @@ mod tests {
         assert_eq!(normalize_secret_clear_secs(Some(300)), 300);
         assert_eq!(normalize_secret_clear_secs(Some(10_000)), 300);
         assert_eq!(normalize_secret_clear_secs(Some(u64::MAX)), 300);
+    }
+
+    #[test]
+    fn a_secret_read_back_up_to_its_first_nul_is_still_cleared() {
+        // Windows and GTK hand back text only up to the first NUL.
+        let read = ClipboardRead::Text("pw".to_string());
+        assert!(should_clear_from_read("pw\0tail", &read));
+        assert!(should_clear_from_read(
+            "pw\0tail",
+            &ClipboardRead::Text("pw\0tail".to_string())
+        ));
+        for other in ["p", "pw2", "tail", ""] {
+            assert!(!should_clear_from_read(
+                "pw\0tail",
+                &ClipboardRead::Text(other.to_string())
+            ));
+        }
+        // Nothing readable before the NUL: an empty text is not ours to claim.
+        assert!(!should_clear_from_read(
+            "\0tail",
+            &ClipboardRead::Text(String::new())
+        ));
+        let clears = Cell::new(0);
+        assert_eq!(
+            poll_after_gtk_release_and_clear(
+                "pw\0tail",
+                0,
+                || {},
+                || read.clone(),
+                || {
+                    clears.set(clears.get() + 1);
+                    Ok(())
+                },
+            ),
+            Ok(true)
+        );
+        assert_eq!(clears.get(), 1);
+    }
+
+    #[test]
+    fn exit_goes_on_to_a_copy_recorded_while_it_checks_the_older_one() {
+        let pending = |generation, secret: &str| {
+            Some(PendingSecret {
+                generation,
+                secret: zeroize::Zeroizing::new(secret.to_string()),
+            })
+        };
+        let slot = Mutex::new(pending(7, "old"));
+        let checked = RefCell::new(Vec::new());
+        // The clipboard already holds the new copy, whose generation (8) is
+        // recorded in the slot but not published: the counter still says 7.
+        let outcome = run_exit_secret_clear(
+            &slot,
+            || {
+                if checked.borrow().is_empty() {
+                    *slot.lock().unwrap() = pending(8, "new");
+                }
+                7
+            },
+            |secret| {
+                checked.borrow_mut().push(secret.to_string());
+                Ok(secret == "new")
+            },
+        );
+        assert_eq!(*checked.borrow(), ["old", "new"]);
+        assert_eq!(outcome, Ok(true));
+        assert!(slot.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn exit_waits_a_moment_for_a_copy_in_progress() {
+        let op_lock = Mutex::new(());
+        let slot: Mutex<Option<PendingSecret>> = Mutex::new(None);
+        // The copy is on the clipboard and its secret is not in the slot yet.
+        let mut copying = Some(op_lock.lock().unwrap());
+        let waited = wait_for_copy_in_progress(&op_lock, 3, || {
+            *slot.lock().unwrap() = Some(PendingSecret {
+                generation: 8,
+                secret: zeroize::Zeroizing::new("new".to_string()),
+            });
+            copying = None;
+        });
+        assert!(waited.is_some());
+        let cleared = run_exit_secret_clear(&slot, || 8, |secret| Ok(secret == "new"));
+        assert_eq!(cleared, Ok(true));
+        drop(waited);
+
+        // A copy that never ends does not hold the exit.
+        let _copying = op_lock.lock().unwrap();
+        let mut pauses = 0;
+        assert!(wait_for_copy_in_progress(&op_lock, 3, || pauses += 1).is_none());
+        assert_eq!(pauses, 3);
+    }
+
+    #[test]
+    fn exit_clears_a_copy_whose_generation_is_not_published_yet() {
+        let op_lock = Mutex::new(());
+        let generation = AtomicU64::new(7);
+        let slot: Mutex<Option<PendingSecret>> = Mutex::new(None);
+        let cleared = RefCell::new(Vec::new());
+        serialized_write_with_generation(
+            &op_lock,
+            &generation,
+            || Ok(()),
+            |new_generation| {
+                *slot.lock().unwrap() = Some(PendingSecret {
+                    generation: new_generation,
+                    secret: zeroize::Zeroizing::new("new".to_string()),
+                });
+                // The app exits right here, between the two steps of the copy.
+                let outcome = run_exit_secret_clear(
+                    &slot,
+                    || generation.load(Ordering::SeqCst),
+                    |secret| {
+                        cleared.borrow_mut().push(secret.to_string());
+                        Ok(true)
+                    },
+                );
+                assert_eq!(outcome, Ok(true));
+                assert_eq!(generation.load(Ordering::SeqCst), 7);
+            },
+        )
+        .unwrap();
+        assert_eq!(*cleared.borrow(), ["new"]);
+        assert_eq!(generation.load(Ordering::SeqCst), 8);
     }
 
     #[test]
