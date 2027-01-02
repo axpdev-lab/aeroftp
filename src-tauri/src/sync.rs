@@ -13394,6 +13394,7 @@ mod tests {
             format!("{marker} {lost}"),
             format!("Transfer failed: {marker} {lost}"),
             format!("delta hard rejection: {marker} {lost}"),
+            format!("delta batch hard rejection: {marker} {lost}"),
         ] {
             let info = classify_sync_error(&raw, Some("a.bin"));
             assert!(!info.retryable, "{raw}");

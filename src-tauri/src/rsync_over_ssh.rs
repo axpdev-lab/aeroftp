@@ -256,8 +256,8 @@ pub struct RsyncStats {
     /// Crate-private so production UI/API surfaces remain unchanged.
     pub(crate) copy_blocks: u64,
     /// How it is known that an upload over SSH arrived: `"confirmed"` by the
-    /// receiving rsync, or from the `"exit-status"`. The `rsync` program says no
-    /// more than the latter.
+    /// receiving rsync, or from the `"exit-status"`, a 0 without a complaint.
+    /// With the `rsync` program it is always the latter, and the 0 alone.
     pub upload_proof: Option<&'static str>,
     /// Warnings collected during transfer (non-fatal). Empty on a clean run.
     /// `pub(crate)` because entries may contain remote file paths and must

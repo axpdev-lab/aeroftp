@@ -46,10 +46,10 @@
 //! # Concurrency
 //!
 //! Two writers of the same `target` share one temp name. On a local Linux
-//! filesystem the writer locks its temp, and a second one is refused (see
-//! `claim_temp`). Elsewhere no lock is taken, and keeping two writers apart
-//! is up to the caller: AeroFTP reserves the name for its app and its CLI
-//! before it starts a download.
+//! filesystem that can lock, the writer locks its temp, and a second one is
+//! refused (see `claim_temp`). Elsewhere no lock is taken, and keeping two
+//! writers apart is up to the caller: AeroFTP reserves the name for its app
+//! and its CLI before it starts a download.
 //! `write_atomic_chunked` carries a per-instance pid/counter/nanos salt
 //! for that reason; `StreamingAtomicWriter` deliberately does not, so the
 //! orphan cleanup story stays simple.
