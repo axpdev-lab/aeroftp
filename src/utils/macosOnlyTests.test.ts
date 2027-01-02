@@ -19,6 +19,10 @@ const MACOS_ONLY = /^#\[cfg\((?:target_os = "macos"|all\((?:\w+(?: = "\w+")?, )*
 const macosOnlyTests = (path: string, source: string): string[] => {
     const file = path.replace(/\.rs$/, '').split(/[\\/]/).filter((part) => part !== 'mod' && part !== 'lib');
     const lines = source.split(/\r?\n/);
+    const opened = lines.flatMap((line, at) => {
+        const found = /^(\s*)(?:pub(?:\([a-z]+\))? )?mod (\w+) \{$/.exec(line);
+        return found ? [{ at, indent: found[1].length, name: found[2] }] : [];
+    });
     const attributesOf = (at: number) => {
         let first = at;
         while (first > 0 && /^\s*(?:#\[|\/\/|$)/.test(lines[first - 1])) first -= 1;
@@ -30,12 +34,11 @@ const macosOnlyTests = (path: string, source: string): string[] => {
         if (!name || !attributes.some((attribute) => /^#\[(?:tokio::)?test\b/.test(attribute))) return [];
         const modules: string[] = [];
         let indent = line.search(/\S/);
-        for (let above = at - 1; above >= 0 && indent > 0; above -= 1) {
-            const around = /^(\s*)(?:pub(?:\([a-z]+\))? )?mod (\w+) \{$/.exec(lines[above]);
-            if (!around || around[1].length >= indent) continue;
-            indent = around[1].length;
-            modules.unshift(around[2]);
-            attributes.push(...attributesOf(above));
+        for (const around of opened.filter((module) => module.at < at).reverse()) {
+            if (around.indent >= indent) continue;
+            indent = around.indent;
+            modules.unshift(around.name);
+            attributes.push(...attributesOf(around.at));
         }
         return attributes.some((attribute) => MACOS_ONLY.test(attribute)) ? [[...file, ...modules, name].join('::')] : [];
     });
