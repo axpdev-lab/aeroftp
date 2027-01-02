@@ -862,6 +862,37 @@ async fn a_finished_download_keeps_the_copy_it_replaces_once() {
     }
 }
 
+/// A file whose copy cannot be saved in `.aeroversions` is not replaced, and
+/// what proves it came from the server stays good.
+#[tokio::test]
+async fn a_file_whose_version_cannot_be_saved_is_not_replaced() {
+    let mut wrong = Vec::new();
+    for (bulk, handed_back) in DOWNLOAD_PATHS {
+        let case = format!("bulk: {bulk}, handed back: {handed_back}");
+        let local = tempfile::tempdir().unwrap();
+        let mut provider = BulkMemory::new(bulk);
+        let rows = [("docs/a.txt", Some("old")), ("docs/b.txt", None)]
+            .map(|(rel, here)| changed_on_the_server(&provider, local.path(), rel, here));
+        if handed_back {
+            provider.remote().refused = ["a.txt", "b.txt"].map(String::from).into();
+        }
+        std::fs::write(local.path().join(".aeroversions"), b"in the way").unwrap();
+        let (svc, outcomes) = cycle(&mut provider, &config(local.path()), &rows).await;
+        let revoked = svc.revoked_receipts.lock().unwrap().clone();
+        let read = |name: &str| std::fs::read_to_string(local.path().join("docs").join(name)).ok();
+        let now = (read("a.txt"), read("b.txt"));
+        if outcomes != [Ok(SyncAction::Skip), Ok(SyncAction::Download)]
+            || now != (Some("old".into()), Some("from the server".into()))
+            || revoked != ["docs/b.txt".to_string()].into()
+        {
+            wrong.push(format!(
+                "{case}: {outcomes:?}, {now:?}, revoked {revoked:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// A file saved here while the one its download replaces is archived is kept:
 /// the last look at the destination comes after the archive.
 #[tokio::test]
@@ -929,6 +960,10 @@ async fn a_download_that_cannot_take_its_place_keeps_no_copy() {
                 assert_eq!(std::fs::read(folder.join(name)).unwrap(), b"old", "{case}");
             }
             assert_eq!(kept_versions(local.path()).len(), 0, "{case}: {round}");
+            // The move can have reached the files: they prove nothing now.
+            let revoked = svc.revoked_receipts.lock().unwrap().clone();
+            let both = ["docs/a.txt", "docs/b.txt"].map(String::from);
+            assert_eq!(revoked, both.into(), "{case}: {round}");
         }
     }
 }

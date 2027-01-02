@@ -124,7 +124,7 @@ export const APP_KNOWLEDGE: KBSection[] = [
             'two-way', 'backup', 'profile', 'speed mode', 'turbo', 'maniac',
             'scheduler', 'schedule', 'conflict', 'resolution', 'bandwidth',
             'compare', 'checksum', 'journal', 'resume', 'verify', 'delta',
-            'template', 'rollback', 'snapshot', 'multi-path', 'plan',
+            'template', 'rollback', 'snapshot', 'plan',
             'update', 'canary', 'versioned backup', 'local mirror',
         ],
         compact: 'AeroSync: compare two folders (local or remote), then run a preset (Mirror, Backup, Update, Two-way) from the Plan tab, with speed modes, verification, canary runs, versioned backup and templates. Two local folders also get the Local mirror tab.',
@@ -143,7 +143,7 @@ Other Plan controls: direction, speed mode, verification after each transfer, ca
 
 **Speed modes**: Normal, Fast, Turbo, Extreme set the retry policy; from Fast up, changed files are sent as deltas where the server supports it (SFTP with rsync). Files transfer one at a time in every mode. Maniac (Cyber theme only) turns off the journal and the per-file verification, ignores bandwidth limits and retries a failed file only twice; downloaded files are verified after the run.
 
-**Tools in the AeroSync window**: templates (export and import .aerosync files and .aeroftp-script scripts for aeroftp-cli), multi-path pairs, rollback snapshots, journal history (an interrupted run can be resumed), and the scheduler.`,
+**Tools in the AeroSync window**: templates (export and import .aerosync files and .aeroftp-script scripts for aeroftp-cli), rollback snapshots, and journal history (an interrupted run can be resumed). AeroSync runs when the user starts it. The Sync Scheduler (interval, hours and days) belongs to AeroCloud: it is in the AeroCloud panel and in Settings > AeroCloud.`,
     },
 
     // 5: AeroVault

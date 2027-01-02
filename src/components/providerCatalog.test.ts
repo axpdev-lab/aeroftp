@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
+import { PROVIDER_ID_TO_GUIDE } from '../providers/docsLinks';
 import { describe, it, expect } from 'vitest';
 import { existsSync } from 'node:fs';
 import { resolve } from 'node:path';
@@ -427,6 +428,17 @@ describe('README grid logos on light and dark themes', () => {
                 if (file) expect(existsSync(resolve(gridDir, file)), `${tile.logoId}: ${file} is missing`).toBe(true);
             }
         }
+    });
+
+    it('links the page a provider publishes about AeroFTP beside its name', () => {
+        const html = buildProviderGridHtml();
+        for (const [id, url] of Object.entries(PROVIDER_ID_TO_GUIDE)) {
+            const tile = PROVIDER_GRID.find(t => t.logoId === id);
+            expect(tile, `${id} has a guide but no tile`).toBeDefined();
+            const row = html.split('\n').find(line => line.includes(`/${tile!.docsPath}"`));
+            expect(row).toContain(`<a href="${url}"`);
+        }
+        expect(html.match(/>guide<\/a>/g)).toHaveLength(Object.keys(PROVIDER_ID_TO_GUIDE).length);
     });
 
     it('a tile with a theme variant is served through <picture>, light file as the fallback', () => {
