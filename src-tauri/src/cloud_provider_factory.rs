@@ -2828,6 +2828,118 @@ mod tests {
         assert!(!reopened.owns(target("/home/bob", "bob").connection(), "/data"));
     }
 
+    /// The folder opened can leave the identity of a history only where
+    /// something else says whose files they are: otherwise two accounts used in
+    /// one profile share a history, and a compare plans deletions from it.
+    #[test]
+    fn a_type_read_from_any_folder_names_its_account() {
+        // Every type, from the message of a name that is none of them.
+        let all = serde_json::from_str::<ProviderType>("\"none\"")
+            .unwrap_err()
+            .to_string();
+        let all: Vec<ProviderType> = all
+            .split('`')
+            .skip(3)
+            .step_by(2)
+            .map(|name| serde_json::from_value(name.into()).unwrap())
+            .collect();
+        assert!(all.contains(&ProviderType::Ftp) && all.contains(&ProviderType::Local));
+        // The types whose connection reports the account; the others name it in
+        // the settings the identity reads.
+        let reporting = [
+            (ProviderType::Proton, include_str!("providers/proton.rs")),
+            (
+                ProviderType::Proton,
+                include_str!("providers/proton_native/provider.rs"),
+            ),
+            (
+                ProviderType::Internxt,
+                include_str!("providers/internxt.rs"),
+            ),
+            (
+                ProviderType::Jottacloud,
+                include_str!("providers/jottacloud.rs"),
+            ),
+            (ProviderType::FileLu, include_str!("providers/filelu.rs")),
+            (ProviderType::Koofr, include_str!("providers/koofr.rs")),
+            (
+                ProviderType::OpenDrive,
+                include_str!("providers/opendrive.rs"),
+            ),
+            (
+                ProviderType::YandexDisk,
+                include_str!("providers/yandex_disk.rs"),
+            ),
+            (
+                ProviderType::GitHub,
+                include_str!("providers/github/mod.rs"),
+            ),
+            (
+                ProviderType::GitLab,
+                include_str!("providers/gitlab/mod.rs"),
+            ),
+            (ProviderType::Swift, include_str!("providers/swift.rs")),
+            (ProviderType::Immich, include_str!("providers/immich.rs")),
+            (ProviderType::Twake, include_str!("providers/twake.rs")),
+            (
+                ProviderType::ImageKit,
+                include_str!("providers/imagekit.rs"),
+            ),
+            (
+                ProviderType::Cloudinary,
+                include_str!("providers/cloudinary.rs"),
+            ),
+            (ProviderType::Dosya, include_str!("providers/dosya.rs")),
+        ];
+        let one_history = |provider_type, named: bool, account: Option<&str>| {
+            let target = |folder: &str| {
+                let mut extra = HashMap::new();
+                if named {
+                    extra.insert("public_key".to_string(), "key".to_string());
+                    extra.insert("drive_id".to_string(), "7".to_string());
+                }
+                if named && provider_type == ProviderType::Peer {
+                    extra.insert("peer_namespace".to_string(), "drive".to_string());
+                }
+                let config = ProviderConfig {
+                    name: "server".into(),
+                    provider_type,
+                    host: "files.example".into(),
+                    port: None,
+                    username: named.then(|| "alice".into()),
+                    password: None,
+                    initial_path: Some(folder.into()),
+                    extra,
+                };
+                let none = serde_json::Value::Null;
+                gui_sync_target(Some(&config), provider_type, account, None, &none).unwrap()
+            };
+            target("/one").identity_for("/docs") == target("/two").identity_for("/docs")
+        };
+        for provider in all {
+            assert!(!one_history(provider, false, None), "{provider}");
+            if crate::sync::opened_folder(provider) == crate::sync::OpenedFolder::Root {
+                assert!(!one_history(provider, true, Some("acct")), "{provider}");
+                continue;
+            }
+            assert!(one_history(provider, true, Some("acct")), "{provider}");
+            let sources: Vec<&str> = reporting
+                .iter()
+                .filter(|(kind, _)| *kind == provider)
+                .map(|(_, source)| *source)
+                .collect();
+            let reports = !sources.is_empty()
+                && sources.iter().all(|source| {
+                    source.contains("fn sync_namespace_identity(&self)")
+                        || source.contains("fn account_email(&self)")
+                });
+            assert!(
+                one_history(provider, true, None) || reports,
+                "{provider}: nothing names its account, so its `OpenedFolder` is `Root`"
+            );
+        }
+    }
+
     /// Another bucket, endpoint or region is never the same target, whatever
     /// folder either connection opened.
     #[test]

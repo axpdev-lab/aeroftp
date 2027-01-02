@@ -40,7 +40,6 @@ pub(crate) fn opened_folder(provider: ProviderType) -> OpenedFolder {
         | ProviderType::Internxt
         | ProviderType::KDrive
         | ProviderType::Jottacloud
-        | ProviderType::DrimeCloud
         | ProviderType::FileLu
         | ProviderType::Koofr
         | ProviderType::OpenDrive
@@ -58,6 +57,8 @@ pub(crate) fn opened_folder(provider: ProviderType) -> OpenedFolder {
         | ProviderType::Peer => OpenedFolder::Start,
         ProviderType::S3 => OpenedFolder::StartAndTop,
         ProviderType::WebDav => OpenedFolder::Root,
+        // Nothing it reports or is configured with tells two accounts apart.
+        ProviderType::DrimeCloud => OpenedFolder::Root,
         // Connected with no start folder, or never the target of a GUI sync.
         ProviderType::GoogleDrive
         | ProviderType::GooglePhotos
@@ -119,6 +120,10 @@ impl SyncTarget {
             OpenedFolder::StartAndTop => true,
             OpenedFolder::Root => return connection.as_str().into(),
         };
+        // Without the folder, two accounts that nothing names would be one.
+        if !names_an_account(&value) {
+            return connection.as_str().into();
+        }
         let Some(root) = value.get_mut("root") else {
             return connection.as_str().into();
         };
@@ -225,6 +230,21 @@ impl AnyFolder {
         value["root"] = folder;
         target_id(value) == recorded
     }
+}
+
+/// Whether a connection says whose files it reads: by its login, by the account
+/// its provider reports, which can be missing on one connection, or by the
+/// setting that stands for one (Azure's storage account, AeroShare's drive).
+fn names_an_account(value: &Value) -> bool {
+    let options = &value["options"];
+    [
+        &value["principal"],
+        &value["account"],
+        &options["account_name"],
+        &options["peer_namespace"],
+    ]
+    .into_iter()
+    .any(|name| name.as_str().is_some_and(|name| !name.trim().is_empty()))
 }
 
 /// Whether `path` names the same folder whatever folder was opened. Not a path
@@ -377,6 +397,39 @@ mod tests {
             let recorded = old(provider, Some(&inside));
             assert!(!owned(&opened(provider, None, ""), &recorded, remote));
         }
+    }
+
+    /// Two accounts used one after the other in a profile are told apart by
+    /// nothing but their start folders when no account is named.
+    #[test]
+    fn a_connection_that_names_no_account_is_compared_exactly() {
+        let with = |key: &str, name: Value, root: &str| {
+            let mut value = value(SFTP, Some(root));
+            value["principal"] = Value::Null;
+            match key {
+                "principal" | "account" => value[key] = name,
+                option => value["options"][option] = name,
+            }
+            SyncTarget::of_connection(value, SFTP, vec!["/one".to_owned()])
+        };
+        for key in ["principal", "account", "account_name", "peer_namespace"] {
+            for name in [Value::Null, json!(""), json!(" ")] {
+                let one = with(key, name.clone(), "/one");
+                let two = with(key, name, "/two");
+                assert_eq!(two.identity_for("/docs"), two.connection(), "{key}");
+                assert!(!two.owns(&one.identity_for("/docs"), "/docs"), "{key}");
+                let inside = with(key, Value::Null, "/docs/2026");
+                let entries = [("2026", true)].into_iter();
+                assert!(!two.owns_from_inside(inside.connection(), "/docs", entries));
+            }
+            let one = with(key, json!("alice"), "/one");
+            let two = with(key, json!("alice"), "/two");
+            assert!(two.owns(&one.identity_for("/docs"), "/docs"), "{key}");
+        }
+        // Another option names a place in the account, not the account.
+        let one = with("bucket", json!("b"), "/one");
+        let two = with("bucket", json!("b"), "/two");
+        assert!(!two.owns(&one.identity_for("/docs"), "/docs"));
     }
 
     #[test]

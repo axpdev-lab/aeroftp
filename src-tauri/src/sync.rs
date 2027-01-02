@@ -18098,12 +18098,19 @@ mod profile_history_tests {
             let dav = crate::providers::ProviderType::WebDav;
             target(dav, "https://files.example", "alice", folder)
         };
+        // Two accounts one after the other in a profile, when the provider
+        // names none or the connection could not read its name.
+        let nameless = |provider_type, folder| target(provider_type, "", "", Some(folder));
+        let drime = crate::providers::ProviderType::DrimeCloud;
+        let filelu = crate::providers::ProviderType::FileLu;
         for (old, now) in [
             (alice(Some("/tab")), alice(None)),
             (alice(Some("/docs/2025")), alice(None)),
             (target(sftp, "other.example", "alice", None), alice(None)),
             (target(sftp, "files.example", "bob", Some("/")), alice(None)),
             (dav(Some("/")), dav(None)),
+            (nameless(drime, "/one"), nameless(drime, "/two")),
+            (nameless(filelu, "/one"), nameless(filelu, "/two")),
         ] {
             saved_as(&old);
             assert_eq!(plan(&now), SyncAction::Upload);
