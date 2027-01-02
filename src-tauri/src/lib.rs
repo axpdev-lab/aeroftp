@@ -31166,11 +31166,7 @@ const WATCHER_CHANNEL_CAPACITY: usize = 1024;
 /// scan. The id keys the pair in the scheduler
 /// ([`cloud_scan_schedule::pair_key`]), as the connect then keys it.
 fn enabled_cloud_configs() -> Vec<cloud_config::CloudConfig> {
-    configs_of(with_saved_profiles(|| {
-        let mut pairs = saved_cloud_configs();
-        pairs.retain(|(_, config)| config.enabled);
-        pairs
-    }))
+    configs_of(with_saved_profiles(saved_enabled_cloud_configs))
 }
 
 /// A pair as a sync config, with its id. `None`: the main configuration.
@@ -31214,10 +31210,10 @@ fn with_saved_profiles(saved: fn() -> Vec<SavedCloudConfig>) -> Vec<SavedCloudCo
 
 /// The pairs that are on, or the main configuration without any, as they are
 /// saved: the vault and the scan ledger are not read.
-pub(crate) fn saved_enabled_cloud_configs() -> Vec<cloud_config::CloudConfig> {
-    let mut configs = configs_of(saved_cloud_configs());
-    configs.retain(|config| config.enabled);
-    configs
+fn saved_enabled_cloud_configs() -> Vec<SavedCloudConfig> {
+    let mut pairs = saved_cloud_configs();
+    pairs.retain(|(_, config)| config.enabled);
+    pairs
 }
 
 /// The same, with the pairs that are off.
@@ -35371,7 +35367,7 @@ mod background_sync_quit_guard_tests {
                 configs.into_iter().map(of).collect()
             };
             assert_eq!(
-                folders(saved_enabled_cloud_configs()),
+                folders(configs_of(saved_enabled_cloud_configs())),
                 [std::path::PathBuf::from("/a")]
             );
             let pairs = saved_cloud_configs();
