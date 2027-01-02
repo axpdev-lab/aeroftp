@@ -10780,17 +10780,15 @@ impl MovePreparation {
             .tempdir_in(parent)
             .map_err(|e| format!("Failed to prepare the move to {}: {}", to.display(), e))?;
         // The ACL entries a macOS folder inherits are evaluated before its
-        // mode: they are removed while the folder is empty, as for a stage.
+        // mode: it is made again without them, as for a stage.
         #[cfg(target_os = "macos")]
-        std::fs::File::open(dir.path())
-            .and_then(|folder| crate::macos_acl::clear(&folder))
-            .map_err(|e| {
-                format!(
-                    "Failed to prepare the move to {}: the folder could not be kept private: {}",
-                    to.display(),
-                    e
-                )
-            })?;
+        macos_acl::create_folder_again(dir.path()).map_err(|e| {
+            format!(
+                "Failed to prepare the move to {}: the folder could not be kept private: {}",
+                to.display(),
+                e
+            )
+        })?;
         Ok(Self { dir, name })
     }
 
@@ -12275,6 +12273,12 @@ mod macos_acl {
     const ACL_NEXT_ENTRY: libc::c_int = -1;
     /// `ACL_ENTRY_INHERITED` of `acl_flag_t`.
     const ACL_ENTRY_INHERITED: libc::c_int = 1 << 4;
+    /// `ACL_FLAG_NO_INHERIT` of `acl_flag_t`.
+    const ACL_FLAG_NO_INHERIT: libc::c_int = 1 << 17;
+    type FilesecT = *mut libc::c_void;
+    /// `FILESEC_MODE` and `FILESEC_ACL` of `filesec_property_t` (`<sys/fcntl.h>`).
+    const FILESEC_MODE: libc::c_int = 4;
+    const FILESEC_ACL: libc::c_int = 5;
 
     extern "C" {
         fn acl_init(count: libc::c_int) -> AclT;
@@ -12283,10 +12287,24 @@ mod macos_acl {
         fn acl_get_entry(acl: AclT, entry_id: libc::c_int, entry: *mut AclEntryT) -> libc::c_int;
         fn acl_get_flagset_np(object: *mut libc::c_void, flags: *mut AclFlagsetT) -> libc::c_int;
         fn acl_get_flag_np(flags: AclFlagsetT, flag: libc::c_int) -> libc::c_int;
+        fn acl_add_flag_np(flags: AclFlagsetT, flag: libc::c_int) -> libc::c_int;
         fn acl_create_entry(acl: *mut AclT, entry: *mut AclEntryT) -> libc::c_int;
         fn acl_copy_entry(dest: AclEntryT, src: AclEntryT) -> libc::c_int;
         fn acl_to_text(acl: AclT, len: *mut libc::ssize_t) -> *mut libc::c_char;
         fn acl_free(object: *mut libc::c_void) -> libc::c_int;
+        fn filesec_init() -> FilesecT;
+        fn filesec_free(security: FilesecT);
+        fn filesec_set_property(
+            security: FilesecT,
+            property: libc::c_int,
+            value: *const libc::c_void,
+        ) -> libc::c_int;
+        fn openx_np(
+            path: *const libc::c_char,
+            flags: libc::c_int,
+            security: FilesecT,
+        ) -> libc::c_int;
+        fn mkdirx_np(path: *const libc::c_char, security: FilesecT) -> libc::c_int;
     }
 
     /// An ACL this process holds, freed when dropped.
@@ -12326,6 +12344,13 @@ mod macos_acl {
         if read(file)?.is_none() {
             return Ok(());
         }
+        #[cfg(test)]
+        {
+            CLEARED.with(|cleared| cleared.set(cleared.get() + 1));
+            if CLEAR_FAILS.with(std::cell::Cell::get) {
+                return Err(std::io::Error::other("an entry stayed (test)"));
+            }
+        }
         // SAFETY: a new, empty ACL, freed by `Acl`.
         let empty = unsafe { acl_init(1) };
         if empty.is_null() {
@@ -12340,6 +12365,147 @@ mod macos_acl {
             return Err(std::io::Error::other("an entry is still there"));
         }
         Ok(())
+    }
+
+    /// What `openx_np` and `mkdirx_np` create with: `mode`, and an empty ACL
+    /// that refuses the entries of the folder, so that nobody else has access
+    /// at any moment. Entries removed after the creation are too late: who
+    /// opened the file in between goes on reading, and who made a file in the
+    /// folder in between keeps it there.
+    struct Alone(FilesecT);
+
+    impl Alone {
+        fn with_mode(mode: libc::mode_t) -> std::io::Result<Self> {
+            let failed = std::io::Error::last_os_error;
+            // SAFETY: a new, empty ACL, freed by `Acl`.
+            let empty = unsafe { acl_init(1) };
+            if empty.is_null() {
+                return Err(failed());
+            }
+            let empty = Acl(empty);
+            let mut flags: AclFlagsetT = std::ptr::null_mut();
+            // SAFETY: a live ACL, whose own flags are asked for.
+            if unsafe { acl_get_flagset_np(empty.0, &mut flags) } != 0
+                || unsafe { acl_add_flag_np(flags, ACL_FLAG_NO_INHERIT) } != 0
+            {
+                return Err(failed());
+            }
+            // SAFETY: freed by `Alone`.
+            let security = unsafe { filesec_init() };
+            if security.is_null() {
+                return Err(failed());
+            }
+            let security = Self(security);
+            // SAFETY: each value is of its property's type, and is copied.
+            if unsafe {
+                filesec_set_property(security.0, FILESEC_MODE, std::ptr::from_ref(&mode).cast())
+            } != 0
+                || unsafe {
+                    filesec_set_property(
+                        security.0,
+                        FILESEC_ACL,
+                        std::ptr::from_ref(&empty.0).cast(),
+                    )
+                } != 0
+            {
+                return Err(failed());
+            }
+            Ok(security)
+        }
+    }
+
+    impl Drop for Alone {
+        fn drop(&mut self) {
+            // SAFETY: what `filesec_init` returned, freed once.
+            unsafe { filesec_free(self.0) };
+        }
+    }
+
+    /// What `create`, a creation with an ACL, returned: `None` where the disk
+    /// takes none (`EINVAL` from FAT, exFAT and NFS). A server may answer that
+    /// it is not permitted instead; where nothing can be created, the ordinary
+    /// creation says so again.
+    fn created(mut create: impl FnMut() -> libc::c_int) -> std::io::Result<Option<libc::c_int>> {
+        #[cfg(test)]
+        if TAKES_NO_ACL.with(std::cell::Cell::get) {
+            return Ok(None);
+        }
+        loop {
+            let made = create();
+            if made >= 0 {
+                return Ok(Some(made));
+            }
+            let error = std::io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(libc::EINTR) => {}
+                Some(
+                    libc::EINVAL
+                    | libc::ENOTSUP
+                    | libc::EOPNOTSUPP
+                    | libc::ENOSYS
+                    | libc::EPERM
+                    | libc::EACCES,
+                ) => return Ok(None),
+                _ => return Err(error),
+            }
+        }
+    }
+
+    fn c_path(path: &std::path::Path) -> std::io::Result<std::ffi::CString> {
+        use std::os::unix::ffi::OsStrExt;
+        Ok(std::ffi::CString::new(path.as_os_str().as_bytes())?)
+    }
+
+    /// Create the file `path`, new, to write, and this account's alone from
+    /// its creation ([`Alone`]). A disk that takes no ACL hands none down: the
+    /// file is created with its mode, and read to have no entry. One that
+    /// cannot be removed is an error, and the empty file goes.
+    pub(super) fn create_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+        let (name, alone) = (c_path(path)?, Alone::with_mode(0o600)?);
+        let flags = libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_CLOEXEC;
+        // SAFETY: a live path and a live `filesec_t`.
+        if let Some(made) = created(|| unsafe { openx_np(name.as_ptr(), flags, alone.0) })? {
+            // SAFETY: a new descriptor nothing else owns.
+            return Ok(unsafe { std::fs::File::from_raw_fd(made) });
+        }
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        if let Err(e) = clear(&file) {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            return Err(e);
+        }
+        Ok(file)
+    }
+
+    /// [`create_file`] for a folder, 0700: nothing another account made is in
+    /// it, and what is made in it inherits nothing.
+    pub(super) fn create_folder(path: &std::path::Path) -> std::io::Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+        let (name, alone) = (c_path(path)?, Alone::with_mode(0o700)?);
+        // SAFETY: a live path and a live `filesec_t`.
+        if created(|| unsafe { mkdirx_np(name.as_ptr(), alone.0) })?.is_some() {
+            return Ok(());
+        }
+        std::fs::DirBuilder::new().mode(0o700).create(path)?;
+        if let Err(e) = std::fs::File::open(path).and_then(|folder| clear(&folder)) {
+            let _ = std::fs::remove_dir(path);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Make the new, empty folder `path` again with [`create_folder`], under
+    /// the name `tempfile` found for it: it has no way to create one with an
+    /// ACL. A folder that holds something already is not removed: an error.
+    pub(super) fn create_folder_again(path: &std::path::Path) -> std::io::Result<()> {
+        std::fs::remove_dir(path)?;
+        create_folder(path)
     }
 
     /// The entries of `from` that were inherited (`inherited`) or that are
@@ -12486,19 +12652,14 @@ mod macos_acl {
     }
 
     /// A folder next to a copy's destination that only this account can
-    /// enter, ready before the copy's temporary exists. Opening a file
-    /// inside it is checked at lookup against the folder's ACL and mode as
-    /// they are then: the entries it inherited at its creation are removed
-    /// (read back) while it is still empty, so a descriptor opened on the
-    /// folder before reaches nothing. Removed, with what is left in it, when
-    /// dropped.
+    /// enter from its creation ([`create_folder`]), ready before the copy's
+    /// temporary exists. Removed, with what is left in it, when dropped.
     pub(super) struct PrivateFolder(std::path::PathBuf);
 
     impl PrivateFolder {
         pub(super) fn create(to: &std::path::Path) -> std::io::Result<Self> {
-            use std::os::unix::fs::DirBuilderExt;
             let path = super::local_copy_temp(to);
-            std::fs::DirBuilder::new().mode(0o700).create(&path)?;
+            create_folder(&path)?;
             let folder = Self(path);
             #[cfg(test)]
             if FOLDER_CLEAR_FAILS.with(std::cell::Cell::get) {
@@ -12506,7 +12667,6 @@ mod macos_acl {
                     "the folder's access list stayed (test)",
                 ));
             }
-            clear(&std::fs::File::open(&folder.0)?)?;
             #[cfg(test)]
             FOLDER_MADE.with(|hook| {
                 if let Some(hook) = hook.borrow_mut().as_mut() {
@@ -12538,8 +12698,16 @@ mod macos_acl {
         /// made in it.
         pub(super) static FOLDER_MADE: std::cell::RefCell<Option<FolderHook>> =
             const { std::cell::RefCell::new(None) };
-        /// [`clear`] fails on a private folder.
+        /// A private folder cannot be kept private.
         pub(super) static FOLDER_CLEAR_FAILS: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+        /// How often [`clear`] found an entry: others had access until then.
+        pub(crate) static CLEARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        /// [`clear`] cannot remove the entries it finds.
+        pub(crate) static CLEAR_FAILS: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
+        /// Every disk answers as one that takes no ACL ([`created`]).
+        pub(crate) static TAKES_NO_ACL: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
         /// [`copy_from`] sets nothing, as an `acl_set_fd_np` that does not
         /// take: its read-back must refuse the copy.
@@ -13144,8 +13312,8 @@ fn is_no_hard_link_error(e: &std::io::Error) -> bool {
 
 /// A new private folder in `parent` for what a move sets aside there: 0700
 /// from its creation and, on macOS, without the ACL entries it inherits,
-/// which are evaluated before the mode (removed while it is empty, and the
-/// folder refused when they cannot be), so an entry set aside is never
+/// which are evaluated before the mode ([`macos_acl::create_folder_again`],
+/// and no folder when that fails), so an entry set aside is never
 /// reachable by an account its own folder kept out. It is not removed on
 /// drop: its user removes it with `remove_dir`, once it is empty.
 fn private_folder_beside(parent: &std::path::Path) -> std::io::Result<PathBuf> {
@@ -13156,13 +13324,10 @@ fn private_folder_beside(parent: &std::path::Path) -> std::io::Result<PathBuf> {
         use std::os::unix::fs::PermissionsExt;
         builder.permissions(std::fs::Permissions::from_mode(0o700));
     }
-    let folder = builder.tempdir_in(parent)?.keep();
+    let folder = builder.tempdir_in(parent)?;
     #[cfg(target_os = "macos")]
-    if let Err(e) = std::fs::File::open(&folder).and_then(|open| crate::macos_acl::clear(&open)) {
-        let _ = std::fs::remove_dir(&folder);
-        return Err(e);
-    }
-    Ok(folder)
+    macos_acl::create_folder_again(folder.path())?;
+    Ok(folder.keep())
 }
 
 /// The record of an entry a move sets aside at `aside` in its private folder

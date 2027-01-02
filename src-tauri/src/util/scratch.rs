@@ -57,9 +57,9 @@ pub fn private_dir(prefix: &str, parent: &Path) -> std::io::Result<tempfile::Tem
     }
     let dir = builder.tempdir_in(parent)?;
     // The entries a macOS folder inherits are asked before its permissions, and
-    // what is made in it would inherit them in turn.
+    // what is made in it would inherit them in turn: it is made without them.
     #[cfg(target_os = "macos")]
-    crate::macos_acl::clear(&std::fs::File::open(dir.path())?)?;
+    crate::macos_acl::create_folder_again(dir.path())?;
     Ok(dir)
 }
 

@@ -18,14 +18,15 @@
 //! download.
 //!
 //! On macOS an entry of the access list a file inherits from its folder is asked
-//! before the permissions, so 0600 does not stop it. A temporary loses those
-//! entries before its first byte, and the finished file gets the ones a new file
-//! there inherits, with the permissions.
+//! before the permissions, so 0600 does not stop it. A temporary is created
+//! without those entries, and the finished file gets the ones a new file there
+//! inherits, with the permissions.
 //!
 //! A disk that keeps no Unix permissions (FAT, exFAT, many CIFS mounts) gives
-//! every file the same ones, and may refuse to change them. Nothing here fails
-//! a download: what cannot be changed stays as it is. On Windows there is
-//! nothing to do, and nothing is done.
+//! every file the same ones, and may refuse to change them. That fails no
+//! download: what cannot be changed stays as it is. Only a new macOS temporary
+//! that keeps an entry of its folder's list does, before its first byte. On
+//! Windows there is nothing to do, and nothing is done.
 
 use std::fs::{File, OpenOptions};
 use std::path::Path;
@@ -35,13 +36,18 @@ const OWNER_ONLY: u32 = 0o600;
 
 /// Create a temporary at `path`: new, to write, and its owner's alone.
 pub(crate) fn create(path: &Path) -> std::io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, OWNER_ONLY);
-    let file = options.open(path)?;
-    withhold_inherited_access(&file);
-    Ok(file)
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos_acl::create_file(path)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, OWNER_ONLY);
+        options.open(path)
+    }
 }
 
 /// [`create`] off the async runtime.
@@ -53,23 +59,19 @@ pub(crate) async fn create_off_runtime(path: &Path) -> std::io::Result<tokio::fs
         .map(tokio::fs::File::from_std)
 }
 
-/// Take away the access a file has from its folder's access list (macOS).
-fn withhold_inherited_access(file: &File) {
-    #[cfg(target_os = "macos")]
-    if let Err(e) = crate::macos_acl::clear(file) {
-        tracing::warn!("a download's temporary keeps its folder's access list: {e}");
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = file;
-}
-
-/// Take the access of other users away from a temporary found on the disk.
+/// Take the access of other users away from a temporary found on the disk. Who
+/// opened it before, while an earlier version wrote it, keeps what it holds.
 pub(crate) fn restrict(file: &File) {
     #[cfg(unix)]
     if let Err(e) = set_mode(file, OWNER_ONLY) {
         tracing::debug!("a download's temporary keeps its permissions: {e}");
     }
-    withhold_inherited_access(file);
+    #[cfg(target_os = "macos")]
+    if let Err(e) = crate::macos_acl::clear(file) {
+        tracing::warn!("a download's temporary keeps its folder's access list: {e}");
+    }
+    #[cfg(not(unix))]
+    let _ = file;
 }
 
 /// Give the finished temporary `file`, at `temp`, the permissions of a new file
@@ -454,6 +456,67 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(access(&target), inherited, "an external tool");
+    }
+
+    /// CodeRabbit on #1852: a temporary had the access its folder hands down until
+    /// it was removed, and who opened it in between read the whole download. None
+    /// of them has any to remove, and a folder that already holds something, as
+    /// one another account could enter would, is refused.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn what_is_private_on_macos_is_so_from_its_creation() {
+        use crate::macos_acl::{create_folder_again, CLEARED, CLEAR_FAILS, TAKES_NO_ACL};
+        let dir = tempfile::tempdir().unwrap();
+        let granted = std::process::Command::new("/bin/chmod")
+            .args([
+                "+a",
+                "user:nobody allow read,list,file_inherit,directory_inherit",
+            ])
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        assert!(granted.status.success(), "{granted:?}");
+        let open_to_others = |path: &Path| {
+            let file = std::fs::File::open(path).unwrap();
+            crate::macos_acl::read(&file).unwrap().is_some()
+        };
+        let plain = dir.path().join("plain");
+        std::fs::write(&plain, b"").unwrap();
+        assert!(open_to_others(&plain), "setup");
+
+        let temp = dir.path().join("temp");
+        drop(super::create(&temp).unwrap());
+        assert!(!open_to_others(&temp) && mode(&temp) == 0o600, "a file");
+        let again = super::create(&temp).unwrap_err();
+        assert_eq!(again.kind(), std::io::ErrorKind::AlreadyExists);
+        let private = crate::util::scratch::private_dir("p-", dir.path()).unwrap();
+        let copy = crate::macos_acl::PrivateFolder::create(&plain).unwrap();
+        let moved = crate::MovePreparation::beside(&plain).unwrap();
+        let aside = crate::private_folder_beside(dir.path()).unwrap();
+        for folder in [private.path(), copy.path(), moved.dir.path(), &aside] {
+            assert!(!open_to_others(folder), "{}", folder.display());
+            assert_eq!(mode(folder), 0o700, "{}", folder.display());
+        }
+        assert_eq!(CLEARED.get(), 0, "others had access until it was removed");
+
+        let held = aside.join("planted");
+        std::fs::write(&held, b"").unwrap();
+        create_folder_again(&aside).unwrap_err();
+        assert!(held.exists());
+
+        // A disk that takes no access list: created as any file, then checked.
+        TAKES_NO_ACL.set(true);
+        let temp = dir.path().join("checked");
+        drop(super::create(&temp).unwrap());
+        assert!(!open_to_others(&temp) && mode(&temp) == 0o600);
+        assert_eq!(CLEARED.get(), 1);
+        CLEAR_FAILS.set(true);
+        let (temp, folder) = (dir.path().join("refused"), dir.path().join("folder"));
+        super::create(&temp).unwrap_err();
+        crate::macos_acl::create_folder(&folder).unwrap_err();
+        TAKES_NO_ACL.set(false);
+        CLEAR_FAILS.set(false);
+        assert!(!temp.exists() && !folder.exists(), "left behind");
     }
 
     /// A disk that refuses a change of permissions resumes its parts as before:
