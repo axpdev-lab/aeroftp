@@ -3,7 +3,7 @@
 
 // AeroCloud Pairs Store (Q1 separate from AeroSync)
 // cloud_pairs.json + CloudPairsConfig + CloudPathPair
-// Never reuses MultiPathConfig / PathPair / multi_path.json (owned by AeroSync).
+// Never reuses multi_path.json (pairs saved by AeroSync).
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};

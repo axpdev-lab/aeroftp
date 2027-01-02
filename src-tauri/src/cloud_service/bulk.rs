@@ -491,9 +491,6 @@ impl CloudService {
                 bulk_item(&staged.to_string_lossy(), &entry.remote_path, entry.size)
             })
             .collect();
-        for (index, _) in members {
-            self.revoke_cloud_receipt(&comparisons[*index]);
-        }
         let outcomes = match provider.download_bulk(&items, None).await {
             Ok(outcomes) if outcomes.len() == items.len() => outcomes,
             _ => items

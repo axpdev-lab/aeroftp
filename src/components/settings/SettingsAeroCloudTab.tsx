@@ -425,7 +425,8 @@ export const SettingsAeroCloudTab: React.FC<SettingsAeroCloudTabProps> = ({
 
       {/* Sync Scheduler */}
       <div className="pt-3 border-t border-gray-200 dark:border-gray-700">
-        <SyncScheduler disabled={!config.enabled || isPaused} />
+        {/* Editable with AeroCloud off or paused too: the next setup starts with this schedule. */}
+        <SyncScheduler />
       </div>
 
       {/* Watcher Status */}
