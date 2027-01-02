@@ -1068,6 +1068,15 @@ const LIST_BUCKETS_SCOPE_HINT: &str =
     ". If these credentials are limited to specific buckets, they cannot list the buckets of \
      the account: type the bucket name instead of using Fetch";
 
+/// Appended to a `FileTooLarge` on Supabase Storage, which sets a file size cap
+/// at project level and another on each bucket (no figure: it is configurable).
+const SUPABASE_FILE_SIZE_LIMIT_HINT: &str =
+    ". On Supabase Storage the limit is the project file size limit in Storage settings or the \
+     bucket's own file size limit";
+
+/// The key Supabase stores for a folder marker `x/` instead of `x/` itself.
+const SUPABASE_FOLDER_PLACEHOLDER: &str = ".emptyFolderPlaceholder";
+
 /// Whether a ListBuckets answer is the `AccessDenied` a bucket-scoped key gets.
 /// Only 403 with that code: a bad signature or an unknown key has its own
 /// code (`SignatureDoesNotMatch`, `InvalidAccessKeyId`) and is a real
@@ -1336,6 +1345,9 @@ pub struct S3Provider {
     /// Makes a loopback test double answer to the FileLu detector.
     #[cfg(test)]
     force_filelu: bool,
+    /// Makes a loopback test double answer to the Supabase detector.
+    #[cfg(test)]
+    force_supabase: bool,
     /// Where a rename by transfer stages its file, so a test sees it go.
     #[cfg(test)]
     transfer_temp_dir: Option<PathBuf>,
@@ -2354,6 +2366,8 @@ impl S3Provider {
             #[cfg(test)]
             force_filelu: false,
             #[cfg(test)]
+            force_supabase: false,
+            #[cfg(test)]
             transfer_temp_dir: None,
             #[cfg(test)]
             force_fastly_label: None,
@@ -2375,6 +2389,7 @@ impl S3Provider {
         if !self.connected {
             return Err(ProviderError::NotConnected.into());
         }
+        self.refuse_supabase_key_chars(remote_path.trim_start_matches('/'))?;
         let before = tokio::fs::metadata(local_path)
             .await
             .map_err(ProviderError::IoError)?;
@@ -2575,18 +2590,50 @@ impl S3Provider {
         body: &str,
         retry_after: Option<&str>,
     ) -> S3DeltaError {
+        if matches!(
+            operation,
+            DeltaOperation::Create | DeltaOperation::Put | DeltaOperation::Complete
+        ) && s3_upload_too_large(status, body)
+        {
+            return S3DeltaError::Provider(self.upload_too_large_error(status, body, retry_after));
+        }
+        let mut message = format_s3_error(
+            operation.name(),
+            status,
+            body,
+            retry_after,
+            &self.sent_secrets(),
+        );
+        if let Some(hint) = self.supabase_region_mismatch_hint(status.as_u16(), body) {
+            message.push_str(&hint);
+        }
         S3DeltaError::Response {
             status: status.as_u16(),
             code: self.extract_xml_tag(body, "Code"),
             operation,
-            message: format_s3_error(
-                operation.name(),
-                status,
-                body,
-                retry_after,
-                &self.sent_secrets(),
-            ),
+            message,
         }
+    }
+
+    /// A refused upload's size error, typed `FileTooLarge` so neither the DAG
+    /// nor a part retry sends the same oversized body again.
+    fn upload_too_large_error(
+        &self,
+        status: StatusCode,
+        body: &str,
+        retry_after: Option<&str>,
+    ) -> ProviderError {
+        let mut message = format_s3_error(
+            "Upload failed",
+            status,
+            body,
+            retry_after,
+            &self.sent_secrets(),
+        );
+        if self.is_supabase_endpoint() {
+            message.push_str(SUPABASE_FILE_SIZE_LIMIT_HINT);
+        }
+        ProviderError::FileTooLarge(message)
     }
 
     /// T5 uses this same key when looking up the current baseline.
@@ -3537,6 +3584,64 @@ impl S3Provider {
             .map_err(|error| ProviderError::ServerError(error.to_string()))
     }
 
+    /// The hint appended to Supabase's `SignatureDoesNotMatch` (403): a wrong
+    /// Region gives the same answer as a wrong secret, so name both and never
+    /// claim the Region is wrong. Decided on the code, never the prose.
+    fn supabase_region_mismatch_hint(&self, status: u16, body: &str) -> Option<String> {
+        if !self.is_supabase_endpoint()
+            || status != StatusCode::FORBIDDEN.as_u16()
+            || s3_error_code(body) != Some("SignatureDoesNotMatch")
+        {
+            return None;
+        }
+        let shown = match self.config.region.trim() {
+            "" => "empty".to_string(),
+            region => region.to_string(),
+        };
+        Some(format!(
+            ". Check the Region ({shown}) as well as the keys: on Supabase Storage a wrong Region \
+             also answers SignatureDoesNotMatch"
+        ))
+    }
+
+    /// `supabase_region_mismatch_hint` for requests sent through `s3_request_bytes`.
+    /// Any other answer goes back untouched, body put back after a read.
+    async fn supabase_region_mismatch_check(
+        &self,
+        response: reqwest::Response,
+    ) -> Result<reqwest::Response, ProviderError> {
+        if response.status() != StatusCode::FORBIDDEN || !self.is_supabase_endpoint() {
+            return Ok(response);
+        }
+        let status = response.status();
+        let version = response.version();
+        let headers = response.headers().clone();
+        let body = super::response_bytes_with_limit(response, 64 * 1024).await?;
+        let text = String::from_utf8_lossy(&body);
+        if let Some(hint) = self.supabase_region_mismatch_hint(status.as_u16(), &text) {
+            let message = format!(
+                "{}{}",
+                format_s3_error(
+                    "S3 request failed",
+                    status,
+                    &text,
+                    None,
+                    &self.sent_secrets()
+                ),
+                hint
+            );
+            return Err(ProviderError::AuthenticationFailed(message));
+        }
+        let mut rebuilt = http::Response::builder().status(status).version(version);
+        if let Some(target) = rebuilt.headers_mut() {
+            *target = headers;
+        }
+        rebuilt
+            .body(body)
+            .map(reqwest::Response::from)
+            .map_err(|error| ProviderError::ServerError(error.to_string()))
+    }
+
     /// Detect Neon Object Storage (`<branch>.storage.<cell>.<region>.aws.neon.tech`)
     /// through the shared host table, so a profile saved from the "Custom S3"
     /// form gets the same behaviour as the preset and a lookalike host does not.
@@ -3544,6 +3649,75 @@ impl S3Provider {
         self.config.endpoint.as_deref().is_some_and(|endpoint| {
             crate::bridge_shared::map_s3_provider_from_endpoint(endpoint.trim()) == "neon-s3"
         })
+    }
+
+    /// Detect Supabase Storage (`<project-ref>.storage.supabase.co`,
+    /// `<project-ref>.supabase.co`) through the shared host table.
+    fn is_supabase_endpoint(&self) -> bool {
+        #[cfg(test)]
+        if self.force_supabase {
+            return true;
+        }
+        self.config.endpoint.as_deref().is_some_and(|endpoint| {
+            crate::bridge_shared::map_s3_provider_from_endpoint(endpoint.trim()) == "supabase"
+        })
+    }
+
+    /// Whether `key` is Supabase's zero-byte folder placeholder: a `PUT x/`
+    /// there is stored as `x/.emptyFolderPlaceholder` (measured 2026-12-27).
+    /// A non-zero object of that name, or one off a Supabase host, is a file.
+    fn is_supabase_folder_placeholder(&self, key: &str, size: u64) -> bool {
+        size == 0
+            && key.rsplit('/').next() == Some(SUPABASE_FOLDER_PLACEHOLDER)
+            && self.is_supabase_endpoint()
+    }
+
+    /// The folder `path` (`name/`) as its zero-byte placeholder on Supabase
+    /// describes it, else `NotFound(missing)`, as for a folder without a
+    /// marker on any other S3 service.
+    async fn supabase_folder_entry(
+        &self,
+        path: &str,
+        missing: String,
+    ) -> Result<RemoteEntry, ProviderError> {
+        let folder = path.trim_matches('/');
+        if folder.is_empty() {
+            return Err(ProviderError::NotFound(missing));
+        }
+        let placeholder = format!("/{folder}/{SUPABASE_FOLDER_PLACEHOLDER}");
+        match self.stat_with_headers(&placeholder).await {
+            Ok((marker, _)) if marker.size == 0 => {
+                let name = folder.rsplit('/').next().unwrap_or(folder).to_string();
+                let mut entry = RemoteEntry::directory(name, format!("/{folder}/"));
+                entry.modified = marker.modified;
+                Ok(entry)
+            }
+            Ok(_) | Err(ProviderError::NotFound(_)) => Err(ProviderError::NotFound(missing)),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Refuse a write target key on Supabase before any request when it holds
+    /// a character measured as refused (400 `InvalidKey`, 2026-12-27): any
+    /// non-ASCII character or `# % [ ] ~ { } | " < >`. Characters not measured
+    /// (backslash, caret, backtick, control characters) pass for the server.
+    fn refuse_supabase_key_chars(&self, key: &str) -> Result<(), ProviderError> {
+        if !self.is_supabase_endpoint() {
+            return Ok(());
+        }
+        if let Some(ch) = key.chars().find(|&ch| {
+            !ch.is_ascii()
+                || matches!(
+                    ch,
+                    '#' | '%' | '[' | ']' | '~' | '{' | '}' | '|' | '"' | '<' | '>'
+                )
+        }) {
+            return Err(ProviderError::RestrictedChar {
+                ch_display: crate::restricted_chars::display_char(ch),
+                provider: "Supabase Storage".to_string(),
+            });
+        }
+        Ok(())
     }
 
     /// Detect Altare U3 (`u3.altare.global`, `altare-u3` preset) through the
@@ -3568,6 +3742,8 @@ impl S3Provider {
     /// - Neon lists one `null` version for every object, also after an
     ///   overwrite (2026-12-22), which reads as a history.
     /// - Altare U3 does not offer file versions (Requested #308).
+    /// - Supabase Storage keeps no object versions over S3: `versions list`
+    ///   ends in a parse error (measured 2026-12-27).
     fn service_without_versions(&self) -> Option<&'static str> {
         if self.is_mega_s4_endpoint() {
             Some("MEGA S4")
@@ -3579,6 +3755,8 @@ impl S3Provider {
             Some("Neon Object Storage")
         } else if self.is_altare_u3_endpoint() {
             Some("Altare U3")
+        } else if self.is_supabase_endpoint() {
+            Some("Supabase Storage")
         } else {
             None
         }
@@ -4540,6 +4718,7 @@ impl S3Provider {
         if !self.connected {
             return Err(ProviderError::NotConnected);
         }
+        self.refuse_supabase_key_chars(remote_path.trim_start_matches('/'))?;
         self.ensure_fresh_credentials().await?;
 
         let file_meta = tokio::fs::metadata(local_path)
@@ -4725,19 +4904,30 @@ impl S3Provider {
                     .and_then(|v| v.to_str().ok())
                     .map(String::from);
                 let body = response.text().await.unwrap_or_default();
+                if s3_upload_too_large(status, &body) {
+                    return Err(self.upload_too_large_error(
+                        status,
+                        &body,
+                        retry_header.as_deref(),
+                    ));
+                }
                 // The single PUT sends its own request, so the Fastly region
                 // hint is applied here too (it matters with --s3-no-check-bucket,
                 // where nothing else has probed the bucket).
                 if let Some(message) = self.fastly_region_mismatch_hint(status.as_u16(), &body) {
                     return Err(ProviderError::InvalidConfig(message));
                 }
-                Err(ProviderError::TransferFailed(format_s3_error(
+                let mut message = format_s3_error(
                     "Upload failed",
                     status,
                     &body,
                     retry_header.as_deref(),
                     &self.sent_secrets(),
-                )))
+                );
+                if let Some(hint) = self.supabase_region_mismatch_hint(status.as_u16(), &body) {
+                    message.push_str(&hint);
+                }
+                Err(ProviderError::TransferFailed(message))
             }
         }
     }
@@ -5678,6 +5868,7 @@ impl S3Provider {
 
         let from_trimmed = from.trim_matches('/');
         let to_trimmed = to.trim_matches('/');
+        self.refuse_supabase_key_chars(to_trimmed)?;
         // Onto itself a copy-then-delete would copy the object over itself
         // and then delete the only copy.
         if from_trimmed == to_trimmed {
@@ -6719,6 +6910,7 @@ impl S3Provider {
         // A Fastly 400 for a region that does not match the host gets a message
         // that names the fix. Every other answer passes through unchanged.
         let response = self.fastly_region_mismatch_check(response).await?;
+        let response = self.supabase_region_mismatch_check(response).await?;
 
         Ok(response)
     }
@@ -6784,6 +6976,9 @@ impl S3Provider {
                 None,
                 &self.sent_secrets(),
             );
+            if let Some(hint) = self.supabase_region_mismatch_hint(status.as_u16(), &body) {
+                message.push_str(&hint);
+            }
             if list_buckets_denied_by_scope(status, &body) {
                 message.push_str(LIST_BUCKETS_SCOPE_HINT);
             }
@@ -6863,7 +7058,8 @@ impl S3Provider {
     }
 
     /// Parse S3 ListObjectsV2 XML response using quick-xml (M-11/M-12)
-    /// `keep_markers` decides what happens to a key that ends in `/`. A
+    /// `keep_markers` decides what happens to a key that ends in `/` (or to
+    /// Supabase's zero-byte `.emptyFolderPlaceholder`, treated the same). A
     /// delimited listing has no use for one: the same directory already arrives
     /// as a common prefix. A flat recursive listing has no common prefixes at
     /// all, so a directory that exists only as a marker would vanish, and a walk
@@ -7086,10 +7282,58 @@ impl S3Provider {
                                 };
                                 let key = repair_double_utf8_key(key, repair_mojibake);
                                 let key = key.as_str();
+                                let size: u64 = c_size
+                                    .as_ref()
+                                    .and_then(|s| s.trim().parse().ok())
+                                    .unwrap_or(0);
                                 // A key that ends in `/` is a directory
-                                // marker, not a file; `keep_markers` says
-                                // whether this listing has a use for it.
-                                if !key.ends_with('/') {
+                                // marker, not a file, and so is Supabase's
+                                // zero-byte `.emptyFolderPlaceholder`;
+                                // `keep_markers` says whether this listing
+                                // has a use for it.
+                                let marker_folder = if key.ends_with('/') {
+                                    Some(key.trim_end_matches('/'))
+                                } else if self.is_supabase_folder_placeholder(key, size) {
+                                    key.strip_suffix(SUPABASE_FOLDER_PLACEHOLDER)
+                                        .map(|folder| folder.trim_end_matches('/'))
+                                } else {
+                                    None
+                                };
+                                if let Some(trimmed) = marker_folder {
+                                    if keep_markers {
+                                        // Kept without its trailing slash, which is
+                                        // the shape a walked directory has, so a
+                                        // consumer counts the same components the
+                                        // walk would.
+                                        let prefix = listed_prefix.trim_end_matches('/');
+                                        let dominated = trimmed == prefix
+                                            || trimmed.trim_start_matches('/')
+                                                == prefix.trim_start_matches('/');
+                                        let name = trimmed
+                                            .rsplit('/')
+                                            .next()
+                                            .unwrap_or(trimmed)
+                                            .to_string();
+                                        if !dominated && !name.is_empty() {
+                                            entries.push(RemoteEntry {
+                                                name,
+                                                path: format!("/{}", trimmed),
+                                                is_dir: true,
+                                                size: 0,
+                                                modified: c_modified
+                                                    .as_ref()
+                                                    .map(|m| m.trim().to_string()),
+                                                permissions: None,
+                                                owner: None,
+                                                group: None,
+                                                is_symlink: false,
+                                                link_target: None,
+                                                mime_type: None,
+                                                metadata: HashMap::new(),
+                                            });
+                                        }
+                                    }
+                                } else {
                                     // Skip if key equals current prefix
                                     let dominated = key == listed_prefix
                                         || key.trim_start_matches('/')
@@ -7098,11 +7342,6 @@ impl S3Provider {
                                         let name =
                                             key.rsplit('/').next().unwrap_or(key).to_string();
                                         if !name.is_empty() {
-                                            let size: u64 = c_size
-                                                .as_ref()
-                                                .and_then(|s| s.trim().parse().ok())
-                                                .unwrap_or(0);
-
                                             let mut metadata = HashMap::new();
                                             if let Some(raw_etag) = c_etag.as_ref() {
                                                 let etag =
@@ -7143,36 +7382,6 @@ impl S3Provider {
                                                 metadata,
                                             });
                                         }
-                                    }
-                                } else if keep_markers {
-                                    // Kept without its trailing slash, which is
-                                    // the shape a walked directory has, so a
-                                    // consumer counts the same components the
-                                    // walk would.
-                                    let trimmed = key.trim_end_matches('/');
-                                    let prefix = listed_prefix.trim_end_matches('/');
-                                    let dominated = trimmed == prefix
-                                        || trimmed.trim_start_matches('/')
-                                            == prefix.trim_start_matches('/');
-                                    let name =
-                                        trimmed.rsplit('/').next().unwrap_or(trimmed).to_string();
-                                    if !dominated && !name.is_empty() {
-                                        entries.push(RemoteEntry {
-                                            name,
-                                            path: format!("/{}", trimmed),
-                                            is_dir: true,
-                                            size: 0,
-                                            modified: c_modified
-                                                .as_ref()
-                                                .map(|m| m.trim().to_string()),
-                                            permissions: None,
-                                            owner: None,
-                                            group: None,
-                                            is_symlink: false,
-                                            link_target: None,
-                                            mime_type: None,
-                                            metadata: HashMap::new(),
-                                        });
                                     }
                                 }
                             }
@@ -9274,13 +9483,17 @@ impl S3Provider {
     }
 
     /// The marker keys a removal of the folder `name` (no slashes around it)
-    /// deletes besides the keys listed under it: `name/`, and the slashless
-    /// `name` when HEAD says it is a gateway's directory marker. A slashless
-    /// key is a distinct object on S3: without that proof, deleting
-    /// `reports/` would also erase the unrelated file `reports`. Not for
-    /// FileLu, which has [`Self::remove_filelu_folder`].
+    /// deletes besides the keys listed under it: `name/`, the placeholder
+    /// `name/.emptyFolderPlaceholder` on Supabase, and the slashless `name`
+    /// when HEAD says it is a gateway's directory marker. A slashless key is
+    /// a distinct object on S3: without that proof, deleting `reports/`
+    /// would also erase the unrelated file `reports`. Not for FileLu, which
+    /// has [`Self::remove_filelu_folder`].
     async fn folder_marker_keys(&mut self, name: &str) -> Result<Vec<String>, ProviderError> {
         let mut markers = vec![format!("{name}/")];
+        if self.is_supabase_endpoint() {
+            markers.push(format!("{name}/{SUPABASE_FOLDER_PLACEHOLDER}"));
+        }
         if self.slashless_key_is_directory_marker(name).await? {
             markers.push(name.to_string());
         }
@@ -10872,6 +11085,7 @@ impl StorageProvider for S3Provider {
                 "Refusing to create a folder marker at the bucket root".into(),
             ));
         }
+        self.refuse_supabase_key_chars(trimmed)?;
         if !self.config.needs_dir_marker() {
             // Filen Desktop 3.x runs `rclone serve s3`. That server stores
             // `PUT <name>/` as a zero-byte file, and the next mkdir inside it
@@ -10925,8 +11139,9 @@ impl StorageProvider for S3Provider {
         // an object the caller's listing had left out went with the "empty"
         // directory. A directory is virtual (a key prefix): the prefix is
         // listed, anything under it but the directory marker refuses the
-        // removal, and only the marker keys go: `prefix/` and, when HEAD
-        // says the slashless key is a gateway's directory marker, that one.
+        // removal, and only the marker keys go: `prefix/` (and on Supabase
+        // its placeholder), and when HEAD says the slashless key is a
+        // gateway's directory marker, that one.
         if !self.connected {
             return Err(ProviderError::NotConnected);
         }
@@ -10937,12 +11152,39 @@ impl StorageProvider for S3Provider {
             ));
         }
         let prefix = format!("{}/", path.trim_matches('/'));
-        // Two keys are enough to tell "only the marker" from "anything
-        // else": S3 lists keys in order and the marker is the shortest.
-        let keys = self.list_keys_with_prefix_up_to(&prefix, Some(2)).await?;
-        let content: Vec<&String> = keys.iter().filter(|k| **k != prefix).collect();
-        if !content.is_empty() {
-            return Err(super::directory_not_empty(path, content.len()));
+        if self.is_supabase_endpoint() {
+            // Only the folder's OWN marker `<prefix>/.emptyFolderPlaceholder`
+            // of size 0 is left out, by exact key: a subfolder's placeholder
+            // (`x/sub/.emptyFolderPlaceholder` for `x/`) is content. At most
+            // one key of a two-key page can be that one key, so any other
+            // object leaves `content` non-empty and refuses. `<Size>` comes
+            // from `ListedState`; unknown or non-zero size refuses too.
+            let own_marker = format!("{prefix}{SUPABASE_FOLDER_PLACEHOLDER}");
+            let listed = self
+                .list_tagged_keys_for_prefix(&prefix, Some(2), false)
+                .await?;
+            let content: Vec<&str> = listed
+                .iter()
+                .filter(|(key, state)| {
+                    !(key.as_str() == own_marker.as_str()
+                        && state
+                            .facts
+                            .size
+                            .is_some_and(|size| self.is_supabase_folder_placeholder(key, size)))
+                })
+                .map(|(key, _)| key.as_str())
+                .collect();
+            if !content.is_empty() {
+                return Err(super::directory_not_empty(path, content.len()));
+            }
+        } else {
+            // Two keys are enough to tell "only the marker" from "anything
+            // else": S3 lists keys in order and the marker is the shortest.
+            let keys = self.list_keys_with_prefix_up_to(&prefix, Some(2)).await?;
+            let content: Vec<&String> = keys.iter().filter(|k| **k != prefix).collect();
+            if !content.is_empty() {
+                return Err(super::directory_not_empty(path, content.len()));
+            }
         }
         if self.is_dosya_folder(&prefix).await? {
             return Err(dosya_keeps_folders(path, "nothing was changed"));
@@ -11064,6 +11306,13 @@ impl StorageProvider for S3Provider {
                     )),
                     _ => Err(ProviderError::NotFound(missing)),
                 };
+            }
+            // `HEAD name/` finds nothing on Supabase: the marker written there
+            // is stored as `name/.emptyFolderPlaceholder`.
+            Err(ProviderError::NotFound(missing))
+                if path.ends_with('/') && self.is_supabase_endpoint() =>
+            {
+                return self.supabase_folder_entry(path, missing).await;
             }
             described => described?,
         };
@@ -11555,6 +11804,7 @@ impl StorageProvider for S3Provider {
         if !self.connected {
             return Err(ProviderError::NotConnected);
         }
+        self.refuse_supabase_key_chars(to.trim_start_matches('/'))?;
         // A trailing slash names a folder. Copied as one key it was only the
         // marker: an empty folder, reported as a success. (The rename loop
         // copies its marker through `server_side_copy_recorded`, not here.)
@@ -11678,6 +11928,7 @@ impl StorageProvider for S3Provider {
                 "S3 multipart upload disabled on filen-s3 endpoint".to_string(),
             ));
         }
+        self.refuse_supabase_key_chars(remote_path.trim_start_matches('/'))?;
         if let Some(refusal) = self.upload_size_refusal(remote_path, total_size) {
             return Err(refusal);
         }
@@ -14353,6 +14604,12 @@ fn copy_refused_error(status: StatusCode, code: Option<&str>, message: String) -
     } else {
         ProviderError::ServerError(message)
     }
+}
+
+/// Whether an upload answer is a size refusal on any S3 service: HTTP 413 or
+/// the `EntityTooLarge` code, never the message prose.
+fn s3_upload_too_large(status: StatusCode, body: &str) -> bool {
+    status == StatusCode::PAYLOAD_TOO_LARGE || s3_error_code(body) == Some("EntityTooLarge")
 }
 
 /// The `<Code>` of an S3 XML error body, `None` when there is none.
@@ -35849,6 +36106,1089 @@ mod documented_limits_tests {
             assert_eq!(hints.max_file_size, None, "{other}");
             assert_eq!(hints.max_path_bytes, None, "{other}");
         }
+    }
+}
+
+#[cfg(test)]
+mod supabase_tests {
+    use super::tests::make_provider;
+    use super::*;
+
+    #[test]
+    fn supabase_host_table_matches_hosts_and_rejects_lookalikes() {
+        for (endpoint, expected) in [
+            ("https://abcdefghijklmnop.storage.supabase.co", "supabase"),
+            ("https://abcdefghijklmnop.supabase.co", "supabase"),
+            ("abcdefghijklmnop.storage.supabase.co", "supabase"),
+            (
+                "https://abcdefghijklmnop.storage.supabase.co:443/storage/v1/s3",
+                "supabase",
+            ),
+            ("https://supabase.co", "supabase"),
+            ("https://backblaze-backup.x.storage.supabase.co", "supabase"),
+            ("https://notsupabase.co", "custom-s3"),
+            ("https://supabase.co.evil.com", "custom-s3"),
+        ] {
+            assert_eq!(
+                crate::bridge_shared::map_s3_provider_from_endpoint(endpoint),
+                expected,
+                "{endpoint}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn supabase_versions_are_refused_as_not_supported() {
+        for endpoint in [
+            "https://abcdefghijklmnop.storage.supabase.co",
+            "https://abcdefghijklmnop.supabase.co/storage/v1/s3",
+            "abcdefghijklmnop.storage.supabase.co",
+        ] {
+            let mut provider = make_provider(Some(endpoint));
+            assert!(!provider.supports_versions(), "{endpoint}");
+            assert!(!provider.supports_version_delete(), "{endpoint}");
+            assert!(!provider.supports_version_restore(), "{endpoint}");
+            for result in [
+                provider.list_versions("/a.txt").await.map(|_| ()),
+                provider.restore_version("/a.txt", "v1").await,
+                provider.delete_version("/a.txt", "v1").await,
+            ] {
+                assert!(
+                    matches!(
+                        &result,
+                        Err(ProviderError::NotSupported(m)) if m.contains("Supabase Storage")
+                    ),
+                    "{endpoint}: {result:?}"
+                );
+            }
+        }
+        for lookalike in [
+            "https://notsupabase.co",
+            "https://supabase.co.evil.com",
+            "https://supabase.co.evil.com:443/storage/v1/s3",
+        ] {
+            let provider = make_provider(Some(lookalike));
+            assert!(provider.supports_versions(), "{lookalike}");
+        }
+    }
+
+    fn supa_list_xml(rows: &[(&str, u64)]) -> String {
+        let contents: String = rows
+            .iter()
+            .map(|(key, size)| {
+                format!(
+                    "<Contents><Key>{key}</Key><Size>{size}</Size>\
+                     <ETag>\"d41d8cd98f00b204e9800998ecf8427e\"</ETag></Contents>"
+                )
+            })
+            .collect();
+        format!("<ListBucketResult><IsTruncated>false</IsTruncated>{contents}</ListBucketResult>")
+    }
+
+    type SupaStore = std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>;
+    type SupaEvents = std::sync::Arc<
+        std::sync::Mutex<(Vec<String>, Vec<String>)>, // requests, deleted keys
+    >;
+
+    /// In-memory bucket for Supabase marker, listing, rmdir and rename tests.
+    /// Lists in BTreeMap (S3 lexicographic) order, real `<Size>` and ETag, and
+    /// applies `max-keys`. Supabase never writes `x/` for a folder itself; the
+    /// store simply holds whatever keys it was seeded with.
+    async fn supa_bucket_double(initial: &[(&str, &str)]) -> (S3Provider, SupaStore, SupaEvents) {
+        use std::sync::{Arc, Mutex};
+        let store: SupaStore = Arc::new(Mutex::new(
+            initial
+                .iter()
+                .map(|(key, body)| (key.to_string(), body.as_bytes().to_vec()))
+                .collect(),
+        ));
+        let events: SupaEvents = Arc::default();
+        let (bucket, log) = (Arc::clone(&store), Arc::clone(&events));
+        let etag = "\"d41d8cd98f00b204e9800998ecf8427e\"";
+        let app =
+            axum::Router::new().fallback(axum::routing::any(move |req: axum::extract::Request| {
+                let (store, log) = (Arc::clone(&bucket), Arc::clone(&log));
+                async move {
+                    let method = req.method().as_str().to_string();
+                    let url = reqwest::Url::parse(&format!("http://h{}", req.uri())).unwrap();
+                    let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
+                    let key = urlencoding::decode(
+                        url.path()
+                            .trim_start_matches("/test-bucket")
+                            .trim_start_matches('/'),
+                    )
+                    .unwrap()
+                    .into_owned();
+                    let copy_source = req.headers().get("x-amz-copy-source").map(|v| {
+                        let decoded = urlencoding::decode(v.to_str().unwrap())
+                            .unwrap()
+                            .into_owned();
+                        decoded.trim_start_matches("/test-bucket/").to_string()
+                    });
+                    log.lock()
+                        .unwrap()
+                        .0
+                        .push(format!("{method} {}", req.uri()));
+                    let body = axum::body::to_bytes(req.into_body(), 1 << 20)
+                        .await
+                        .unwrap();
+                    fn reply(
+                        status: u16,
+                        headers: &[(&str, &str)],
+                        body: Vec<u8>,
+                    ) -> axum::response::Response<axum::body::Body> {
+                        let mut builder = axum::response::Response::builder().status(status);
+                        for (name, value) in headers {
+                            builder = builder.header(*name, *value);
+                        }
+                        builder.body(axum::body::Body::from(body)).unwrap()
+                    }
+                    let mut store = store.lock().unwrap();
+                    match method.as_str() {
+                        "GET" if key.is_empty() => {
+                            let prefix = query.get("prefix").cloned().unwrap_or_default();
+                            let max: usize = query
+                                .get("max-keys")
+                                .and_then(|m| m.parse().ok())
+                                .unwrap_or(1000);
+                            let matching: Vec<&String> = store
+                                .keys()
+                                .filter(|k| k.starts_with(&prefix))
+                                .take(max)
+                                .collect();
+                            let mut contents = String::new();
+                            let mut prefixes = Vec::new();
+                            if query.contains_key("delimiter") {
+                                for k in &matching {
+                                    let rest = &k[prefix.len()..];
+                                    if let Some(pos) = rest.find('/') {
+                                        let cp = format!("{}{}", prefix, &rest[..=pos]);
+                                        if !prefixes.contains(&cp) {
+                                            prefixes.push(cp);
+                                        }
+                                    } else {
+                                        let size = store.get(*k).map_or(0, Vec::len);
+                                        contents.push_str(&format!(
+                                            "<Contents><Key>{k}</Key><Size>{size}</Size>\
+                                             <ETag>{etag}</ETag></Contents>"
+                                        ));
+                                    }
+                                }
+                            } else {
+                                for k in &matching {
+                                    let size = store.get(*k).map_or(0, Vec::len);
+                                    contents.push_str(&format!(
+                                        "<Contents><Key>{k}</Key><Size>{size}</Size>\
+                                         <ETag>{etag}</ETag></Contents>"
+                                    ));
+                                }
+                            }
+                            let cps: String = prefixes
+                                .iter()
+                                .map(|cp| {
+                                    format!(
+                                        "<CommonPrefixes>\
+                                         <Prefix>{cp}</Prefix>\
+                                         </CommonPrefixes>"
+                                    )
+                                })
+                                .collect();
+                            reply(
+                                200,
+                                &[],
+                                format!(
+                                    "<ListBucketResult><IsTruncated>false</IsTruncated>\
+                                     {cps}{contents}</ListBucketResult>"
+                                )
+                                .into_bytes(),
+                            )
+                        }
+                        "HEAD" | "GET" => match store.get(&key) {
+                            Some(data) => {
+                                let length = data.len().to_string();
+                                let body = if method == "GET" {
+                                    data.clone()
+                                } else {
+                                    Vec::new()
+                                };
+                                reply(
+                                    200,
+                                    &[
+                                        ("content-length", length.as_str()),
+                                        ("etag", etag),
+                                        ("content-type", "application/octet-stream"),
+                                        ("last-modified", "Sun, 27 Dec 2026 00:00:00 GMT"),
+                                    ],
+                                    body,
+                                )
+                            }
+                            None => reply(404, &[], Vec::new()),
+                        },
+                        "PUT" => {
+                            let data = match &copy_source {
+                                Some(source) => match store.get(source) {
+                                    Some(data) => data.clone(),
+                                    None => return reply(404, &[], Vec::new()),
+                                },
+                                None => body.to_vec(),
+                            };
+                            store.insert(key, data);
+                            if copy_source.is_some() {
+                                reply(
+                                    200,
+                                    &[],
+                                    format!(
+                                        "<CopyObjectResult><ETag>{etag}</ETag></CopyObjectResult>"
+                                    )
+                                    .into_bytes(),
+                                )
+                            } else {
+                                reply(200, &[("etag", etag)], Vec::new())
+                            }
+                        }
+                        "POST" => {
+                            if query.contains_key("delete") {
+                                let xml = String::from_utf8_lossy(&body).into_owned();
+                                let mut deleted = log.lock().unwrap();
+                                for part in xml.split("<Key>").skip(1) {
+                                    if let Some((name, _)) = part.split_once("</Key>") {
+                                        store.remove(name);
+                                        deleted.1.push(name.to_string());
+                                    }
+                                }
+                                drop(deleted);
+                                reply(200, &[], b"<DeleteResult></DeleteResult>".to_vec())
+                            } else {
+                                reply(200, &[], Vec::new())
+                            }
+                        }
+                        "DELETE" => {
+                            store.remove(&key);
+                            log.lock().unwrap().1.push(key);
+                            reply(204, &[], Vec::new())
+                        }
+                        _ => reply(405, &[], Vec::new()),
+                    }
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let mut provider = make_provider(Some(&format!("http://{addr}")));
+        provider.connected = true;
+        provider.force_supabase = true;
+        (provider, store, events)
+    }
+
+    #[tokio::test]
+    async fn supabase_listing_treats_placeholder_like_a_slash_marker() {
+        let real_host = make_provider(Some("https://abcdefghijklmnop.storage.supabase.co"));
+        let placeholder_only = supa_list_xml(&[("x/.emptyFolderPlaceholder", 0)]);
+        let with_file = supa_list_xml(&[("x/.emptyFolderPlaceholder", 0), ("x/a.txt", 3)]);
+
+        let (entries, _) = real_host
+            .parse_listing_of(&placeholder_only, false, "x")
+            .unwrap();
+        assert!(entries.is_empty(), "own placeholder hidden: {entries:?}");
+        let (entries, _) = real_host
+            .parse_listing_of(&placeholder_only, true, "x")
+            .unwrap();
+        assert!(
+            entries.is_empty(),
+            "own placeholder dominated even with keep_markers: {entries:?}"
+        );
+        let (entries, _) = real_host.parse_listing_of(&with_file, false, "x").unwrap();
+        assert_eq!(entries.len(), 1, "only a.txt listed: {entries:?}");
+        assert_eq!(entries[0].path, "/x/a.txt");
+        assert!(!entries[0].is_dir);
+
+        let (entries, _) = real_host
+            .parse_listing_of(&placeholder_only, true, "")
+            .unwrap();
+        assert_eq!(entries.len(), 1, "{entries:?}");
+        assert!(entries[0].is_dir);
+        assert_eq!(entries[0].path, "/x");
+        assert_eq!(entries[0].name, "x");
+        assert_eq!(entries[0].size, 0);
+
+        // Delimited without keep_markers: like `x/` in Contents, the folder is
+        // carried by CommonPrefixes, so the placeholder is not emitted twice.
+        let (entries, _) = real_host
+            .parse_listing_of(&placeholder_only, false, "")
+            .unwrap();
+        assert!(entries.is_empty(), "{entries:?}");
+        let (slash_marker, _) = real_host
+            .parse_listing_of(&supa_list_xml(&[("x/", 0)]), false, "")
+            .unwrap();
+        assert_eq!(entries.len(), slash_marker.len());
+
+        // Non-zero size of the same name stays a file in every mode.
+        let non_zero = supa_list_xml(&[("x/.emptyFolderPlaceholder", 12)]);
+        for (keep, listed) in [(false, "x"), (true, "x"), (true, "")] {
+            let (entries, _) = real_host.parse_listing_of(&non_zero, keep, listed).unwrap();
+            assert_eq!(entries.len(), 1, "{keep} {listed}: {entries:?}");
+            assert!(!entries[0].is_dir);
+            assert_eq!(entries[0].size, 12);
+            assert_eq!(entries[0].path, "/x/.emptyFolderPlaceholder");
+        }
+        for key in [
+            "x/.emptyFolderPlaceholder.bak",
+            "x/not.emptyFolderPlaceholder",
+        ] {
+            let xml = supa_list_xml(&[(key, 0)]);
+            let (entries, _) = real_host.parse_listing_of(&xml, true, "").unwrap();
+            assert_eq!(entries.len(), 1);
+            assert!(!entries[0].is_dir, "{key} must stay a file");
+        }
+
+        // Same key on any other S3 host stays a plain file.
+        let aws = make_provider(Some("https://s3.us-east-1.amazonaws.com"));
+        for (keep, listed) in [(false, "x"), (true, "")] {
+            let (entries, _) = aws
+                .parse_listing_of(&placeholder_only, keep, listed)
+                .unwrap();
+            assert_eq!(entries.len(), 1, "{entries:?}");
+            assert!(!entries[0].is_dir);
+            assert_eq!(entries[0].path, "/x/.emptyFolderPlaceholder");
+        }
+
+        // End to end through list, list_worker_capped and list_recursive.
+        let (mut provider, _, _) = supa_bucket_double(&[("x/.emptyFolderPlaceholder", "")]).await;
+        assert!(provider.list("/x").await.unwrap().is_empty());
+        let (worker_entries, _) = provider.list_worker_capped("/x", 10).await.unwrap();
+        assert!(worker_entries.is_empty(), "{worker_entries:?}");
+        let root = provider.list("/").await.unwrap();
+        assert_eq!(root.len(), 1, "{root:?}");
+        assert!(root[0].is_dir && root[0].path == "/x", "{root:?}");
+        let (flat, _) = provider.list_recursive("/").await.unwrap();
+        assert_eq!(flat.len(), 1, "{flat:?}");
+        assert!(flat[0].is_dir && flat[0].path == "/x", "{flat:?}");
+
+        let (mut provider, _, _) =
+            supa_bucket_double(&[("x/.emptyFolderPlaceholder", "abc")]).await;
+        let listed = provider.list("/x").await.unwrap();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert!(!listed[0].is_dir && listed[0].size == 3);
+    }
+
+    #[tokio::test]
+    async fn supabase_stat_of_a_folder_reads_its_placeholder() {
+        let (mut provider, _, _) = supa_bucket_double(&[
+            ("a/x/.emptyFolderPlaceholder", ""),
+            ("full/.emptyFolderPlaceholder", "abc"),
+            ("files/one.txt", "1"),
+        ])
+        .await;
+        let entry = provider.stat("/a/x/").await.unwrap();
+        assert!(entry.is_dir && entry.size == 0, "{entry:?}");
+        assert_eq!((entry.name.as_str(), entry.path.as_str()), ("x", "/a/x/"));
+        assert!(entry.modified.is_some(), "{entry:?}");
+        // No marker, a file of that name with content, and no folder at all.
+        for path in ["/files/", "/full/", "/none/"] {
+            let error = provider.stat(path).await.unwrap_err();
+            assert!(
+                matches!(&error, ProviderError::NotFound(named) if named == path),
+                "{path}: {error:?}"
+            );
+        }
+
+        // Off a Supabase host nothing looks for that name.
+        let (mut provider, _, events) =
+            supa_bucket_double(&[("x/.emptyFolderPlaceholder", "")]).await;
+        provider.force_supabase = false;
+        assert!(provider.stat("/x/").await.is_err());
+        assert_eq!(events.lock().unwrap().0.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn supabase_rmdir_placeholder_rules_and_recursive_delete() {
+        let (mut provider, store, events) =
+            supa_bucket_double(&[("x/.emptyFolderPlaceholder", "")]).await;
+        provider
+            .rmdir("/x")
+            .await
+            .expect("placeholder-only folder removed");
+        {
+            let guard = store.lock().unwrap();
+            assert!(guard.is_empty(), "{guard:?}");
+        }
+        {
+            let guard = events.lock().unwrap();
+            assert!(
+                guard.1.iter().any(|k| k == "x/.emptyFolderPlaceholder"),
+                "{:?}",
+                guard.1
+            );
+            assert!(
+                guard
+                    .1
+                    .iter()
+                    .all(|k| k == "x/" || k == "x/.emptyFolderPlaceholder"),
+                "only marker keys deleted: {:?}",
+                guard.1
+            );
+        }
+
+        for rows in [
+            vec![("x/.emptyFolderPlaceholder", ""), ("x/-a.txt", "a")],
+            vec![("x/.emptyFolderPlaceholder", ""), ("x/ a.txt", "a")],
+            vec![("x/.emptyFolderPlaceholder", ""), ("x/z-later.txt", "a")],
+            vec![("x/.emptyFolderPlaceholder", "not empty")],
+        ] {
+            let (mut provider, store, events) = supa_bucket_double(&rows).await;
+            let outcome = provider.rmdir("/x").await;
+            assert!(
+                matches!(outcome, Err(ProviderError::DirectoryNotEmpty(_))),
+                "{rows:?}: {outcome:?}"
+            );
+            assert_eq!(store.lock().unwrap().len(), rows.len(), "nothing deleted");
+            assert!(events.lock().unwrap().1.is_empty(), "no delete issued");
+        }
+
+        let (mut provider, store, _) =
+            supa_bucket_double(&[("x/.emptyFolderPlaceholder", "")]).await;
+        provider
+            .rmdir_recursive("/x")
+            .await
+            .expect("recursive delete removes the placeholder");
+        assert!(store.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn supabase_rename_of_empty_folder_keeps_the_placeholder() {
+        let (mut provider, store, _) =
+            supa_bucket_double(&[("old/.emptyFolderPlaceholder", "")]).await;
+        provider
+            .rename("/old", "/new")
+            .await
+            .expect("empty Supabase folder renamed");
+        {
+            let guard = store.lock().unwrap();
+            assert!(
+                guard.contains_key("new/.emptyFolderPlaceholder"),
+                "{guard:?}"
+            );
+            assert!(
+                !guard.contains_key("old/.emptyFolderPlaceholder"),
+                "{guard:?}"
+            );
+        }
+        // Once renamed, the destination folder lists as empty and as a folder
+        // of the root, not as a visible `.emptyFolderPlaceholder` file.
+        assert!(provider.list("/new").await.unwrap().is_empty());
+        let root = provider.list("/").await.unwrap();
+        assert_eq!(root.len(), 1, "{root:?}");
+        assert!(root[0].is_dir && root[0].path == "/new");
+    }
+
+    async fn fixed_reply_server(
+        status: u16,
+        body: &'static str,
+        extra: &[(&'static str, &'static str)],
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let log: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+        let seen = std::sync::Arc::clone(&log);
+        let extra = extra.to_vec();
+        let app = axum::Router::new().fallback(axum::routing::any(
+            move |method: axum::http::Method, uri: axum::http::Uri| {
+                let seen = std::sync::Arc::clone(&seen);
+                let extra = extra.clone();
+                async move {
+                    seen.lock().unwrap().push(format!("{method} {}", uri));
+                    let mut builder = axum::response::Response::builder().status(status);
+                    for (name, value) in &extra {
+                        builder = builder.header(*name, *value);
+                    }
+                    builder.body(axum::body::Body::from(body)).unwrap()
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        (format!("http://{addr}"), log, handle)
+    }
+
+    fn assert_not_retried_too_large(error: &ProviderError) {
+        use crate::transfer_dag::error::{RetryDirective, TransferError};
+        assert!(
+            matches!(error, ProviderError::FileTooLarge(_)),
+            "expected FileTooLarge, got {error:?}"
+        );
+        assert_eq!(
+            TransferError::from_provider(error).retry,
+            RetryDirective::Never,
+            "FileTooLarge must never be retried"
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_413_and_entity_too_large_are_file_too_large_and_not_retried() {
+        use crate::transfer_dag::error::{RetryDirective, TransferError};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("src.bin");
+        std::fs::write(&path, b"payload").unwrap();
+        let local = path.to_str().unwrap();
+        let body_too_large = "<Error><Code>EntityTooLarge</Code>\
+                              <Message>The object exceeded the allowed size</Message></Error>";
+
+        for (status, body, supabase) in [
+            (413, body_too_large, true),
+            (413, body_too_large, false),
+            (413, "<Error><Message>Too large</Message></Error>", false),
+            (400, body_too_large, true),
+            (400, body_too_large, false),
+        ] {
+            let (origin, log, server) = fixed_reply_server(status, body, &[]).await;
+            let mut provider = make_provider(Some(&origin));
+            provider.connected = true;
+            provider.force_supabase = supabase;
+            let error = provider.upload(local, "/big.bin", None).await.unwrap_err();
+            assert_not_retried_too_large(&error);
+            assert_eq!(
+                log.lock().unwrap().len(),
+                1,
+                "exactly one request reached server"
+            );
+            if supabase {
+                let text = error.to_string();
+                assert!(text.contains("Storage settings"), "{text}");
+                assert!(text.contains("bucket"), "{text}");
+                assert!(!text.contains("MB"), "no fixed MB figure: {text}");
+            }
+            server.abort();
+        }
+
+        // A 500 stays a retried transient, both at the executor policy and on
+        // safe HTTP methods.
+        let (origin, log, server) = fixed_reply_server(
+            500,
+            "<Error><Code>InternalError</Code><Message>boom</Message></Error>",
+            &[("retry-after", "0")],
+        )
+        .await;
+        let mut provider = make_provider(Some(&origin));
+        provider.connected = true;
+        provider.force_supabase = true;
+        let error = provider.upload(local, "/err.bin", None).await.unwrap_err();
+        assert!(
+            matches!(error, ProviderError::TransferFailed(_)),
+            "{error:?}"
+        );
+        assert_ne!(
+            TransferError::from_provider(&error).retry,
+            RetryDirective::Never,
+            "500 must stay retryable"
+        );
+        assert_eq!(
+            log.lock().unwrap().len(),
+            1,
+            "PUT 500 left on first answer as before"
+        );
+        let response = provider
+            .s3_request(Method::GET, "probe", None, None)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let gets = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|line| line.starts_with("GET"))
+            .count();
+        assert_eq!(gets, 4, "GET 500 still retries three times");
+        server.abort();
+
+        // CopyObject EntityTooLarge is not turned into FileTooLarge.
+        let app = axum::Router::new().fallback(axum::routing::any(
+            move |method: axum::http::Method| async move {
+                if method == Method::HEAD {
+                    axum::response::Response::builder()
+                        .status(200)
+                        .header("content-length", "4")
+                        .header("etag", "\"d41d8cd98f00b204e9800998ecf8427e\"")
+                        .body(axum::body::Body::empty())
+                        .unwrap()
+                } else {
+                    axum::response::Response::builder()
+                        .status(400)
+                        .body(axum::body::Body::from(body_too_large))
+                        .unwrap()
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let mut provider = make_provider(Some(&format!("http://{addr}")));
+        provider.connected = true;
+        provider.force_supabase = true;
+        let error = provider
+            .server_side_copy("/src.bin", "/dst.bin")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ProviderError::ServerError(_))
+                && error.to_string().contains("EntityTooLarge"),
+            "CopyObject EntityTooLarge keeps copy error: {error:?}"
+        );
+        server.abort();
+
+        // A source over the single-CopyObject cap still falls back to multipart
+        // copy (CreateMultipartUpload + UploadPartCopy + Complete).
+        let counts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let part_copies = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (pc, cc) = (
+            std::sync::Arc::clone(&part_copies),
+            std::sync::Arc::clone(&counts),
+        );
+        let app =
+            axum::Router::new().fallback(axum::routing::any(move |req: axum::extract::Request| {
+                let pc = std::sync::Arc::clone(&pc);
+                let cc = std::sync::Arc::clone(&cc);
+                async move {
+                    let method = req.method().as_str();
+                    let uri = req.uri().to_string();
+                    let builder = axum::response::Response::builder();
+                    if method == "HEAD" {
+                        return builder
+                            .status(200)
+                            .header(
+                                "content-length",
+                                (S3Provider::COPY_OBJECT_MAX + 1).to_string(),
+                            )
+                            .header("etag", "\"d41d8cd98f00b204e9800998ecf8427e\"")
+                            .body(axum::body::Body::empty())
+                            .unwrap();
+                    }
+                    if method == "PUT" && uri.contains("partNumber=") {
+                        pc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        return builder
+                            .status(200)
+                            .body(axum::body::Body::from(
+                                "<CopyPartResult><ETag>\"p1\"</ETag></CopyPartResult>",
+                            ))
+                            .unwrap();
+                    }
+                    if method == "PUT" {
+                        cc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    if method == "POST" && uri.contains("uploads") {
+                        return builder
+                            .status(200)
+                            .body(axum::body::Body::from(
+                                "<InitiateMultipartUploadResult>\
+                                 <UploadId>U1</UploadId>\
+                                 </InitiateMultipartUploadResult>",
+                            ))
+                            .unwrap();
+                    }
+                    if method == "POST" {
+                        return builder
+                            .status(200)
+                            .body(axum::body::Body::from(
+                                "<CompleteMultipartUploadResult>\
+                                 <ETag>\"done\"</ETag>\
+                                 </CompleteMultipartUploadResult>",
+                            ))
+                            .unwrap();
+                    }
+                    builder.status(404).body(axum::body::Body::empty()).unwrap()
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let mut provider = make_provider(Some(&format!("http://{addr}")));
+        provider.connected = true;
+        provider.force_supabase = true;
+        provider
+            .server_side_copy("/big.bin", "/copy.bin")
+            .await
+            .expect("large copy falls back to multipart copy");
+        assert!(part_copies.load(std::sync::atomic::Ordering::SeqCst) > 0);
+        assert_eq!(
+            counts.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "no plain CopyObject"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn multipart_413_and_entity_too_large_are_file_too_large_on_create_part_complete() {
+        use crate::transfer_dag::error::{RetryDirective, TransferError};
+        let body = "<Error><Code>EntityTooLarge</Code><Message>Part too big</Message></Error>";
+        for supabase in [true, false] {
+            // CreateMultipartUpload.
+            let (origin, log, server) = fixed_reply_server(413, body, &[]).await;
+            let mut provider = make_provider(Some(&origin));
+            provider.connected = true;
+            provider.force_supabase = supabase;
+            let error = provider
+                .begin_multipart_upload("/big.bin", 64, None, None)
+                .await
+                .map(|_| ())
+                .unwrap_err();
+            assert_not_retried_too_large(&error);
+            assert_eq!(log.lock().unwrap().len(), 1, "one create request");
+            server.abort();
+
+            // UploadPart through the DAG trait entry point.
+            let (origin, log, server) = fixed_reply_server(413, body, &[]).await;
+            let mut provider = make_provider(Some(&origin));
+            provider.connected = true;
+            provider.force_supabase = supabase;
+            let handle = MultipartHandle {
+                upload_id: "u1".to_string(),
+                remote_path: "big.bin".to_string(),
+            };
+            let error = provider
+                .upload_part(&handle, 1, vec![7u8; 32])
+                .await
+                .unwrap_err();
+            assert_not_retried_too_large(&error);
+            assert_eq!(log.lock().unwrap().len(), 1, "one part request");
+
+            // UploadPart through the streaming multipart internal entry.
+            log.lock().unwrap().clear();
+            let error = provider
+                .upload_part_internal("big.bin", "u1", 1, vec![7u8; 32])
+                .await
+                .unwrap_err();
+            assert_not_retried_too_large(&error);
+            assert_eq!(log.lock().unwrap().len(), 1, "one streaming part request");
+            server.abort();
+
+            // CompleteMultipartUpload.
+            let (origin, log, server) = fixed_reply_server(413, body, &[]).await;
+            let mut provider = make_provider(Some(&origin));
+            provider.connected = true;
+            provider.force_supabase = supabase;
+            let error = provider
+                .complete_multipart_upload(
+                    handle,
+                    vec![UploadedPart {
+                        part_number: 1,
+                        etag: "\"p1\"".to_string(),
+                    }],
+                )
+                .await
+                .unwrap_err();
+            assert_not_retried_too_large(&error);
+            assert_eq!(log.lock().unwrap().len(), 1, "one complete request");
+            server.abort();
+
+            // EntityTooLarge code with another status on a part, and 500 control.
+            let (origin, log, server) = fixed_reply_server(400, body, &[]).await;
+            let mut provider = make_provider(Some(&origin));
+            provider.connected = true;
+            provider.force_supabase = supabase;
+            let error = provider
+                .upload_part_internal("big.bin", "u1", 1, vec![7u8; 32])
+                .await
+                .unwrap_err();
+            assert_not_retried_too_large(&error);
+            assert_eq!(log.lock().unwrap().len(), 1);
+            server.abort();
+        }
+
+        let (origin, log, server) = fixed_reply_server(
+            500,
+            "<Error><Code>InternalError</Code><Message>boom</Message></Error>",
+            &[("retry-after", "0")],
+        )
+        .await;
+        let mut provider = make_provider(Some(&origin));
+        provider.connected = true;
+        provider.force_supabase = true;
+        let error = provider
+            .upload_part_internal("big.bin", "u1", 1, vec![7u8; 32])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ProviderError::TransferFailed(_)),
+            "{error:?}"
+        );
+        assert_ne!(
+            TransferError::from_provider(&error).retry,
+            RetryDirective::Never
+        );
+        assert_eq!(log.lock().unwrap().len(), 1, "PUT part 500 count unchanged");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn supabase_refuses_measured_key_chars_on_write_targets_before_any_request() {
+        fn assert_refused(result: Result<(), ProviderError>, ch: char) {
+            match result {
+                Err(ProviderError::RestrictedChar {
+                    ch_display,
+                    provider,
+                }) => {
+                    assert_eq!(provider, "Supabase Storage");
+                    assert_eq!(ch_display, format!("\"{ch}\""));
+                }
+                other => panic!("expected RestrictedChar for {ch:?}, got {other:?}"),
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("src.bin");
+        std::fs::write(&path, b"payload").unwrap();
+        let local = path.to_str().unwrap();
+
+        let (mut provider, _, events) = supa_bucket_double(&[("src#part.txt", "body")]).await;
+        let refused = ['é', '🚀', '文']
+            .iter()
+            .copied()
+            .chain(['#', '%', '[', ']', '~', '{', '}', '|', '"', '<', '>']);
+
+        for ch in refused {
+            let target = format!("/up-{ch}.txt");
+            let before = events.lock().unwrap().0.len();
+            assert_refused(provider.upload(local, &target, None).await, ch);
+            assert_refused(
+                provider
+                    .begin_multipart_upload(&target, 7, None, None)
+                    .await
+                    .map(|_| ()),
+                ch,
+            );
+            assert_refused(provider.mkdir(&format!("/mk{ch}")).await, ch);
+            assert_refused(provider.rename("/a.txt", &format!("/rn{ch}.txt")).await, ch);
+            assert_refused(
+                provider
+                    .server_side_copy("/a.txt", &format!("/cp{ch}.txt"))
+                    .await,
+                ch,
+            );
+            assert_eq!(
+                events.lock().unwrap().0.len(),
+                before,
+                "zero requests for refused {ch:?}"
+            );
+        }
+        // Refused character in an intermediate folder segment is refused too.
+        let before = events.lock().unwrap().0.len();
+        assert_refused(provider.upload(local, "/sub#dir/file.txt", None).await, '#');
+        assert_eq!(events.lock().unwrap().0.len(), before);
+
+        // Accepted characters pass on Supabase, and unmeasured characters are
+        // left for the server to answer on.
+        let accepted = "a b'c,d(e)+f=g;h:i@j&k$l!m*n?o_p-q.r";
+        provider
+            .upload(local, &format!("/{accepted}.txt"), None)
+            .await
+            .unwrap();
+        provider.mkdir(&format!("/{accepted}")).await.unwrap();
+        for ch in ['\\', '^', '`'] {
+            provider
+                .upload(local, &format!("/u{ch}c.txt"), None)
+                .await
+                .unwrap();
+        }
+
+        // Reads, deletes and the SOURCE of a rename are not refused.
+        provider.list("/list#here").await.unwrap();
+        provider.delete("/delete#me").await.unwrap();
+        provider
+            .rename("/src#part.txt", "/dst-ok.txt")
+            .await
+            .unwrap();
+
+        // On another S3 host the same names are not refused at all.
+        let (mut other, _, other_events) = supa_bucket_double(&[]).await;
+        other.force_supabase = false;
+        let other_chars = [
+            'é', '🚀', '#', '%', '[', ']', '~', '{', '}', '|', '"', '<', '>',
+        ];
+        for ch in other_chars {
+            other
+                .upload(local, &format!("/other-{ch}.txt"), None)
+                .await
+                .unwrap();
+            other.mkdir(&format!("/mk{ch}")).await.unwrap();
+        }
+        assert_eq!(
+            other_events.lock().unwrap().0.len(),
+            other_chars.len() * 2,
+            "every upload and mkdir reached the server"
+        );
+    }
+
+    #[tokio::test]
+    async fn supabase_signature_mismatch_adds_region_hint_and_keeps_server_text() {
+        let server_text =
+            "The request signature we calculated does not match the signature you provided";
+        let sig_body = format!(
+            "<Error><Code>SignatureDoesNotMatch</Code><Message>{server_text}</Message></Error>"
+        );
+        // Leak a fixed test string for the 'static helper; test process is short.
+        let sig_static: &'static str = Box::leak(sig_body.into_boxed_str());
+
+        let (origin, _log, server) = fixed_reply_server(403, sig_static, &[]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("src.bin");
+        std::fs::write(&path, b"payload").unwrap();
+        let local = path.to_str().unwrap();
+
+        let mut provider = make_provider(Some(&origin));
+        provider.config.region = "us-west-1".to_string();
+        provider.connected = true;
+        provider.force_supabase = true;
+        let error = provider.upload(local, "/x.bin", None).await.unwrap_err();
+        let msg = error.to_string();
+        assert!(msg.contains(server_text), "server text kept: {msg}");
+        assert!(msg.contains("as well as the keys"), "{msg}");
+        assert!(msg.contains("us-west-1"), "{msg}");
+        assert!(!msg.contains("Set Region to"), "{msg}");
+
+        let mut provider2 = provider.clone();
+        let error = provider2.list("/").await.unwrap_err();
+        let msg = error.to_string();
+        assert!(msg.contains(server_text), "server text kept: {msg}");
+        assert!(msg.contains("as well as the keys"), "{msg}");
+        let error = provider
+            .create_multipart_upload("m.bin", None, None)
+            .await
+            .unwrap_err();
+        let msg = error.to_string();
+        assert!(msg.contains(server_text), "{msg}");
+        assert!(msg.contains("as well as the keys"), "{msg}");
+        let error = provider
+            .upload_part_internal("m.bin", "u1", 1, b"part".to_vec())
+            .await
+            .unwrap_err();
+        let msg = error.to_string();
+        assert!(msg.contains(server_text), "{msg}");
+        assert!(msg.contains("as well as the keys"), "{msg}");
+
+        // Not Supabase: no region hint, original error text stays.
+        let mut plain = make_provider(Some(&origin));
+        plain.connected = true;
+        let error = plain.upload(local, "/x.bin", None).await.unwrap_err();
+        let msg = error.to_string();
+        assert!(msg.contains(server_text), "{msg}");
+        assert!(!msg.contains("as well as the keys"), "{msg}");
+        let error = plain.list("/").await.unwrap_err();
+        assert!(
+            !error.to_string().contains("as well as the keys"),
+            "{error}"
+        );
+        server.abort();
+
+        // Supabase with another 403 code: no region hint.
+        let (origin, _log, server) = fixed_reply_server(
+            403,
+            "<Error><Code>InvalidAccessKeyId</Code><Message>Unknown key</Message></Error>",
+            &[],
+        )
+        .await;
+        let mut provider = make_provider(Some(&origin));
+        provider.connected = true;
+        provider.force_supabase = true;
+        let error = provider.list("/").await.unwrap_err();
+        let msg = error.to_string();
+        assert!(msg.contains("Unknown key"), "{msg}");
+        assert!(!msg.contains("as well as the keys"), "{msg}");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn supabase_rmdir_refuses_subfolder_placeholders() {
+        let cases: [&[(&str, &str)]; 3] = [
+            &[("x/sub/.emptyFolderPlaceholder", "")],
+            &[
+                ("x/.emptyFolderPlaceholder", ""),
+                ("x/sub/.emptyFolderPlaceholder", ""),
+            ],
+            &[
+                ("x/.emptyFolderPlaceholder", ""),
+                ("x/a/.emptyFolderPlaceholder", ""),
+                ("x/z.txt", "z"),
+            ],
+        ];
+        for rows in cases {
+            let (mut provider, store, events) = supa_bucket_double(rows).await;
+            let outcome = provider.rmdir("/x").await;
+            assert!(
+                matches!(outcome, Err(ProviderError::DirectoryNotEmpty(_))),
+                "subfolder placeholder is content for rmdir(/x) {rows:?}: {outcome:?}"
+            );
+            assert_eq!(store.lock().unwrap().len(), rows.len(), "nothing deleted");
+            assert!(events.lock().unwrap().1.is_empty(), "no delete issued");
+        }
+    }
+
+    #[tokio::test]
+    async fn supabase_connect_wrong_key_is_auth_failed_with_region_hint_once() {
+        let server_text =
+            "The request signature we calculated does not match the signature you provided";
+        let sig_static: &'static str = Box::leak(
+            format!(
+                "<Error><Code>SignatureDoesNotMatch</Code><Message>{server_text}</Message></Error>"
+            )
+            .into_boxed_str(),
+        );
+        let (origin, _log, server) = fixed_reply_server(403, sig_static, &[]).await;
+
+        let mut provider = make_provider(Some(&origin));
+        provider.force_supabase = true;
+        let error = provider.connect().await.unwrap_err();
+        assert!(
+            matches!(error, ProviderError::AuthenticationFailed(_)),
+            "connect() must report AuthenticationFailed, got {error:?}"
+        );
+        let msg = error.to_string();
+        assert!(msg.contains(server_text), "server text kept: {msg}");
+        assert_eq!(
+            msg.matches("as well as the keys").count(),
+            1,
+            "hint exactly once: {msg}"
+        );
+
+        // The other hint sites also append the hint exactly once.
+        provider.connected = true;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("src.bin");
+        std::fs::write(&path, b"payload").unwrap();
+        let error = provider
+            .upload(path.to_str().unwrap(), "/x.bin", None)
+            .await
+            .unwrap_err();
+        let msg = error.to_string();
+        assert!(msg.contains(server_text), "{msg}");
+        assert_eq!(msg.matches("as well as the keys").count(), 1, "{msg}");
+        let error = provider.list("/").await.unwrap_err();
+        let msg = error.to_string();
+        assert!(msg.contains(server_text), "{msg}");
+        assert_eq!(msg.matches("as well as the keys").count(), 1, "{msg}");
+        let error = provider
+            .create_multipart_upload("m.bin", None, None)
+            .await
+            .unwrap_err();
+        let msg = error.to_string();
+        assert!(msg.contains(server_text), "{msg}");
+        assert_eq!(msg.matches("as well as the keys").count(), 1, "{msg}");
+
+        // Off Supabase, connect() keeps its plain S3 auth error with no hint.
+        let mut plain = make_provider(Some(&origin));
+        let error = plain.connect().await.unwrap_err();
+        assert!(matches!(error, ProviderError::AuthenticationFailed(_)));
+        let msg = error.to_string();
+        assert!(
+            msg.contains("S3 auth error:") && msg.contains(server_text),
+            "{msg}"
+        );
+        assert!(!msg.contains("as well as the keys"), "{msg}");
+        server.abort();
     }
 }
 
