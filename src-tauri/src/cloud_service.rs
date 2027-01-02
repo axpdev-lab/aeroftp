@@ -22905,17 +22905,17 @@ pub(crate) mod baseline_tests {
                 assert!(confirm(&config, &shown).unwrap().deleted.is_some());
 
                 let stopped = Arc::new(AtomicBool::new(false));
-                let mut provider = MemoryProvider::default();
-                provider.on_after_upload = Some({
-                    let stopped = stopped.clone();
-                    Arc::new(move || {
+                let flag = stopped.clone();
+                let mut provider = MemoryProvider {
+                    on_after_upload: Some(Arc::new(move || {
                         if case == "another folder" {
                             std::fs::rename(&local, data.path().join("before")).unwrap();
                         }
-                        stopped.store(case == "stopped", Ordering::SeqCst);
+                        flag.store(case == "stopped", Ordering::SeqCst);
                         save();
-                    })
-                });
+                    })),
+                    ..Default::default()
+                };
                 let mut svc = CloudService::new();
                 svc.stop = Some(Arc::new(move || stopped.load(Ordering::SeqCst)));
                 svc.init(config.clone()).await;
