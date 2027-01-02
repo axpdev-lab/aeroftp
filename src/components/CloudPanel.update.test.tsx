@@ -492,6 +492,31 @@ describe('AeroCloud Update settings and cycle reporting', () => {
         expect(mocks.invoke.mock.calls.filter(([command]) => command === 'list_all_file_versions').map(([, args]) => args)).toEqual([{ scope: '/b' }]);
     });
 
+    it('shows what an automatic cleanup left once it has ended, after the end of the cycle', async () => {
+        await mount([], vi.fn());
+        const others = mocks.invoke.getMockImplementation()!;
+        let failed: string | undefined;
+        mocks.invoke.mockImplementation(async (command: string) => command === 'get_versions_cleanup'
+            ? [{ scope: 'one', folder: '/local', rule: { type: 'trash_can', max_age_days: 30 }, automatic: true, not_now: false, waiting: null, failed }]
+            : command === 'list_versions_folders' ? [{ id: null, scope: 'one', folder: '/local', remote: '/' }]
+            : command === 'list_all_file_versions' ? [] : others(command));
+        for (const isOpen of [false, true]) await React.act(async () => root!.render(<CloudPanel isOpen={isOpen} onClose={vi.fn()} />));
+        const told = (event: string, payload: unknown) => React.act(async () => mocks.listeners.get(event)!({ payload }));
+        const lists = () => mocks.invoke.mock.calls.filter(([command]) => command === 'list_all_file_versions').length;
+        await told('cloud_sync_complete', { uploaded: 0, downloaded: 0, errors: [] });
+        failed = '1 (disk is read-only)';
+        expect(host.textContent).not.toContain('cloud.versionsCleanupFailed');
+        await told('cloud_versions_cleanup', null);
+        expect(host.textContent).toContain('cloud.versionsCleanupFailed');
+
+        for (const name of ['common.settings', 'cloud.browseVersions']) {
+            await React.act(async () => [...host.querySelectorAll('button')].find(b => b.title === name || b.textContent!.includes(name))!.click());
+        }
+        const before = lists();
+        await told('cloud_versions_cleanup', null);
+        expect(lists()).toBe(before + 1);
+    });
+
     it('stays open while an answered cleanup runs, and says what it could not delete', async () => {
         const onClose = vi.fn();
         await mount([], onClose);

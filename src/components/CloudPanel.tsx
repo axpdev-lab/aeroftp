@@ -437,6 +437,9 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
     const [showSettings, setShowSettings] = useState(false);
     // The versions window, and the pair it opens on where one was asked for.
     const [versionsShown, setVersionsShown] = useState<{ scope?: string } | null>(null);
+    // The automatic cleanup runs after the cycle has told how it ended.
+    const [cleanups, setCleanups] = useState(0);
+    useTauriListener('cloud_versions_cleanup', () => setCleanups(count => count + 1));
     const [showCloudPairs, setShowCloudPairs] = useState(false);
     const [pendingDisableConfirm, setPendingDisableConfirm] = useState(false);
     const [reauthRequired, setReauthRequired] = useState<{ provider: string; message: string } | null>(null);
@@ -958,7 +961,7 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
     }
 
     // Opened from the settings as well as from the dashboard.
-    const versionsWindow = versionsShown && <VersionBrowser initialScope={versionsShown.scope} refreshKey={config?.last_sync} onClose={() => setVersionsShown(null)} />;
+    const versionsWindow = versionsShown && <VersionBrowser initialScope={versionsShown.scope} refreshKey={`${config?.last_sync} ${cleanups}`} onClose={() => setVersionsShown(null)} />;
 
     // Show settings panel
     if (showSettings) {
@@ -1321,7 +1324,7 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
                     </div>
                 )}
                 <CloudReviewNotice entries={reviewFiles} errors={cycleErrors} />
-                <VersionsCleanupQuestion onShowVersions={scope => setVersionsShown({ scope })} onPending={countCleanup} refreshKey={`${config.last_sync} ${!!versionsShown}`} />
+                <VersionsCleanupQuestion onShowVersions={scope => setVersionsShown({ scope })} onPending={countCleanup} refreshKey={`${config.last_sync} ${cleanups} ${!!versionsShown}`} />
                 <CloudDashboard
                     config={config}
                     status={shownStatus}

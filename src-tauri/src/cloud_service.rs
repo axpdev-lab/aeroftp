@@ -5354,7 +5354,7 @@ impl CloudService {
         .await;
         // Within the cycle, so that it saves no version meanwhile.
         let (stop, root) = (self.stop.clone(), plan.update_policy.root_identity);
-        let _ = tokio::task::spawn_blocking(move || {
+        let looked = tokio::task::spawn_blocking(move || {
             crate::cloud_versions_cleanup::after_cycle(&config, || {
                 !stop.as_ref().is_some_and(|stopped| stopped())
                     && root.is_some()
@@ -5362,6 +5362,10 @@ impl CloudService {
             })
         })
         .await;
+        // The window was told of the end of the cycle before this began.
+        if let (Ok(true), Some(app)) = (looked, &self.app_handle) {
+            let _ = app.emit("cloud_versions_cleanup", ());
+        }
 
         Ok(result)
     }

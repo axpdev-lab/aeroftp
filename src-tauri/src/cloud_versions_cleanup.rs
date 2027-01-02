@@ -507,17 +507,18 @@ fn worked(config: &CloudConfig, stats: &CleanupStats) {
 /// versions of the folder, and tried again by a cycle an hour later. Nothing is
 /// deleted once `go_on` says no: AeroCloud was stopped, or the folder is not the
 /// one of the cycle any more. A cleanup that this ended, or that found another
-/// one at work, is left to the next cycle.
-pub(crate) fn after_cycle(config: &CloudConfig, go_on: impl Fn() -> bool) {
-    after_cycle_at(config, Instant::now(), go_on);
+/// one at work, is left to the next cycle. Says whether it looked, so whether
+/// what was read of the versions before it can be out of date.
+pub(crate) fn after_cycle(config: &CloudConfig, go_on: impl Fn() -> bool) -> bool {
+    after_cycle_at(config, Instant::now(), go_on)
 }
 
-fn after_cycle_at(config: &CloudConfig, now: Instant, go_on: impl Fn() -> bool) {
+fn after_cycle_at(config: &CloudConfig, now: Instant, go_on: impl Fn() -> bool) -> bool {
     if !go_on() {
-        return;
+        return false;
     }
     let Some(setting) = Setting::of(config) else {
-        return;
+        return false;
     };
     let too_early = |last: &Tried| {
         let wait = match last.failed {
@@ -527,10 +528,10 @@ fn after_cycle_at(config: &CloudConfig, now: Instant, go_on: impl Fn() -> bool) 
         now.saturating_duration_since(last.at) < wait
     };
     if tried().get(&setting).is_some_and(too_early) {
-        return;
+        return false;
     }
     let lock = match try_lock(config) {
-        Ok(None) => return,
+        Ok(None) => return false,
         Ok(Some(lock)) => Ok(lock),
         Err(e) => Err(e),
     };
@@ -555,6 +556,7 @@ fn after_cycle_at(config: &CloudConfig, now: Instant, go_on: impl Fn() -> bool) 
     if !stopped {
         tried().insert(setting, Tried { at: now, failed });
     }
+    true
 }
 
 /// Delete what is past the rule if the user confirmed it, or record that it
@@ -1366,18 +1368,18 @@ mod tests {
                 let _ = std::fs::remove_dir_all(&versions);
                 std::fs::write(&versions, b"no folder").unwrap();
                 let start = Instant::now();
-                after_cycle_at(&config, start, || true);
+                assert!(after_cycle_at(&config, start, || true));
                 assert!(failed().is_some());
 
                 std::fs::remove_file(&versions).unwrap();
                 let old = version(&config, 40);
                 let minutes = |m: u64| start + Duration::from_secs(60 * m);
-                after_cycle_at(&config, minutes(59), || true);
+                assert!(!after_cycle_at(&config, minutes(59), || true));
                 assert!(old.exists() && failed().is_some());
                 if fixed_by_the_button {
                     clean_now(&config).unwrap();
                 } else {
-                    after_cycle_at(&config, minutes(60), || true);
+                    assert!(after_cycle_at(&config, minutes(60), || true));
                 }
                 assert!(!old.exists() && failed().is_none());
 
