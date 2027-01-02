@@ -31,8 +31,15 @@ const latin = (text: string) => {
 };
 /** Two words, or one with a sentence mark, in Latin letters alone. */
 const isPhrase = (text: string) => /[A-Za-z]{3,}(?:\W+(?:\w+\W+)*[A-Za-z]{3,}|\\?[!?])/.test(latin(text));
-/** The English of today is often a name ("Google Drive"): a word in small letters tells a phrase. */
-const isEnglishPhrase = (text: string) => /[A-Za-z]{3,} (?:\S+ )*[a-z]{3,}/.test(latin(text));
+/** The English of today is often a name ("Google Drive"): a word in small letters or a sentence mark tells a phrase. */
+const isEnglishPhrase = (text: string) => /[A-Za-z]{3,}(?: (?:\S+ )*[a-z]{3,}|\\?[!?])/.test(latin(text));
+
+it('a phrase of one word is told from a name', () => {
+    for (const phrase of ['Copied!', 'Copied\\!', 'Remove?', 'Link copied']) {
+        expect([phrase, isPhrase(phrase), isEnglishPhrase(phrase)]).toEqual([phrase, true, true]);
+    }
+    for (const name of ['Dropbox', 'Google Drive', 'MEGA S4']) expect([name, isEnglishPhrase(name)]).toEqual([name, false]);
+});
 
 it('no phrase is the same in languages of three scripts', () => {
     const left = [...locales.get('en')!].flatMap(([key, now]) => {
