@@ -19,14 +19,35 @@ pub const SCRATCH_HEADROOM: u64 = 256 * 1024 * 1024;
 /// file that cannot fit fails at once and says how much it needs.
 pub fn staging_dir(bytes: u64) -> Result<PathBuf, String> {
     let dir = scratch_dir_with_room(&try_scratch_dir_path()?, bytes)?;
+    close_to_others(&dir);
     protect_scratch_process(&dir)
         .map_err(|e| format!("{} could not be protected from cleanup: {e}", dir.display()))?;
     Ok(dir)
 }
 
+/// The staging folder is its owner's alone: what is downloaded into it has the
+/// permissions of any new file, and the cache folder around it can be open. A
+/// disk that keeps no permissions, or a folder of another account, stays as it is.
+fn close_to_others(dir: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let only_mine = std::fs::Permissions::from_mode(0o700);
+        if let Err(e) = std::fs::set_permissions(dir, only_mine) {
+            tracing::debug!("{} stays open to others: {e}", dir.display());
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if let Err(e) = std::fs::File::open(dir).and_then(|dir| crate::macos_acl::clear(&dir)) {
+        tracing::debug!("{} keeps its access list: {e}", dir.display());
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
 /// A new folder in `parent` that only its owner can enter, removed when it is
 /// dropped. `tempfile` makes one with the permissions of any new folder.
-pub(crate) fn private_dir(prefix: &str, parent: &Path) -> std::io::Result<tempfile::TempDir> {
+pub fn private_dir(prefix: &str, parent: &Path) -> std::io::Result<tempfile::TempDir> {
     let mut builder = tempfile::Builder::new();
     builder.prefix(prefix);
     #[cfg(unix)]
@@ -543,6 +564,187 @@ mod tests {
             let path = seen.lock().unwrap().clone().expect("it was staged");
             assert!(!path.parent().unwrap().exists(), "{ends}: left behind");
         }
+    }
+
+    /// CodeRabbit on #1852: nothing showed that the callers use the functions of
+    /// this module. `tempfile` makes a folder anyone can enter, and a download
+    /// replaces the 0600 file it makes with one that has a new file's permissions.
+    #[test]
+    fn what_a_download_stages_is_made_by_this_module() {
+        const MAKERS: [&str; 5] = [
+            "NamedTempFile::new",
+            "TempDir::new",
+            "env::temp_dir()",
+            "tempdir",
+            "tempfile_in(",
+        ];
+        /// The functions checked in files that stage much else.
+        const PARTS: [(&str, &[&str]); 2] = [
+            (
+                "sync.rs",
+                &["download_sync_ec_sidecar", "upload_sync_ec_sidecar"],
+            ),
+            (
+                "lib.rs",
+                &[
+                    "sync_ec_download_remote_bytes",
+                    "sync_ec_generate_for_ipc",
+                    "read_remote_file_for_preview",
+                ],
+            ),
+        ];
+        /// One line each, with the reason no other user can read a download there.
+        const ALLOWED: [(&str, &str, &str); 8] = [
+            (
+                "sync.rs",
+                "let mut tmp = tempfile::NamedTempFile::new()",
+                "0600, written in place and uploaded, never downloaded onto",
+            ),
+            (
+                "lib.rs",
+                "let mut tmp = tempfile::NamedTempFile::new()",
+                "0600, written in place and uploaded, never downloaded onto",
+            ),
+            (
+                "lib.rs",
+                "scratch::private_dir(\"aeroftp_preview_\", &std::env::temp_dir())",
+                "the folder is made by this module",
+            ),
+            (
+                "providers/directory.rs",
+                ".tempfile_in(&parent)?;",
+                "a local copy, 0600 until it is whole, then with its source's permissions",
+            ),
+            (
+                "providers/internxt.rs",
+                ".tempdir()",
+                "plaintext_staging_dir makes it 0700",
+            ),
+            (
+                "providers/s3.rs",
+                "let dir = builder.tempdir_in(root)?;",
+                "CopyStaging makes it 0700",
+            ),
+            (
+                "providers/s3.rs",
+                "let temp_root = std::env::temp_dir();",
+                "where CopyStaging makes its own folder",
+            ),
+            (
+                "providers/served_file.rs",
+                "let temp = tempfile::NamedTempFile::new_in(&dir)",
+                "in staging_dir, which is closed to others",
+            ),
+        ];
+        fn rust_files(dir: &Path, found: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    rust_files(&path, found);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    found.push(path);
+                }
+            }
+        }
+        /// The line after the block that starts at `at`: its end is the first
+        /// closing bracket as far in as its first line.
+        fn after(lines: &[&str], at: usize) -> usize {
+            let indent = lines[at].len() - lines[at].trim_start().len();
+            let end = format!("{}}}", &lines[at][..indent]);
+            let closes = |line: &&str| line.trim_end() == end;
+            lines[at..]
+                .iter()
+                .position(closes)
+                .map_or(lines.len(), |block| at + block + 1)
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files: Vec<PathBuf> = [
+            "copy_fallback.rs",
+            "cross_profile_transfer.rs",
+            "transfer_dag_single_file.rs",
+            "sync.rs",
+            "lib.rs",
+        ]
+        .iter()
+        .map(|name| root.join(name))
+        .collect();
+        rust_files(&root.join("providers"), &mut files);
+        let (mut used, mut wrong) = (vec![0; ALLOWED.len()], Vec::new());
+        for file in files {
+            let name = file.strip_prefix(&root).unwrap().to_string_lossy();
+            let name = name.replace('\\', "/");
+            if name.ends_with("tests.rs") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&file).unwrap();
+            let lines: Vec<&str> = source.lines().collect();
+            let mut checked = Vec::new();
+            if let Some((_, parts)) = PARTS.iter().find(|(of, _)| *of == name) {
+                for part in *parts {
+                    let head = format!("fn {part}(");
+                    let at = lines.iter().position(|line| line.contains(&head));
+                    let at = at.unwrap_or_else(|| panic!("setup: {name} has no {part}"));
+                    checked.extend(at..after(&lines, at));
+                }
+            } else {
+                let mut at = 0;
+                while at < lines.len() {
+                    let line = lines[at].trim_start();
+                    let test =
+                        line.starts_with("#[cfg(test)]") || line.starts_with("#[cfg(all(test,");
+                    let item = (at + 1..lines.len())
+                        .find(|next| !lines[*next].trim_start().starts_with("#["))
+                        .filter(|next| {
+                            ["mod ", "fn "]
+                                .iter()
+                                .any(|item| lines[*next].contains(item))
+                        })
+                        .filter(|next| !lines[*next].ends_with(';'));
+                    match item {
+                        Some(item) if test => at = after(&lines, item),
+                        _ => {
+                            checked.push(at);
+                            at += 1;
+                        }
+                    }
+                }
+            }
+            for at in checked {
+                let line = lines[at].trim();
+                if line.starts_with("//") || !MAKERS.iter().any(|maker| line.contains(maker)) {
+                    continue;
+                }
+                let allowed = ALLOWED
+                    .iter()
+                    .position(|(of, text, _)| *of == name && line.contains(text));
+                match allowed {
+                    Some(allowed) => used[allowed] += 1,
+                    None => wrong.push(format!("{name}:{}: {line}", at + 1)),
+                }
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "another user could read what is staged here: use \
+             util::scratch::PrivateTemp for one file or util::scratch::private_dir \
+             for a folder: {wrong:#?}"
+        );
+        for ((file, text, _), used) in ALLOWED.iter().zip(used) {
+            assert_eq!(used, 1, "{file} has this exception {used} times: {text}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_staging_folder_is_closed_to_others_where_it_was_open() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("scratch");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        close_to_others(&dir);
+        let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o700);
     }
 
     #[test]

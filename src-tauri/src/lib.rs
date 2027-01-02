@@ -22274,9 +22274,7 @@ async fn read_remote_file_for_preview(
     // no one can predict) rather than at a timestamped name in the shared
     // temp folder with the default mode (deep-scan 105). The folder goes
     // away with `preview_dir`.
-    let preview_dir = tempfile::Builder::new()
-        .prefix("aeroftp_preview_")
-        .tempdir()
+    let preview_dir = crate::util::scratch::private_dir("aeroftp_preview_", &std::env::temp_dir())
         .map_err(|e| format!("Failed to create preview folder: {}", e))?;
     let temp_path = preview_dir.path().join("content");
     let temp_path_str = temp_path.to_string_lossy().to_string();

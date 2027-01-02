@@ -60112,7 +60112,10 @@ async fn cmd_dedupe(
         // Delegates to shared engine (pHash / SimHash+MinHash / TLSH for Other). Phase 3 complete.
         use std::collections::HashMap as StdHashMap;
         let mut temp_map: StdHashMap<PathBuf, (String, u64, Option<String>)> = StdHashMap::new(); // temp -> (orig, size, mtime)
-        let temp_dir = match tempfile::tempdir() {
+        let temp_dir = match ftp_client_gui_lib::util::scratch::private_dir(
+            "aeroftp-dedupe-",
+            &std::env::temp_dir(),
+        ) {
             Ok(d) => d,
             Err(e) => {
                 eprintln!("Failed to create temp dir for non-identical dedupe: {}", e);
