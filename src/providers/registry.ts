@@ -15,6 +15,7 @@ import type { ProviderConfig, ProviderCategory, BaseProtocol, ProviderRegistry }
 import type { ProviderOptions } from '../types';
 import { getConnectionPreset } from './connectionManifest';
 import { s3ProviderForEndpoint, withoutTrailingDots } from './s3HostMap';
+import { endpointStaysOnThisMachine } from '../utils/profileSecurity';
 
 // ============================================================================
 // Cloudflare R2 jurisdictions
@@ -128,17 +129,7 @@ export const parseS3EndpointParams = (
  */
 export const endpointNeedsCleartextConsent = (endpoint?: string | null): boolean => {
     const value = (endpoint || '').trim();
-    if (!/^http:\/\//i.test(value)) return false;
-    const authority = value.slice('http://'.length).split('/')[0];
-    const hostport = authority.split('@').pop() || authority;
-    const host = (hostport.startsWith('[')
-        ? hostport.slice(1).split(']')[0]
-        : hostport.split(':')[0]
-    ).toLowerCase();
-    if (host === 'localhost' || host === '::1') return false;
-    const v4 = host.match(/^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/);
-    if (v4 && v4.slice(1).every(n => Number(n) <= 255) && Number(v4[1]) === 127) return false;
-    return true;
+    return /^http:\/\//i.test(value) && !endpointStaysOnThisMachine(value);
 };
 
 /**

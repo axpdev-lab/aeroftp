@@ -378,7 +378,10 @@
             "fieldR2AccountId": "Cloudflare অ্যাকাউন্ট আইডিতে 32টি হেক্সাডেসিমাল অক্ষর থাকে",
             "launchFolderUnavailable": "লিঙ্কের ফোল্ডার {folder} খোলা যায়নি, তাই পরিবর্তে {shown} দেখানো হচ্ছে।",
             "tabFolderUnavailable": "ফোল্ডার {folder} খোলা যায়নি, তাই পরিবর্তে {shown} দেখানো হচ্ছে।",
-            "supportsServerVersion": "সমর্থিত v{version}"
+            "supportsServerVersion": "সমর্থিত v{version}",
+            "swiftAllowCleartextAuth": "এই সাইন-ইন ঠিকানাটি সাধারণ HTTP ব্যবহার করে। এই সার্ভারের জন্য এটি গ্রহণ করুন: পাসওয়ার্ড, অ্যাক্সেস টোকেন এবং প্রতিটি ফাইল এনক্রিপশন ছাড়াই নেটওয়ার্ক অতিক্রম করে।",
+            "cleartextAuthConfirm": "{host} সাধারণ HTTP ব্যবহার করে। আপনার সাইন-ইন তথ্য এবং প্রতিটি ফাইল এনক্রিপশন ছাড়াই নেটওয়ার্ক অতিক্রম করবে। তা সত্ত্বেও কি সংযোগ করবেন?",
+            "cleartextAuthAccept": "এনক্রিপশন ছাড়াই সংযোগ করুন"
         },
         "connectUrl": {
             "title": "URL-এ সংযোগ করুন",
@@ -1343,7 +1346,8 @@
             "autostartStoreDisabledByPolicy": "ডিভাইস নীতি (গোষ্ঠী নীতি) স্বয়ংক্রিয়ভাবে চালু হওয়া অবরুদ্ধ করেছে। আপনার প্রশাসকের সাথে যোগাযোগ করুন।",
             "fileAssociationIntegrationStore": "ফাইলের ধরনগুলি Microsoft Store প্যাকেজ নিবন্ধন করে; পূর্বনির্ধারিত অ্যাপ পরিবর্তন করতে সেটিংস > অ্যাপ > পূর্বনির্ধারিত অ্যাপ-এ যান।",
             "importFailed": "আমদানি ব্যর্থ হয়েছে",
-            "keystorePartitionNotRestored": "অ্যাকাউন্টের ডেটাবেস পুনরুদ্ধার করা যায়নি। ব্যাকআপের সার্ভার তালিকা প্রয়োগ করা হয়নি।"
+            "keystorePartitionNotRestored": "অ্যাকাউন্টের ডেটাবেস পুনরুদ্ধার করা যায়নি। ব্যাকআপের সার্ভার তালিকা প্রয়োগ করা হয়নি।",
+            "importSecurityCleartextAuth": "এনক্রিপ্ট না করা সাইন-ইন ঠিকানার মাধ্যমে পাসওয়ার্ড প্রেরণ"
         },
         "devtools": {
             "title": "AeroTools",

@@ -378,7 +378,10 @@
             "fieldR2AccountId": "ID akaun Cloudflare mempunyai 32 aksara heksadesimal",
             "launchFolderUnavailable": "Folder pautan {folder} tidak dapat dibuka, jadi {shown} dipaparkan sebagai gantinya.",
             "tabFolderUnavailable": "Folder {folder} tidak dapat dibuka, jadi {shown} dipaparkan sebagai gantinya.",
-            "supportsServerVersion": "Menyokong v{version}"
+            "supportsServerVersion": "Menyokong v{version}",
+            "swiftAllowCleartextAuth": "Alamat log masuk ini menggunakan HTTP biasa. Terima untuk pelayan ini: kata laluan, token akses dan setiap fail melintasi rangkaian tanpa penyulitan.",
+            "cleartextAuthConfirm": "{host} menggunakan HTTP biasa. Butiran log masuk anda dan setiap fail akan melintasi rangkaian tanpa penyulitan. Sambung juga?",
+            "cleartextAuthAccept": "Sambung tanpa penyulitan"
         },
         "connectUrl": {
             "title": "Sambung ke URL",
@@ -1343,7 +1346,8 @@
             "autostartStoreDisabledByPolicy": "Permulaan disekat oleh dasar peranti (dasar grup). Hubungi pentadbir anda.",
             "fileAssociationIntegrationStore": "Jenis fail didaftarkan oleh pakej Microsoft Store; tukar lalai dalam Tetapan > Aplikasi > Aplikasi lalai.",
             "importFailed": "Import gagal",
-            "keystorePartitionNotRestored": "Pangkalan data akaun tidak dapat dipulihkan. Senarai pelayan daripada sandaran tidak digunakan."
+            "keystorePartitionNotRestored": "Pangkalan data akaun tidak dapat dipulihkan. Senarai pelayan daripada sandaran tidak digunakan.",
+            "importSecurityCleartextAuth": "Kata laluan dihantar melalui alamat log masuk tanpa penyulitan"
         },
         "devtools": {
             "title": "AeroTools",

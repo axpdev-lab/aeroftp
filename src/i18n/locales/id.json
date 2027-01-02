@@ -378,7 +378,10 @@
             "fieldR2AccountId": "ID akun Cloudflare terdiri dari 32 karakter heksadesimal",
             "launchFolderUnavailable": "Folder tautan {folder} tidak dapat dibuka, sehingga {shown} ditampilkan sebagai gantinya.",
             "tabFolderUnavailable": "Folder {folder} tidak dapat dibuka, sehingga {shown} ditampilkan sebagai gantinya.",
-            "supportsServerVersion": "Mendukung v{version}"
+            "supportsServerVersion": "Mendukung v{version}",
+            "swiftAllowCleartextAuth": "Alamat masuk ini menggunakan HTTP biasa. Terima untuk server ini: kata sandi, token akses dan setiap berkas melintasi jaringan tanpa enkripsi.",
+            "cleartextAuthConfirm": "{host} menggunakan HTTP biasa. Detail masuk Anda dan setiap berkas akan melintasi jaringan tanpa enkripsi. Tetap hubungkan?",
+            "cleartextAuthAccept": "Hubungkan tanpa enkripsi"
         },
         "connectUrl": {
             "title": "Hubungkan ke URL",
@@ -1343,7 +1346,8 @@
             "autostartStoreDisabledByPolicy": "Startup diblokir oleh kebijakan perangkat (kebijakan grup). Hubungi administrator Anda.",
             "fileAssociationIntegrationStore": "Jenis file didaftarkan oleh paket Microsoft Store; ubah default di Pengaturan > Aplikasi > Aplikasi default.",
             "importFailed": "Impor gagal",
-            "keystorePartitionNotRestored": "Basis data akun tidak dapat dipulihkan. Daftar server dari cadangan tidak diterapkan."
+            "keystorePartitionNotRestored": "Basis data akun tidak dapat dipulihkan. Daftar server dari cadangan tidak diterapkan.",
+            "importSecurityCleartextAuth": "Kata sandi dikirim melalui alamat masuk yang tidak terenkripsi"
         },
         "devtools": {
             "title": "AeroTools",

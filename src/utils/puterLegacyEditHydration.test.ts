@@ -27,7 +27,7 @@ describe('legacy Puter profile edit, across the vaulted-secret hydration', () =>
         // update wrote profile.host / profile.username back, the settled form
         // would show -token and Save would not convert the profile.
         const loader = editLoader();
-        const updates = loader.split('onConnectionParamsChange({').slice(1);
+        const updates = loader.split('loadConnectionParams({').slice(1);
         expect(updates.length).toBe(2);
         for (const update of updates) {
             const body = update.slice(0, update.indexOf('});'));

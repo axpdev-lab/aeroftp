@@ -378,7 +378,10 @@
             "fieldR2AccountId": "Het Cloudflare-account-ID heeft 32 hexadecimale tekens",
             "launchFolderUnavailable": "De map van de link {folder} kon niet worden geopend, dus {shown} wordt in plaats daarvan getoond.",
             "tabFolderUnavailable": "De map {folder} kon niet worden geopend, dus {shown} wordt in plaats daarvan getoond.",
-            "supportsServerVersion": "Ondersteunt v{version}"
+            "supportsServerVersion": "Ondersteunt v{version}",
+            "swiftAllowCleartextAuth": "Dit inlogadres gebruikt onversleutelde HTTP. Accepteer dit voor deze server: het wachtwoord, het toegangstoken en elk bestand gaan onversleuteld over het netwerk.",
+            "cleartextAuthConfirm": "{host} gebruikt onversleutelde HTTP. Je inloggegevens en elk bestand zouden onversleuteld over het netwerk gaan. Toch verbinden?",
+            "cleartextAuthAccept": "Onversleuteld verbinden"
         },
         "connectUrl": {
             "title": "Verbinden met URL",
@@ -1343,7 +1346,8 @@
             "autostartStoreDisabledByPolicy": "Opstarten wordt geblokkeerd door een apparaatbeleid (groepsbeleid). Neem contact op met uw beheerder.",
             "fileAssociationIntegrationStore": "Bestandstypen worden geregistreerd door het Microsoft Store-pakket; wijzig de standaardwaarden in Instellingen > Apps > Standaard-apps.",
             "importFailed": "Importeren mislukt",
-            "keystorePartitionNotRestored": "De accountdatabase kon niet worden hersteld. De serverlijst uit de back-up is niet toegepast."
+            "keystorePartitionNotRestored": "De accountdatabase kon niet worden hersteld. De serverlijst uit de back-up is niet toegepast.",
+            "importSecurityCleartextAuth": "Wachtwoord verzonden via een onversleuteld inlogadres"
         },
         "devtools": {
             "title": "AeroTools",

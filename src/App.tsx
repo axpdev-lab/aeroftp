@@ -314,6 +314,7 @@ import { previewRouteFor } from './utils/previewRoute';
 import { useOpenRequests } from './hooks/useOpenRequests';
 import { createNavigationGate, OS_OPEN_NAV_WAIT_MS } from './utils/navigationGate';
 import { addFolderTabs, mergeOpenBatch, openInFolderTab, planLocalOpen, sameLocalFolder, settleReusedTab, takeTabSelection, type LastLocalOpen, type LocalOpenGroup } from './utils/openRequestPlan';
+import { profileWithCleartextConsent, unansweredCleartextHost, withCleartextConsent } from './utils/cleartextConsent';
 import { CONNECT_CANCELLED_MARKER, CONNECT_HARD_TIMEOUT_MARKER, CONNECT_SUPERSEDED_MARKER, ConnectEarlierNotStoppedError, isConnectCancelledError, isConnectEarlierNotStoppedError, isConnectHardTimeoutError, isConnectSupersededError } from './utils/connectCancel';
 import type { HeldConnectAttempt } from './utils/connectCancel';
 import { shouldPersistUsedScan } from './utils/usedScanPersist';
@@ -1322,7 +1323,7 @@ const App: React.FC = () => {
   }, [scanningState.active]);
 
   // Dialogs
-  const [confirmDialog, setConfirmDialog] = useState<{ message: string; onConfirm: () => void; onCancel?: () => void; confirmLabel?: string; confirmColor?: 'red' | 'blue' | 'green'; secondaryLabel?: string; onSecondary?: () => void; informational?: boolean } | null>(null);
+  const [confirmDialog, setConfirmDialog] = useState<{ message: string; onConfirm: () => void; onCancel?: () => void; confirmLabel?: string; confirmColor?: 'red' | 'blue' | 'green' | 'orange'; secondaryLabel?: string; onSecondary?: () => void; informational?: boolean } | null>(null);
   const [pendingUnifiedTransferPlan, setPendingUnifiedTransferPlan] = useState<{
     plan: UnifiedTransferPlan;
     // The server and its epoch live when the plan was made: its entries go to
@@ -9024,6 +9025,7 @@ const App: React.FC = () => {
       trust_pasv_address: loadedOptionOn(effectiveParams.options, 'trustPasvAddress'),
       allow_cleartext_endpoint: loadedOptionOn(effectiveParams.options, 'allowCleartextEndpoint'),
       allow_cleartext_storage: loadedOptionOn(effectiveParams.options, 'allowCleartextStorage'),
+      allow_cleartext_auth: loadedOptionOn(effectiveParams.options, 'allowCleartextAuth'),
       two_factor_code: effectiveParams.options?.two_factor_code || null,
       totp_secret: effectiveParams.options?.totp_secret || null,
       filen_api_key: filenApiKey,
@@ -9343,6 +9345,46 @@ const App: React.FC = () => {
       notify.error('Host key check failed', String(error));
       return false;
     }
+  };
+
+  // Ends the question below while it is open, as declined.
+  const endCleartextQuestionRef = useRef<(() => void) | null>(null);
+
+  /**
+   * Asks before a connect that would send the sign-in over plain HTTP to
+   * another machine, and keeps the answer on the saved profile. Resolves with
+   * the parameters to connect with, or null when the user declined.
+   */
+  const acceptCleartextSignIn = async (params: ConnectionParams, connectScope?: ConnectScope): Promise<ConnectionParams | null> => {
+    const host = unansweredCleartextHost(params);
+    if (host === undefined) return params;
+    // There is one dialog: a connect asked about while another waits for its
+    // answer takes its place, and the other must not wait for ever.
+    endCleartextQuestionRef.current?.();
+    const accepted = await new Promise<boolean>((resolve) => {
+      const answer = (yes: boolean) => { remove?.(); endCleartextQuestionRef.current = null; setConfirmDialog(null); resolve(yes); };
+      const remove = connectScope?.onCancel(() => answer(false));
+      endCleartextQuestionRef.current = () => answer(false);
+      setConfirmDialog({
+        message: t('connection.cleartextAuthConfirm', { host }),
+        confirmLabel: t('connection.cleartextAuthAccept'),
+        confirmColor: 'orange',
+        onConfirm: () => answer(true),
+        onCancel: () => answer(false),
+      });
+    });
+    if (!accepted) return null;
+    if (params.savedServerId) {
+      try {
+        // Only for the address just asked about: the profile may have been edited meanwhile.
+        await mergeSavedServerProfile(params.savedServerId, profile => profileWithCleartextConsent(profile, host));
+      } catch (error) {
+        // The answer stands for this connect; the next one asks again.
+        connectScope?.assert();
+        logger.warn('The cleartext sign-in consent could not be saved to the profile', error);
+      }
+    }
+    return withCleartextConsent(params);
   };
 
   const handleHostKeyAccept = async () => {
@@ -10132,6 +10174,14 @@ const App: React.FC = () => {
             return;
           }
         }
+        // Asked here for the same reason: a refusal keeps the connection.
+        const consentedParams = await acceptCleartextSignIn(effectiveParams);
+        if (!consentedParams || connectPhase !== remoteConnectPhaseVersionRef.current) {
+          humanLog.updateEntry(logId, { status: 'cancelled' });
+          if (connectPhase === remoteConnectPhaseVersionRef.current) setLoading(false);
+          return;
+        }
+        effectiveParams = consentedParams;
         // The live tab is put aside before its backend goes.
         parkActiveSession();
         // Disconnect any existing provider first
@@ -10894,11 +10944,18 @@ const App: React.FC = () => {
     // asked before anything of the current tab changes: a refused key leaves
     // the user on that tab, connected as before. Asked after the switch, it
     // left the target tab showing over the previous tab's live connection.
+    // A newer connect that began meanwhile owns the workspace: this switch
+    // ends there, leaving its connection alone.
+    const phaseAsked = remoteConnectPhaseVersionRef.current;
     if (isSshProtocol(targetSession.connectionParams?.protocol)) {
       const target = normalizeProviderConnectionParams(targetSession.connectionParams);
       const accepted = await connectScope.step(() => checkSftpHostKey(target.server, target.port || 22, connectScope));
+      if (phaseAsked !== remoteConnectPhaseVersionRef.current) return false;
       if (!accepted) { if (fromParked) leaveNothingActive(); return false; }
     }
+    const consentedParams = await connectScope.step(() => acceptCleartextSignIn(targetSession.connectionParams, connectScope));
+    if (phaseAsked !== remoteConnectPhaseVersionRef.current) return false;
+    if (!consentedParams) { if (fromParked) leaveNothingActive(); return false; }
 
     // Same reason as the disconnect path: the scan belongs to the session being
     // left behind, not to the one being switched to.
@@ -11199,7 +11256,7 @@ const App: React.FC = () => {
       } else if (usesProviderApiForSession) {
         logger.debug('[switchSession] Provider (S3/WebDAV), reconnecting...');
 
-        let connectParams = targetSession.connectionParams;
+        let connectParams = consentedParams;
         // Safety check: recover missing S3 options
         if (protocol === 's3' && (!connectParams.options || !connectParams.options.bucket)) {
           try {
@@ -11905,6 +11962,7 @@ const App: React.FC = () => {
             trust_pasv_address: loadedOptionOn(cloudServer.options, 'trustPasvAddress'),
             allow_cleartext_endpoint: loadedOptionOn(cloudServer.options, 'allowCleartextEndpoint'),
             allow_cleartext_storage: loadedOptionOn(cloudServer.options, 'allowCleartextStorage'),
+            allow_cleartext_auth: loadedOptionOn(cloudServer.options, 'allowCleartextAuth'),
             two_factor_code: cloudServer.options?.two_factor_code || null,
             totp_secret: cloudServer.options?.totp_secret || null,
             filen_api_key: cloudFilenApiKey,
@@ -11918,6 +11976,14 @@ const App: React.FC = () => {
             if (!accepted) throw new Error(CONNECT_CANCELLED_MARKER);
             if (!ownsPhase()) throw new Error(AEROCLOUD_OPEN_SUPERSEDED);
           }
+          const consentedParams = await acceptCleartextSignIn({
+            protocol, providerId: cloudServer.providerId, savedServerId: cloudServer.id,
+            server: providerParams.server, port: providerParams.port, username: '', password: '', options: cloudServer.options,
+          });
+          if (!ownsPhase()) throw new Error(AEROCLOUD_OPEN_SUPERSEDED);
+          if (!consentedParams) throw new Error(CONNECT_CANCELLED_MARKER);
+          providerParams.allow_cleartext_auth = loadedOptionOn(consentedParams.options, 'allowCleartextAuth');
+          providerParams.allow_cleartext_endpoint = loadedOptionOn(consentedParams.options, 'allowCleartextEndpoint');
           await endCurrentConnection();
           if (!ownsPhase()) throw new Error(AEROCLOUD_OPEN_SUPERSEDED);
           await runConnect('provider_connect', providerParams);
@@ -24225,7 +24291,7 @@ const App: React.FC = () => {
                 // NOTE: Do NOT set connectionParams here - that would show the form
                 // The form should only appear when clicking Edit, not when connecting
 
-                const normalizedParams = normalizeProviderConnectionParams(params);
+                let normalizedParams = normalizeProviderConnectionParams(params);
                 // A saved generic Swift profile must name its auth URL. Without
                 // this check the saved-connect path would park/disconnect the
                 // current session and only then fail on the empty host (the
@@ -24442,6 +24508,16 @@ const App: React.FC = () => {
                         return 'failed' as const;
                       }
                     }
+                    const consentedParams = await connectScope.step(() => acceptCleartextSignIn(normalizedParams, connectScope));
+                    if (!consentedParams) {
+                      humanLog.updateEntry(logId, { status: 'cancelled' });
+                      return 'pending_human' as const;
+                    }
+                    if (connectPhase !== remoteConnectPhaseVersionRef.current) {
+                      humanLog.updateEntry(logId, { status: 'cancelled' });
+                      return 'failed' as const;
+                    }
+                    normalizedParams = consentedParams;
                     // The live tab is put aside before its backend goes.
                     parkActiveSession();
                     // Disconnect any existing connections

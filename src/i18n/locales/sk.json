@@ -378,7 +378,10 @@
             "fieldR2AccountId": "ID účtu Cloudflare má 32 hexadecimálnych znakov",
             "launchFolderUnavailable": "Priečinok odkazu {folder} sa nepodarilo otvoriť, preto sa zobrazuje {shown}.",
             "tabFolderUnavailable": "Priečinok {folder} sa nepodarilo otvoriť, preto sa zobrazuje {shown}.",
-            "supportsServerVersion": "Podporuje v{version}"
+            "supportsServerVersion": "Podporuje v{version}",
+            "swiftAllowCleartextAuth": "Táto prihlasovacia adresa používa nešifrované HTTP. Prijmite to pre tento server: heslo, prístupový token aj každý súbor prechádzajú sieťou nezašifrované.",
+            "cleartextAuthConfirm": "{host} používa nešifrované HTTP. Vaše prihlasovacie údaje aj každý súbor by prechádzali sieťou nezašifrované. Pripojiť aj tak?",
+            "cleartextAuthAccept": "Pripojiť nezašifrovane"
         },
         "connectUrl": {
             "title": "Pripojiť k URL",
@@ -1343,7 +1346,8 @@
             "autostartStoreDisabledByPolicy": "Spustenie pri štarte je blokované zásadami zariadenia (zásady skupiny). Kontaktujte správcu.",
             "fileAssociationIntegrationStore": "Typy súborov sú registrované balíkom Microsoft Store; predvolené aplikácie zmeňte v Nastavenia > Aplikácie > Predvolené aplikácie.",
             "importFailed": "Import zlyhal",
-            "keystorePartitionNotRestored": "Databázu účtov sa nepodarilo obnoviť. Zoznam serverov zo zálohy sa nepoužil."
+            "keystorePartitionNotRestored": "Databázu účtov sa nepodarilo obnoviť. Zoznam serverov zo zálohy sa nepoužil.",
+            "importSecurityCleartextAuth": "Heslo odoslané cez nešifrovanú prihlasovaciu adresu"
         },
         "devtools": {
             "title": "AeroTools",

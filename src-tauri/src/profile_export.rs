@@ -300,6 +300,46 @@ pub fn endpoint_needs_cleartext_consent(endpoint: Option<&str>) -> bool {
         && !crate::util::endpoint_stays_on_this_machine(endpoint)
 }
 
+/// The `host[:port]` of `endpoint`, without the user, the path or the query it
+/// may carry, for a message that names the server.
+pub fn endpoint_authority(endpoint: &str) -> String {
+    reqwest::Url::parse(endpoint.trim())
+        .ok()
+        .and_then(|url| {
+            let host = url.host_str()?.to_string();
+            Some(match url.port() {
+                Some(port) => format!("{host}:{port}"),
+                None => host,
+            })
+        })
+        .unwrap_or_else(|| "?".to_string())
+}
+
+/// The address a profile sends its credentials to, where a plain-HTTP one
+/// needs the profile's consent: the S3 endpoint, or the Swift sign-in address.
+pub fn cleartext_consent_address<'a>(
+    protocol: Option<&str>,
+    host: &'a str,
+    options: Option<&'a serde_json::Value>,
+) -> Option<&'a str> {
+    let swift = protocol
+        .and_then(crate::connection_manifest::connection_spec)
+        .is_some_and(|spec| spec.token == "swift");
+    let endpoint = options
+        .and_then(|o| o.get("endpoint"))
+        .and_then(|v| v.as_str());
+    if swift {
+        // As `profile_connection_extra` resolves it: a host without a scheme
+        // gives way to a full URL saved as the endpoint.
+        return endpoint
+            .filter(|url| {
+                !host.contains("://") && (url.starts_with("http://") || url.starts_with("https://"))
+            })
+            .or(Some(host));
+    }
+    endpoint
+}
+
 impl ServerProfileExport {
     /// A note for the import listing when this profile would reach a cleartext
     /// endpoint that is not on this machine.
@@ -311,11 +351,8 @@ impl ServerProfileExport {
     /// note says what it is; consent stays an explicit act on the profile, so
     /// nothing here sets it.
     pub fn cleartext_endpoint_note(&self) -> &'static str {
-        let endpoint = self
-            .options
-            .as_ref()
-            .and_then(|o| o.get("endpoint"))
-            .and_then(|v| v.as_str());
+        let endpoint =
+            cleartext_consent_address(self.protocol.as_deref(), &self.host, self.options.as_ref());
         if endpoint_needs_cleartext_consent(endpoint) {
             " [cleartext endpoint]"
         } else {
@@ -1292,6 +1329,23 @@ mod cleartext_consent_tests {
         );
         assert_eq!(over_tls.cleartext_endpoint_note(), "");
         assert_eq!(no_endpoint.cleartext_endpoint_note(), "");
+        // Swift sends the password to its host, or to a full URL saved as the
+        // endpoint when the host names no scheme.
+        let swift = |host: &str, options: serde_json::Value| {
+            ServerProfileExport {
+                protocol: Some("swift".to_string()),
+                host: host.to_string(),
+                options: Some(options),
+                ..sample()
+            }
+            .cleartext_endpoint_note()
+        };
+        let marked = " [cleartext endpoint]";
+        let endpoint = serde_json::json!({ "endpoint": "http://k.example.com:5000" });
+        assert_eq!(swift("http://k.example.com", serde_json::json!({})), marked);
+        assert_eq!(swift("k.example.com", endpoint.clone()), marked);
+        assert_eq!(swift("https://k.example.com", endpoint), "");
+        assert_eq!(swift("http://127.0.0.1:5000", serde_json::json!({})), "");
     }
 
     fn sample() -> ServerProfileExport {

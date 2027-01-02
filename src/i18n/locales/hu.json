@@ -378,7 +378,10 @@
             "fieldR2AccountId": "A Cloudflare fiókazonosító 32 hexadecimális karakter",
             "launchFolderUnavailable": "A hivatkozás mappáját ({folder}) nem sikerült megnyitni, ezért helyette a következő jelenik meg: {shown}.",
             "tabFolderUnavailable": "A(z) {folder} mappát nem sikerült megnyitni, ezért helyette a következő jelenik meg: {shown}.",
-            "supportsServerVersion": "v{version} támogatott"
+            "supportsServerVersion": "v{version} támogatott",
+            "swiftAllowCleartextAuth": "Ez a bejelentkezési cím titkosítatlan HTTP-t használ. Fogadja el ehhez a kiszolgálóhoz: a jelszó, a hozzáférési token és minden fájl titkosítatlanul halad át a hálózaton.",
+            "cleartextAuthConfirm": "{host} titkosítatlan HTTP-t használ. A bejelentkezési adatai és minden fájl titkosítatlanul haladnának át a hálózaton. Mégis csatlakozik?",
+            "cleartextAuthAccept": "Csatlakozás titkosítás nélkül"
         },
         "connectUrl": {
             "title": "Csatlakozás URL-hez",
@@ -1343,7 +1346,8 @@
             "autostartStoreDisabledByPolicy": "Az indítást egy eszközszabályzat (csoportházirend) blokkolja. Forduljon a rendszergazdához.",
             "fileAssociationIntegrationStore": "A fájltípusokat a Microsoft Store csomag regisztrálja; módosítsa az alapértelmezéseket a Beállítások > Alkalmazások > Alapértelmezett alkalmazások helyen.",
             "importFailed": "Sikertelen importálás",
-            "keystorePartitionNotRestored": "A fiókok adatbázisát nem sikerült visszaállítani. A biztonsági mentésben lévő kiszolgálólista nem lépett érvénybe."
+            "keystorePartitionNotRestored": "A fiókok adatbázisát nem sikerült visszaállítani. A biztonsági mentésben lévő kiszolgálólista nem lépett érvénybe.",
+            "importSecurityCleartextAuth": "Titkosítatlan bejelentkezési címen küldött jelszó"
         },
         "devtools": {
             "title": "AeroTools",

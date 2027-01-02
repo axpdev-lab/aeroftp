@@ -378,7 +378,10 @@
             "fieldR2AccountId": "Cloudflare ID налога има 32 хексадецимална знака",
             "launchFolderUnavailable": "Фасцикла везе {folder} није могла да се отвори, па се уместо ње приказује {shown}.",
             "tabFolderUnavailable": "Фасцикла {folder} није могла да се отвори, па се уместо ње приказује {shown}.",
-            "supportsServerVersion": "Подржава v{version}"
+            "supportsServerVersion": "Подржава v{version}",
+            "swiftAllowCleartextAuth": "Ова адреса за пријаву користи обичан HTTP. Прихватите то за овај сервер: лозинка, приступни токен и свака датотека пролазе кроз мрежу нешифровани.",
+            "cleartextAuthConfirm": "{host} користи обичан HTTP. Ваши подаци за пријаву и свака датотека пролазили би кроз мрежу нешифровани. Повезати ипак?",
+            "cleartextAuthAccept": "Повежи се нешифровано"
         },
         "connectUrl": {
             "title": "Повежи се на URL",
@@ -1343,7 +1346,8 @@
             "autostartStoreDisabledByPolicy": "Покретање је блокирано смерницама уређаја (групне смернице). Обратите се администратору.",
             "fileAssociationIntegrationStore": "Типове датотека региструје пакет Microsoft Store-а; подразумеване поставке промените у Postavke > Aplikacije > Podrazumevane aplikacije.",
             "importFailed": "Увоз није успео",
-            "keystorePartitionNotRestored": "Није могуће вратити базу података налога. Списак сервера из резервне копије није примењен."
+            "keystorePartitionNotRestored": "Није могуће вратити базу података налога. Списак сервера из резервне копије није примењен.",
+            "importSecurityCleartextAuth": "Лозинка послата преко нешифроване адресе за пријаву"
         },
         "devtools": {
             "title": "AeroTools",

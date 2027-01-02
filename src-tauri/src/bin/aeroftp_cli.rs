@@ -3861,6 +3861,27 @@ enum Commands {
         #[arg(long, value_name = "PATH")]
         credential_json_file: Option<String>,
     },
+    /// Accept that a saved profile connects over plain HTTP
+    ///
+    /// A Swift sign-in address or an S3 endpoint on `http://` to another
+    /// machine sends the sign-in details and every file unencrypted, so the
+    /// profile does not connect until you accept that for its server. The answer is saved on
+    /// the profile, as the connection form does, and is dropped when the
+    /// profile is given another server. Asks on the terminal; without one,
+    /// `--yes` is required.
+    ProfileAcceptCleartext {
+        /// Selector: profile index (1-based, as shown in `profiles`) or
+        /// (case-insensitive) name / id. Substring match falls back to a
+        /// unique row only.
+        #[arg(value_name = "SELECTOR")]
+        selector: String,
+        /// Take the consent back: the profile stops connecting over plain HTTP
+        #[arg(long)]
+        revoke: bool,
+        /// Skip the interactive confirmation prompt
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
     /// Export saved server profiles to an encrypted `.aeroftp` file
     ///
     /// AeroFTP's native profile backup, byte-compatible with the GUI's
@@ -30570,6 +30591,8 @@ fn scrub_options_for_mode(opts: &mut serde_json::Map<String, serde_json::Value>)
         "accountId",
         "jurisdiction",
         "allowCleartextEndpoint",
+        // Swift mode
+        "allowCleartextAuth",
         // WebDAV mode
         "webdavScheme",
         "verifyCert",
@@ -32152,6 +32175,130 @@ fn cmd_profile_set_password(
     0
 }
 
+/// `aeroftp profile-accept-cleartext <SELECTOR> [--revoke] [--yes]`: the
+/// connection form's consent to connect over plain HTTP, for a saved profile.
+/// The answer is a person's: no MCP or AeroAgent tool gives it.
+fn cmd_profile_accept_cleartext(
+    cli: &Cli,
+    format: OutputFormat,
+    selector: &str,
+    revoke: bool,
+    skip_confirm: bool,
+) -> i32 {
+    use ftp_client_gui_lib::cleartext_consent::{cleartext_server, set_consent};
+    let fail = |message: &str, code: i32| {
+        print_error(format, message, code);
+        code
+    };
+    let store = match open_vault(cli) {
+        Ok(s) => s,
+        Err(e) => return fail(&e, 5),
+    };
+    let target = match profile_target(cli, &store) {
+        Ok(t) => t,
+        Err(e) => return fail(&unreadable_profiles(&e), 5),
+    };
+    let profiles = match load_profiles_of(cli, &store, &target) {
+        Ok(p) => p,
+        Err(e) => return fail(&unreadable_profiles(&e), 5),
+    };
+    let chosen = match resolve_profile_selector(&profiles, selector) {
+        Ok(i) => profiles[i].clone(),
+        Err(e) => return fail(&format!("Profile lookup failed: {}", e), 2),
+    };
+    let text = |key: &str| chosen.get(key).and_then(|v| v.as_str()).unwrap_or("");
+    let (id, name) = (text("id"), text("name"));
+    if id.is_empty() {
+        return fail(
+            &format!("Profile '{}' has no id; cannot change it", name),
+            5,
+        );
+    }
+    let server = cleartext_server(&chosen);
+    if !revoke {
+        let Some(server) = &server else {
+            return fail(
+                &format!(
+                    "'{}' does not connect over plain HTTP to another machine: there is nothing to accept",
+                    name
+                ),
+                5,
+            );
+        };
+        if !server.accepted && !skip_confirm {
+            use std::io::{BufRead, IsTerminal, Write};
+            if !std::io::stdin().is_terminal() {
+                return fail(
+                    "refusing to accept without --yes when stdin is not a TTY (running under CI / pipe)",
+                    5,
+                );
+            }
+            eprint!(
+                "'{}' connects to {} over plain HTTP: its sign-in details and every file cross the network unencrypted. Accept this for {}? [y/N] ",
+                name, server.host, server.host
+            );
+            std::io::stderr().flush().ok();
+            let mut answer = String::new();
+            if std::io::stdin().lock().read_line(&mut answer).is_err() {
+                return fail("failed to read confirmation from stdin", 5);
+            }
+            if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
+                match format {
+                    OutputFormat::Json => print_json(&serde_json::json!({
+                        "status": "cancelled", "id": id, "name": name,
+                    })),
+                    OutputFormat::Text => eprintln!("Cancelled."),
+                }
+                return 0;
+            }
+        }
+    }
+    let changed = update_profiles_of(
+        cli,
+        &store,
+        &target,
+        |e| e,
+        |profiles| {
+            let profile = profiles
+                .iter_mut()
+                .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(id))
+                .ok_or_else(|| format!("Profile '{}' is gone", name))?;
+            // The answer is for the server that was named.
+            if !revoke
+                && cleartext_server(profile).map(|s| s.host)
+                    != server.as_ref().map(|s| s.host.clone())
+            {
+                return Err(format!(
+                    "The address of '{}' changed meanwhile: nothing was saved, run the command again",
+                    name
+                ));
+            }
+            Ok(set_consent(profile, !revoke))
+        },
+    );
+    let changed = match changed {
+        Ok((changed, _, _)) => changed,
+        Err(e) => return fail(&e, 5),
+    };
+    let host = server.map(|s| s.host);
+    match format {
+        OutputFormat::Json => print_json(&serde_json::json!({
+            "status": "ok",
+            "id": id,
+            "name": name,
+            "host": host,
+            "accepted": !revoke,
+            "changed": changed,
+        })),
+        OutputFormat::Text => match (revoke, host) {
+            (false, Some(host)) => println!("'{}' may connect to {} over plain HTTP.", name, host),
+            _ if changed => println!("'{}' no longer accepts plain HTTP.", name),
+            _ => println!("'{}' had no such consent: nothing changed.", name),
+        },
+    }
+    0
+}
+
 /// Duplicate the profile identified by `source_id`. Returns `(new_id,
 /// new_name, updated_profile_list)`. Used by the `c` action in the
 /// interactive shell so it doesn't have to re-implement the GUI-style id
@@ -32262,6 +32409,7 @@ fn apply_profile_updates_in_vault(
                 .iter_mut()
                 .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(profile_id))
                 .ok_or_else(|| format!("Profile id '{}' not found in vault", profile_id))?;
+            let saved = target.clone();
             let map = target
                 .as_object_mut()
                 .ok_or_else(|| "Profile entry is not a JSON object".to_string())?;
@@ -32281,6 +32429,7 @@ fn apply_profile_updates_in_vault(
                     map.insert((*key).to_string(), value.clone());
                 }
             }
+            ftp_client_gui_lib::cleartext_consent::drop_consent_for_another_server(&saved, target);
             Ok(())
         },
     )?;
@@ -47443,9 +47592,11 @@ fn print_bridge_import(v: &serde_json::Value, json: bool, source_label: &str) ->
                     ""
                 };
                 let cleartext = if ftp_client_gui_lib::endpoint_needs_cleartext_consent(
-                    s.get("options")
-                        .and_then(|o| o.get("endpoint"))
-                        .and_then(|v| v.as_str()),
+                    ftp_client_gui_lib::cleartext_consent_address(
+                        Some(proto),
+                        host,
+                        s.get("options"),
+                    ),
                 ) {
                     " [cleartext endpoint]"
                 } else {
@@ -88803,6 +88954,11 @@ async fn main() {
         Commands::ProfileDelete { selector, yes } => {
             cmd_profile_delete(&cli, format, selector, *yes)
         }
+        Commands::ProfileAcceptCleartext {
+            selector,
+            revoke,
+            yes,
+        } => cmd_profile_accept_cleartext(&cli, format, selector, *revoke, *yes),
         Commands::ProfileSetPassword {
             selector,
             password,

@@ -140,6 +140,7 @@ const REVIEWED: &[Reviewed] = &[
     ("providers/s3.rs", "format", "{}://{}.{}", ", scheme, self.config.bucket, endpoint_without_scheme", BUILDS_A_REQUEST),
     ("providers/s3.rs", "format", "{}://{}.{}/{}", ", scheme, self.config.bucket, endpoint_without_scheme, encoded_key", BUILDS_A_REQUEST),
     ("providers/s3.rs", "format", "{}.{}", ", self.config.bucket, endpoint_host", BUILDS_A_REQUEST),
+    ("providers/s3.rs", "format", "{CLEARTEXT_ENDPOINT_REFUSAL}{host} uses plain HTTP. Use https://, or accept it \\ with `aeroftp-cli profile-accept-cleartext` or in the connection form \\ ({CLEARTEXT_ENDPOINT_OPTION}). Nothing was sent: the request signature does not \\ encrypt, so the signed credentials and every file would cross the network \\ unencrypted.{role}", "", "the host and port of the endpoint alone (endpoint_authority drops the user, path and query), and our own words"),
     ("providers/s3.rs", "format", "{}/?IncludeStats=true", ", self.endpoint()", BUILDS_A_REQUEST),
     ("providers/s3.rs", "format", "https://{endpoint}", "", BUILDS_A_REQUEST),
     ("providers/s3.rs", "ProviderError::NetworkError", "", "error.without_url().to_string()", "the reqwest error with its URL dropped"),

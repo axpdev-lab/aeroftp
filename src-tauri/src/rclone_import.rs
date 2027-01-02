@@ -3075,17 +3075,16 @@ fn profile_url(raw: &str, port: u32, fallback_scheme: &str) -> String {
 }
 
 fn s3_export_cleartext_allowed(options: Option<&serde_json::Value>) -> bool {
-    let mut extra = HashMap::new();
-    if let Some(fields) = options.and_then(serde_json::Value::as_object) {
-        for (key, value) in fields {
-            if crate::profile_loader::canonicalize_profile_option_key(key)
-                == "allow_cleartext_endpoint"
-            {
-                crate::profile_loader::insert_profile_option(&mut extra, key, value);
-            }
-        }
-    }
-    crate::providers::types::s3_cleartext_allowed(&extra)
+    crate::providers::types::s3_cleartext_allowed(&crate::cleartext_consent::loaded_option(
+        options,
+        "allow_cleartext_endpoint",
+    ))
+}
+
+fn swift_export_cleartext_allowed(options: Option<&serde_json::Value>) -> bool {
+    crate::cleartext_consent::loaded_option(options, "allow_cleartext_auth")
+        .get("allow_cleartext_auth")
+        .is_some_and(|value| value == "true")
 }
 
 fn s3_profile_url(raw: &str, port: u32) -> String {
@@ -7200,6 +7199,16 @@ pub fn export_rclone(
                 }
                 let blomp = swift_is_blomp(server);
                 if let Some(auth) = swift_auth_url(server) {
+                    // rclone would send the password there without a word.
+                    if crate::profile_export::endpoint_needs_cleartext_consent(Some(&auth))
+                        && !swift_export_cleartext_allowed(original_options)
+                    {
+                        let reason = "Swift sign-in over HTTP outside this machine requires explicit cleartext consent in the profile or an HTTPS address";
+                        output.push_str(&format!("# skipped profile '{sanitized}': {reason}\n\n"));
+                        outcome.skip(&server.name, reason);
+                        names.release(&remote_name);
+                        continue;
+                    }
                     let versioned = swift_auth_url_has_version(&auth);
                     // AeroFTP finds the Keystone version by probing the auth
                     // root; rclone does not, and refuses an unversioned URL
@@ -16526,7 +16535,9 @@ token = {\"access_token\":\"acc\",\"token_type\":\"Zoho-oauthtoken\",\"refresh_t
             ("id.example/v3", 8443),
             ("https://id.example:8443/v3", 443),
         ] {
-            let profile = server_with("identity", "swift", host, port, None, serde_json::json!({}));
+            // The `http://` one is exported only with its consent.
+            let accepted = serde_json::json!({"allowCleartextAuth": true});
+            let profile = server_with("identity", "swift", host, port, None, accepted);
             let config = crate::providers::ProviderConfig {
                 name: profile.name.clone(),
                 provider_type: crate::providers::ProviderType::Swift,
@@ -16591,6 +16602,39 @@ token = {\"access_token\":\"acc\",\"token_type\":\"Zoho-oauthtoken\",\"refresh_t
             );
             let (_, conf) = export_to_string(&[profile], "consented");
             assert!(section_of(&conf, "store").contains("endpoint = http://store.example:9000\n"));
+        }
+    }
+
+    /// rclone has no such question, so a profile nobody accepted is left out
+    /// with the reason, like an S3 one.
+    #[test]
+    fn swift_export_requires_cleartext_consent() {
+        let export = |host: &str, options: serde_json::Value| {
+            export_to_string(
+                &[server_with("identity", "swift", host, 443, None, options)],
+                "swift-consent",
+            )
+        };
+        for options in [
+            serde_json::json!({}),
+            serde_json::json!({"allowCleartextStorage": true}),
+            serde_json::json!({"allowCleartextAuth": false}),
+        ] {
+            let (outcome, conf) = export("http://id.example:5000/v3", options);
+            assert_eq!(outcome.profiles, 0);
+            assert!(conf.is_empty(), "{conf}");
+            assert!(outcome.skipped[0].reason.contains("cleartext"));
+        }
+        for (host, options) in [
+            (
+                "http://id.example:5000/v3",
+                serde_json::json!({"allow_cleartext_auth": "true"}),
+            ),
+            ("http://127.0.0.1:5000/v3", serde_json::json!({})),
+            ("https://id.example/v3", serde_json::json!({})),
+        ] {
+            let (_, conf) = export(host, options);
+            assert!(section_of(&conf, "identity").contains(&format!("auth = {host}\n")));
         }
     }
 

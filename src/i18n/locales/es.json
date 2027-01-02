@@ -378,7 +378,10 @@
             "fieldR2AccountId": "El ID de cuenta de Cloudflare tiene 32 caracteres hexadecimales",
             "launchFolderUnavailable": "No se pudo abrir la carpeta del enlace {folder}, por lo que se muestra {shown}.",
             "tabFolderUnavailable": "No se pudo abrir la carpeta {folder}, por lo que se muestra {shown}.",
-            "supportsServerVersion": "Admite v{version}"
+            "supportsServerVersion": "Admite v{version}",
+            "swiftAllowCleartextAuth": "Esta dirección de inicio de sesión usa HTTP sin cifrar. Acéptalo para este servidor: la contraseña, el token de acceso y todos los archivos cruzan la red sin cifrar.",
+            "cleartextAuthConfirm": "{host} usa HTTP sin cifrar. Tus datos de inicio de sesión y todos los archivos cruzarían la red sin cifrar. ¿Conectar de todos modos?",
+            "cleartextAuthAccept": "Conectar sin cifrar"
         },
         "connectUrl": {
             "title": "Conectar a URL",
@@ -1343,7 +1346,8 @@
             "autostartStoreDisabledByPolicy": "El inicio está bloqueado por una directiva del dispositivo (directiva de grupo). Póngase en contacto con el administrador.",
             "fileAssociationIntegrationStore": "El paquete de Microsoft Store registra los tipos de archivo; cambie los valores predeterminados en Configuración > Aplicaciones > Aplicaciones predeterminadas.",
             "importFailed": "Error de importación",
-            "keystorePartitionNotRestored": "No se pudo restaurar la base de datos de cuentas. No se aplicó la lista de servidores de la copia de seguridad."
+            "keystorePartitionNotRestored": "No se pudo restaurar la base de datos de cuentas. No se aplicó la lista de servidores de la copia de seguridad.",
+            "importSecurityCleartextAuth": "Contraseña enviada a través de una dirección de inicio de sesión sin cifrar"
         },
         "devtools": {
             "title": "AeroTools",

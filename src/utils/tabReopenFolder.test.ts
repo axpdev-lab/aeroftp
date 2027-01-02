@@ -112,7 +112,7 @@ async function reopen(s: Setup) {
             await run('token'); server.cwd = '/'; seq.current += 1; receipt.mark = { replacements: seq.current, confirmations: 0 };
         },
         cryptOverlaySentinel: (kind: string, owner: string) => `${kind}:${owner}`,
-        checkSftpHostKey: async () => true, normalizeProviderConnectionParams: (params: unknown) => params,
+        acceptCleartextSignIn: async (params: unknown) => params, checkSftpHostKey: async () => true, normalizeProviderConnectionParams: (params: unknown) => params,
         getCredentialWithRetry: async () => 'key', oauthCredentialProvider: (p: string) => p,
         loadSavedServerProfilesStrict: async () => (s.profile === false ? [] : [profile]),
         buildProviderParams: async (params: Record<string, unknown>, folder: string | null) => ({

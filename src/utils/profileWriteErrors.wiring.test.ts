@@ -72,7 +72,7 @@ function fixture(fail: 'read' | 'write' | 'none' = 'write') {
         setSavedServersUpdate: vi.fn(), logActivity: vi.fn(), setGitHubAlert: vi.fn(),
         endEditSession: vi.fn(), setConnectionName: vi.fn(), setSaveConnection: vi.fn(), setPersistModeCredentials: vi.fn(),
         setMtpDevices: vi.fn(), setMtpSelectedDeviceId: vi.fn(), setMtpFingerprint: vi.fn(), setMtpDetectError: vi.fn(),
-        onConnectionParamsChange: vi.fn(), onQuickConnectDirsChange: vi.fn(), onFormSaved: vi.fn(), onConnect: vi.fn(),
+        loadConnectionParams: vi.fn(), onConnectionParamsChange: vi.fn(), onQuickConnectDirsChange: vi.fn(), onFormSaved: vi.fn(), onConnect: vi.fn(),
         logger: { warn: vi.fn(), error: vi.fn(), debug: vi.fn() }, t: (key: string) => key,
         window: { dispatchEvent: vi.fn((e: Event) => { events.push({ type: e.type, detail: e.detail }); }) }, CustomEvent: Event,
         invoke: vi.fn(async () => undefined), console: { error: vi.fn() },
@@ -117,7 +117,7 @@ describe('saved profile write rejection in production handlers', () => {
         const fn = await execute(connection, ['saveToServers', 'handleConnectAndSave'], f.context);
         await fn.handleConnectAndSave();
         expect(f.context.setGitHubAlert).toHaveBeenCalledWith(expect.objectContaining({ type: 'error', title: 'toast.saveFailed' }));
-        for (const name of ['endEditSession', 'onFormSaved', 'onConnectionParamsChange', 'syncPersistedModeCredentials', 'setSavedServersUpdate', 'logActivity']) {
+        for (const name of ['endEditSession', 'onFormSaved', 'loadConnectionParams', 'syncPersistedModeCredentials', 'setSavedServersUpdate', 'logActivity']) {
             expect(f.context[name], name).not.toHaveBeenCalled();
         }
         if (fail === 'read') {

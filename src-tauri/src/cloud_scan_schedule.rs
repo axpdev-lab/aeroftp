@@ -1654,6 +1654,46 @@ mod tests {
         assert!(ledger.has_unresolved_conflicts("pair-a"));
         assert!(ledger.has_pending_full_scan("pair-a"));
 
+        // 3b. A sign-in waiting for the user's consent asks for no retry, where
+        // any other failed connect does.
+        for (message, retries) in [
+            (
+                "failed to connect provider: Invalid configuration: The Swift sign-in address \
+                 k.lan uses plain HTTP: accept it with allowCleartextAuth on the profile",
+                false,
+            ),
+            (
+                "failed to connect provider: Connection failed: The S3 endpoint minio.lan:9000 \
+                 uses plain HTTP: accept it with allowCleartextEndpoint on the profile",
+                false,
+            ),
+            (
+                "failed to connect provider: Connection failed: timed out",
+                true,
+            ),
+        ] {
+            let error = crate::cloud_service::PairCycleError::before_connecting(
+                message.to_string(),
+                "pair-refused".to_string(),
+            );
+            let mut refused = ScanLedger::default();
+            refused.record_full_scan_reconciliation(
+                &error.placed_key,
+                t0,
+                t0,
+                false,
+                error.worth_retrying(),
+                true,
+                true,
+                false,
+            );
+            assert_eq!(
+                refused.has_pending_full_scan("pair-refused"),
+                retries,
+                "{message}"
+            );
+        }
+
         // 4. Key migration (`moved` and `copied`) preserves conflict and reconciliation debt.
         ledger.moved("pair-a", "pair-a-placed");
         assert!(!ledger.has_unresolved_conflicts("pair-a"));

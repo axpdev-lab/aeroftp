@@ -274,6 +274,13 @@ fn rename_source_delete_outcome(
     }
 }
 
+/// The saved option that accepts a plain-HTTP endpoint. Its name in a refusal
+/// is how AeroCloud and the app recognize one.
+pub const CLEARTEXT_ENDPOINT_OPTION: &str = "allowCleartextEndpoint";
+
+/// How the refusal of an unaccepted plain-HTTP endpoint begins.
+pub(crate) const CLEARTEXT_ENDPOINT_REFUSAL: &str = "The S3 endpoint ";
+
 const COPY_STAGING_PREFIX: &str = "aeroftp-copy-";
 const COPY_STAGING_LOCK: &str = "in-use.lock";
 
@@ -3230,36 +3237,31 @@ impl S3Provider {
             // No endpoint means AWS, which `endpoint()` builds over https.
             return Ok(());
         };
-        self.validate_url_confidentiality(endpoint)
-    }
-
-    fn validate_url_confidentiality(&self, url: &str) -> Result<(), ProviderError> {
-        let endpoint = url.trim();
+        let endpoint = endpoint.trim();
         if !crate::profile_export::endpoint_needs_cleartext_consent(Some(endpoint)) {
             return Ok(());
         }
-
-        let host = endpoint
-            .trim_start_matches("http://")
-            .split('/')
-            .next()
-            .unwrap_or(endpoint);
-
+        let host = crate::profile_export::endpoint_authority(endpoint);
         if !self.config.allow_cleartext_endpoint {
-            // The message names both ways to accept it, because the profiles
-            // that never see a form (CLI, MCP pool, schedulers, AeroCloud) carry
-            // the same key and their user needs the key, not the checkbox.
-            let extra = if self.config.role_arn.is_some() {
-                " This profile assumes an IAM role, so what would cross in the clear                  is the temporary session token STS just issued for that role, not                  only the access key."
+            // The safe way first, then every way to accept it: the profiles
+            // that never see a form (CLI, MCP pool, schedulers, AeroCloud) end
+            // here too. What is at stake comes last, as some surfaces cut a
+            // message at 200 characters.
+            let role = if self.config.role_arn.is_some() {
+                " This profile assumes an IAM role, so that includes the temporary session token \
+                 issued for the role."
             } else {
                 ""
             };
             return Err(ProviderError::ConnectionFailed(format!(
-                "The endpoint {host} is plain HTTP and is not on this machine.                  The request signature authenticates the call but does not encrypt it,                  so the Authorization header and every file byte would cross the network                  readable, and the connection was refused.{extra} Accept it for this                  profile with the cleartext endpoint option in the connection form, or                  set allow_cleartext_endpoint on the profile. Using https:// instead                  needs no option."
+                "{CLEARTEXT_ENDPOINT_REFUSAL}{host} uses plain HTTP. Use https://, or accept it \
+                 with `aeroftp-cli profile-accept-cleartext` or in the connection form \
+                 ({CLEARTEXT_ENDPOINT_OPTION}). Nothing was sent: the request signature does not \
+                 encrypt, so the signed credentials and every file would cross the network \
+                 unencrypted.{role}"
             )));
         }
-
-        self.warn_cleartext_once(host);
+        self.warn_cleartext_once(&host);
         Ok(())
     }
 
@@ -3272,7 +3274,21 @@ impl S3Provider {
         if self.is_endpoint_authority(url) {
             return self.validate_endpoint_confidentiality();
         }
-        self.validate_url_confidentiality(url)
+        if !crate::profile_export::endpoint_needs_cleartext_consent(Some(url)) {
+            return Ok(());
+        }
+        let host = crate::profile_export::endpoint_authority(url);
+        if !self.config.allow_cleartext_endpoint {
+            // Not the address of the profile: the consent the other refusal
+            // points to is about that one and would change nothing here.
+            return Err(ProviderError::ConnectionFailed(format!(
+                "The request was not sent: it goes to {host}, which uses plain HTTP and is not \
+                 the endpoint of this profile, so the signed credentials would cross the network \
+                 unencrypted."
+            )));
+        }
+        self.warn_cleartext_once(&host);
+        Ok(())
     }
 
     fn is_endpoint_authority(&self, url: &str) -> bool {
@@ -15212,10 +15228,17 @@ mod tests {
         // Both ways to accept it, because the profiles that never see a form
         // need the key and not the checkbox.
         assert!(
-            msg.contains("allow_cleartext_endpoint"),
+            msg.contains(CLEARTEXT_ENDPOINT_OPTION),
             "names the key: {msg}"
         );
         assert!(msg.contains("connection form"), "names the form: {msg}");
+        // As AeroCloud reports it: recognized, and never tried again.
+        let reported = format!("failed to connect provider: {msg}");
+        assert!(
+            crate::cleartext_consent::is_cleartext_refusal(&reported),
+            "{reported}"
+        );
+        assert!(!crate::sync::classify_sync_error(&reported, None).retryable);
     }
 
     /// The guard's own tests assert that it refuses a cleartext endpoint, and

@@ -61,6 +61,8 @@ import { AlertDialog } from './Dialogs';
 import { IconPickerDialog } from './IconPickerDialog';
 import { optionsAcrossSshSwitch, presetFitsProtocol, storedPresetForSave, SWITCHABLE_PROTOCOLS } from '../utils/protocolSwitch';
 import { getProviderById, resolveS3Endpoint, s3OptionsForEdit, presetDefaultS3Region, s3PresetCredentialLabel, ProviderConfig } from '../providers';
+import { asksCleartextConsent } from '../utils/cleartextConsent';
+import { useCleartextConsent } from '../hooks/useCleartextConsent';
 import { isBlompAuthUrl, swiftOptionsForAuthUrl, swiftServerOrPresetDefault } from './swiftAuthUrl';
 import { credentialShapePresetId } from './credentialShapePreset';
 import { getProviderDocsUrl, getProviderGuideUrl, PROVIDER_DOCS_INDEX } from '../providers/docsLinks';
@@ -362,7 +364,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
     connectionParams,
     quickConnectDirs,
     loading,
-    onConnectionParamsChange,
+    onConnectionParamsChange: setFormParams,
     onQuickConnectDirsChange,
     onConnect,
     onOpenCloudPanel,
@@ -376,6 +378,8 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
     const t = useTranslation();
     const { log: logActivity } = useActivityLog();
     const protocol = connectionParams.protocol; // Can be undefined
+    // A field writes with the first, another connection comes in with the second.
+    const { edit: onConnectionParamsChange, load: loadConnectionParams } = useCleartextConsent(connectionParams, setFormParams);
     const swiftAuthUrlId = useId();
     // AeroShare friend (protocol "peer"): editing one must NOT show the FTP
     // credential layout. The identity (AeroFTP-ID) + drive binding are fixed by
@@ -1930,7 +1934,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
             setMtpSelectedDeviceId(null);
             setMtpFingerprint(undefined);
             setMtpDetectError(null);
-            onConnectionParamsChange({ server: '', username: '', password: '' });
+            loadConnectionParams({ server: '', username: '', password: '' });
             onQuickConnectDirsChange({ remoteDir: '', localDir: '' });
             onFormSaved?.();
         } else if (saveConnection) {
@@ -1944,7 +1948,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
             setMtpSelectedDeviceId(null);
             setMtpFingerprint(undefined);
             setMtpDetectError(null);
-            onConnectionParamsChange({ server: '', username: '', password: '' });
+            loadConnectionParams({ server: '', username: '', password: '' });
             onQuickConnectDirsChange({ remoteDir: '', localDir: '' });
             onFormSaved?.();
         } else {
@@ -2273,7 +2277,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
         endEditSession();
         setConnectionName('');
         setSaveConnection(false);
-        onConnectionParamsChange({ server: '', username: '', password: '' });
+        loadConnectionParams({ server: '', username: '', password: '' });
         onQuickConnectDirsChange({ remoteDir: '', localDir: '' });
         onFormSaved?.();
     };
@@ -2469,7 +2473,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
         endEditSession();
         setConnectionName('');
         setSaveConnection(false);
-        onConnectionParamsChange({ server: '', username: '', password: '' });
+        loadConnectionParams({ server: '', username: '', password: '' });
         onQuickConnectDirsChange({ remoteDir: '', localDir: '' });
         onFormSaved?.();
     };
@@ -2528,7 +2532,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
         const editUsername = puterLegacy?.username ?? profile.username;
 
         // Immediately update form with new profile data (password empty initially)
-        onConnectionParamsChange({
+        loadConnectionParams({
             server: editServer,
             port: profile.port,
             username: editUsername,
@@ -2646,7 +2650,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
         // the user may switch to another server mid-fetch).
         if (editingProfileIdRef.current === targetProfileId
             && (hydratedPassword !== (profile.password || '') || hydratedOptions !== profileOptions)) {
-            onConnectionParamsChange({
+            loadConnectionParams({
                 server: editServer,
                 port: profile.port,
                 username: editUsername,
@@ -2700,7 +2704,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
         setPersistModeCredentials(false);
         modeCredentialSnapshotsRef.current = {};
         // Reset params
-        onConnectionParamsChange({ ...connectionParams, server: '', username: '', password: '', options: {} });
+        loadConnectionParams({ ...connectionParams, server: '', username: '', password: '', options: {} });
         onQuickConnectDirsChange({ remoteDir: '', localDir: '' });
     };
 
@@ -6463,7 +6467,8 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                                         </div>
                                                     </div>
                                                 )}
-                                                {!isBlompAuthUrl(connectionParams.server) && (
+                                                {/* The consent for the sign-in, below, covers the files too. */}
+                                                {!asksCleartextConsent(connectionParams) && !isBlompAuthUrl(connectionParams.server) && (
                                                     <label className="flex items-start gap-2 text-xs text-gray-500 dark:text-gray-400 cursor-pointer">
                                                         <input
                                                             type="checkbox"
@@ -6481,6 +6486,24 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                                     </label>
                                                 )}
                                             </div>}
+                                            {/* Outside the optional settings: without it the connect is refused. */}
+                                            {asksCleartextConsent(connectionParams) && (
+                                                <label className="mt-2 flex items-start gap-2 text-xs text-amber-600 dark:text-amber-400 cursor-pointer">
+                                                    <input
+                                                        type="checkbox"
+                                                        checked={connectionParams.options?.allowCleartextAuth === true}
+                                                        onChange={(e) => onConnectionParamsChange({
+                                                            ...connectionParams,
+                                                            options: {
+                                                                ...connectionParams.options,
+                                                                allowCleartextAuth: e.target.checked ? true : undefined,
+                                                            },
+                                                        })}
+                                                        className="mt-0.5 rounded border-gray-300 dark:border-gray-600"
+                                                    />
+                                                    <span>{t('connection.swiftAllowCleartextAuth')}</span>
+                                                </label>
+                                            )}
                                             {swiftSecurity?.level === 'warning' && swiftSecurity.titleKey === 'statusBar.filesInClear' && (
                                                 <p className="mt-2 flex items-start gap-1.5 text-xs text-amber-600 dark:text-amber-400">
                                                     <swiftSecurity.icon size={14} className="mt-0.5 shrink-0" />

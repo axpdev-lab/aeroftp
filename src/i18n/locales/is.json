@@ -378,7 +378,10 @@
             "fieldR2AccountId": "Reikningsauðkenni Cloudflare er 32 stafir í sextándakerfi",
             "launchFolderUnavailable": "Ekki tókst að opna möppu tengilsins {folder}, því er {shown} sýnd í staðinn.",
             "tabFolderUnavailable": "Ekki tókst að opna möppuna {folder}, því er {shown} sýnd í staðinn.",
-            "supportsServerVersion": "Styður v{version}"
+            "supportsServerVersion": "Styður v{version}",
+            "swiftAllowCleartextAuth": "Þetta innskráningarvistfang notar ódulkóðað HTTP. Samþykktu það fyrir þennan þjón: lykilorðið, aðgangstókinn og hver skrá fara ódulkóðuð um netið.",
+            "cleartextAuthConfirm": "{host} notar ódulkóðað HTTP. Innskráningarupplýsingarnar þínar og hver skrá myndu fara ódulkóðuð um netið. Tengjast samt?",
+            "cleartextAuthAccept": "Tengjast án dulkóðunar"
         },
         "connectUrl": {
             "title": "Tengjast URL",
@@ -1343,7 +1346,8 @@
             "autostartStoreDisabledByPolicy": "Ræsingu er læst af tækjastefnu (hópstefnu). Hafðu samband við kerfisstjórann þinn.",
             "fileAssociationIntegrationStore": "Skráargerðir eru skráðar af Microsoft Store-pakkanum; breyttu sjálfgefnum stillingum í Stillingar > Forrit > Sjálfgefin forrit.",
             "importFailed": "Innflutningur mistókst",
-            "keystorePartitionNotRestored": "Ekki tókst að endurheimta gagnagrunn notendareikninga. Listinn yfir netþjóna úr öryggisafritinu var ekki tekinn í notkun."
+            "keystorePartitionNotRestored": "Ekki tókst að endurheimta gagnagrunn notendareikninga. Listinn yfir netþjóna úr öryggisafritinu var ekki tekinn í notkun.",
+            "importSecurityCleartextAuth": "Lykilorð sent yfir ódulkóðað innskráningarvistfang"
         },
         "devtools": {
             "title": "AeroTools",

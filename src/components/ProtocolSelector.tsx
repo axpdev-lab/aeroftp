@@ -30,7 +30,8 @@ import {
 import { ProviderType, FtpTlsMode, isSshProtocol } from '../types';
 import { scpFallbackAllowed, withScpFallback } from '../utils/scpFallback';
 import { useTranslation } from '../i18n';
-import { getProviderById, resolveS3Endpoint, s3RegionFromPresetHost, regionMenuOptions, s3OptionsWithTypedEndpoint, jurisdictionSegment, s3TemplateParams, endpointNeedsCleartextConsent, presetNeedsUserEndpoint } from '../providers';
+import { getProviderById, resolveS3Endpoint, s3RegionFromPresetHost, regionMenuOptions, s3OptionsWithTypedEndpoint, jurisdictionSegment, s3TemplateParams, presetNeedsUserEndpoint } from '../providers';
+import { asksCleartextConsent } from '../utils/cleartextConsent';
 import { resolvePresetText } from '../providers/presetText';
 import { fieldPatternIssue } from '../providers/fieldValidation';
 import { CopyLinkButton } from './common/CopyLinkButton';
@@ -1444,7 +1445,7 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
                     needs it (plain HTTP, not on this machine), and NOT tucked into
                     Advanced even when the endpoint field is: a connection refused for
                     a reason whose switch is hidden reads as a broken client. */}
-                {endpointNeedsCleartextConsent(options.endpoint) && (
+                {asksCleartextConsent({ protocol, providerId: selectedProviderId ?? undefined, server: server ?? '', port, options }) && (
                     <Checkbox
                         checked={options.allowCleartextEndpoint === true}
                         onChange={(v) => onChange({ ...options, allowCleartextEndpoint: v ? true : undefined })}

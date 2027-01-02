@@ -378,7 +378,10 @@
             "fieldR2AccountId": "Cloudflare hesap kimliği 32 onaltılık karakterdir",
             "launchFolderUnavailable": "Bağlantının klasörü {folder} açılamadı, bu yüzden bunun yerine {shown} gösteriliyor.",
             "tabFolderUnavailable": "{folder} klasörü açılamadı, bu yüzden bunun yerine {shown} gösteriliyor.",
-            "supportsServerVersion": "v{version} destekli"
+            "supportsServerVersion": "v{version} destekli",
+            "swiftAllowCleartextAuth": "Bu giriş adresi şifrelenmemiş HTTP kullanıyor. Bu sunucu için kabul edin: parola, erişim belirteci ve her dosya ağı şifrelenmemiş olarak geçer.",
+            "cleartextAuthConfirm": "{host} şifrelenmemiş HTTP kullanıyor. Giriş bilgileriniz ve her dosya ağı şifrelenmemiş olarak geçecek. Yine de bağlanacak mısınız?",
+            "cleartextAuthAccept": "Şifrelemeden bağlan"
         },
         "connectUrl": {
             "title": "URL'ye bağlan",
@@ -1343,7 +1346,8 @@
             "autostartStoreDisabledByPolicy": "Başlatma bir cihaz ilkesiyle (grup ilkesi) engellendi. Yöneticinizle iletişime geçin.",
             "fileAssociationIntegrationStore": "Dosya türleri Microsoft Store paketi tarafından kaydedilir; varsayılanları Ayarlar > Uygulamalar > Varsayılan uygulamalar bölümünden değiştirin.",
             "importFailed": "İçe aktarma başarısız oldu",
-            "keystorePartitionNotRestored": "Hesap veritabanı geri yüklenemedi. Yedekteki sunucu listesi uygulanmadı."
+            "keystorePartitionNotRestored": "Hesap veritabanı geri yüklenemedi. Yedekteki sunucu listesi uygulanmadı.",
+            "importSecurityCleartextAuth": "Şifrelenmemiş bir giriş adresi üzerinden gönderilen parola"
         },
         "devtools": {
             "title": "AeroTools",

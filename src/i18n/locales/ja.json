@@ -378,7 +378,10 @@
             "fieldR2AccountId": "Cloudflare アカウント ID は 32 桁の16進数です",
             "launchFolderUnavailable": "リンク先のフォルダー {folder} を開けなかったため、代わりに {shown} を表示しています。",
             "tabFolderUnavailable": "フォルダー {folder} を開けなかったため、代わりに {shown} を表示しています。",
-            "supportsServerVersion": "v{version} 対応"
+            "supportsServerVersion": "v{version} 対応",
+            "swiftAllowCleartextAuth": "このサインインアドレスは平文の HTTP を使用します。このサーバーで許可します: パスワード、アクセストークンとすべてのファイルが暗号化されずにネットワークを通過します。",
+            "cleartextAuthConfirm": "{host} は平文の HTTP を使用します。サインイン情報とすべてのファイルが暗号化されずにネットワークを通過することになります。それでも接続しますか？",
+            "cleartextAuthAccept": "暗号化せずに接続"
         },
         "connectUrl": {
             "title": "URLに接続",
@@ -1343,7 +1346,8 @@
             "autostartStoreDisabledByPolicy": "スタートアップはデバイス ポリシー (グループ ポリシー) によってブロックされています。管理者にお問い合わせください。",
             "fileAssociationIntegrationStore": "ファイルの種類は Microsoft Store パッケージによって登録されます。既定の設定は 設定 > アプリ > 既定のアプリ で変更してください。",
             "importFailed": "インポートに失敗しました",
-            "keystorePartitionNotRestored": "アカウントのデータベースを復元できませんでした。バックアップ内のサーバー一覧は適用されませんでした。"
+            "keystorePartitionNotRestored": "アカウントのデータベースを復元できませんでした。バックアップ内のサーバー一覧は適用されませんでした。",
+            "importSecurityCleartextAuth": "暗号化されていないサインインアドレス経由で送信されるパスワード"
         },
         "devtools": {
             "title": "AeroTools",

@@ -378,7 +378,10 @@
             "fieldR2AccountId": "លេខសម្គាល់គណនី Cloudflare មាន 32 តួអក្សរគោលដប់ប្រាំមួយ",
             "launchFolderUnavailable": "មិនអាចបើកថតរបស់តំណ {folder} បានទេ ដូច្នេះបង្ហាញ {shown} ជំនួសវិញ។",
             "tabFolderUnavailable": "មិនអាចបើកថត {folder} បានទេ ដូច្នេះបង្ហាញ {shown} ជំនួសវិញ។",
-            "supportsServerVersion": "គាំទ្រ v{version}"
+            "supportsServerVersion": "គាំទ្រ v{version}",
+            "swiftAllowCleartextAuth": "អាសយដ្ឋានចូលគណនីនេះប្រើ HTTP ធម្មតា។ ទទួលយកវាសម្រាប់ម៉ាស៊ីនបម្រើនេះ៖ ពាក្យសម្ងាត់ ថូខឹនចូលប្រើ និងឯកសារទាំងអស់ឆ្លងកាត់បណ្តាញដោយមិនបានអ៊ិនគ្រីប។",
+            "cleartextAuthConfirm": "{host} ប្រើ HTTP ធម្មតា។ ព័ត៌មានចូលគណនីរបស់អ្នក និងឯកសារទាំងអស់នឹងឆ្លងកាត់បណ្តាញដោយមិនបានអ៊ិនគ្រីប។ នៅតែភ្ជាប់ឬ?",
+            "cleartextAuthAccept": "ភ្ជាប់ដោយមិនអ៊ិនគ្រីប"
         },
         "connectUrl": {
             "title": "ភ្ជាប់ទៅ URL",
@@ -1343,7 +1346,8 @@
             "autostartStoreDisabledByPolicy": "ការចាប់ផ្តើមត្រូវបានទប់ស្កាត់ដោយគោលការណ៍ឧបករណ៍ (គោលការណ៍ក្រុម)។ ទាក់ទងអ្នកគ្រប់គ្រងរបស់អ្នក។",
             "fileAssociationIntegrationStore": "ប្រភេទឯកសារត្រូវបានចុះបញ្ជីដោយកញ្ចប់ Microsoft Store; ប្តូរលំនាំដើមនៅក្នុង ការកំណត់ > កម្មវិធី > កម្មវិធីលំនាំដើម។",
             "importFailed": "ការនាំចូលបានបរាជ័យ",
-            "keystorePartitionNotRestored": "មិនអាចស្ដារមូលដ្ឋានទិន្នន័យគណនីបានទេ។ បញ្ជីម៉ាស៊ីនមេពីច្បាប់ចម្លងបម្រុងមិនត្រូវបានអនុវត្តទេ។"
+            "keystorePartitionNotRestored": "មិនអាចស្ដារមូលដ្ឋានទិន្នន័យគណនីបានទេ។ បញ្ជីម៉ាស៊ីនមេពីច្បាប់ចម្លងបម្រុងមិនត្រូវបានអនុវត្តទេ។",
+            "importSecurityCleartextAuth": "ពាក្យសម្ងាត់ដែលផ្ញើតាមរយៈអាសយដ្ឋានចូលគណនីដែលមិនបានអ៊ិនគ្រីប"
         },
         "devtools": {
             "title": "AeroTools",

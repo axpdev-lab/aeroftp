@@ -84,6 +84,7 @@ pub const CLI_SUBCOMMANDS: &[&str] = &[
     "profile-copy-user",
     "profile-move-user",
     "profile-set-password",
+    "profile-accept-cleartext",
     "profile-export",
     "profile-import",
     "ai-models",

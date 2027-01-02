@@ -378,7 +378,10 @@
             "fieldR2AccountId": "Cloudflare-konto-IDen har 32 heksadesimale tegn",
             "launchFolderUnavailable": "Lenkens mappe {folder} kunne ikke åpnes, så {shown} vises i stedet.",
             "tabFolderUnavailable": "Mappen {folder} kunne ikke åpnes, så {shown} vises i stedet.",
-            "supportsServerVersion": "Støtter v{version}"
+            "supportsServerVersion": "Støtter v{version}",
+            "swiftAllowCleartextAuth": "Denne innloggingsadressen bruker ukryptert HTTP. Godta det for denne serveren: passordet, tilgangstokenet og hver fil krysser nettverket ukryptert.",
+            "cleartextAuthConfirm": "{host} bruker ukryptert HTTP. Innloggingsdetaljene dine og hver fil ville krysset nettverket ukryptert. Koble til likevel?",
+            "cleartextAuthAccept": "Koble til ukryptert"
         },
         "connectUrl": {
             "title": "Koble til URL",
@@ -1343,7 +1346,8 @@
             "autostartStoreDisabledByPolicy": "Oppstart er blokkert av en enhetspolicy (gruppepolicy). Kontakt administratoren.",
             "fileAssociationIntegrationStore": "Filtyper registreres av Microsoft Store-pakken; endre standarder i Innstillinger > Apper > Standardapper.",
             "importFailed": "Importen mislyktes",
-            "keystorePartitionNotRestored": "Kontodatabasen kunne ikke gjenopprettes. Serverlisten fra sikkerhetskopien ble ikke tatt i bruk."
+            "keystorePartitionNotRestored": "Kontodatabasen kunne ikke gjenopprettes. Serverlisten fra sikkerhetskopien ble ikke tatt i bruk.",
+            "importSecurityCleartextAuth": "Passord sendt over en ukryptert innloggingsadresse"
         },
         "devtools": {
             "title": "AeroTools",

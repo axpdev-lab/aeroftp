@@ -372,6 +372,7 @@ fn saved_option_key(key: &str, protocol: &str) -> String {
         // an SFTP-only profile would fall back to SCP from the app.
         "allow_scp_fallback" => "allowScpFallback".into(),
         "allow_cleartext_storage_endpoint" => "allowCleartextStorage".into(),
+        "allow_cleartext_auth" => "allowCleartextAuth".into(),
         "container" if protocol == "azure" => "bucket".into(),
         "cloud_name" if protocol == "cloudinary" => "bucket".into(),
         _ => key.into(),
@@ -481,6 +482,7 @@ pub fn resolve_profile(
         "save_session",
         "allowCleartextEndpoint",
         "allowCleartextStorage",
+        "allowCleartextAuth",
     ] {
         if merged.get(key).is_some_and(|value| !value.is_boolean()) {
             return Err(format!("Connection option '{key}' must be a boolean"));

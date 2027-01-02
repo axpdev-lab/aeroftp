@@ -1159,7 +1159,7 @@ describe('a lock stops an OS link between its consent and its connection', () =>
                 connectPhase: 5, remoteConnectPhaseVersionRef: phase, logId: 'log-a',
                 isSshProtocol: (protocol: string) => protocol === 'sftp',
                 // The app locks while the prompt is open; the user then accepts.
-                checkSftpHostKey: async () => { ready.value = false; lock.dropOpenRequestWork(); return true; },
+                acceptCleartextSignIn: async (params: unknown) => params, checkSftpHostKey: async () => { ready.value = false; lock.dropOpenRequestWork(); return true; },
                 setLoading: vi.fn(), humanLog: { updateEntry: vi.fn() }, parkActiveSession: vi.fn(),
             };
             const { code } = await transformWithOxc(`async () => {\n${hostKeyBlock}\nreturn 'went on';\n}\n`, 'host-key.ts');
@@ -1215,7 +1215,7 @@ describe('a lock stops an OS link between its consent and its connection', () =>
                 CONNECT_CANCELLED_MARKER, CONNECT_HARD_TIMEOUT_MARKER, CONNECT_SUPERSEDED_MARKER, ConnectEarlierNotStoppedError,
                 isConnectCancelledError, isConnectEarlierNotStoppedError, isConnectHardTimeoutError, isConnectSupersededError,
                 resolveSavedKeepWritten, connectEndpoint, scanCaptureOf, startAndScope, ConnectScope,
-                connectPhase: 5, protocol: 'webdav', isSshProtocol: () => false, logId: 'log-1', humanLog, notify, setLoading,
+                connectPhase: 5, protocol: 'webdav', isSshProtocol: () => false, acceptCleartextSignIn: async (params: unknown) => params, logId: 'log-1', humanLog, notify, setLoading,
                 t: (key: string) => key, logger: { debug: vi.fn() }, maskedProviderName: 'dav', providerStartFolder: '/dav/',
                 effectiveParams: { savedServerId: 'srv_dav', providerId: 'jianguoyun', server: 'https://dav.jianguoyun.com/dav', port: 443, username: 'a@b.c' },
                 accountAtStart: 0, accountChangeGeneration: () => 0,

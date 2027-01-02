@@ -572,7 +572,7 @@ fn stored_sas_applies(
 /// A bucket or a container is not here: it is a place on the same server, for
 /// the same account, over the same connection ([`stored_sas_applies`] is the one
 /// secret bound to it).
-const OPTIONS_THAT_GUARD_THE_SECRET: [&str; 15] = [
+const OPTIONS_THAT_GUARD_THE_SECRET: [&str; 16] = [
     "endpoint",
     "region",
     "accountId",
@@ -586,15 +586,17 @@ const OPTIONS_THAT_GUARD_THE_SECRET: [&str; 15] = [
     "verifyCert",
     "allowCleartextEndpoint",
     "allowCleartextStorage",
+    "allowCleartextAuth",
     "trustPasvAddress",
     "trustUnknownHosts",
 ];
 
 /// Guarded options whose default, when left out, is off: a stored `false`
 /// reads as the absence it means.
-const OPTIONS_OFF_WHEN_ABSENT: [&str; 4] = [
+const OPTIONS_OFF_WHEN_ABSENT: [&str; 5] = [
     "allowCleartextEndpoint",
     "allowCleartextStorage",
+    "allowCleartextAuth",
     "trustPasvAddress",
     "trustUnknownHosts",
 ];

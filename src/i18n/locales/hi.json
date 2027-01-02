@@ -378,7 +378,10 @@
             "fieldR2AccountId": "Cloudflare खाता ID में 32 हेक्साडेसिमल अक्षर होते हैं",
             "launchFolderUnavailable": "लिंक का फ़ोल्डर {folder} नहीं खोला जा सका, इसलिए उसकी जगह {shown} दिखाया गया है।",
             "tabFolderUnavailable": "फ़ोल्डर {folder} नहीं खोला जा सका, इसलिए उसकी जगह {shown} दिखाया गया है।",
-            "supportsServerVersion": "समर्थित v{version}"
+            "supportsServerVersion": "समर्थित v{version}",
+            "swiftAllowCleartextAuth": "यह साइन-इन पता सादे HTTP का उपयोग करता है। इस सर्वर के लिए इसे स्वीकार करें: पासवर्ड, एक्सेस टोकन और हर फ़ाइल बिना एन्क्रिप्शन के नेटवर्क से गुज़रते हैं।",
+            "cleartextAuthConfirm": "{host} सादे HTTP का उपयोग करता है। आपके साइन-इन विवरण और हर फ़ाइल बिना एन्क्रिप्शन के नेटवर्क से गुज़रेंगे। फिर भी कनेक्ट करें?",
+            "cleartextAuthAccept": "बिना एन्क्रिप्शन के कनेक्ट करें"
         },
         "connectUrl": {
             "title": "URL से कनेक्ट करें",
@@ -1343,7 +1346,8 @@
             "autostartStoreDisabledByPolicy": "स्वतः प्रारंभ को डिवाइस नीति (समूह नीति) द्वारा अवरुद्ध किया गया है। अपने व्यवस्थापक से संपर्क करें।",
             "fileAssociationIntegrationStore": "फ़ाइल प्रकार Microsoft Store पैकेज द्वारा पंजीकृत किए जाते हैं; डिफ़ॉल्ट को सेटिंग्स > ऐप्स > डिफ़ॉल्ट ऐप्स में बदलें।",
             "importFailed": "आयात विफल रहा",
-            "keystorePartitionNotRestored": "खातों का डेटाबेस बहाल नहीं किया जा सका। बैकअप की सर्वर सूची लागू नहीं की गई।"
+            "keystorePartitionNotRestored": "खातों का डेटाबेस बहाल नहीं किया जा सका। बैकअप की सर्वर सूची लागू नहीं की गई।",
+            "importSecurityCleartextAuth": "अनएन्क्रिप्टेड साइन-इन पते पर भेजा गया पासवर्ड"
         },
         "devtools": {
             "title": "AeroTools",

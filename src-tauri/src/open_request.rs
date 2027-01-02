@@ -261,6 +261,9 @@ pub(crate) fn launch_destination(
             "allow_cleartext_storage": options
                 .get("allowCleartextStorage")
                 .and_then(serde_json::Value::as_bool),
+            "allow_cleartext_auth": options
+                .get("allowCleartextAuth")
+                .and_then(serde_json::Value::as_bool),
         }))
         .map_err(|err| err.to_string())?;
     crate::launch_url::launch_secret::secret_destination(&params.to_provider_config()?)
@@ -1802,6 +1805,7 @@ mod tests {
                     ("cleartext storage", |p| {
                         p.allow_cleartext_storage = Some(true)
                     }),
+                    ("cleartext sign-in", |p| p.allow_cleartext_auth = Some(true)),
                 ],
             ),
         ];

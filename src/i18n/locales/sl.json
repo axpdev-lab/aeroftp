@@ -378,7 +378,10 @@
             "fieldR2AccountId": "ID računa Cloudflare ima 32 heksadecimalnih znakov",
             "launchFolderUnavailable": "Mape povezave {folder} ni bilo mogoče odpreti, zato je namesto nje prikazana {shown}.",
             "tabFolderUnavailable": "Mape {folder} ni bilo mogoče odpreti, zato je namesto nje prikazana {shown}.",
-            "supportsServerVersion": "Podpira v{version}"
+            "supportsServerVersion": "Podpira v{version}",
+            "swiftAllowCleartextAuth": "Ta prijavni naslov uporablja nešifriran HTTP. Sprejmite to za ta strežnik: geslo, dostopni žeton in vsaka datoteka potujejo prek omrežja nešifrirani.",
+            "cleartextAuthConfirm": "{host} uporablja nešifriran HTTP. Vaši prijavni podatki in vsaka datoteka bi potovali prek omrežja nešifrirani. Vseeno poveži?",
+            "cleartextAuthAccept": "Poveži nešifrirano"
         },
         "connectUrl": {
             "title": "Poveži z URL",
@@ -1343,7 +1346,8 @@
             "autostartStoreDisabledByPolicy": "Zagon je blokiran s pravilnikom naprave (pravilnik skupine). Obrnite se na skrbnika.",
             "fileAssociationIntegrationStore": "Vrste datotek registrira paket Microsoft Store; spremenite privzete nastavitve v Nastavitve > Aplikacije > Privzete aplikacije.",
             "importFailed": "Uvoz ni uspel",
-            "keystorePartitionNotRestored": "Podatkovne zbirke računov ni bilo mogoče obnoviti. Seznam strežnikov iz varnostne kopije ni bil uporabljen."
+            "keystorePartitionNotRestored": "Podatkovne zbirke računov ni bilo mogoče obnoviti. Seznam strežnikov iz varnostne kopije ni bil uporabljen.",
+            "importSecurityCleartextAuth": "Geslo, poslano prek nešifriranega prijavnega naslova"
         },
         "devtools": {
             "title": "AeroTools",

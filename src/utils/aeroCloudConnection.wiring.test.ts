@@ -51,7 +51,7 @@ it('forwards the saved S3 SSE policy through the real AeroCloud connection build
     loadedOption,
     loadedOptionOn,
     isSshProtocol,
-    checkSftpHostKey: vi.fn(async () => true),
+    acceptCleartextSignIn: async (params: unknown) => params, checkSftpHostKey: vi.fn(async () => true),
     CONNECT_CANCELLED_MARKER,
     AEROCLOUD_OPEN_SUPERSEDED,
     ownsPhase: () => true, supersedeOlderConnects: () => undefined,
@@ -86,7 +86,7 @@ it('keeps an "SFTP only" profile on SFTP through the AeroCloud connection builde
       loadedOption,
       loadedOptionOn,
       isSshProtocol,
-      checkSftpHostKey: vi.fn(async () => true),
+      acceptCleartextSignIn: async (params: unknown) => params, checkSftpHostKey: vi.fn(async () => true),
       CONNECT_CANCELLED_MARKER,
       AEROCLOUD_OPEN_SUPERSEDED,
       ownsPhase: () => true, supersedeOlderConnects: () => undefined,
@@ -124,7 +124,7 @@ it('asks for the host key of an SCP or SFTP profile before it connects', async (
       loadedOption,
       loadedOptionOn,
       isSshProtocol,
-      checkSftpHostKey,
+      acceptCleartextSignIn: async (params: unknown) => params, checkSftpHostKey,
       CONNECT_CANCELLED_MARKER,
       AEROCLOUD_OPEN_SUPERSEDED,
       ownsPhase: () => true, supersedeOlderConnects: () => undefined,
@@ -152,7 +152,7 @@ it('asks for the host key of an SCP or SFTP profile before it connects', async (
 
 
 it('forwards the effective scheme, S3 consent and preset id', async () => {
-  const connectWith = async (protocol: string, providerId: string, options: Record<string, unknown>) => {
+  const connectWith = async (protocol: string, providerId: string, options: Record<string, unknown>, accept = async (params: Record<string, unknown>) => params) => {
     const runConnect = vi.fn(async (_command: string, _params: Record<string, unknown>) => undefined);
     const context = {
         confirmBackendConnection: () => undefined, remoteConnectPhaseVersionRef: { current: 0 }, phaseVersion: 0, invoke: async () => 0,
@@ -161,13 +161,17 @@ it('forwards the effective scheme, S3 consent and preset id', async () => {
       resolveProfileS3Location: () => ({ endpoint: options.endpoint ?? null, signingRegion: 'us-east-1' }),
       cloudConfig: { remote_folder: '/' }, cloudPassword: 'secret', cloudFilenApiKey: null, cloudPasswordStaysInRust: false,
       runConnect, scpFallbackConnectParam, connectTlsMode, webdavConnectBasePath, loadedCertificateCheck, loadedOption, loadedOptionOn,
-      isSshProtocol, checkSftpHostKey: vi.fn(async () => true), CONNECT_CANCELLED_MARKER,
+      isSshProtocol, acceptCleartextSignIn: accept, checkSftpHostKey: vi.fn(async () => true), CONNECT_CANCELLED_MARKER,
       AEROCLOUD_OPEN_SUPERSEDED, ownsPhase: () => true, supersedeOlderConnects: () => undefined,
     };
     const connect = new Function(...Object.keys(context), `${code}; return connectToCloudServer;`)(...Object.values(context));
     await connect();
     return runConnect.mock.calls[0][1] as Record<string, unknown>;
   };
+  // The answer given at the question is what the connect is sent, for the address it dials.
+  const asked = vi.fn(async (params: Record<string, unknown>) => ({ ...params, options: { allowCleartextEndpoint: true } }));
+  expect(await connectWith('s3', 'custom-s3', { endpoint: 'http://minio.lan' }, asked)).toMatchObject({ allow_cleartext_endpoint: true });
+  expect(asked.mock.calls[0][0]).toMatchObject({ protocol: 's3', providerId: 'custom-s3', port: expect.any(Number) });
   expect(await connectWith('webdav', 'custom-webdav', { tls_mode: 'https' })).toMatchObject({ tls_mode: 'https', provider_id: 'custom-webdav' });
   for (const anonymous of [true, false, 'true', 'false']) {
     expect(await connectWith('webdav', 'jianguoyun', { anonymous })).toMatchObject({
@@ -396,7 +400,7 @@ async function cloudTabApp(overrides: Record<string, unknown> = {}) {
     invoke: vi.fn(async () => null),
     loadSavedServerProfiles: vi.fn(async () => [{ id: 'srv_a', name: 'nas', host: 'dav.example.test', port: 443, username: 'u', protocol: 'webdav', options: {} }]),
     selectAeroCloudProfile, openAeroCloudFolder, AEROCLOUD_OPEN_SUPERSEDED, isListingCancelled,
-    CONNECT_CANCELLED_MARKER, isConnectCancelledError, isSshProtocol, scpFallbackConnectParam, savedPasswordStaysInRust,
+    acceptCleartextSignIn: async (params: unknown) => params, CONNECT_CANCELLED_MARKER, isConnectCancelledError, isSshProtocol, scpFallbackConnectParam, savedPasswordStaysInRust,
     loadedCertificateCheck, loadedOption, loadedOptionOn,
     usesProviderApi: () => true,
     connectionViaLabel: () => 'WebDAV',

@@ -378,7 +378,10 @@
             "fieldR2AccountId": "Die Cloudflare-Konto-ID hat 32 hexadezimale Zeichen",
             "launchFolderUnavailable": "Der Ordner des Links {folder} konnte nicht geöffnet werden, stattdessen wird {shown} angezeigt.",
             "tabFolderUnavailable": "Der Ordner {folder} konnte nicht geöffnet werden, stattdessen wird {shown} angezeigt.",
-            "supportsServerVersion": "Unterstützt v{version}"
+            "supportsServerVersion": "Unterstützt v{version}",
+            "swiftAllowCleartextAuth": "Diese Anmeldeadresse verwendet unverschlüsseltes HTTP. Für diesen Server akzeptieren: Das Passwort, das Zugriffstoken und jede Datei durchqueren das Netzwerk unverschlüsselt.",
+            "cleartextAuthConfirm": "{host} verwendet unverschlüsseltes HTTP. Ihre Anmeldedaten und jede Datei würden das Netzwerk unverschlüsselt durchqueren. Trotzdem verbinden?",
+            "cleartextAuthAccept": "Unverschlüsselt verbinden"
         },
         "connectUrl": {
             "title": "Mit URL verbinden",
@@ -1343,7 +1346,8 @@
             "autostartStoreDisabledByPolicy": "Der Start wird durch eine Geräterichtlinie blockiert (Gruppenrichtlinie). Wenden Sie sich an Ihren Administrator.",
             "fileAssociationIntegrationStore": "Dateitypen werden vom Microsoft Store-Paket registriert; ändern Sie die Standardeinstellungen unter Einstellungen > Apps > Standard-Apps.",
             "importFailed": "Import fehlgeschlagen",
-            "keystorePartitionNotRestored": "Die Kontodatenbank konnte nicht wiederhergestellt werden. Die Serverliste aus der Sicherung wurde nicht übernommen."
+            "keystorePartitionNotRestored": "Die Kontodatenbank konnte nicht wiederhergestellt werden. Die Serverliste aus der Sicherung wurde nicht übernommen.",
+            "importSecurityCleartextAuth": "Passwort über eine unverschlüsselte Anmeldeadresse gesendet"
         },
         "devtools": {
             "title": "AeroTools",

@@ -1521,6 +1521,41 @@ mod tests {
         assert!(!message.contains("fixture-pw-9911"), "{message}");
     }
 
+    /// Requested 321: a client reads what to do about a plain-HTTP refusal, the
+    /// safe way first, whatever the length of the profile's name. Only the
+    /// error itself is cut at 200 characters.
+    #[tokio::test]
+    async fn a_plain_http_refusal_says_what_to_do_within_the_cut() {
+        use crate::providers::{ProviderConfig, ProviderType};
+        let name = "a long profile name ".repeat(15);
+        for (kind, host) in [
+            (ProviderType::Swift, "http://keystone.example.com:5000/v2.0"),
+            (ProviderType::S3, "http://minio.storage.example.com:9000"),
+        ] {
+            let mut provider = ProviderFactory::create(&ProviderConfig {
+                name: name.clone(),
+                provider_type: kind,
+                host: host.to_string(),
+                port: None,
+                username: Some("user".to_string()),
+                password: Some("fixture-pw-321".to_string()),
+                initial_path: None,
+                extra: HashMap::from([("bucket".to_string(), "b".to_string())]),
+            })
+            .expect("provider");
+            let message = connect_or_scrubbed_error(provider.connect(), Some(&[]), &name)
+                .await
+                .expect_err("nobody accepted plain HTTP");
+            assert!(message.ends_with("..."), "the error was cut: {message}");
+            let safe = message.find("https://").expect("the safe way");
+            let accept = message
+                .find("`aeroftp-cli profile-accept-cleartext`")
+                .expect("the command");
+            assert!(safe < accept, "{message}");
+            assert!(message.contains("connection form"), "{message}");
+        }
+    }
+
     /// CodeRabbit on #1794: Google Drive renews an expired token inside `connect`, and
     /// the server can repeat the new one, which nobody had read.
     #[tokio::test]

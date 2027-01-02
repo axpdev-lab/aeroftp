@@ -378,7 +378,10 @@
             "fieldR2AccountId": "Cloudflare-ის ანგარიშის ID შედგება 32 თექვსმეტობითი სიმბოლოსგან",
             "launchFolderUnavailable": "ბმულის საქაღალდის ({folder}) გახსნა ვერ მოხერხდა, ამიტომ ნაცვლად ნაჩვენებია {shown}.",
             "tabFolderUnavailable": "საქაღალდის ({folder}) გახსნა ვერ მოხერხდა, ამიტომ ნაცვლად ნაჩვენებია {shown}.",
-            "supportsServerVersion": "უჭერს მხარს v{version}"
+            "supportsServerVersion": "უჭერს მხარს v{version}",
+            "swiftAllowCleartextAuth": "ეს შესვლის მისამართი უბრალო HTTP-ს იყენებს. მიიღეთ ეს ამ სერვერისთვის: პაროლი, წვდომის ტოკენი და ყოველი ფაილი ქსელს დაუშიფრავად კვეთს.",
+            "cleartextAuthConfirm": "{host} უბრალო HTTP-ს იყენებს. თქვენი შესვლის მონაცემები და ყოველი ფაილი ქსელს დაუშიფრავად გადაკვეთდა. მაინც გსურთ დაკავშირება?",
+            "cleartextAuthAccept": "დაკავშირება დაუშიფრავად"
         },
         "connectUrl": {
             "title": "URL-ით დაკავშირება",
@@ -1343,7 +1346,8 @@
             "autostartStoreDisabledByPolicy": "ავტომატური გაშვება დაბლოკილია მოწყობილობის პოლიტიკით (ჯგუფური პოლიტიკა). დაუკავშირდით თქვენს ადმინისტრატორს.",
             "fileAssociationIntegrationStore": "ფაილის ტიპებს არეგისტრირებს Microsoft Store-ის პაკეტი; ნაგულისხმევი პარამეტრები შეცვალეთ ms-settings:defaultapps (გახსენით ღილაკით «პარამეტრების გახსნა»).",
             "importFailed": "იმპორტი ვერ მოხერხდა",
-            "keystorePartitionNotRestored": "ანგარიშების მონაცემთა ბაზის აღდგენა ვერ მოხერხდა. სარეზერვო ასლიდან სერვერების სია არ გამოყენებულა."
+            "keystorePartitionNotRestored": "ანგარიშების მონაცემთა ბაზის აღდგენა ვერ მოხერხდა. სარეზერვო ასლიდან სერვერების სია არ გამოყენებულა.",
+            "importSecurityCleartextAuth": "პაროლი გაგზავნილი დაუშიფრავი შესვლის მისამართით"
         },
         "devtools": {
             "title": "AeroTools",
