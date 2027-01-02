@@ -1106,7 +1106,7 @@ loop {
 | Zoho WorkDrive | Offset | `start_index` + `count` | 200 | Zero-based indexing |
 | 4shared | ID-based | `pageNumber` | 1000 | Per-folder, not cursor |
 | kDrive | Cursor | `cursor` | 500 | Opaque cursor token |
-| FileLu | Offset | `pageNo` | 100 | 1-based page numbers |
+| FileLu | Page | `per_page` + `page` | 1000 | Always by `fld_id`: a folder looked up by path matches without regard to case. `folder/list` states the total, `file/list` the sizes |
 | Jottacloud | - | None (XML listing) | - | Full list per folder |
 | Koofr | - | None (full list) | - | Returns all files at once |
 | OpenDrive | - | None (full list) | - | Returns folders/files for a folder ID in one response |
