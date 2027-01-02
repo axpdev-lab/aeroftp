@@ -327,21 +327,42 @@ pub fn is_s3_preset(provider_id: Option<&str>) -> bool {
     )
 }
 
+/// The server an S3 connection of `profile` opens, read by the resolver the
+/// connection and the exports use (`resolve_export_endpoint`): the endpoint
+/// option before the server field, the port only when it is not the normal one
+/// of its scheme. `None` when the profile names no server, or one that opens
+/// nothing. Only an Amazon S3 profile means Amazon without an address. Mirrors
+/// the TS `s3Server`.
+fn s3_server(profile: &ProfileView<'_>) -> Option<String> {
+    let endpoint = crate::bridge_shared::resolve_export_endpoint(
+        "s3",
+        profile.host,
+        u32::try_from(profile.port).unwrap_or(0),
+        profile.username,
+        profile.options,
+        profile.provider_id,
+    );
+    match endpoint {
+        Ok(Some(endpoint)) => Some(normalize_host(&endpoint.authority())),
+        Ok(None) => (profile.provider_id == Some("amazon-s3") || !profile.host.trim().is_empty())
+            .then(|| "s3.amazonaws.com".to_string()),
+        Err(_) => None,
+    }
+    .filter(|server| !server.is_empty())
+}
+
 /// The preset a Custom S3 profile (or one with no preset id) belongs to by the
-/// host it connects to, the endpoint option before the server field: one
-/// access key on one service is one account, whichever form saved the profile.
-/// `None` for a host outside the shared table, for a preset that is itself
-/// keyed by its host, and without an access key, when nothing says that two
-/// profiles are one account. Mirrors the TS `s3PresetOfAddress`.
+/// server it opens (`s3_server`): one access key on one service is one
+/// account, whichever form saved the profile. `None` for a host outside the
+/// shared table, for a preset that is itself keyed by its host, and without an
+/// access key, when nothing says that two profiles are one account. Mirrors
+/// the TS `s3PresetOfAddress`.
 fn s3_preset_of_address(profile: &ProfileView<'_>) -> Option<&'static str> {
     if profile.username.trim().is_empty() {
         return None;
     }
-    let address = crate::bridge_shared::endpoint_option(profile.options)
-        .filter(|endpoint| !endpoint.trim().is_empty())
-        .unwrap_or(profile.host);
-    let authority = normalize_host(address);
-    let host = authority.split(':').next().unwrap_or_default();
+    let server = s3_server(profile)?;
+    let host = server.split(':').next().unwrap_or_default();
     crate::bridge_shared::s3_provider_for_host(host).filter(|id| is_s3_preset(Some(id)))
 }
 
@@ -780,7 +801,9 @@ fn hosted_preset_has_regional_servers(provider_id: &str) -> bool {
 /// names that port.
 /// Revision 5: an S3 profile without a preset whose host belongs to one
 /// (`s3_preset_of_address`) keys like that preset, so a Custom S3 profile and
-/// an import of the same account are one storage (#1854).
+/// an import of the same account are one storage; and an `s3-host` key names
+/// the address the connection opens (`s3_server`), its port included, or the
+/// profile itself when there is none (#1854).
 pub const DEDUP_KEY_REVISION: &str = "5";
 
 pub fn dedup_key(profile: &ProfileView<'_>) -> String {
@@ -949,8 +972,13 @@ pub fn dedup_key(profile: &ProfileView<'_>) -> String {
             let pid = profile.provider_id.unwrap_or(proto);
             return format!("s3:{}:{}", pid, access_hash);
         }
-        let host = normalize_host(profile.host);
-        return format!("s3-host:{}:{}", host, access_hash);
+        // A server of no preset is the address the connection opens, its port
+        // included: two gateways on one host are two storages. Without an
+        // address nothing says that two profiles are one account.
+        return match s3_server(profile) {
+            Some(server) => format!("s3-host:{server}:{access_hash}"),
+            None => format!("id:{}", profile.id),
+        };
     }
 
     if proto == "azure" {
@@ -2338,6 +2366,98 @@ mod tests {
             assert_eq!(summary.unique_count, 1, "{alias}");
             assert_eq!(summary.total_used, 1_000_000_000, "{alias}");
         }
+    }
+
+    /// Mirrors the TS `keys a self-hosted S3 server by the address its
+    /// connection opens`, over the same cases.
+    #[test]
+    fn a_self_hosted_s3_server_keys_by_the_address_its_connection_opens() {
+        let key_as = |id: &str,
+                      provider: Option<&str>,
+                      host: &str,
+                      port: u64,
+                      endpoint: Option<&str>,
+                      username: &str| {
+            let mut options = serde_json::json!({ "bucket": id });
+            if let Some(endpoint) = endpoint {
+                options["endpoint"] = endpoint.into();
+            }
+            dedup_key(&ProfileView {
+                id,
+                protocol: "s3",
+                provider_id: provider,
+                host,
+                port,
+                username,
+                used: None,
+                total: None,
+                options: Some(&options),
+            })
+        };
+        let key = |id: &str, provider, host: &str, port, endpoint| {
+            key_as(id, provider, host, port, endpoint, "minioadmin")
+        };
+        for provider in [None, Some("custom-s3"), Some("minio")] {
+            let one = key("a", provider, "", 443, Some("http://one.example.com:9000"));
+            // Two servers with one default access key are two storages.
+            for other in ["http://two.example.com:9000", "http://one.example.com:9100"] {
+                assert_ne!(
+                    key("b", provider, "", 443, Some(other)),
+                    one,
+                    "{provider:?} {other}"
+                );
+            }
+            assert_ne!(
+                key("b", provider, "one.example.com", 9100, None),
+                key("a", provider, "one.example.com", 9200, None),
+                "{provider:?}"
+            );
+            // One server, however the profile writes it.
+            for (host, port, endpoint) in [
+                ("one.example.com", 9000, None),
+                ("one.example.com:9000", 443, None),
+                ("http://One.example.com:9000/", 443, None),
+                ("", 9000, Some("one.example.com")),
+                ("", 9000, Some("http://one.example.com")),
+                ("", 443, Some(" http://one.example.com:9000/ ")),
+                // The endpoint is the address used, not the server beside it.
+                ("two.example.com", 443, Some("http://one.example.com:9000")),
+                ("one.example.com", 9000, Some(" ")),
+            ] {
+                assert_eq!(
+                    key("b", provider, host, port, endpoint),
+                    one,
+                    "{provider:?} {host} {port} {endpoint:?}"
+                );
+            }
+            // The normal port is not written in the key.
+            let plain = key("a", provider, "s3.example.com", 443, None);
+            assert_eq!(
+                key("b", provider, "", 443, Some("https://s3.example.com:443")),
+                plain
+            );
+            assert!(plain.starts_with("s3-host:s3.example.com:"), "{plain}");
+            assert_eq!(plain.matches(':').count(), 2, "{plain}");
+            // No address: nothing says that two profiles are one account.
+            assert_eq!(key("a", provider, "", 443, None), "id:a", "{provider:?}");
+            assert_eq!(key("b", provider, " ", 443, Some(" ")), "id:b");
+            // Nor does an address that opens nothing.
+            assert_eq!(
+                key("a", provider, "", 443, Some("http://one example.com")),
+                "id:a"
+            );
+        }
+        // An Amazon S3 profile without an address opens Amazon: two buckets
+        // of one access key stay one account.
+        let amazon = Some("amazon-s3");
+        assert_eq!(
+            key("a", amazon, "", 443, None),
+            key("b", amazon, "s3.amazonaws.com", 443, None)
+        );
+        assert_ne!(
+            key("a", amazon, "", 443, None),
+            key_as("b", amazon, "", 443, None, "KEYEXAMPLE0001")
+        );
     }
 
     /// Mirrors the TS `keys an S3 profile without a preset like the preset its

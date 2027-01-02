@@ -31,7 +31,7 @@ import { connectTlsMode, isRelaxedValue, presetOwnsProfileAddress } from './prof
 import { quotaView } from './quotaView';
 import { asciiLower, rustTrim } from './rustText';
 import { splitInlineHostPort } from './launchUrlProfile';
-import { isLocalOrFilenHost, readServerField, webdavSchemeUrl } from './legacyStartFolder';
+import { isLocalOrFilenHost, readServerField, s3ConnectUrl, webdavSchemeUrl } from './legacyStartFolder';
 import { USERNAME_TEMPLATE } from './usernameTemplate';
 
 const OAUTH_PROTOCOLS: ReadonlyArray<ProviderType> = [
@@ -827,18 +827,38 @@ export const withDosyaWorkspace = (options: ServerProfile['options'], workspace:
 };
 
 /**
- * The preset a Custom S3 profile (or one with no preset id) belongs to by the
- * host it connects to, the endpoint option before the server field: one access
- * key on one service is one account, whichever form saved the profile.
- * Undefined for a host outside the shared table, for a preset that is itself
- * keyed by its host, and without an access key, when nothing says that two
- * profiles are one account. Mirrors the Rust `s3_preset_of_address`.
+ * The server an S3 connection of `server` opens, read by the resolver the
+ * connection uses (`s3ConnectUrl`): the endpoint option before the server
+ * field, the port only when it is not the normal one of its scheme. Undefined
+ * when the profile names no server, or one that opens nothing. Only an Amazon
+ * S3 profile means Amazon without an address. Mirrors the Rust `s3_server`.
  */
-const s3PresetOfAddress = (server: ServerProfile): string | undefined => {
+const s3Server = (server: ServerProfile, providerId: string | undefined): string | undefined => {
+    const url = s3ConnectUrl({ ...server, providerId });
+    if (url === null) {
+        const preset = getConnectionPreset(providerId ?? '');
+        const amazon = preset?.id === 'amazon-s3';
+        const named = (!preset || preset.generic) && !!rustTrim(server.host ?? '');
+        return amazon || named ? 's3.amazonaws.com' : undefined;
+    }
+    try {
+        return normalizeHost(new URL(url).host) || undefined;
+    } catch {
+        return undefined;
+    }
+};
+
+/**
+ * The preset a Custom S3 profile (or one with no preset id) belongs to by the
+ * server it opens (`s3Server`): one access key on one service is one account,
+ * whichever form saved the profile. Undefined for a host outside the shared
+ * table, for a preset that is itself keyed by its host, and without an access
+ * key, when nothing says that two profiles are one account. Mirrors the Rust
+ * `s3_preset_of_address`.
+ */
+const s3PresetOfAddress = (server: ServerProfile, providerId: string | undefined): string | undefined => {
     if (!rustTrim(server.username ?? '')) return undefined;
-    const endpoint = server.options?.endpoint;
-    const address = typeof endpoint === 'string' && rustTrim(endpoint) ? endpoint : server.host;
-    const preset = s3ProviderForHost(normalizeHost(address).split(':')[0]);
+    const preset = s3ProviderForHost((s3Server(server, providerId) ?? '').split(':')[0]);
     return isS3Preset(preset) ? preset : undefined;
 };
 
@@ -847,7 +867,7 @@ export const getStorageDedupKey = (server: ServerProfile): string => {
     // A stored alias (`fastly-object-storage`) keys like its preset, or one
     // account counts twice, once per spelling. Mirrors the Rust `dedup_key`.
     const saved = canonicalPresetId(server.providerId) ?? undefined;
-    const canonical = proto === 's3' && !isS3Preset(saved) ? s3PresetOfAddress(server) ?? saved : saved;
+    const canonical = proto === 's3' && !isS3Preset(saved) ? s3PresetOfAddress(server, saved) ?? saved : saved;
     // A generic Nextcloud profile on a hosted preset's domain is that preset's
     // drive: it keys like the preset, as in the Rust `dedup_key`, or the profile
     // saved before the preset existed and the one an rclone import names after
@@ -929,7 +949,11 @@ export const getStorageDedupKey = (server: ServerProfile): string => {
         if (isS3Preset(providerId)) {
             return `s3:${providerId}:${hash}`;
         }
-        return `s3-host:${normalizeHost(server.host)}:${hash}`;
+        // A server of no preset is the address the connection opens, its port
+        // included: two gateways on one host are two storages. Without an
+        // address nothing says that two profiles are one account.
+        const address = s3Server(server, providerId);
+        return address ? `s3-host:${address}:${hash}` : `id:${server.id}`;
     }
 
     if (proto === 'azure') {

@@ -2104,7 +2104,7 @@ pub fn is_telnyx_s3_profile(
 }
 
 /// The `endpoint` option of a saved or imported profile.
-pub(crate) fn endpoint_option(options: Option<&serde_json::Value>) -> Option<&str> {
+fn endpoint_option(options: Option<&serde_json::Value>) -> Option<&str> {
     options?.get("endpoint")?.as_str()
 }
 

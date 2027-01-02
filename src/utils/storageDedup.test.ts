@@ -1187,6 +1187,46 @@ describe('storageDedup', () => {
     });
 
     // Mirrors the Rust `an_s3_profile_without_a_preset_keys_like_the_preset_of_its_host`.
+    it('keys a self-hosted S3 server by the address its connection opens', () => {
+        const key = (id: string, providerId: string | undefined, host: string, port: number, endpoint?: string, username = 'minioadmin') => getStorageDedupKey(make({
+            id, protocol: 's3', providerId, host, port, username,
+            options: { bucket: id, ...(endpoint === undefined ? {} : { endpoint }) },
+        }));
+        for (const provider of [undefined, 'custom-s3', 'minio']) {
+            const one = key('a', provider, '', 443, 'http://one.example.com:9000');
+            // Two servers with one default access key are two storages.
+            expect(key('b', provider, '', 443, 'http://two.example.com:9000'), provider).not.toBe(one);
+            expect(key('b', provider, '', 443, 'http://one.example.com:9100'), provider).not.toBe(one);
+            expect(key('b', provider, 'one.example.com', 9100), provider).not.toBe(key('a', provider, 'one.example.com', 9200));
+            // One server, however the profile writes it.
+            for (const [host, port, endpoint] of [
+                ['one.example.com', 9000, undefined],
+                ['one.example.com:9000', 443, undefined],
+                ['http://One.example.com:9000/', 443, undefined],
+                ['', 9000, 'one.example.com'],
+                ['', 9000, 'http://one.example.com'],
+                ['', 443, ' http://one.example.com:9000/ '],
+                // The endpoint is the address used, not the server beside it.
+                ['two.example.com', 443, 'http://one.example.com:9000'],
+                ['one.example.com', 9000, ' '],
+            ] as const) {
+                expect(key('b', provider, host, port, endpoint), `${provider} ${host} ${port} ${endpoint}`).toBe(one);
+            }
+            // The normal port is not written in the key.
+            expect(key('a', provider, 's3.example.com', 443), provider).toBe(key('b', provider, '', 443, 'https://s3.example.com:443'));
+            expect(key('a', provider, 's3.example.com', 443), provider).toMatch(/^s3-host:s3\.example\.com:[^:]+$/);
+            // No address: nothing says that two profiles are one account.
+            expect(key('a', provider, '', 443), provider).toBe('id:a');
+            expect(key('b', provider, ' ', 443, ' '), provider).toBe('id:b');
+            // Nor does an address that opens nothing.
+            expect(key('a', provider, '', 443, 'http://one example.com'), provider).toBe('id:a');
+        }
+        // An Amazon S3 profile without an address opens Amazon: two buckets of
+        // one access key stay one account.
+        expect(key('a', 'amazon-s3', '', 443)).toBe(key('b', 'amazon-s3', 's3.amazonaws.com', 443));
+        expect(key('a', 'amazon-s3', '', 443)).not.toBe(key('b', 'amazon-s3', '', 443, undefined, 'KEYEXAMPLE0001'));
+    });
+
     it('keys an S3 profile without a preset like the preset its host belongs to', () => {
         const s3 = (providerId: string | undefined, host: string, endpoint?: string, username = 'KEYEXAMPLE0001') =>
             getStorageDedupKey(make({
