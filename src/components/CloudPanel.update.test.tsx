@@ -476,6 +476,33 @@ describe('AeroCloud Update settings and cycle reporting', () => {
         expect(onClose).toHaveBeenCalledTimes(1);
     });
 
+    it('stays open while an answered cleanup runs, and says what it could not delete', async () => {
+        const onClose = vi.fn();
+        await mount([], onClose);
+        const others = mocks.invoke.getMockImplementation()!;
+        let fail!: (reason: string) => void;
+        mocks.invoke.mockImplementation((command: string) => command === 'get_versions_cleanup'
+            ? Promise.resolve([{ scope: 'one', folder: '/local', rule: { type: 'trash_can', max_age_days: 30 }, automatic: false, not_now: false, waiting: { count: 1, bytes: 3, as_of: '' } }])
+            : command === 'confirm_versions_cleanup' ? new Promise((_, reject) => { fail = reject; }) : others(command));
+        for (const isOpen of [false, true]) await React.act(async () => root!.render(<CloudPanel isOpen={isOpen} onClose={onClose} />));
+        const button = (text: string) => [...host.querySelectorAll('button')].find(b => b.textContent!.includes(text) || b.title === text)!;
+        const settings = () => host.querySelector('[aria-label="cloud.dialogSettingsLabel"]');
+        await React.act(async () => button('cloud.versionsCleanupDelete').click());
+
+        await React.act(async () => host.querySelector<HTMLElement>('[role="dialog"]')!.click());
+        await React.act(async () => button('common.settings').click());
+        expect(settings()).toBeNull();
+        await React.act(async () => button('common.close').click());
+        expect(onClose).not.toHaveBeenCalled();
+        expect(host.querySelector('[role="alertdialog"]')).not.toBeNull();
+
+        await React.act(async () => fail('disk is read-only'));
+        expect(host.querySelector('[role="alertdialog"]')).toBeNull();
+        expect(host.querySelector('[role="alert"]')!.textContent).toBe('cloud.versionsCleanupFailed');
+        await React.act(async () => button('common.close').click());
+        expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
     it('keeps an open settings draft when the post-sync refresh cannot read the configuration', async () => {
         let resolveSync!: (v: unknown) => void;
         const syncPromise = new Promise(res => { resolveSync = res; });

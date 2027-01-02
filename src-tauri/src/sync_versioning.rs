@@ -584,7 +584,7 @@ impl SyncVersioning {
     }
 
     fn cleanup_at(&self, now: DateTime<Utc>) -> Result<CleanupStats, String> {
-        self.delete(self.expired(now)?.0)
+        self.delete(self.expired(now)?.0, || true)
     }
 
     /// The copies that the strategy no longer keeps as of `now`, and whether
@@ -637,8 +637,12 @@ impl SyncVersioning {
     }
 
     /// Delete `copies`, what a stopped copy left and the folders that are left
-    /// empty.
-    pub(crate) fn delete(&self, copies: Vec<SavedCopy>) -> Result<CleanupStats, String> {
+    /// empty. Asked before each copy, `go_on` ends it there with a no.
+    pub(crate) fn delete(
+        &self,
+        copies: Vec<SavedCopy>,
+        go_on: impl Fn() -> bool,
+    ) -> Result<CleanupStats, String> {
         let mut stats = CleanupStats {
             deleted_count: 0,
             freed_bytes: 0,
@@ -650,6 +654,9 @@ impl SyncVersioning {
         }
         self.remove_stopped_restores();
         for copy in copies {
+            if !go_on() {
+                break;
+            }
             match std::fs::remove_file(&copy.path) {
                 Ok(()) => {
                     stats.deleted_count += 1;

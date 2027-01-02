@@ -5353,8 +5353,12 @@ impl CloudService {
         )
         .await;
         // Within the cycle, so that it saves no version meanwhile.
+        let (stop, root) = (self.stop.clone(), plan.update_policy.root_identity);
         let _ = tokio::task::spawn_blocking(move || {
-            crate::cloud_versions_cleanup::after_cycle(&config)
+            crate::cloud_versions_cleanup::after_cycle(&config, || {
+                !stop.as_ref().is_some_and(|stopped| stopped())
+                    && LocalRootIdentity::read(&config.local_folder) == root
+            })
         })
         .await;
 
@@ -22868,6 +22872,56 @@ pub(crate) mod baseline_tests {
                 assert_eq!(state.automatic, !asked, "{case}");
                 let waiting = state.waiting.map(|waiting| waiting.count);
                 assert_eq!(waiting, asked.then_some(1), "{case}");
+            }
+        });
+    }
+
+    /// A yes does not reach past a Stop, nor to another folder that took the
+    /// place of this one during the cycle, as when its disk is changed.
+    #[test]
+    fn a_cycle_that_was_stopped_or_lost_its_folder_deletes_no_old_version() {
+        use crate::cloud_versions_cleanup::{confirm, state};
+        use std::sync::atomic::{AtomicBool, Ordering};
+        with_isolated_index(async {
+            for case in ["neither", "stopped", "another folder"] {
+                let data = tempfile::tempdir().unwrap();
+                let local = data.path().join("sync");
+                std::fs::create_dir(&local).unwrap();
+                let config = setup_config(&local, Some("one"));
+                std::fs::write(local.join("note.txt"), b"new").unwrap();
+                let made = Utc::now() - chrono::Duration::days(60);
+                let name = format!("note~{}.txt", made.format("%Y%m%d-%H%M%S"));
+                let old = local.join(".aeroversions").join(name);
+                let save = {
+                    let old = old.clone();
+                    move || {
+                        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+                        std::fs::write(&old, b"old").unwrap();
+                    }
+                };
+                save();
+                let shown = state(&config).unwrap().waiting.unwrap();
+                assert!(confirm(&config, &shown).unwrap().deleted.is_some());
+
+                let stopped = Arc::new(AtomicBool::new(false));
+                let mut provider = MemoryProvider::default();
+                provider.on_after_upload = Some({
+                    let stopped = stopped.clone();
+                    Arc::new(move || {
+                        if case == "another folder" {
+                            std::fs::rename(&local, data.path().join("before")).unwrap();
+                        }
+                        stopped.store(case == "stopped", Ordering::SeqCst);
+                        save();
+                    })
+                });
+                let mut svc = CloudService::new();
+                svc.stop = Some(Arc::new(move || stopped.load(Ordering::SeqCst)));
+                svc.init(config.clone()).await;
+                svc.perform_full_sync_with_provider(&mut provider)
+                    .await
+                    .unwrap();
+                assert_eq!(old.exists(), case != "neither", "{case}");
             }
         });
     }

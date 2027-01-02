@@ -147,6 +147,12 @@ impl Record {
         self.folder == config.local_folder && self.rule == config.versioning_strategy
     }
 
+    /// Whether the answer in the file is this yes. The settings can change, and
+    /// it be forgotten, while the versions are counted or deleted.
+    fn still_holds(&self, path: &Path) -> bool {
+        self.confirmed && matches!(Stored::read(path), Stored::Record(now) if now == *self)
+    }
+
     fn save(&self, path: &Path) -> Result<(), String> {
         let bytes = serde_json::to_vec(self).map_err(|e| e.to_string())?;
         crate::sync::atomic_write(path, &bytes)
@@ -350,7 +356,7 @@ pub fn confirm(config: &CloudConfig, shown: &Waiting) -> Result<Confirmed, Strin
     record.save(&path)?;
     drop(answers);
     Ok(Confirmed {
-        deleted: Some(versioning.delete(expired)?),
+        deleted: Some(versioning.delete(expired, || record.still_holds(&path))?),
         state: CleanupState::of(config, Some(&record)),
     })
 }
@@ -372,10 +378,15 @@ pub fn not_now(config: &CloudConfig) -> Result<CleanupState, String> {
 
 /// At the end of a full cycle, at the first one since the app started and then
 /// once a day. Never stops a cycle: what fails is logged and done next time.
-pub(crate) fn after_cycle(config: &CloudConfig) {
+/// Nothing is deleted once `go_on` says no: AeroCloud was stopped, or the folder
+/// is not the one of the cycle any more.
+pub(crate) fn after_cycle(config: &CloudConfig, go_on: impl Fn() -> bool) {
     type Setting = (PathBuf, String);
     static LOOKED: Mutex<Option<HashMap<Setting, Instant>>> = Mutex::new(None);
 
+    if !go_on() {
+        return;
+    }
     let Ok(path) = file_of(config) else { return };
     let rule = serde_json::to_string(&config.versioning_strategy).unwrap_or_default();
     {
@@ -388,7 +399,7 @@ pub(crate) fn after_cycle(config: &CloudConfig) {
         }
         looked.insert(setting, Instant::now());
     }
-    match clean(config, Utc::now()) {
+    match clean(config, Utc::now(), go_on) {
         Ok(Some(stats)) => {
             if stats.deleted_count > 0 {
                 let (count, bytes) = (stats.deleted_count, stats.freed_bytes);
@@ -406,7 +417,11 @@ pub(crate) fn after_cycle(config: &CloudConfig) {
 
 /// Delete what is past the rule if the user confirmed it, or record that it
 /// waits. `None` where nothing may be deleted, or another AeroFTP is at it.
-fn clean(config: &CloudConfig, now: DateTime<Utc>) -> Result<Option<CleanupStats>, String> {
+fn clean(
+    config: &CloudConfig,
+    now: DateTime<Utc>,
+    go_on: impl Fn() -> bool,
+) -> Result<Option<CleanupStats>, String> {
     let path = file_of(config)?;
     let lock = lock_file(config)?;
     match lock.try_lock() {
@@ -429,7 +444,8 @@ fn clean(config: &CloudConfig, now: DateTime<Utc>) -> Result<Option<CleanupStats
                 Some(expired) => expired,
                 None => versioning.expired(now)?.0,
             };
-            versioning.delete(expired).map(Some)
+            let go_on = || go_on() && found.record.still_holds(&path);
+            versioning.delete(expired, go_on).map(Some)
         }
         _ => Ok(None),
     }
@@ -509,7 +525,7 @@ mod tests {
     }
 
     fn cleaned_at(config: &CloudConfig, now: DateTime<Utc>) -> Option<u32> {
-        let stats = clean(config, now).unwrap();
+        let stats = clean(config, now, || true).unwrap();
         stats.map(|stats| stats.deleted_count)
     }
 
@@ -772,6 +788,39 @@ mod tests {
         });
     }
 
+    /// The settings change, or AeroCloud is stopped, while the versions are being
+    /// counted or deleted: the ones not deleted yet stay.
+    #[test]
+    fn a_cleanup_ends_where_the_yes_does() {
+        with_isolated_index(async {
+            for (stopped, at) in [(true, 1), (true, 2), (false, 1), (false, 2)] {
+                let (_local, config) = setup();
+                let shown = {
+                    version(&config, 40);
+                    state(&config).unwrap().waiting.unwrap()
+                };
+                confirm(&config, &shown).unwrap();
+                let old = [40, 50, 60].map(|days| version(&config, days));
+                let asked = std::cell::Cell::new(0);
+                let go_on = || {
+                    asked.set(asked.get() + 1);
+                    if asked.get() == at && !stopped {
+                        forget_changed(std::slice::from_ref(&config), &[]);
+                    }
+                    asked.get() < at || !stopped
+                };
+                let stats = clean(&config, Utc::now(), go_on).unwrap().unwrap();
+                let left = old.iter().filter(|old| old.exists()).count();
+                let case = format!("stopped: {stopped}, at {at}");
+                assert_eq!(
+                    (stats.deleted_count, left),
+                    (at - 1, 4 - at as usize),
+                    "{case}"
+                );
+            }
+        });
+    }
+
     /// An answer that cannot be removed is emptied, and an empty one is no yes.
     #[cfg(unix)]
     #[test]
@@ -891,12 +940,12 @@ mod tests {
             let (local, config) = setup();
             let versions = local.path().join(".aeroversions");
             std::fs::write(&versions, b"no folder").unwrap();
-            assert!(clean(&config, Utc::now()).is_err());
+            assert!(clean(&config, Utc::now(), || true).is_err());
             std::fs::remove_file(&versions).unwrap();
             #[cfg(unix)]
             {
                 std::os::unix::fs::symlink(local.path().join("unplugged"), &versions).unwrap();
-                assert!(clean(&config, Utc::now()).is_err());
+                assert!(clean(&config, Utc::now(), || true).is_err());
                 std::fs::remove_file(&versions).unwrap();
             }
             let old = version(&config, 40);
@@ -905,7 +954,10 @@ mod tests {
 
             let (gone, config) = setup();
             drop(gone);
-            assert!(clean(&config, Utc::now()).is_err(), "the folder is away");
+            assert!(
+                clean(&config, Utc::now(), || true).is_err(),
+                "the folder is away"
+            );
         });
     }
 
