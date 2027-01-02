@@ -52,13 +52,17 @@ function computeOutputDimensions(
  * Where "Save Copy" writes: the typed name reduced to its last component, in
  * the image's own folder. A name holding `/`, `\\` or `..` used to be joined
  * as typed and the copy landed outside the folder (deep-scan 81); an empty,
- * `.` or `..` name falls back to the original's base name.
+ * `.` or `..` name falls back to the original's base name. The copy never takes
+ * the path of `original`, in whatever letter case or Unicode form: some disks
+ * read those as one file, and only Replace may write it.
  */
-export function copyOutputPath(directory: string, name: string, baseName: string, format: string): string {
+export function copyOutputPath(directory: string, name: string, baseName: string, format: string, original?: string): string {
     const last = (name.split(/[\\/]/).pop() ?? '').trim();
     const fallback = baseName.split(/[\\/]/).pop() ?? '';
     const plain = last === '' || last === '.' || last === '..' ? fallback : last;
-    return `${directory}/${plain}_edited.${format}`;
+    const copy = (stem: string) => `${directory}/${stem}_edited.${format}`;
+    const sameFile = (path: string) => path.normalize('NFC').toLowerCase() === original?.normalize('NFC').toLowerCase();
+    return sameFile(copy(plain)) ? copy(`${plain}_edited`) : copy(plain);
 }
 
 /**
@@ -172,7 +176,7 @@ export const ImageSaveDialog: React.FC<ImageSaveDialogProps> = ({
         setError(null);
         const outputPath = mode === 'replace'
             ? filePath
-            : copyOutputPath(directory, name, baseName, format);
+            : copyOutputPath(directory, name, baseName, format, filePath);
         try {
             const result = await invoke<ImageResult>('process_image', {
                 inputPath: filePath,

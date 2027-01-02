@@ -67,4 +67,18 @@ describe('a save that ends after its dialog was closed', () => {
         expect(reads()).toEqual([]);
         expect(sources()).not.toContain('blob:reloaded');
     });
+
+    it('leaves another picture alone that was opened while the replaced file was read again', async () => {
+        let read!: (base64: string) => void;
+        mocks.invoke.mockImplementation((command: string) => command === 'read_local_file_base64'
+            ? new Promise(resolve => { read = resolve; })
+            : Promise.resolve(null));
+        await show('a');
+        await act(async () => { dialog().onSaved(saved('a') as never); });
+        expect(reads()).toHaveLength(1);
+        await show('b');
+        await act(async () => read(btoa('x')));
+        expect(sources()).toContain('blob:b');
+        expect(sources()).not.toContain('blob:reloaded');
+    });
 });
