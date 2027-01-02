@@ -20,11 +20,11 @@ use russh::keys::{
     self, Algorithm, HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate,
 };
 use russh::Preferred;
-use russh::{Channel, ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
+use russh::{Channel, ChannelId, ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
 use secrecy::ExposeSecret;
 use sha2::{Digest, Sha256};
 use std::borrow::Cow;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use tokio::sync::{watch, Mutex as AsyncMutex};
 
 use crate::aerorsync::ssh_transport::{parse_probe_protocol, SshHostKeyPolicy, SshTransportConfig};
@@ -67,11 +67,98 @@ struct Silence {
 struct Login {
     handle: Handle<RusshHandler>,
     ended: Ended,
+    channel_closes: ChannelCloses,
 }
 
 /// Resolves when the connection it was taken from ends. The sender is a field
 /// of the [`RusshHandler`], which russh drops with the session.
 type Ended = watch::Receiver<()>;
+
+/// Per-channel close notifications for one SSH connection.
+///
+/// Each [`RusshRawStream`] registers its [`ChannelId`] before `exec` and holds
+/// a [`ChannelClosed`] guard whose drop removes its map entry. When the peer
+/// sends `SSH_MSG_CHANNEL_CLOSE`, [`RusshHandler::channel_close`] marks that
+/// channel closed and removes its entry even if earlier `Data` messages sit
+/// unread in russh's channel queue.
+///
+/// Relies on russh 0.67+ coalescing consecutive `Data` / `ExtendedData`
+/// packets into a single channel-queue entry (`channels/queue.rs`), paired
+/// with [`DELTA_SSH_CHANNEL_BUFFER_SIZE`] (65536 slots) in
+/// [`delta_ssh_client_config`] so interleaved `WindowAdjusted` and `Data`
+/// packets do not fill the default 100-slot queue before russh reaches
+/// `SSH_MSG_CHANNEL_CLOSE` and calls `Handler::channel_close`. An older russh
+/// that allocates one queue slot per packet could still block before `Close`.
+#[derive(Clone, Default)]
+struct ChannelCloses {
+    channels: Arc<std::sync::Mutex<HashMap<ChannelId, watch::Sender<bool>>>>,
+}
+
+impl ChannelCloses {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<ChannelId, watch::Sender<bool>>> {
+        self.channels
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn register(&self, id: ChannelId) -> ChannelClosed {
+        let (tx, rx) = watch::channel(false);
+        self.lock().insert(id, tx);
+        ChannelClosed {
+            id,
+            closes: self.clone(),
+            rx: Some(rx),
+        }
+    }
+
+    fn notify_closed(&self, id: ChannelId) {
+        let tx = self.lock().remove(&id);
+        if let Some(tx) = tx {
+            let _ = tx.send(true);
+        }
+    }
+
+    fn unregister_if_closed(&self, id: ChannelId) {
+        let mut map = self.lock();
+        if map.get(&id).is_some_and(watch::Sender::is_closed) {
+            map.remove(&id);
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.lock().len()
+    }
+}
+
+struct ChannelClosed {
+    id: ChannelId,
+    closes: ChannelCloses,
+    rx: Option<watch::Receiver<bool>>,
+}
+
+impl ChannelClosed {
+    async fn wait(&mut self) {
+        let Some(rx) = self.rx.as_mut() else {
+            std::future::pending::<()>().await;
+            return;
+        };
+        if rx.wait_for(|&closed| closed).await.is_err() {
+            // The connection's `Ended` watch handles session teardown; never
+            // report a false channel close if the sender was dropped unnotified.
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+impl Drop for ChannelClosed {
+    fn drop(&mut self) {
+        // Drop our receiver first so `is_closed()` identifies this entry
+        // without removing a hypothetical newer channel with the same id.
+        drop(self.rx.take());
+        self.closes.unregister_if_closed(self.id);
+    }
+}
 
 /// How often a wait on the server looks at the cancel flag, which is set from
 /// outside the runtime and wakes nobody.
@@ -165,6 +252,7 @@ pub struct RusshHandler {
     policy: SshHostKeyPolicy,
     /// Never written to: dropping it is the signal, see [`Ended`].
     ended: watch::Sender<()>,
+    channel_closes: ChannelCloses,
 }
 
 impl RusshHandler {
@@ -172,6 +260,7 @@ impl RusshHandler {
         Self {
             policy,
             ended: watch::Sender::new(()),
+            channel_closes: ChannelCloses::default(),
         }
     }
 
@@ -247,6 +336,15 @@ impl Handler for RusshHandler {
                 }
             }
         }
+    }
+
+    async fn channel_close(
+        &mut self,
+        channel: ChannelId,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        self.channel_closes.notify_closed(channel);
+        Ok(())
     }
 }
 
@@ -525,6 +623,7 @@ impl RusshSessionTransport {
 
         let handler = RusshHandler::new(config.host_key_policy.clone());
         let ended = handler.ended.subscribe();
+        let channel_closes = handler.channel_closes.clone();
         let addr = format!("{}:{}", config.host, config.port);
         let mut handle = if config.connect_timeout_ms > 0 {
             let connect_timeout = Duration::from_millis(config.connect_timeout_ms);
@@ -579,7 +678,11 @@ impl RusshSessionTransport {
         handshake_count.store(1, Ordering::SeqCst);
 
         Ok(Self {
-            handle: Arc::new(HandleSlot::new(Some(Login { handle, ended }))),
+            handle: Arc::new(HandleSlot::new(Some(Login {
+                handle,
+                ended,
+                channel_closes,
+            }))),
             cancel_flag,
             handshake_count,
             raw_open_count,
@@ -741,10 +844,14 @@ impl RusshSessionTransport {
         })?;
         let connection = self.handle.connection.load(Ordering::SeqCst);
         let ended = login.ended.clone();
+        let channel_closes = login.channel_closes.clone();
         let open = login.handle.channel_open_session();
         let channel = unless_cancelled(&self.cancel_flag, "channel_open_session", open)
             .await?
             .map_err(|e| AerorsyncError::transport(format!("russh channel_open_session: {e}")))?;
+        // Register before `exec` so an immediate peer `Close` is not missed;
+        // dropping `closed` on an exec error removes the entry automatically.
+        let closed = channel_closes.register(channel.id());
         let cmd = request.full_command_line();
         // Diagnostic: record the exact remote command line the server's
         // ForceCommand wrapper will see. Env-gated, best-effort, no
@@ -768,6 +875,7 @@ impl RusshSessionTransport {
         Ok(RusshRawStream::new(
             self.cancel_flag.clone(),
             ended,
+            closed,
             channel,
             self.handle.clone(),
             connection,
@@ -944,7 +1052,7 @@ pub struct RusshRawStream {
     /// `read_bytes` returns `Ok(vec![])` per [`RawByteStream`] contract.
     eof: bool,
     /// `None` after `shutdown` or after the channel naturally ends.
-    channel: Option<(ChannelReadHalf, ChannelWriteHalf<Msg>)>,
+    channel: Option<(ChannelReadHalf, ChannelWriteHalf<Msg>, ChannelClosed)>,
     /// The session, to remember a request left unanswered.
     session: Arc<HandleSlot>,
     /// Which connection of `session` the channel is on.
@@ -960,11 +1068,13 @@ impl RusshRawStream {
     fn new(
         cancel_flag: Arc<AtomicBool>,
         ended: Ended,
+        closed: ChannelClosed,
         channel: Channel<Msg>,
         session: Arc<HandleSlot>,
         connection: u32,
         reply_limit: Duration,
     ) -> Self {
+        let (incoming, outgoing) = channel.split();
         Self {
             cancel_flag,
             ended,
@@ -974,7 +1084,7 @@ impl RusshRawStream {
             early_limit: EARLY_BYTES,
             early_eof: false,
             eof: false,
-            channel: Some(channel.split()),
+            channel: Some((incoming, outgoing, closed)),
             session,
             connection,
             answered: false,
@@ -988,6 +1098,7 @@ impl RusshRawStream {
 enum Room {
     Sent(Result<(), russh::Error>),
     ConnectionEnded,
+    ChannelClosed,
     Received(Option<ChannelMsg>),
     Unanswered,
 }
@@ -1000,7 +1111,7 @@ impl RusshRawStream {
     /// to read has no limit, as in `read_bytes`: hashing a large file sends
     /// nothing for minutes.
     async fn write_piece(&mut self, piece: &[u8]) -> Result<(), AerorsyncError> {
-        let Some((incoming, channel)) = self.channel.as_mut() else {
+        let Some((incoming, channel, closed)) = self.channel.as_mut() else {
             return Err(AerorsyncError::transport(
                 "RusshRawStream channel already closed",
             ));
@@ -1024,6 +1135,9 @@ impl RusshRawStream {
                         message = incoming.wait(), if self.early_bytes < self.early_limit => {
                             Room::Received(message)
                         }
+                        _ = closed.wait(), if self.early_bytes >= self.early_limit => {
+                            Room::ChannelClosed
+                        }
                         _ = tokio::time::sleep_until(self.reply_by), if !self.answered => {
                             Room::Unanswered
                         }
@@ -1040,6 +1154,14 @@ impl RusshRawStream {
                         return Err(AerorsyncError::transport(
                             "russh channel.data: the connection ended",
                         ));
+                    }
+                    Room::ChannelClosed => {
+                        if sent_at_the_end(send.as_mut()).await {
+                            return Ok(());
+                        }
+                        break AerorsyncError::transport(
+                            "russh channel.data: the command ended before it read its input",
+                        );
                     }
                     Room::Unanswered => {
                         break self
@@ -1093,9 +1215,11 @@ impl RusshRawStream {
 /// a server that writes a burst of small messages (signatures during an upload,
 /// or an error followed by `Close`) is drained without tripping an arbitrary
 /// message-count cap. Past this bound `write_piece` stops polling `incoming`
-/// and waits for write room: further output stays in russh's channel queue,
-/// russh stops returning receive window to the peer, and the reader drains
-/// both `early` and the queue in order once the write finishes.
+/// so russh applies SSH receive-window backpressure while unread output stays
+/// in russh's channel queue (to be drained in order by `read_bytes` once the
+/// write finishes), and watches [`ChannelClosed`] from
+/// [`RusshHandler::channel_close`] so a peer `Close` is still observed
+/// promptly without blocking on unread messages.
 const EARLY_BYTES: usize = 2 * DELTA_SSH_CHANNEL_WINDOW as usize;
 
 /// Accounted byte footprint of one `early` entry. `Data` counts its payload
@@ -1162,8 +1286,8 @@ impl RawByteStream for RusshRawStream {
         if self.eof {
             return Ok(Vec::new());
         }
-        let (incoming, channel) = match self.channel.as_mut() {
-            Some((incoming, channel)) => (incoming, channel),
+        let (incoming, channel, _) = match self.channel.as_mut() {
+            Some((incoming, channel, closed)) => (incoming, channel, closed),
             None => {
                 self.eof = true;
                 return Ok(Vec::new());
@@ -1452,6 +1576,7 @@ fn delta_ssh_client_config(io_timeout_ms: u64, preferred: Preferred) -> Config {
         config.preferred = preferred;
         config.nodelay = true;
         config.window_size = DELTA_SSH_CHANNEL_WINDOW;
+        config.channel_buffer_size = DELTA_SSH_CHANNEL_BUFFER_SIZE;
         config
     }
 }
@@ -1461,6 +1586,18 @@ fn delta_ssh_client_config(io_timeout_ms: u64, preferred: Preferred) -> Config {
 /// half is used, so a download had about 1 MiB in flight per round trip and
 /// the server sat idle for the rest of it.
 const DELTA_SSH_CHANNEL_WINDOW: u32 = 8 * 1024 * 1024;
+
+/// Slot cap for russh's per-channel queue (`Config::channel_buffer_size`,
+/// default 100). russh 0.67 coalesces consecutive `Data` / `ExtendedData`
+/// packets into one entry, but each `SSH_MSG_CHANNEL_WINDOW_ADJUST` enqueues a
+/// `WindowAdjusted` entry between them, so alternating adjusts and data fill
+/// 100 slots in about 50 rounds and stall the session loop once `write_piece`
+/// stops polling `incoming` past `EARLY_BYTES`. Setting 65536 raises this
+/// headroom substantially (a much higher bound, not an absolute guarantee);
+/// `russh::channels::queue` starts with an empty `VecDeque::new()` and grows
+/// only on demand, while buffered payload stays bounded by
+/// [`DELTA_SSH_CHANNEL_WINDOW`].
+const DELTA_SSH_CHANNEL_BUFFER_SIZE: usize = 65_536;
 
 /// The socket of a delta SSH connection that is still opening (banner + KEX).
 /// `russh::client::connect_stream` spawns `session.run` after reading the SSH
@@ -4082,5 +4219,636 @@ mod tests {
             peer_closed.await.unwrap(),
             "peer socket must close promptly after cancelled reconnect during KEX"
         );
+    }
+
+    struct SendsPastLimitThenCloses {
+        chunks: usize,
+        chunk_len: usize,
+    }
+
+    impl russh::server::Handler for SendsPastLimitThenCloses {
+        type Error = russh::Error;
+
+        async fn auth_password(
+            &mut self,
+            _user: &str,
+            _password: &str,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _channel: Channel<russh::server::Msg>,
+            reply: russh::server::ChannelOpenHandle,
+            _session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn exec_request(
+            &mut self,
+            channel: russh::ChannelId,
+            _data: &[u8],
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            session.channel_success(channel)?;
+            let handle = session.handle();
+            let chunks = self.chunks;
+            let chunk_len = self.chunk_len;
+            tokio::spawn(async move {
+                for _ in 0..chunks {
+                    let _ = handle.data(channel, vec![b'a'; chunk_len]).await;
+                    let _ = handle.extended_data(channel, 1, b"e".to_vec()).await;
+                }
+                let _ = handle.eof(channel).await;
+                let _ = handle.close(channel).await;
+            });
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn write_observes_channel_close_past_early_limit() {
+        let host_key =
+            russh::keys::PrivateKey::random(&mut rand_010::rng(), Algorithm::Ed25519).unwrap();
+        let config = Arc::new({
+            let mut config = russh::server::Config::default();
+            config.keys = vec![host_key];
+            config.window_size = 0;
+            config
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let session = russh::server::run_stream(
+                config,
+                stream,
+                SendsPastLimitThenCloses {
+                    chunks: 4,
+                    chunk_len: 128,
+                },
+            )
+            .await;
+            let _ = session.expect("ssh session").await;
+        });
+
+        let transport = RusshSessionTransport::connect(SshTransportConfig {
+            port,
+            auth_password: Some(SecretString::from("any".to_string())),
+            io_timeout_ms: 30_000,
+            ..dummy_config()
+        })
+        .await
+        .expect("login");
+        let mut stream = transport
+            .open_raw_channel(dummy_config().probe_request)
+            .await
+            .unwrap();
+        stream.early_limit = 128;
+        let err = tokio::time::timeout(REFUSAL_LIMIT, stream.write_bytes(&[7; 1000]))
+            .await
+            .expect("write must observe channel close even when early_bytes >= early_limit")
+            .expect_err("write must fail when peer closes without granting write room");
+        assert_eq!(err.kind, AerorsyncErrorKind::TransportFailure, "{err}");
+        assert!(err.detail.contains("the command ended"), "{err}");
+        assert!(
+            stream.early_bytes >= 128,
+            "test must exercise the early_bytes >= early_limit path, got {}",
+            stream.early_bytes
+        );
+    }
+
+    struct GatedBurstPeer {
+        chunks: usize,
+        chunk_len: usize,
+        expected_bytes: usize,
+        channels: HashMap<ChannelId, Channel<russh::server::Msg>>,
+        burst_sent: Arc<tokio::sync::Notify>,
+        allow_room: Arc<tokio::sync::Notify>,
+    }
+
+    impl russh::server::Handler for GatedBurstPeer {
+        type Error = russh::Error;
+
+        async fn auth_password(
+            &mut self,
+            _user: &str,
+            _password: &str,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            channel: Channel<russh::server::Msg>,
+            reply: russh::server::ChannelOpenHandle,
+            _session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            // Keep the server-side `Channel` alive so russh holds back
+            // `WINDOW_ADJUST` until our per-channel task calls `channel.wait()`,
+            // without ever blocking the session loop for other channels.
+            self.channels.insert(channel.id(), channel);
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn exec_request(
+            &mut self,
+            channel: russh::ChannelId,
+            data: &[u8],
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            session.channel_success(channel)?;
+            let mut srv_channel = self.channels.remove(&channel).expect("opened channel");
+            if data == b"close-fast" {
+                session.eof(channel)?;
+                session.close(channel)?;
+                return Ok(());
+            }
+            let handle = session.handle();
+            let chunks = self.chunks;
+            let chunk_len = self.chunk_len;
+            let expected_bytes = self.expected_bytes;
+            let burst_sent = Arc::clone(&self.burst_sent);
+            let allow_room = Arc::clone(&self.allow_room);
+            tokio::spawn(async move {
+                for _ in 0..chunks {
+                    let _ = handle.data(channel, vec![b'a'; chunk_len]).await;
+                    let _ = handle.extended_data(channel, 1, b"e".to_vec()).await;
+                }
+                burst_sent.notify_one();
+                allow_room.notified().await;
+                let mut total = 0usize;
+                while let Some(msg) = srv_channel.wait().await {
+                    if let ChannelMsg::Data { data } = msg {
+                        total += data.len();
+                        if total >= expected_bytes {
+                            let _ = srv_channel.eof().await;
+                            let _ = srv_channel.close().await;
+                            break;
+                        }
+                    }
+                }
+            });
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn write_still_waits_past_early_limit_without_close_and_succeeds_when_room_comes() {
+        const WRITE_LEN: usize = 8_000;
+        let host_key =
+            russh::keys::PrivateKey::random(&mut rand_010::rng(), Algorithm::Ed25519).unwrap();
+        let config = Arc::new({
+            let mut config = russh::server::Config::default();
+            config.keys = vec![host_key];
+            config.window_size = 1_000;
+            config
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let burst_sent = Arc::new(tokio::sync::Notify::new());
+        let allow_room = Arc::new(tokio::sync::Notify::new());
+        let burst_sent_srv = Arc::clone(&burst_sent);
+        let allow_room_srv = Arc::clone(&allow_room);
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let session = russh::server::run_stream(
+                config,
+                stream,
+                GatedBurstPeer {
+                    chunks: 4,
+                    chunk_len: 128,
+                    expected_bytes: WRITE_LEN,
+                    channels: HashMap::new(),
+                    burst_sent: burst_sent_srv,
+                    allow_room: allow_room_srv,
+                },
+            )
+            .await;
+            let _ = session.expect("ssh session").await;
+        });
+
+        let transport = RusshSessionTransport::connect(SshTransportConfig {
+            port,
+            auth_password: Some(SecretString::from("any".to_string())),
+            io_timeout_ms: 30_000,
+            ..dummy_config()
+        })
+        .await
+        .expect("login");
+        let mut stream = transport
+            .open_raw_channel(dummy_config().probe_request)
+            .await
+            .unwrap();
+        stream.early_limit = 128;
+
+        let mut write_fut = Box::pin(stream.write_bytes(&[7; WRITE_LEN]));
+        tokio::select! {
+            res = &mut write_fut => panic!("write must wait while room is closed: {res:?}"),
+            _ = burst_sent.notified() => {}
+        }
+        // Without `Close`, the write stays pending past `early_limit` until room comes.
+        tokio::select! {
+            res = &mut write_fut => panic!("write must still wait without Close: {res:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+        }
+        allow_room.notify_one();
+        tokio::time::timeout(Duration::from_secs(10), write_fut)
+            .await
+            .expect("write must finish once room comes")
+            .expect("write must succeed");
+        assert!(stream.early_bytes >= 128, "expected early_bytes >= 128");
+
+        let mut output = Vec::new();
+        loop {
+            let chunk = tokio::time::timeout(REFUSAL_LIMIT, stream.read_bytes(64))
+                .await
+                .expect("read must not hang")
+                .unwrap();
+            if chunk.is_empty() {
+                break;
+            }
+            output.extend_from_slice(&chunk);
+        }
+        assert_eq!(output, vec![b'a'; 512]);
+        assert_eq!(stream.early_bytes, 0);
+    }
+
+    /// The command ends while the last send waits for russh's own queue and not
+    /// for room: the close is seen first, and the send still goes through. One
+    /// thread, so the session cannot empty the queue before the test awaits.
+    #[tokio::test(flavor = "current_thread")]
+    async fn write_succeeds_when_close_arrives_at_early_limit_and_last_send_completes() {
+        let host_key =
+            russh::keys::PrivateKey::random(&mut rand_010::rng(), Algorithm::Ed25519).unwrap();
+        let config = Arc::new({
+            let mut config = russh::server::Config::default();
+            config.keys = vec![host_key];
+            // Room for every byte below: only the queue makes the send wait.
+            config.window_size = 4_096;
+            config
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let session = russh::server::run_stream(
+                config,
+                stream,
+                SendsPastLimitThenCloses {
+                    chunks: 4,
+                    chunk_len: 128,
+                },
+            )
+            .await;
+            let _ = session.expect("ssh session").await;
+        });
+
+        let transport = RusshSessionTransport::connect(SshTransportConfig {
+            port,
+            auth_password: Some(SecretString::from("any".to_string())),
+            io_timeout_ms: 30_000,
+            ..dummy_config()
+        })
+        .await
+        .expect("login");
+        let mut stream = transport
+            .open_raw_channel(dummy_config().probe_request)
+            .await
+            .unwrap();
+        stream.early_limit = 128;
+        // Wait until the peer's burst + Close have arrived on our client handler.
+        tokio::time::timeout(REFUSAL_LIMIT, stream.channel.as_mut().unwrap().2.wait())
+            .await
+            .expect("peer close must arrive");
+        // Fill the queue to the session, which russh 0.67 makes ten messages
+        // long. Nothing here yields, so it is still full at the first poll of
+        // the send in `write_piece`, which finds the close ready instead.
+        let outgoing = &stream.channel.as_ref().unwrap().1;
+        let mut queued = 0;
+        while queued < 100 {
+            tokio::select! {
+                biased;
+                sent = outgoing.data_bytes(vec![0]) => sent.expect("the session is there"),
+                _ = std::future::ready(()) => break,
+            }
+            queued += 1;
+        }
+        assert!(queued < 100, "the queue never filled");
+        stream.early_bytes = stream.early_limit;
+        tokio::time::timeout(REFUSAL_LIMIT, stream.write_bytes(&[7; 1_000]))
+            .await
+            .expect("write must not hang")
+            .expect("last send that completes alongside Close at the limit must succeed");
+    }
+
+    #[tokio::test]
+    async fn closing_another_channel_on_same_session_does_not_abort_write_at_early_limit() {
+        const WRITE_LEN: usize = 8_000;
+        let host_key =
+            russh::keys::PrivateKey::random(&mut rand_010::rng(), Algorithm::Ed25519).unwrap();
+        let config = Arc::new({
+            let mut config = russh::server::Config::default();
+            config.keys = vec![host_key];
+            config.window_size = 1_000;
+            config
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let burst_sent = Arc::new(tokio::sync::Notify::new());
+        let allow_room = Arc::new(tokio::sync::Notify::new());
+        let burst_sent_srv = Arc::clone(&burst_sent);
+        let allow_room_srv = Arc::clone(&allow_room);
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let session = russh::server::run_stream(
+                config,
+                stream,
+                GatedBurstPeer {
+                    chunks: 4,
+                    chunk_len: 128,
+                    expected_bytes: WRITE_LEN,
+                    channels: HashMap::new(),
+                    burst_sent: burst_sent_srv,
+                    allow_room: allow_room_srv,
+                },
+            )
+            .await;
+            let _ = session.expect("ssh session").await;
+        });
+
+        let transport = RusshSessionTransport::connect(SshTransportConfig {
+            port,
+            auth_password: Some(SecretString::from("any".to_string())),
+            io_timeout_ms: 30_000,
+            ..dummy_config()
+        })
+        .await
+        .expect("login");
+        let mut stream_a = transport
+            .open_raw_channel(dummy_config().probe_request)
+            .await
+            .unwrap();
+        stream_a.early_limit = 128;
+
+        let mut write_fut = Box::pin(stream_a.write_bytes(&[7; WRITE_LEN]));
+        tokio::select! {
+            res = &mut write_fut => panic!("stream_a write must wait while room is closed: {res:?}"),
+            _ = burst_sent.notified() => {}
+        }
+
+        // Open a second channel on the SAME session whose command closes at once.
+        let mut stream_b = transport
+            .open_raw_channel(RemoteExecRequest {
+                program: "close-fast".into(),
+                args: Vec::new(),
+                environment: Vec::new(),
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(REFUSAL_LIMIT, stream_b.channel.as_mut().unwrap().2.wait())
+            .await
+            .expect("stream_b close must arrive");
+        drop(stream_b);
+
+        // stream_b's close must NOT disturb stream_a waiting past its early_limit.
+        tokio::select! {
+            res = &mut write_fut => panic!("closing another channel must not abort stream_a: {res:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+        }
+
+        allow_room.notify_one();
+        tokio::time::timeout(Duration::from_secs(10), write_fut)
+            .await
+            .expect("stream_a write must finish once room comes")
+            .expect("stream_a write must succeed");
+        drop(stream_a);
+
+        // No per-channel entry may remain in the session map after channels end.
+        let guard = transport.handle.inner.lock().await;
+        let login = guard.as_ref().expect("session still open");
+        assert_eq!(
+            login.channel_closes.len(),
+            0,
+            "channel_closes map must not grow with closed channels"
+        );
+    }
+
+    struct AlternatesAdjustAndDataPeer {
+        initial_burst: usize,
+        alternations: usize,
+        window_size: usize,
+        expected_bytes: usize,
+        close_without_room: bool,
+        channel: Option<Channel<russh::server::Msg>>,
+    }
+
+    impl russh::server::Handler for AlternatesAdjustAndDataPeer {
+        type Error = russh::Error;
+
+        async fn auth_password(
+            &mut self,
+            _user: &str,
+            _password: &str,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            channel: Channel<russh::server::Msg>,
+            reply: russh::server::ChannelOpenHandle,
+            _session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            self.channel = Some(channel);
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn exec_request(
+            &mut self,
+            channel: russh::ChannelId,
+            _data: &[u8],
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            session.channel_success(channel)?;
+            let mut srv_channel = self.channel.take().expect("opened channel");
+            let handle = session.handle();
+            let initial_burst = self.initial_burst;
+            let alternations = self.alternations;
+            let window_size = self.window_size;
+            let expected_bytes = self.expected_bytes;
+            let close_without_room = self.close_without_room;
+            tokio::spawn(async move {
+                // Push the client past `early_limit` before releasing any
+                // write room so `write_piece` stops polling `incoming.wait()`.
+                let _ = handle.data(channel, vec![b'a'; initial_burst]).await;
+                let mut total = 0usize;
+                for idx in 0..alternations {
+                    let target = (idx + 1) * window_size;
+                    while total < target {
+                        match srv_channel.wait().await {
+                            Some(ChannelMsg::Data { data }) => total += data.len(),
+                            Some(_) => continue,
+                            None => return,
+                        }
+                    }
+                    // Yield briefly so russh emits the WINDOW_ADJUST before
+                    // the 1-byte Data packet, making them alternate in the
+                    // client's channel queue (each pair takes two slots).
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                    if handle.data(channel, vec![b'b']).await.is_err() {
+                        return;
+                    }
+                }
+                if close_without_room {
+                    let _ = handle.eof(channel).await;
+                    let _ = handle.close(channel).await;
+                    drop(srv_channel);
+                } else {
+                    while total < expected_bytes {
+                        match srv_channel.wait().await {
+                            Some(ChannelMsg::Data { data }) => total += data.len(),
+                            Some(_) => continue,
+                            None => return,
+                        }
+                    }
+                    let _ = srv_channel.eof().await;
+                    let _ = srv_channel.close().await;
+                }
+            });
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn write_observes_close_after_alternating_window_adjusts_and_data_past_early_limit() {
+        const WINDOW: usize = 512;
+        const ALTERNATIONS: usize = 64;
+        const WRITE_LEN: usize = (ALTERNATIONS + 8) * WINDOW;
+
+        let host_key =
+            russh::keys::PrivateKey::random(&mut rand_010::rng(), Algorithm::Ed25519).unwrap();
+        let config = Arc::new({
+            let mut config = russh::server::Config::default();
+            config.keys = vec![host_key];
+            config.window_size = WINDOW as u32;
+            config
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let session = russh::server::run_stream(
+                config,
+                stream,
+                AlternatesAdjustAndDataPeer {
+                    initial_burst: 256,
+                    alternations: ALTERNATIONS,
+                    window_size: WINDOW,
+                    expected_bytes: WRITE_LEN,
+                    close_without_room: true,
+                    channel: None,
+                },
+            )
+            .await;
+            let _ = session.expect("ssh session").await;
+        });
+
+        let transport = RusshSessionTransport::connect(SshTransportConfig {
+            port,
+            auth_password: Some(SecretString::from("any".to_string())),
+            io_timeout_ms: 30_000,
+            ..dummy_config()
+        })
+        .await
+        .expect("login");
+        let mut stream = transport
+            .open_raw_channel(dummy_config().probe_request)
+            .await
+            .unwrap();
+        stream.early_limit = 128;
+
+        let err = tokio::time::timeout(Duration::from_secs(5), stream.write_bytes(&[7; WRITE_LEN]))
+            .await
+            .expect("write must not hang when adjusts and data alternate past 100 slots then Close")
+            .expect_err("write must fail when peer closes without granting remaining room");
+        assert_eq!(err.kind, AerorsyncErrorKind::TransportFailure, "{err}");
+        assert!(err.detail.contains("the command ended"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn write_succeeds_after_alternating_window_adjusts_and_data_past_early_limit() {
+        const WINDOW: usize = 512;
+        const ALTERNATIONS: usize = 64;
+        const WRITE_LEN: usize = (ALTERNATIONS + 8) * WINDOW;
+
+        let host_key =
+            russh::keys::PrivateKey::random(&mut rand_010::rng(), Algorithm::Ed25519).unwrap();
+        let config = Arc::new({
+            let mut config = russh::server::Config::default();
+            config.keys = vec![host_key];
+            config.window_size = WINDOW as u32;
+            config
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let session = russh::server::run_stream(
+                config,
+                stream,
+                AlternatesAdjustAndDataPeer {
+                    initial_burst: 256,
+                    alternations: ALTERNATIONS,
+                    window_size: WINDOW,
+                    expected_bytes: WRITE_LEN,
+                    close_without_room: false,
+                    channel: None,
+                },
+            )
+            .await;
+            let _ = session.expect("ssh session").await;
+        });
+
+        let transport = RusshSessionTransport::connect(SshTransportConfig {
+            port,
+            auth_password: Some(SecretString::from("any".to_string())),
+            io_timeout_ms: 30_000,
+            ..dummy_config()
+        })
+        .await
+        .expect("login");
+        let mut stream = transport
+            .open_raw_channel(dummy_config().probe_request)
+            .await
+            .unwrap();
+        stream.early_limit = 128;
+
+        tokio::time::timeout(Duration::from_secs(5), stream.write_bytes(&[7; WRITE_LEN]))
+            .await
+            .expect("write must not hang when adjusts and data alternate past 100 slots")
+            .expect("write must finish once remaining room is granted");
+        assert!(stream.early_bytes >= 128, "expected early_bytes >= 128");
+
+        let mut output = Vec::new();
+        loop {
+            let chunk = tokio::time::timeout(REFUSAL_LIMIT, stream.read_bytes(64))
+                .await
+                .expect("read must not hang")
+                .unwrap();
+            if chunk.is_empty() {
+                break;
+            }
+            output.extend_from_slice(&chunk);
+        }
+        let mut expected = vec![b'a'; 256];
+        expected.extend(std::iter::repeat_n(b'b', ALTERNATIONS));
+        assert_eq!(output, expected);
+        assert_eq!(stream.early_bytes, 0);
     }
 }

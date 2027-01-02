@@ -8,7 +8,7 @@
 
 import * as React from 'react';
 import { invoke } from '@tauri-apps/api/core';
-import { CalendarClock, FileDown, FolderSync, History, Layers, RotateCcw, Undo2, X } from 'lucide-react';
+import { FileDown, FolderSync, History, RotateCcw, Undo2, X } from 'lucide-react';
 import { useTranslation } from '../../i18n';
 import { useDraggableModal } from '../../hooks/useDraggableModal';
 import { useGuardedClose } from '../../hooks/useGuardedClose';
@@ -18,9 +18,7 @@ import { ScanProgressProvider } from './CompareScanState';
 import { PlanTabContent } from './PlanTabContent';
 import { SyncTabContent } from './SyncTabContent';
 import { JournalHistoryDialog } from './JournalHistoryDialog';
-import { SyncScheduler } from '../SyncScheduler';
 import { SyncTemplateDialog } from '../Sync/SyncTemplateDialog';
-import { MultiPathEditor } from '../Sync/MultiPathEditor';
 import { RollbackDialog } from '../Sync/RollbackDialog';
 import { TabStateStoreContext, createTabStateStore } from './tabStateStore';
 import { buildAeroSyncTabStatePatch, parseSyncExcludePatterns, type ImportedSyncSettings } from '../../utils/syncTemplateApply';
@@ -191,13 +189,11 @@ export const AeroSyncDialog: React.FC<AeroSyncDialogProps> = ({
         plan: t('aerosync.tabPlan') || 'Plan',
         sync: t('aerosync.tabSync') || 'Local mirror',
         templates: t('aerosync.launcherTemplates'),
-        multiPath: t('aerosync.launcherMultiPath'),
         rollback: t('aerosync.launcherRollback'),
         history: t('aerosync.launcherHistory'),
-        scheduler: t('aerosync.launcherScheduler'),
     };
 
-    const toolIcons = { templates: FileDown, multiPath: Layers, rollback: Undo2, history: History, scheduler: CalendarClock };
+    const toolIcons = { templates: FileDown, rollback: Undo2, history: History };
     const selectTab = (tab: AeroSyncTab) => {
         if (syncRunning && tab !== 'sync') return;
         setActiveTab(tab);
@@ -409,8 +405,6 @@ export const AeroSyncDialog: React.FC<AeroSyncDialogProps> = ({
                                     excludePatterns={excludePatterns} pairKind={context.pairKind} compareResult={context.compareResult}
                                     compareLoading={context.compareLoading} compareExcludes={context.compareExcludes} compareBackupDir={context.compareBackupDir}
                                     onApplyImport={applyImportedSettings} />}
-                                {tool === 'multiPath' && <MultiPathEditor embedded isOpen onClose={() => selectTab('plan')}
-                                    localPath={localPath} remotePath={remotePath} />}
                                 {tool === 'rollback' && <RollbackDialog embedded isOpen active={activeTab === 'rollback'} onClose={() => selectTab('plan')}
                                     onRestoringChange={running => {
                                         // Invalidate both before writes begin and before Plan is unlocked,
@@ -422,7 +416,6 @@ export const AeroSyncDialog: React.FC<AeroSyncDialogProps> = ({
                                 {tool === 'history' && <JournalHistoryDialog embedded isOpen={activeTab === 'history'} onClose={() => selectTab('plan')}
                                     refreshRevision={journalRefresh}
                                     localPath={localPath} remotePath={remotePath} />}
-                                {tool === 'scheduler' && <div className="p-4"><SyncScheduler /></div>}
                             </div>
                         )
                     ))}
