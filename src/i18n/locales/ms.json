@@ -1565,7 +1565,8 @@
             "versionsCleanupDelete": "Padam secara kekal",
             "versionsCleanupNotNow": "Bukan sekarang",
             "versionsCleanupChanged": "Versi telah berubah sementara itu, jadi tiada apa-apa yang dipadamkan. Semak jumlah baharu.",
-            "versionsCleanupFailed": "Tidak semua versi lama dipadamkan: {error}"
+            "versionsCleanupFailed": "Tidak semua versi lama dipadamkan: {error}",
+            "versionsNotCounted": "Versi lama dalam {folder} tidak dapat dikira: {error}"
         },
         "statusBar": {
             "connected": "Disambung",

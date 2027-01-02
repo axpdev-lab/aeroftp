@@ -1565,7 +1565,8 @@
             "versionsCleanupDelete": "स्थायी रूप से हटाएँ",
             "versionsCleanupNotNow": "अभी नहीं",
             "versionsCleanupChanged": "इस बीच संस्करण बदल गए, इसलिए कुछ भी नहीं हटाया गया। नई संख्या जाँचें।",
-            "versionsCleanupFailed": "सभी पुराने संस्करण नहीं हटाए जा सके: {error}"
+            "versionsCleanupFailed": "सभी पुराने संस्करण नहीं हटाए जा सके: {error}",
+            "versionsNotCounted": "{folder} में पुराने संस्करण गिने नहीं जा सके: {error}"
         },
         "statusBar": {
             "connected": "कनेक्ट हो गया",

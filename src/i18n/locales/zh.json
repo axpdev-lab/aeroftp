@@ -1565,7 +1565,8 @@
             "versionsCleanupDelete": "永久删除",
             "versionsCleanupNotNow": "暂不",
             "versionsCleanupChanged": "版本在此期间发生了变化，因此未删除任何内容。请检查新的数量。",
-            "versionsCleanupFailed": "旧版本未能全部删除：{error}"
+            "versionsCleanupFailed": "旧版本未能全部删除：{error}",
+            "versionsNotCounted": "无法统计 {folder} 中的旧版本：{error}"
         },
         "statusBar": {
             "connected": "已连接",

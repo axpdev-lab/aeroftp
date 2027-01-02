@@ -1,7 +1,8 @@
 /**
  * VersionsCleanupQuestion: the old versions that wait for a yes before AeroCloud
  * deletes them, by folder (`cloud_versions_cleanup` in Rust). Renders nothing
- * where there is nothing to ask.
+ * where there is nothing to ask. The versions window also names the folders that
+ * could not be counted.
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
@@ -24,6 +25,8 @@ interface CleanupState {
     automatic: boolean;
     not_now: boolean;
     waiting: Waiting | null;
+    /** Why the versions could not be counted. */
+    error?: string;
 }
 
 export interface CleanupStats {
@@ -38,7 +41,7 @@ export const notDeleted = (stats: CleanupStats): string | null =>
     stats.failed_count > 0 ? `${stats.failed_count} (${stats.error ?? ''})` : null;
 
 interface VersionsCleanupQuestionProps {
-    /** Opens the versions window. Where it is given, "Not now" hides the question. */
+    /** Opens the versions window. Where it is given, "Not now" hides the question and a folder that could not be counted is not named. */
     onShowVersions?: () => void;
     /** Versions were deleted, or are not the ones that were shown. */
     onChanged?: () => void;
@@ -121,7 +124,8 @@ export const VersionsCleanupQuestion: React.FC<VersionsCleanupQuestionProps> = (
     };
 
     const asked = states.filter(state => state.waiting && !(onShowVersions && state.not_now));
-    if (asked.length === 0 && !notice) return null;
+    const notCounted = onShowVersions ? [] : states.filter(state => state.error);
+    if (asked.length === 0 && notCounted.length === 0 && !notice) return null;
 
     return (
         <div className="mb-4 space-y-2">
@@ -146,6 +150,9 @@ export const VersionsCleanupQuestion: React.FC<VersionsCleanupQuestionProps> = (
                         </button>
                     </div>
                 </div>
+            ))}
+            {notCounted.map(({ scope, folder, error }) => (
+                <p key={scope} className="text-xs text-red-600 dark:text-red-400 break-words">{t('cloud.versionsNotCounted', { folder, error: error ?? '' })}</p>
             ))}
             {notice && <p role="alert" className="text-xs text-red-600 dark:text-red-400 break-words">{notice}</p>}
         </div>

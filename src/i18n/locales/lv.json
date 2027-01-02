@@ -1565,7 +1565,8 @@
             "versionsCleanupDelete": "Neatgriezeniski izdzēst",
             "versionsCleanupNotNow": "Ne tagad",
             "versionsCleanupChanged": "Versijas pa šo laiku mainījās, tāpēc nekas netika izdzēsts. Pārbaudiet jauno skaitu.",
-            "versionsCleanupFailed": "Ne visas vecās versijas tika izdzēstas: {error}"
+            "versionsCleanupFailed": "Ne visas vecās versijas tika izdzēstas: {error}",
+            "versionsNotCounted": "Neizdevās saskaitīt vecās versijas mapē {folder}: {error}"
         },
         "statusBar": {
             "connected": "Savienots",

@@ -1565,7 +1565,8 @@
             "versionsCleanupDelete": "Ընդմիշտ ջնջել",
             "versionsCleanupNotNow": "Ոչ հիմա",
             "versionsCleanupChanged": "Վերսիաներն այդ ընթացքում փոխվել են, ուստի ոչինչ չի ջնջվել։ Ստուգեք նոր քանակը։",
-            "versionsCleanupFailed": "Ոչ բոլոր հին վերսիաներն են ջնջվել՝ {error}"
+            "versionsCleanupFailed": "Ոչ բոլոր հին վերսիաներն են ջնջվել՝ {error}",
+            "versionsNotCounted": "Չհաջողվեց հաշվել հին վերսիաները {folder} թղթապանակում՝ {error}"
         },
         "statusBar": {
             "connected": "Միացված է",

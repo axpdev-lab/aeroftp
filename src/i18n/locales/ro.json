@@ -1565,7 +1565,8 @@
             "versionsCleanupDelete": "Șterge permanent",
             "versionsCleanupNotNow": "Nu acum",
             "versionsCleanupChanged": "Versiunile s-au schimbat între timp, așa că nu s-a șters nimic. Verificați noul număr.",
-            "versionsCleanupFailed": "Nu au fost șterse toate versiunile vechi: {error}"
+            "versionsCleanupFailed": "Nu au fost șterse toate versiunile vechi: {error}",
+            "versionsNotCounted": "Versiunile vechi din {folder} nu au putut fi numărate: {error}"
         },
         "statusBar": {
             "connected": "Conectat",

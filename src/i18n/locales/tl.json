@@ -1565,7 +1565,8 @@
             "versionsCleanupDelete": "Permanenteng burahin",
             "versionsCleanupNotNow": "Hindi ngayon",
             "versionsCleanupChanged": "Nagbago ang mga bersyon habang naghihintay, kaya walang nabura. Suriin ang bagong bilang.",
-            "versionsCleanupFailed": "Hindi nabura ang lahat ng lumang bersyon: {error}"
+            "versionsCleanupFailed": "Hindi nabura ang lahat ng lumang bersyon: {error}",
+            "versionsNotCounted": "Hindi mabilang ang mga lumang bersyon sa {folder}: {error}"
         },
         "statusBar": {
             "connected": "Nakakonekta",

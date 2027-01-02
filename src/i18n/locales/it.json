@@ -2092,7 +2092,8 @@
             "versionsCleanupDelete": "Elimina definitivamente",
             "versionsCleanupNotNow": "Non ora",
             "versionsCleanupChanged": "Nel frattempo le versioni sono cambiate, quindi non è stato eliminato nulla. Controlla il nuovo conteggio.",
-            "versionsCleanupFailed": "Non tutte le versioni vecchie sono state eliminate: {error}"
+            "versionsCleanupFailed": "Non tutte le versioni vecchie sono state eliminate: {error}",
+            "versionsNotCounted": "Impossibile contare le versioni vecchie in {folder}: {error}"
         },
         "statusBar": {
             "connected": "Connesso",

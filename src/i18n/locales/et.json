@@ -1565,7 +1565,8 @@
             "versionsCleanupDelete": "Kustuta jäädavalt",
             "versionsCleanupNotNow": "Mitte praegu",
             "versionsCleanupChanged": "Versioonid vahepeal muutusid, seega midagi ei kustutatud. Kontrollige uut arvu.",
-            "versionsCleanupFailed": "Kõiki vanu versioone ei kustutatud: {error}"
+            "versionsCleanupFailed": "Kõiki vanu versioone ei kustutatud: {error}",
+            "versionsNotCounted": "Vanu versioone kaustas {folder} ei õnnestunud loendada: {error}"
         },
         "statusBar": {
             "connected": "Ühendatud",

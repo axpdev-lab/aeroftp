@@ -1565,7 +1565,8 @@
             "versionsCleanupDelete": "Trajno izbriši",
             "versionsCleanupNotNow": "Ne zdaj",
             "versionsCleanupChanged": "Različice so se medtem spremenile, zato ni bilo nič izbrisano. Preverite novo število.",
-            "versionsCleanupFailed": "Vse stare različice niso bile izbrisane: {error}"
+            "versionsCleanupFailed": "Vse stare različice niso bile izbrisane: {error}",
+            "versionsNotCounted": "Starih različic v {folder} ni bilo mogoče prešteti: {error}"
         },
         "statusBar": {
             "connected": "Povezano",

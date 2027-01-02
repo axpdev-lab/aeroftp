@@ -1565,7 +1565,8 @@
             "versionsCleanupDelete": "Eyða varanlega",
             "versionsCleanupNotNow": "Ekki núna",
             "versionsCleanupChanged": "Útgáfurnar breyttust í millitíðinni og því var engu eytt. Athugaðu nýja fjöldann.",
-            "versionsCleanupFailed": "Ekki var öllum gömlu útgáfunum eytt: {error}"
+            "versionsCleanupFailed": "Ekki var öllum gömlu útgáfunum eytt: {error}",
+            "versionsNotCounted": "Ekki tókst að telja gömlu útgáfurnar í {folder}: {error}"
         },
         "statusBar": {
             "connected": "Tengt",

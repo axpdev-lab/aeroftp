@@ -1565,7 +1565,8 @@
             "versionsCleanupDelete": "Kalıcı olarak sil",
             "versionsCleanupNotNow": "Şimdi değil",
             "versionsCleanupChanged": "Sürümler bu arada değişti, bu nedenle hiçbir şey silinmedi. Yeni sayıyı kontrol edin.",
-            "versionsCleanupFailed": "Eski sürümlerin tümü silinemedi: {error}"
+            "versionsCleanupFailed": "Eski sürümlerin tümü silinemedi: {error}",
+            "versionsNotCounted": "{folder} içindeki eski sürümler sayılamadı: {error}"
         },
         "statusBar": {
             "connected": "Bağlı",

@@ -1565,7 +1565,8 @@
             "versionsCleanupDelete": "Elimina permanentment",
             "versionsCleanupNotNow": "Ara no",
             "versionsCleanupChanged": "Les versions han canviat mentrestant, de manera que no s'ha eliminat res. Comproveu el nou recompte.",
-            "versionsCleanupFailed": "No s'han eliminat totes les versions antigues: {error}"
+            "versionsCleanupFailed": "No s'han eliminat totes les versions antigues: {error}",
+            "versionsNotCounted": "No s'han pogut comptar les versions antigues a {folder}: {error}"
         },
         "statusBar": {
             "connected": "Connectat",

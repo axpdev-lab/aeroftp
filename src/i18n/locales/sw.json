@@ -1565,7 +1565,8 @@
             "versionsCleanupDelete": "Futa kabisa",
             "versionsCleanupNotNow": "Si sasa",
             "versionsCleanupChanged": "Matoleo yamebadilika wakati huo huo, kwa hivyo hakuna kilichofutwa. Kagua idadi mpya.",
-            "versionsCleanupFailed": "Si matoleo yote ya zamani yaliyofutwa: {error}"
+            "versionsCleanupFailed": "Si matoleo yote ya zamani yaliyofutwa: {error}",
+            "versionsNotCounted": "Matoleo ya zamani katika {folder} hayakuweza kuhesabiwa: {error}"
         },
         "statusBar": {
             "connected": "Imeunganishwa",

@@ -1565,7 +1565,8 @@
             "versionsCleanupDelete": "Xóa vĩnh viễn",
             "versionsCleanupNotNow": "Không phải bây giờ",
             "versionsCleanupChanged": "Các phiên bản đã thay đổi trong lúc đó nên không có gì bị xóa. Hãy kiểm tra số lượng mới.",
-            "versionsCleanupFailed": "Chưa xóa được hết các phiên bản cũ: {error}"
+            "versionsCleanupFailed": "Chưa xóa được hết các phiên bản cũ: {error}",
+            "versionsNotCounted": "Không thể đếm các phiên bản cũ trong {folder}: {error}"
         },
         "statusBar": {
             "connected": "Đã kết nối",

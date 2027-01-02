@@ -1565,7 +1565,8 @@
             "versionsCleanupDelete": "Видалити остаточно",
             "versionsCleanupNotNow": "Не зараз",
             "versionsCleanupChanged": "Тим часом версії змінилися, тому нічого не видалено. Перевірте нову кількість.",
-            "versionsCleanupFailed": "Видалено не всі старі версії: {error}"
+            "versionsCleanupFailed": "Видалено не всі старі версії: {error}",
+            "versionsNotCounted": "Не вдалося порахувати старі версії у {folder}: {error}"
         },
         "statusBar": {
             "connected": "Підключено",

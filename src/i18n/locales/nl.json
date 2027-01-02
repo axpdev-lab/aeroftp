@@ -1565,7 +1565,8 @@
             "versionsCleanupDelete": "Permanent verwijderen",
             "versionsCleanupNotNow": "Niet nu",
             "versionsCleanupChanged": "De versies zijn intussen gewijzigd, dus er is niets verwijderd. Controleer het nieuwe aantal.",
-            "versionsCleanupFailed": "Niet alle oude versies zijn verwijderd: {error}"
+            "versionsCleanupFailed": "Niet alle oude versies zijn verwijderd: {error}",
+            "versionsNotCounted": "De oude versies in {folder} konden niet worden geteld: {error}"
         },
         "statusBar": {
             "connected": "Verbonden",

@@ -1565,7 +1565,8 @@
             "versionsCleanupDelete": "Удалить безвозвратно",
             "versionsCleanupNotNow": "Не сейчас",
             "versionsCleanupChanged": "За это время версии изменились, поэтому ничего не удалено. Проверьте новое количество.",
-            "versionsCleanupFailed": "Удалены не все старые версии: {error}"
+            "versionsCleanupFailed": "Удалены не все старые версии: {error}",
+            "versionsNotCounted": "Не удалось подсчитать старые версии в {folder}: {error}"
         },
         "statusBar": {
             "connected": "Подключено",

@@ -1565,7 +1565,8 @@
             "versionsCleanupDelete": "Slet permanent",
             "versionsCleanupNotNow": "Ikke nu",
             "versionsCleanupChanged": "Versionerne er ændret i mellemtiden, så intet blev slettet. Kontroller det nye antal.",
-            "versionsCleanupFailed": "Ikke alle gamle versioner blev slettet: {error}"
+            "versionsCleanupFailed": "Ikke alle gamle versioner blev slettet: {error}",
+            "versionsNotCounted": "De gamle versioner i {folder} kunne ikke tælles: {error}"
         },
         "statusBar": {
             "connected": "Forbundet",

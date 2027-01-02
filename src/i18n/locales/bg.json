@@ -1565,7 +1565,8 @@
             "versionsCleanupDelete": "Окончателно изтриване",
             "versionsCleanupNotNow": "Не сега",
             "versionsCleanupChanged": "Междувременно версиите се промениха, затова нищо не беше изтрито. Проверете новия брой.",
-            "versionsCleanupFailed": "Не всички стари версии бяха изтрити: {error}"
+            "versionsCleanupFailed": "Не всички стари версии бяха изтрити: {error}",
+            "versionsNotCounted": "Старите версии в {folder} не можаха да бъдат преброени: {error}"
         },
         "statusBar": {
             "connected": "Свързан",

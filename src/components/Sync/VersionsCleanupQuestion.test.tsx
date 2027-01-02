@@ -71,6 +71,17 @@ it('asks nothing where nothing waits', async () => {
     expect(host.textContent).toBe('');
 });
 
+it('names a folder that could not be counted in the versions window, not in the panel', async () => {
+    const away = state({ scope: 'two', folder: '/away', waiting: null, error: 'No such file or directory' });
+    answer({ get_versions_cleanup: [away, state()], list_all_file_versions: [], versions_disk_usage: 0 });
+    await show(createElement(VersionBrowser, {}));
+    expect(host.textContent).toContain('The old versions in /away could not be counted: No such file or directory');
+    expect(host.textContent).toContain('in /docs: 120,');
+    await show(createElement(VersionsCleanupQuestion, { onShowVersions: vi.fn() }));
+    expect(host.textContent).toContain('in /docs: 120,');
+    expect(host.textContent).not.toContain('/away');
+});
+
 it('shows the new count when the versions changed meanwhile, and says nothing was deleted', async () => {
     answer({ get_versions_cleanup: [state()], confirm_versions_cleanup: { deleted: null, state: state({ waiting: { ...waiting, count: 121 } }) } });
     const onChanged = vi.fn();

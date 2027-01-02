@@ -1565,7 +1565,8 @@
             "versionsCleanupDelete": "完全に削除",
             "versionsCleanupNotNow": "後で",
             "versionsCleanupChanged": "その間にバージョンが変更されたため、何も削除されませんでした。新しい件数を確認してください。",
-            "versionsCleanupFailed": "一部の古いバージョンを削除できませんでした: {error}"
+            "versionsCleanupFailed": "一部の古いバージョンを削除できませんでした: {error}",
+            "versionsNotCounted": "{folder} 内の古いバージョンを数えられませんでした: {error}"
         },
         "statusBar": {
             "connected": "接続済み",

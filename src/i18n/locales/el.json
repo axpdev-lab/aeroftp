@@ -1565,7 +1565,8 @@
             "versionsCleanupDelete": "Οριστική διαγραφή",
             "versionsCleanupNotNow": "Όχι τώρα",
             "versionsCleanupChanged": "Οι εκδόσεις άλλαξαν στο μεταξύ, οπότε δεν διαγράφηκε τίποτα. Ελέγξτε το νέο πλήθος.",
-            "versionsCleanupFailed": "Δεν διαγράφηκαν όλες οι παλιές εκδόσεις: {error}"
+            "versionsCleanupFailed": "Δεν διαγράφηκαν όλες οι παλιές εκδόσεις: {error}",
+            "versionsNotCounted": "Δεν ήταν δυνατή η καταμέτρηση των παλιών εκδόσεων στον φάκελο {folder}: {error}"
         },
         "statusBar": {
             "connected": "Συνδεδεμένο",

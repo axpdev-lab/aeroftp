@@ -1565,7 +1565,8 @@
             "versionsCleanupDelete": "Ezabatu betiko",
             "versionsCleanupNotNow": "Orain ez",
             "versionsCleanupChanged": "Bertsioak aldatu egin dira bitartean, eta ez da ezer ezabatu. Egiaztatu kopuru berria.",
-            "versionsCleanupFailed": "Ez dira bertsio zahar guztiak ezabatu: {error}"
+            "versionsCleanupFailed": "Ez dira bertsio zahar guztiak ezabatu: {error}",
+            "versionsNotCounted": "Ezin izan dira {folder} karpetako bertsio zaharrak zenbatu: {error}"
         },
         "statusBar": {
             "connected": "Konektatuta",

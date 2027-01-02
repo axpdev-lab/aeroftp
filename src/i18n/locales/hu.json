@@ -1565,7 +1565,8 @@
             "versionsCleanupDelete": "Végleges törlés",
             "versionsCleanupNotNow": "Most nem",
             "versionsCleanupChanged": "A verziók időközben megváltoztak, ezért semmi sem lett törölve. Ellenőrizze az új darabszámot.",
-            "versionsCleanupFailed": "Nem sikerült az összes régi verziót törölni: {error}"
+            "versionsCleanupFailed": "Nem sikerült az összes régi verziót törölni: {error}",
+            "versionsNotCounted": "Nem sikerült megszámolni a régi verziókat itt: {folder}: {error}"
         },
         "statusBar": {
             "connected": "Csatlakozva",

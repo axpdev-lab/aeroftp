@@ -1565,7 +1565,8 @@
             "versionsCleanupDelete": "სამუდამოდ წაშლა",
             "versionsCleanupNotNow": "ახლა არა",
             "versionsCleanupChanged": "ამასობაში ვერსიები შეიცვალა, ამიტომ არაფერი წაშლილა. გადაამოწმეთ ახალი რაოდენობა.",
-            "versionsCleanupFailed": "ყველა ძველი ვერსია არ წაიშალა: {error}"
+            "versionsCleanupFailed": "ყველა ძველი ვერსია არ წაიშალა: {error}",
+            "versionsNotCounted": "საქაღალდეში {folder} ძველი ვერსიების დათვლა ვერ მოხერხდა: {error}"
         },
         "statusBar": {
             "connected": "დაკავშირებული",

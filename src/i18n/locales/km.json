@@ -1565,7 +1565,8 @@
             "versionsCleanupDelete": "លុបជាអចិន្ត្រៃយ៍",
             "versionsCleanupNotNow": "មិនមែនឥឡូវនេះទេ",
             "versionsCleanupChanged": "កំណែបានផ្លាស់ប្តូរក្នុងពេលនោះ ដូច្នេះគ្មានអ្វីត្រូវបានលុបទេ។ សូមពិនិត្យមើលចំនួនថ្មី។",
-            "versionsCleanupFailed": "កំណែចាស់មិនត្រូវបានលុបទាំងអស់ទេ៖ {error}"
+            "versionsCleanupFailed": "កំណែចាស់មិនត្រូវបានលុបទាំងអស់ទេ៖ {error}",
+            "versionsNotCounted": "មិនអាចរាប់កំណែចាស់នៅក្នុង {folder} បានទេ៖ {error}"
         },
         "statusBar": {
             "connected": "បានតភ្ជាប់",

@@ -1565,7 +1565,8 @@
             "versionsCleanupDelete": "Ta bort permanent",
             "versionsCleanupNotNow": "Inte nu",
             "versionsCleanupChanged": "Versionerna ändrades under tiden, så inget togs bort. Kontrollera det nya antalet.",
-            "versionsCleanupFailed": "Alla gamla versioner togs inte bort: {error}"
+            "versionsCleanupFailed": "Alla gamla versioner togs inte bort: {error}",
+            "versionsNotCounted": "De gamla versionerna i {folder} kunde inte räknas: {error}"
         },
         "statusBar": {
             "connected": "Ansluten",

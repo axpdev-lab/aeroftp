@@ -1565,7 +1565,8 @@
             "versionsCleanupDelete": "ลบอย่างถาวร",
             "versionsCleanupNotNow": "ไว้ทีหลัง",
             "versionsCleanupChanged": "เวอร์ชันมีการเปลี่ยนแปลงในระหว่างนั้น จึงไม่มีการลบใดๆ ตรวจสอบจำนวนใหม่",
-            "versionsCleanupFailed": "ลบเวอร์ชันเก่าได้ไม่ครบทั้งหมด: {error}"
+            "versionsCleanupFailed": "ลบเวอร์ชันเก่าได้ไม่ครบทั้งหมด: {error}",
+            "versionsNotCounted": "ไม่สามารถนับเวอร์ชันเก่าใน {folder} ได้: {error}"
         },
         "statusBar": {
             "connected": "เชื่อมต่อแล้ว",

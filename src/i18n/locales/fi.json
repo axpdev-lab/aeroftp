@@ -1565,7 +1565,8 @@
             "versionsCleanupDelete": "Poista pysyvästi",
             "versionsCleanupNotNow": "Ei nyt",
             "versionsCleanupChanged": "Versiot muuttuivat sillä välin, joten mitään ei poistettu. Tarkista uusi määrä.",
-            "versionsCleanupFailed": "Kaikkia vanhoja versioita ei poistettu: {error}"
+            "versionsCleanupFailed": "Kaikkia vanhoja versioita ei poistettu: {error}",
+            "versionsNotCounted": "Vanhoja versioita kansiossa {folder} ei voitu laskea: {error}"
         },
         "statusBar": {
             "connected": "Yhdistetty",

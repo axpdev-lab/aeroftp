@@ -1565,7 +1565,8 @@
             "versionsCleanupDelete": "Hapus secara permanen",
             "versionsCleanupNotNow": "Jangan sekarang",
             "versionsCleanupChanged": "Versi telah berubah sementara itu, jadi tidak ada yang dihapus. Periksa jumlah yang baru.",
-            "versionsCleanupFailed": "Tidak semua versi lama terhapus: {error}"
+            "versionsCleanupFailed": "Tidak semua versi lama terhapus: {error}",
+            "versionsNotCounted": "Versi lama di {folder} tidak dapat dihitung: {error}"
         },
         "statusBar": {
             "connected": "Terhubung",

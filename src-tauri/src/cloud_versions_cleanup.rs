@@ -21,6 +21,7 @@ use crate::sync_versioning::{CleanupStats, SavedCopy, SyncVersioning, Versioning
 use chrono::{DateTime, SubsecRound, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -92,6 +93,9 @@ pub struct CleanupState {
     pub automatic: bool,
     pub not_now: bool,
     pub waiting: Option<Waiting>,
+    /// Why the versions could not be counted. What waits is not known then.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 impl CleanupState {
@@ -103,6 +107,7 @@ impl CleanupState {
             automatic: record.is_some_and(|record| record.confirmed),
             not_now: record.is_some_and(|record| record.not_now),
             waiting: record.and_then(|record| record.waiting.clone()),
+            error: None,
         }
     }
 }
@@ -223,6 +228,16 @@ fn lock(config: &CloudConfig) -> Result<std::fs::File, String> {
     Ok(file)
 }
 
+/// The same without waiting: `None` while another one holds it.
+fn try_lock(config: &CloudConfig) -> Result<Option<std::fs::File>, String> {
+    let file = lock_file(config)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e.to_string()),
+    }
+}
+
 /// Held for the moment in which a yes is written or an answer is forgotten, and
 /// never while the versions folder is read: the settings are saved meanwhile,
 /// and its disk can be slow. Who holds it takes no other lock.
@@ -316,6 +331,21 @@ pub fn state(config: &CloudConfig) -> Result<CleanupState, String> {
     state_at(config, Utc::now())
 }
 
+/// Where the cleanup of each folder stands now. One that cannot be counted, as
+/// when its disk is away, says why and does not hide the others.
+pub fn states(configs: &[CloudConfig]) -> Vec<CleanupState> {
+    let of = |config: &CloudConfig| {
+        state(config).unwrap_or_else(|e| {
+            tracing::warn!("Old versions were not counted: {e}");
+            CleanupState {
+                error: Some(e),
+                ..CleanupState::of(config, None)
+            }
+        })
+    };
+    configs.iter().map(of).collect()
+}
+
 fn state_at(config: &CloudConfig, now: DateTime<Utc>) -> Result<CleanupState, String> {
     let path = file_of(config)?;
     let _lock = lock(config)?;
@@ -393,7 +423,8 @@ pub fn not_now(config: &CloudConfig) -> Result<CleanupState, String> {
 /// At the end of a full cycle, at the first one since the app started and then
 /// once a day. Never stops a cycle: what fails is logged and done next time.
 /// Nothing is deleted once `go_on` says no: AeroCloud was stopped, or the folder
-/// is not the one of the cycle any more.
+/// is not the one of the cycle any more. A cleanup that this ended, or that found
+/// another one at work, is left to the next cycle.
 pub(crate) fn after_cycle(config: &CloudConfig, go_on: impl Fn() -> bool) {
     type Setting = (PathBuf, String);
     static LOOKED: Mutex<Option<HashMap<Setting, Instant>>> = Mutex::new(None);
@@ -403,17 +434,34 @@ pub(crate) fn after_cycle(config: &CloudConfig, go_on: impl Fn() -> bool) {
     }
     let Ok(path) = file_of(config) else { return };
     let rule = serde_json::to_string(&config.versioning_strategy).unwrap_or_default();
+    let setting = (path, rule);
+    let looked = || LOOKED.lock().unwrap_or_else(|e| e.into_inner());
+    let recent = |at: &Instant| at.elapsed() < LOOKED_EVERY;
+    if looked()
+        .get_or_insert_default()
+        .get(&setting)
+        .is_some_and(recent)
     {
-        let mut looked = LOOKED.lock().unwrap_or_else(|e| e.into_inner());
-        let looked = looked.get_or_insert_default();
-        let setting = (path, rule);
-        let recent = |at: &Instant| at.elapsed() < LOOKED_EVERY;
-        if looked.get(&setting).is_some_and(recent) {
-            return;
-        }
-        looked.insert(setting, Instant::now());
+        return;
     }
-    match clean(config, Utc::now(), go_on) {
+    let lock = match try_lock(config) {
+        Ok(None) => return,
+        Ok(Some(lock)) => Ok(lock),
+        Err(e) => Err(e),
+    };
+    let ended = Cell::new(false);
+    let go_on = || {
+        let yes = go_on();
+        ended.set(ended.get() || !yes);
+        yes
+    };
+    let cleaned = lock.and_then(|_lock| clean(config, Utc::now(), go_on));
+    if !ended.get() {
+        looked()
+            .get_or_insert_default()
+            .insert(setting, Instant::now());
+    }
+    match cleaned {
         Ok(Some(stats)) => {
             if stats.deleted_count > 0 {
                 let (count, bytes) = (stats.deleted_count, stats.freed_bytes);
@@ -430,19 +478,13 @@ pub(crate) fn after_cycle(config: &CloudConfig, go_on: impl Fn() -> bool) {
 }
 
 /// Delete what is past the rule if the user confirmed it, or record that it
-/// waits. `None` where nothing may be deleted, or another AeroFTP is at it.
+/// waits. `None` where nothing may be deleted. To call with the lock held.
 fn clean(
     config: &CloudConfig,
     now: DateTime<Utc>,
     go_on: impl Fn() -> bool,
 ) -> Result<Option<CleanupStats>, String> {
     let path = file_of(config)?;
-    let lock = lock_file(config)?;
-    match lock.try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
-        Err(std::fs::TryLockError::Error(e)) => return Err(e.to_string()),
-    }
     // A cycle can end with the rule it began with, changed meanwhile. What the
     // user answered about the new one stays: only [`state`], with the settings
     // just read, replaces an answer about others.
@@ -816,7 +858,7 @@ mod tests {
                 };
                 confirm(&config, &shown).unwrap();
                 let old = [40, 50, 60].map(|days| version(&config, days));
-                let asked = std::cell::Cell::new(0);
+                let asked = Cell::new(0);
                 let go_on = || {
                     asked.set(asked.get() + 1);
                     if asked.get() == at && !stopped {
@@ -981,17 +1023,46 @@ mod tests {
         });
     }
 
+    /// A cycle does not wait for another cleanup of the folder. What was skipped
+    /// or stopped is done by the next cycle, what was done not before a day.
     #[test]
-    fn two_cleanups_of_a_folder_do_not_run_together() {
+    fn a_cleanup_that_was_skipped_or_stopped_is_done_by_the_next_cycle() {
         with_isolated_index(async {
-            let (_local, config) = setup();
-            assert_eq!(cleaned(&config), Some(0));
-            let (made_since, later) = (version(&config, -1), in_days(40));
-            let other = lock(&config).unwrap();
-            assert_eq!(cleaned_at(&config, later), None);
-            assert!(made_since.exists());
-            drop(other);
-            assert_eq!(cleaned_at(&config, later), Some(1));
+            for case in ["skipped", "stopped"] {
+                let (_local, config) = setup();
+                version(&config, 40);
+                let shown = state(&config).unwrap().waiting.unwrap();
+                confirm(&config, &shown).unwrap();
+
+                let old = version(&config, 40);
+                let other = (case == "skipped").then(|| lock(&config).unwrap());
+                let asked = Cell::new(0);
+                after_cycle(&config, || {
+                    asked.set(asked.get() + 1);
+                    case == "skipped" || asked.get() < 3
+                });
+                assert!(old.exists(), "{case}");
+                drop(other);
+                after_cycle(&config, || true);
+                assert!(!old.exists(), "{case}");
+
+                let old = version(&config, 40);
+                after_cycle(&config, || true);
+                assert!(old.exists(), "{case}");
+            }
+        });
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_counted_says_why_and_hides_no_other() {
+        with_isolated_index(async {
+            let ((gone, away), (_local, here)) = (setup(), setup());
+            drop(gone);
+            version(&here, 40);
+            let states = states(&[away.clone(), here]);
+            assert_eq!(states[0].folder, away.local_folder);
+            assert!(states[0].error.is_some() && states[0].waiting.is_none());
+            assert!(states[1].error.is_none() && states[1].waiting.is_some());
         });
     }
 

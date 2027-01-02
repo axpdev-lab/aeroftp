@@ -1565,7 +1565,8 @@
             "versionsCleanupDelete": "Excluir permanentemente",
             "versionsCleanupNotNow": "Agora não",
             "versionsCleanupChanged": "As versões mudaram nesse meio-tempo, por isso nada foi excluído. Verifique a nova contagem.",
-            "versionsCleanupFailed": "Nem todas as versões antigas foram excluídas: {error}"
+            "versionsCleanupFailed": "Nem todas as versões antigas foram excluídas: {error}",
+            "versionsNotCounted": "Não foi possível contar as versões antigas em {folder}: {error}"
         },
         "statusBar": {
             "connected": "Conectado",

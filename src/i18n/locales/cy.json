@@ -1565,7 +1565,8 @@
             "versionsCleanupDelete": "Dileu'n barhaol",
             "versionsCleanupNotNow": "Nid nawr",
             "versionsCleanupChanged": "Newidiodd y fersiynau yn y cyfamser, felly ni ddilëwyd dim. Gwiriwch y cyfrif newydd.",
-            "versionsCleanupFailed": "Ni ddilëwyd pob un o'r hen fersiynau: {error}"
+            "versionsCleanupFailed": "Ni ddilëwyd pob un o'r hen fersiynau: {error}",
+            "versionsNotCounted": "Methwyd cyfrif yr hen fersiynau yn {folder}: {error}"
         },
         "statusBar": {
             "connected": "Wedi cysylltu",

@@ -1565,7 +1565,8 @@
             "versionsCleanupDelete": "Трајно обриши",
             "versionsCleanupNotNow": "Не сада",
             "versionsCleanupChanged": "Верзије су се у међувремену промениле, па ништа није обрисано. Проверите нови број.",
-            "versionsCleanupFailed": "Нису обрисане све старе верзије: {error}"
+            "versionsCleanupFailed": "Нису обрисане све старе верзије: {error}",
+            "versionsNotCounted": "Није могуће пребројати старе верзије у {folder}: {error}"
         },
         "statusBar": {
             "connected": "Повезано",

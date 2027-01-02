@@ -1565,7 +1565,8 @@
             "versionsCleanupDelete": "Ištrinti visam laikui",
             "versionsCleanupNotNow": "Ne dabar",
             "versionsCleanupChanged": "Versijos tuo metu pasikeitė, todėl niekas nebuvo ištrinta. Patikrinkite naują skaičių.",
-            "versionsCleanupFailed": "Ne visos senos versijos buvo ištrintos: {error}"
+            "versionsCleanupFailed": "Ne visos senos versijos buvo ištrintos: {error}",
+            "versionsNotCounted": "Nepavyko suskaičiuoti senų versijų aplanke {folder}: {error}"
         },
         "statusBar": {
             "connected": "Prisijungta",

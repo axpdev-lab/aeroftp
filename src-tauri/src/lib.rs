@@ -29143,22 +29143,12 @@ fn cloud_config_in_scope(scope: &str) -> Result<cloud_config::CloudConfig, Strin
 }
 
 /// Where the automatic cleanup of old versions stands, for each pair of this
-/// account that is on. A folder that cannot be read is left out: nothing is
-/// asked about it, and nothing is deleted.
+/// account that is on.
 #[tauri::command]
 async fn get_versions_cleanup() -> Result<Vec<cloud_versions_cleanup::CleanupState>, String> {
-    tokio::task::spawn_blocking(|| {
-        cloud_configs_of_this_account()
-            .iter()
-            .filter_map(|config| {
-                cloud_versions_cleanup::state(config)
-                    .inspect_err(|e| warn!("AeroCloud: old versions were not counted: {e}"))
-                    .ok()
-            })
-            .collect()
-    })
-    .await
-    .map_err(|err| format!("get_versions_cleanup task failed: {err}"))
+    tokio::task::spawn_blocking(|| cloud_versions_cleanup::states(&cloud_configs_of_this_account()))
+        .await
+        .map_err(|err| format!("get_versions_cleanup task failed: {err}"))
 }
 
 /// Delete the old versions the user was shown, and let the cleanup of that pair

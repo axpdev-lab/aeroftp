@@ -1492,7 +1492,8 @@
             "versionsCleanupDelete": "Delete permanently",
             "versionsCleanupNotNow": "Not now",
             "versionsCleanupChanged": "The versions changed meanwhile, so nothing was deleted. Check the new count.",
-            "versionsCleanupFailed": "The old versions were not all deleted: {error}"
+            "versionsCleanupFailed": "The old versions were not all deleted: {error}",
+            "versionsNotCounted": "The old versions in {folder} could not be counted: {error}"
         },
         "common": {
             "about": "About",

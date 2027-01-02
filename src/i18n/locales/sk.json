@@ -1565,7 +1565,8 @@
             "versionsCleanupDelete": "Natrvalo odstrániť",
             "versionsCleanupNotNow": "Teraz nie",
             "versionsCleanupChanged": "Verzie sa medzitým zmenili, preto sa nič neodstránilo. Skontrolujte nový počet.",
-            "versionsCleanupFailed": "Nepodarilo sa odstrániť všetky staré verzie: {error}"
+            "versionsCleanupFailed": "Nepodarilo sa odstrániť všetky staré verzie: {error}",
+            "versionsNotCounted": "Nepodarilo sa spočítať staré verzie v {folder}: {error}"
         },
         "statusBar": {
             "connected": "Pripojený",
