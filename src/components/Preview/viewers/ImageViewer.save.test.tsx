@@ -2,20 +2,26 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
-import { act } from 'react';
+import { act, type ComponentProps } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type ImageEditor from './ImageEditor';
 import type { ImageSaveDialogProps } from './ImageSaveDialog';
+
+type EditorProps = ComponentProps<typeof ImageEditor>;
 
 const mocks = vi.hoisted(() => ({
     invoke: vi.fn(),
     dialog: null as unknown,
+    editor: null as unknown,
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: mocks.invoke }));
 vi.mock('../../../i18n', () => ({ useI18n: () => ({ t: (key: string) => key }), useTranslation: () => (key: string) => key }));
 vi.mock('./ImageSaveDialog', () => ({
     ImageSaveDialog: (props: ImageSaveDialogProps) => { mocks.dialog = props; return null; },
 }));
+
+vi.mock('./ImageEditor', () => ({ default: (props: EditorProps) => { mocks.editor = props; return null; } }));
 
 import { ImageViewer } from './ImageViewer';
 
@@ -77,8 +83,17 @@ describe('a save that ends after its dialog was closed', () => {
         await act(async () => { dialog().onSaved(saved('a') as never); });
         expect(reads()).toHaveLength(1);
         await show('b');
+        // An edit made to it meanwhile stays too.
+        await act(async () => {
+            host.querySelectorAll('img').forEach((img) => img.dispatchEvent(new Event('load')));
+            host.querySelector('[data-image-edit-toggle]')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+        });
+        const editor = mocks.editor as EditorProps;
+        await act(async () => editor.onEditStateChange({ ...editor.editState, brightness: 20 }));
+        expect(dialog().editState.brightness).toBe(20);
         await act(async () => read(btoa('x')));
         expect(sources()).toContain('blob:b');
         expect(sources()).not.toContain('blob:reloaded');
+        expect(dialog().editState.brightness).toBe(20);
     });
 });
