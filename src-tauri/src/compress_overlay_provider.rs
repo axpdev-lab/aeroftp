@@ -527,15 +527,12 @@ impl StorageProvider for CompressOverlayProvider {
         // An upload that was cut shows only at the end of what can be decoded: the
         // file that is there goes when the new one is whole.
         let staged = crate::util::temp_name::unshared_beside(target).map_err(create)?;
-        let mut out = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staged)
-            .map_err(create)?;
+        let mut out = crate::providers::private_temp::create(&staged).map_err(create)?;
         write_plain(plan, &prefix, wire, &mut out)?;
         out.sync_all().map_err(create)?;
         // Windows does not rename an open file.
         drop(out);
+        crate::providers::private_temp::open_up_closed(&staged).await;
         crate::providers::seen_local::publish_off_runtime(&staged, target)
             .await
             .map_err(create)?;
@@ -1319,6 +1316,8 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(std::fs::read(&local).unwrap(), payload);
+        #[cfg(unix)]
+        crate::providers::private_temp::seen::written_privately(&local);
 
         let inner = provider
             .inner

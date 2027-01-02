@@ -421,7 +421,8 @@ impl StorageProvider for MtpProvider {
         max_bytes: u64,
     ) -> Result<Vec<u8>, ProviderError> {
         self.require_open()?;
-        let tmp = tempfile::NamedTempFile::new().map_err(ProviderError::IoError)?;
+        let tmp =
+            crate::util::scratch::PrivateTemp::new("object").map_err(ProviderError::IoError)?;
         let tmp_path = tmp.path().to_path_buf();
         self.download(remote_path, tmp_path.to_str().unwrap_or(""), None)
             .await?;
@@ -645,6 +646,31 @@ mod tests {
             crate::providers::mtp::backend::FakeMtpBackend::with_demo_tree(),
         ));
         assert!(!p.supports_atomic_replace().await.unwrap());
+    }
+
+    /// The device library creates the file, with the permissions it chooses:
+    /// a read into memory gives it a folder no other user can enter.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_other_user_can_read_the_file_a_read_into_memory_stages() {
+        use std::os::unix::fs::PermissionsExt;
+        let backend = crate::providers::mtp::backend::FakeMtpBackend::with_demo_tree();
+        let written = backend.written_to.clone();
+        let mut p = MtpProvider::new(Box::new(backend));
+        p.open_device("fake-phone").await.unwrap();
+        let bytes = p
+            .download_to_bytes("/Internal shared storage/DCIM/IMG_001.JPG")
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"JPEG");
+        let written = written.lock().unwrap();
+        let (path, folder) = &written[0];
+        assert_eq!(
+            folder.permissions().mode() & 0o077,
+            0,
+            "another user could reach {}",
+            path.display()
+        );
     }
 
     /// A device unplugged half way through a download leaves the file it was

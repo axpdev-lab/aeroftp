@@ -786,6 +786,9 @@ impl SegmentedTemp {
             super::atomic_write::hold_in_tests(publication.path());
             let path = held.path.clone();
             let may = crate::providers::atomic_write::may_publish(&path, held.file());
+            if may.is_ok() {
+                super::private_temp::open_up(held.file(), &path);
+            }
             let mut held = Some(held);
             let renamed =
                 may.and_then(|()| publication.publish_and_close(&path, || drop(held.take())));

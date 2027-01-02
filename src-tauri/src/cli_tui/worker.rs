@@ -1,7 +1,101 @@
 use crate::cli_tui::session::TuiSessionIdentity;
+use ftp_client_gui_lib::util::scratch::PrivateTemp;
 use std::fmt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 use zeroize::Zeroize;
+
+/// The remote file an edit opens in `$EDITOR`. It goes with its last holder, so
+/// an editor that did not start and a message nobody received leave nothing.
+/// Once the editor has started it is the user's only copy of what they write:
+/// it then stays, however the edit ends, unless it was [`Self::saved`].
+#[derive(Debug, Clone)]
+pub struct StagedEdit(Arc<Staged>);
+
+#[derive(Debug)]
+struct Staged {
+    /// Taken only when this is dropped.
+    temp: Option<PrivateTemp>,
+    path: PathBuf,
+    unsaved: AtomicBool,
+}
+
+/// The edits that stayed on the disk, for the line printed once the screen is
+/// gone.
+static KEPT: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        if !self.unsaved.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Some(temp) = self.temp.take() {
+            let path = temp.keep();
+            KEPT.lock().unwrap_or_else(|e| e.into_inner()).push(path);
+        }
+    }
+}
+
+/// The edits kept since the last call.
+pub fn take_kept_edits() -> Vec<PathBuf> {
+    std::mem::take(&mut *KEPT.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+impl StagedEdit {
+    /// Where the remote file `name` is to be downloaded; not created yet. The
+    /// name is the server's: what Windows reads as a path, or refuses in a file
+    /// name, becomes `_`. The extension stays, for the editor to go by.
+    pub fn new(name: &str) -> std::io::Result<Self> {
+        let name: String = name
+            .chars()
+            .map(|c| match c {
+                '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+                c if c.is_control() => '_',
+                c => c,
+            })
+            .collect();
+        let temp = PrivateTemp::new(&format!("edit-{name}"))?;
+        Ok(Self(Arc::new(Staged {
+            path: temp.path().to_path_buf(),
+            temp: Some(temp),
+            unsaved: AtomicBool::new(false),
+        })))
+    }
+
+    pub fn path(&self) -> String {
+        self.0.path.to_string_lossy().into_owned()
+    }
+
+    /// The editor has started.
+    pub fn opened(&self) {
+        self.0.unsaved.store(true, Ordering::Relaxed);
+    }
+
+    /// The server has the edit.
+    pub fn saved(&self) {
+        self.0.unsaved.store(false, Ordering::Relaxed);
+    }
+
+    /// `reason`, after where the user's text is when it stays: the status line
+    /// cuts a long message at its end.
+    pub fn failure(&self, reason: &str) -> String {
+        if self.0.unsaved.load(Ordering::Relaxed) {
+            format!("your edit is kept in {} ({reason})", self.path())
+        } else {
+            reason.to_string()
+        }
+    }
+}
+
+impl PartialEq for StagedEdit {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.path == other.0.path
+    }
+}
+
+impl Eq for StagedEdit {}
 
 /// A profile credential (password / token) carried from the DiscoveryHub form
 /// (B4) to the worker. The inner secret is zeroized on drop and redacted in
@@ -261,8 +355,8 @@ pub enum WorkerCommand {
         local: bool,
     },
     /// Edit step 1 (`o`): download a remote file to a temp path so the run loop
-    /// can open it in `$EDITOR`. Replies with `EditReady` (carrying the temp
-    /// path) or `Failed`.
+    /// can open it in `$EDITOR`. Replies with `EditReady` (carrying the
+    /// staged file) or `Failed`.
     EditFetch {
         remote_path: String,
     },
@@ -271,7 +365,7 @@ pub enum WorkerCommand {
     /// `Failed`.
     EditCommit {
         remote_path: String,
-        temp_path: String,
+        staged: StagedEdit,
     },
     /// Send a `SITE` command on the live FTP/FTPS session (palette `site`).
     /// The line was validated when the palette submitted it; its `Debug`
@@ -473,10 +567,10 @@ pub enum WorkerEvent {
         lower_bound: Option<String>,
     },
     /// Edit step 1 done ([`WorkerCommand::EditFetch`]): the remote file is staged
-    /// at `temp_path` and the run loop should open `$EDITOR` on it.
+    /// as `staged` and the run loop should open `$EDITOR` on it.
     EditReady {
         remote_path: String,
-        temp_path: String,
+        staged: StagedEdit,
     },
     /// Edit step 2 done ([`WorkerCommand::EditCommit`]): the edited file was
     /// re-uploaded. A remote listing refresh follows.
@@ -647,6 +741,47 @@ pub struct TuiStatResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A command the worker never received took the edit it carried with it.
+    #[test]
+    fn an_edit_stays_once_the_editor_has_started_unless_it_was_saved() {
+        for (opened, saved) in [(false, false), (true, true), (true, false)] {
+            let staged = StagedEdit::new("f.txt").unwrap();
+            let path = PathBuf::from(staged.path());
+            std::fs::write(&path, b"what the user wrote").unwrap();
+            if opened {
+                staged.opened();
+            }
+            if saved {
+                staged.saved();
+            }
+            let (client, commands, _events) = worker_channels();
+            let commit = WorkerCommand::EditCommit {
+                remote_path: "/f.txt".to_string(),
+                staged,
+            };
+            client.commands.send(commit).unwrap();
+            drop(commands);
+            let stays = path.exists();
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            assert_eq!(stays, opened && !saved, "opened {opened}, saved {saved}");
+        }
+    }
+
+    /// The name is the server's, and a backslash is a separator on Windows.
+    #[test]
+    fn a_staged_edit_is_one_file_in_its_folder_and_keeps_its_extension() {
+        for (name, leaf) in [
+            ("notes.txt", "edit-notes.txt"),
+            ("..\\..\\x.toml", "edit-.._.._x.toml"),
+            ("C:a*b?.md", "edit-C_a_b_.md"),
+            ("à la carte.txt", "edit-à la carte.txt"),
+        ] {
+            let staged = StagedEdit::new(name).unwrap();
+            let path = PathBuf::from(staged.path());
+            assert_eq!(path.file_name().unwrap(), leaf, "{name}");
+        }
+    }
 
     fn identity() -> TuiSessionIdentity {
         TuiSessionIdentity {

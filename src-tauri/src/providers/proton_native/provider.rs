@@ -1209,13 +1209,14 @@ impl StorageProvider for ProtonNativeProvider {
         };
         let mut partial = partial;
         let path = partial.path().to_path_buf();
-        let mut file = tokio::fs::File::create(&path).await?;
+        let mut file = crate::providers::private_temp::create_off_runtime(&path).await?;
         drive
             .download(&info.link_id, &mut file, &mut report)
             .await
             .map_err(|error| map_error(&remote, error))?;
         file.sync_all().await?;
         drop(file);
+        crate::providers::private_temp::open_up_closed(&path).await;
         crate::providers::seen_local::publish_off_runtime(&path, destination).await?;
         partial.keep();
         Ok(())
@@ -2392,6 +2393,8 @@ mod tests {
         assert_eq!(std::fs::read(&destination).unwrap(), b"alpha");
         assert_eq!(seen.lock().unwrap().last(), Some(&(5, 5)));
         assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        #[cfg(unix)]
+        crate::providers::private_temp::seen::written_privately(std::path::Path::new(&destination));
     }
 
     /// The partial file's name does not grow with the file's: a 244-byte

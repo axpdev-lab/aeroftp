@@ -4247,6 +4247,30 @@ mod tests {
         }
     }
 
+    /// A worker that is gone took the edit it was sent with it, unsaid.
+    #[test]
+    fn an_edit_no_worker_receives_is_kept_and_the_status_says_where() {
+        use crate::cli_tui::worker::{worker_channels, StagedEdit};
+        for closed in [true, false] {
+            let mut app = AppState::new(sample_context());
+            let staged = StagedEdit::new("f.txt").unwrap();
+            let path = std::path::PathBuf::from(staged.path());
+            std::fs::write(&path, b"what the user wrote").unwrap();
+            staged.opened();
+            let mut worker = closed.then(|| worker_channels().0);
+            let commit = WorkerCommand::EditCommit {
+                remote_path: "/f.txt".to_string(),
+                staged,
+            };
+            crate::cli_tui::dispatch_commands(&mut app, &mut worker, vec![commit]);
+            let stays = path.exists();
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            assert!(stays, "closed channel {closed}: the edit was lost");
+            let status = &app.status;
+            assert!(status.contains(path.to_str().unwrap()), "{status}");
+        }
+    }
+
     #[test]
     fn locked_user_activation_routes_to_existing_unlock_flow() {
         let context = TuiContext {

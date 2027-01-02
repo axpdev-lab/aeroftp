@@ -6129,6 +6129,14 @@ pub struct AeroRemoteMeta {
 /// `v3` on remote (the encryption badge only needs the first 12 bytes).
 const AERO_REMOTE_HEADER_BYTES: u64 = 256 * 1024;
 
+/// The start of a remote file, in a file the detectors can read and, on Unix,
+/// no other user can. On Windows it has the access of the temporary folder.
+fn stage_remote_header(bytes: &[u8]) -> std::io::Result<crate::util::scratch::PrivateTemp> {
+    let staged = crate::util::scratch::PrivateTemp::new("header.bin")?;
+    std::fs::write(staged.path(), bytes)?;
+    Ok(staged)
+}
+
 /// Remote counterpart of `detect_aero_container` + `detect_aero_vault_version`.
 ///
 /// Fetches only the file header via the provider's ranged read (`read_range`,
@@ -6166,15 +6174,11 @@ pub async fn provider_detect_aero_remote(
     };
 
     // Reuse the path-based detectors verbatim on a temp copy of the header.
-    let tmp = std::env::temp_dir().join(format!(
-        "aeroftp-hdr-{}-{}.bin",
-        std::process::id(),
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
-    ));
-    tokio::fs::write(&tmp, &bytes)
+    let tmp = tokio::task::spawn_blocking(move || stage_remote_header(&bytes))
         .await
+        .map_err(|e| format!("temp header write: {e}"))?
         .map_err(|e| format!("temp header write: {e}"))?;
-    let tmp_str = tmp.to_string_lossy().to_string();
+    let tmp_str = tmp.path().to_string_lossy().to_string();
 
     let container = crate::aerovault_v3::detect_aero_container(tmp_str.clone())
         .await
@@ -6186,7 +6190,7 @@ pub async fn provider_detect_aero_remote(
     } else {
         None
     };
-    let _ = tokio::fs::remove_file(&tmp).await;
+    drop(tmp);
 
     Ok(AeroRemoteMeta { container, version })
 }
@@ -22668,6 +22672,14 @@ mod tests {
     // but nothing failed if a refactor dropped it. WinSCP shipped exactly this
     // bug in 6.6.2 (tracker #2450) because their sanitisation sat behind a
     // user-togglable setting; ours is unconditional, and these tests keep it so.
+    #[cfg(unix)]
+    #[test]
+    fn no_other_user_can_read_the_header_a_detection_stages() {
+        let staged = stage_remote_header(b"AEROVAULT").unwrap();
+        assert_eq!(std::fs::read(staged.path()).unwrap(), b"AEROVAULT");
+        assert!(!crate::util::scratch::others_can_read(staged.path()));
+    }
+
     #[test]
     fn sanitize_remote_filename_keeps_only_the_leaf() {
         // A plain name is returned untouched.

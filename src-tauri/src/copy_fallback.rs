@@ -134,30 +134,16 @@ pub async fn copy_via_download_upload_observed(
     observer: &dyn crate::providers::ServerCopyObserver,
 ) -> Result<(), ProviderError> {
     use crate::providers::server_copy_progress::stop_before_write;
-    // `Builder::tempfile()` returns a handle that auto-deletes on drop,
-    // but the provider needs a stable on-disk path it can write to: take
-    // the path and let the file go out of scope, then run the transfer,
-    // then remove the path on the way out.
-    let temp = tempfile::Builder::new()
-        .prefix("aeroftp-copy-")
-        .tempfile()
-        .map_err(ProviderError::IoError)?;
-    let (_, temp_path) = temp.keep().map_err(|e| ProviderError::IoError(e.error))?;
-    let temp_str = temp_path.to_string_lossy().into_owned();
+    // Removed when it goes out of scope, however the copy ends.
+    let temp = crate::util::scratch::PrivateTemp::new("object").map_err(ProviderError::IoError)?;
+    let temp_str = temp.path().to_string_lossy().into_owned();
 
-    let result = async {
-        stop_before_write(observer)?;
-        provider
-            .download_checked(from, &temp_str, None, None)
-            .await?;
-        stop_before_write(observer)?;
-        provider.upload_copy(&temp_str, to, None).await?;
-        Ok::<(), ProviderError>(())
-    }
-    .await;
-
-    let _ = std::fs::remove_file(&temp_path);
-    result
+    stop_before_write(observer)?;
+    provider
+        .download_checked(from, &temp_str, None, None)
+        .await?;
+    stop_before_write(observer)?;
+    provider.upload_copy(&temp_str, to, None).await
 }
 
 /// Legacy compatibility helper: try native server-side copy and degrade to a
@@ -317,6 +303,13 @@ mod tests {
         copy_calls: Mutex<Vec<(String, String)>>,
         // Simulated object store: path -> file contents.
         files: Mutex<std::collections::HashMap<String, Vec<u8>>>,
+        // The staged files uploaded, and whether another user could read them.
+        #[cfg(unix)]
+        staged: Mutex<Vec<(String, bool)>>,
+        // A download that took the file's name and does not answer.
+        download_stalls: bool,
+        // The local path of the last download.
+        downloading: std::sync::Arc<Mutex<Option<String>>>,
     }
 
     impl MockCopyProvider {
@@ -330,6 +323,10 @@ mod tests {
                 upload_count: Mutex::new(0),
                 copy_calls: Mutex::new(Vec::new()),
                 files: Mutex::new(files),
+                #[cfg(unix)]
+                staged: Mutex::default(),
+                download_stalls: false,
+                downloading: Default::default(),
             }
         }
     }
@@ -373,12 +370,21 @@ mod tests {
             _cb: Option<Box<dyn Fn(u64, u64) + Send>>,
         ) -> Result<(), ProviderError> {
             *self.download_count.lock().unwrap() += 1;
-            let files = self.files.lock().unwrap();
-            let data = files
+            let data = self
+                .files
+                .lock()
+                .unwrap()
                 .get(remote)
                 .cloned()
                 .ok_or_else(|| ProviderError::NotFound(remote.to_string()))?;
-            std::fs::write(local, &data).map_err(ProviderError::IoError)?;
+            // As a real provider does: a temporary beside it, then a rename.
+            crate::providers::atomic_write::write_whole(local, &data)
+                .await
+                .map_err(ProviderError::IoError)?;
+            *self.downloading.lock().unwrap() = Some(local.to_string());
+            if self.download_stalls {
+                std::future::pending::<()>().await;
+            }
             Ok(())
         }
         async fn download_to_bytes(&mut self, remote: &str) -> Result<Vec<u8>, ProviderError> {
@@ -395,6 +401,11 @@ mod tests {
             _cb: Option<Box<dyn Fn(u64, u64) + Send>>,
         ) -> Result<(), ProviderError> {
             *self.upload_count.lock().unwrap() += 1;
+            #[cfg(unix)]
+            self.staged.lock().unwrap().push((
+                local.to_string(),
+                crate::util::scratch::others_can_read(std::path::Path::new(local)),
+            ));
             let data = std::fs::read(local).map_err(ProviderError::IoError)?;
             self.files.lock().unwrap().insert(remote.to_string(), data);
             Ok(())
@@ -450,6 +461,39 @@ mod tests {
                 q.remove(0)
             }
         }
+    }
+
+    /// The bytes of a copy pass through a file no other user can read, gone
+    /// when the copy ends and when it is dropped half way.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_other_user_can_read_the_file_a_copy_fallback_stages_and_a_stop_removes_it() {
+        let mut p = MockCopyProvider::new(false, vec![]);
+        copy_via_download_upload(&mut p, "/src.bin", "/dst.bin")
+            .await
+            .unwrap();
+        let staged = p.staged.lock().unwrap().clone();
+        assert_eq!(staged.len(), 1);
+        let (path, readable) = &staged[0];
+        assert!(!readable, "another user could read {path}");
+        assert!(!std::path::Path::new(path).exists(), "{path} was left");
+
+        p.download_stalls = true;
+        let downloading = p.downloading.clone();
+        *downloading.lock().unwrap() = None;
+        let started = async {
+            while downloading.lock().unwrap().is_none() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        tokio::select! {
+            _ = copy_via_download_upload(&mut p, "/src.bin", "/dst.bin") => unreachable!("it stalls"),
+            () = started => {}
+        }
+        let path = downloading.lock().unwrap().clone().unwrap();
+        let left = std::path::Path::new(&path).exists();
+        let _ = std::fs::remove_file(&path);
+        assert!(!left, "{path} was left by the stopped copy");
     }
 
     #[tokio::test]

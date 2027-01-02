@@ -4405,15 +4405,16 @@ async fn dedupe(ctx: &dyn ToolCtx, args: &Value) -> Result<Value, ToolError> {
         // detect_modality + TLSH/SimHash/pHash work inside the shared engine.
         // Reuses the exact staging + remap pattern from aeroftp_cli.rs dedupe --similarity non-identical.
         // Exact fast-path (below) is left 100% untouched.
-        let temp_dir = match tempfile::tempdir() {
-            Ok(d) => d,
-            Err(e) => {
-                return Err(ToolError::Exec(format!(
-                    "Failed to create temp dir for non-identical dedupe: {}",
-                    e
-                )));
-            }
-        };
+        let temp_dir =
+            match crate::util::scratch::private_dir("aeroftp-dedupe-", &std::env::temp_dir()) {
+                Ok(d) => d,
+                Err(e) => {
+                    return Err(ToolError::Exec(format!(
+                        "Failed to create temp dir for non-identical dedupe: {}",
+                        e
+                    )));
+                }
+            };
 
         let mut temp_map: std::collections::HashMap<
             std::path::PathBuf,

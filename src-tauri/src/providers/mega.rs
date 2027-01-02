@@ -1126,7 +1126,7 @@ impl StorageProvider for MegaCmdProvider {
         // alone (valid MEGAcmd "into dir" usage).
         let inplace = super::atomic_write::inplace_active();
         let staging = (!inplace).then(|| {
-            super::VersionTempFile(crate::util::temp_name::sibling(
+            super::VersionTempFile::beside(crate::util::temp_name::sibling(
                 std::path::Path::new(l),
                 &format!(
                     ".{}{MEGA_STAGING_SUFFIX}",
@@ -1242,7 +1242,7 @@ impl StorageProvider for MegaCmdProvider {
         // such nodes are addressed by handle (CodeRabbit on #1506 Requested 189).
         // Removed when it goes, on an error of the transfer too: MEGAcmd may
         // have written part of the file before it failed.
-        let temp = MegaTempFile::new("aeroftp_mega");
+        let temp = MegaTempFile::new("aeroftp_mega").map_err(ProviderError::IoError)?;
         let temp_path = temp.0.clone();
         let temp_str = temp_path.to_string_lossy().to_string();
 
@@ -1735,7 +1735,7 @@ impl StorageProvider for MegaCmdProvider {
         use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
         let abs_path = self.resolve_path(path);
         let address = self.node_address(&abs_path).await?;
-        let temp = MegaTempFile::new("aeroftp_mega_thumb");
+        let temp = MegaTempFile::new("aeroftp_mega_thumb").map_err(ProviderError::IoError)?;
         let temp_arg = Self::normalize_local_path_for_cli(&temp.0.to_string_lossy());
         self.run_mega_cmd_with_reauth("mega-thumbnail", &[&address, &temp_arg])
             .await?;
@@ -1988,7 +1988,7 @@ impl MegaCmdProvider {
                 "{path} has no version {version_id}"
             )));
         };
-        let temp = MegaTempFile::new("aeroftp_mega_version");
+        let temp = MegaTempFile::new("aeroftp_mega_version").map_err(ProviderError::IoError)?;
         let temp_arg = Self::normalize_local_path_for_cli(&temp.0.to_string_lossy());
         self.run_mega_transfer_with_reauth("mega-get", &[version_id, &temp_arg], Some(&|_| {}))
             .await?;
@@ -3346,6 +3346,27 @@ mod tests {
             unique_handle_for(&twice, "*"),
             Err(ProviderError::InvalidPath(_))
         ));
+    }
+
+    /// MEGAcmd creates the file, with the permissions it chooses: it goes in a
+    /// folder no other user can enter.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_other_user_can_read_the_file_a_read_into_memory_stages() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        crate::util::script_stub::install(
+            dir.path().join("mega-get"),
+            "#!/bin/sh\n\
+             for last; do :; done\n\
+             printf secret > \"$last\"\n\
+             ls -ld \"$(dirname \"$last\")\" > \"$(dirname \"$0\")/folder.log\"\n",
+        );
+        let mut provider = test_provider();
+        provider.cmd_dir = Some(dir.path().to_path_buf());
+        let bytes = provider.download_to_bytes("/f.txt").await.unwrap();
+        assert_eq!(bytes, b"secret");
+        let folder = std::fs::read_to_string(dir.path().join("folder.log")).unwrap();
+        assert!(folder.starts_with("drwx------"), "{folder}");
     }
 
     /// A wildcard name whose lookup fails leaves the existing local file

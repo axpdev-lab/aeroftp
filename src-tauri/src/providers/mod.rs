@@ -71,6 +71,7 @@ pub mod opendrive;
 mod path_resolution_guard;
 pub mod pcloud;
 pub mod peer;
+pub(crate) mod private_temp;
 #[cfg(test)]
 pub(crate) mod probe_fake;
 pub mod proton;
@@ -723,18 +724,30 @@ pub fn versions_after_the_file(
 /// A local temp path a version passes through (a MEGAcmd download, a Drive
 /// revision on its way back up), removed when the guard goes: after success,
 /// on an error, and when the operation is dropped (Stop).
-pub(crate) struct VersionTempFile(pub(crate) std::path::PathBuf);
+pub(crate) struct VersionTempFile(
+    pub(crate) std::path::PathBuf,
+    /// Its private folder in the temporary one; none beside a destination.
+    Option<crate::util::scratch::PrivateTemp>,
+);
 
 impl VersionTempFile {
-    /// A path under the temp folder that does not exist yet.
-    pub(crate) fn new(prefix: &str) -> Self {
-        Self(std::env::temp_dir().join(format!("{prefix}_{}", uuid::Uuid::new_v4())))
+    /// A path that does not exist yet, in a folder of the temporary one which
+    /// no other user can enter: MEGAcmd gives the file permissions of its own.
+    pub(crate) fn new(prefix: &str) -> std::io::Result<Self> {
+        let name = format!("{prefix}_{}", uuid::Uuid::new_v4());
+        let staged = crate::util::scratch::PrivateTemp::new(&name)?;
+        Ok(Self(staged.path().to_path_buf(), Some(staged)))
+    }
+
+    /// A staging `path` beside its destination.
+    pub(crate) fn beside(path: std::path::PathBuf) -> Self {
+        Self(path, None)
     }
 
     /// [`Self::new`], created empty and readable by its owner only (0600 on
     /// Unix) before any byte of the version is written to it.
     pub(crate) fn create_private(prefix: &str) -> std::io::Result<Self> {
-        let temp = Self::new(prefix);
+        let temp = Self::new(prefix)?;
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         #[cfg(unix)]
@@ -761,6 +774,7 @@ thread_local! {
 impl Drop for VersionTempFile {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.0);
+        drop(self.1.take());
     }
 }
 
@@ -857,7 +871,7 @@ mod version_class_guards {
     /// [`atomic_write::write_whole`] or [`atomic_write::AtomicFile`].
     #[test]
     fn no_provider_writes_a_download_in_place() {
-        const OWN_FILES: [(&str, &str, &str); 9] = [
+        const OWN_FILES: [(&str, &str, &str); 8] = [
             ("google_drive.rs", "restore_version", "its private temp"),
             ("mtp/backend.rs", "get_object", "the provider's partial"),
             (
@@ -869,7 +883,6 @@ mod version_class_guards {
             ("multi_thread.rs", "temp_for_tests", "a temp, in tests only"),
             ("proton.rs", "stage_local_as_dest_in", "an upload's staging"),
             ("proton_native/client.rs", "client_uid_in", "a setting"),
-            ("proton_native/provider.rs", "download", "its partial"),
             ("seen_local.rs", "create", "the file, with `--inplace`"),
         ];
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/providers");
@@ -9250,6 +9263,9 @@ pub(crate) mod edit_replace_tests {
         pub(crate) lists_files: bool,
         /// Paths whose `delete` fails with PermissionDenied.
         pub(crate) undeletable: Vec<String>,
+        /// Local files handed to `upload` that another user could read.
+        #[cfg(unix)]
+        pub(crate) exposed: Vec<String>,
     }
 
     impl EditFake {
@@ -9269,6 +9285,8 @@ pub(crate) mod edit_replace_tests {
                 appears_on_upload: None,
                 lists_files: false,
                 undeletable: Vec::new(),
+                #[cfg(unix)]
+                exposed: Vec::new(),
             }
         }
     }
@@ -9338,6 +9356,10 @@ pub(crate) mod edit_replace_tests {
             _progress: Option<Box<dyn Fn(u64, u64) + Send>>,
         ) -> Result<(), ProviderError> {
             let data = std::fs::read(local_path).map_err(ProviderError::IoError)?;
+            #[cfg(unix)]
+            if crate::util::scratch::others_can_read(std::path::Path::new(local_path)) {
+                self.exposed.push(local_path.to_string());
+            }
             self.uploads.push(remote_path.to_string());
             self.modes.entry(remote_path.to_string()).or_insert(0o644);
             self.files.insert(remote_path.to_string(), data);

@@ -98,6 +98,7 @@ use ftp_client_gui_lib::shell_quote::shell_arg;
 use ftp_client_gui_lib::sync_core::mtime::ModifyWindow;
 use ftp_client_gui_lib::user_partitions;
 use ftp_client_gui_lib::util::profile_name::{name_of, renamed_by_write};
+use ftp_client_gui_lib::util::scratch::PrivateTemp;
 use ftp_client_gui_lib::util::shutdown_signal;
 use ftp_client_gui_lib::util::size::{format_size, parse_size_filter};
 use futures_util::StreamExt;
@@ -21994,12 +21995,12 @@ async fn touch_local_file(path: &str) -> Result<String, String> {
 }
 
 /// Edit step 1: download a remote file to a temp path so the run loop can open it
-/// in `$EDITOR`. Returns `(resolved_remote_path, temp_path)`; the resolved path
+/// in `$EDITOR`. Returns `(resolved_remote_path, staged)`; the resolved path
 /// is echoed so the commit step uploads to the same place.
 async fn edit_fetch_remote(
     session: &mut cli_tui::session::TuiSession,
     remote_path: &str,
-) -> Result<(String, String), String> {
+) -> Result<(String, cli_tui::worker::StagedEdit), String> {
     let initial_path = tui_base(session).await;
     let resolved = try_resolve_cli_remote_path_with_note(&initial_path, remote_path, false)
         .map_err(|err| err.to_string())?;
@@ -22009,51 +22010,30 @@ async fn edit_fetch_remote(
         .next()
         .filter(|s| !s.is_empty())
         .unwrap_or("file");
-    let tmp = std::env::temp_dir().join(format!("aeroftp-edit-{}-{}", tui_temp_token(), name));
-    let tmp_str = tmp.to_string_lossy().into_owned();
-    // Pre-create the scratch file 0o600 so the downloaded remote plaintext is
-    // never briefly world-readable during the edit session (the provider would
-    // otherwise create it with the default umask, typically 0o644).
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&tmp)
-            .map_err(|err| format!("download failed: {}", err))?;
-    }
+    let staged = cli_tui::worker::StagedEdit::new(name)
+        .map_err(|err| format!("download failed: {}", err))?;
     let provider = session.provider_mut();
     provider
-        .download_checked(&resolved, &tmp_str, None, None)
+        .download_checked(&resolved, &staged.path(), None, None)
         .await
         .map_err(|err| format!("download failed: {}", err))?;
-    // Re-assert 0o600 in case the provider truncated and recreated the file with
-    // the default umask.
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok((resolved, tmp_str))
+    Ok((resolved, staged))
 }
 
 /// Edit step 2: re-upload the edited temp file to the (already-resolved) remote
-/// path, then remove the temp regardless of outcome.
+/// path, then remove it. When the upload fails it is the only copy of what the
+/// user wrote, so it stays and the error says where.
 async fn edit_commit_remote(
     session: &mut cli_tui::session::TuiSession,
     remote_path: &str,
-    temp_path: &str,
+    staged: cli_tui::worker::StagedEdit,
 ) -> Result<(), String> {
     let provider = session.provider_mut();
-    let result = provider.upload(temp_path, remote_path, None).await;
-    let _ = tokio::fs::remove_file(temp_path).await;
-    result
-        .map(|_| ())
-        .map_err(|err| format!("upload failed: {}", err))
+    provider
+        .upload(&staged.path(), remote_path, None)
+        .await
+        .map(|()| staged.saved())
+        .map_err(|err| staged.failure(&format!("upload failed: {}", err)))
 }
 
 /// Re-dials the live TUI session after a user-initiated transfer cancel.
@@ -22903,10 +22883,10 @@ async fn run_cli_tui_worker(
                 });
                 match session.as_mut() {
                     Some(active) => match edit_fetch_remote(active, &remote_path).await {
-                        Ok((resolved, temp_path)) => {
+                        Ok((resolved, staged)) => {
                             let _ = event_tx.send(WorkerEvent::EditReady {
                                 remote_path: resolved,
-                                temp_path,
+                                staged,
                             });
                         }
                         Err(message) => {
@@ -22928,7 +22908,7 @@ async fn run_cli_tui_worker(
             }
             WorkerCommand::EditCommit {
                 remote_path,
-                temp_path,
+                staged,
             } => {
                 let identity = session.as_ref().and_then(|s| s.state().identity.clone());
                 let _ = event_tx.send(WorkerEvent::Busy {
@@ -22936,29 +22916,26 @@ async fn run_cli_tui_worker(
                     identity: identity.clone(),
                 });
                 match session.as_mut() {
-                    Some(active) => {
-                        match edit_commit_remote(active, &remote_path, &temp_path).await {
-                            Ok(()) => {
-                                let _ = event_tx.send(WorkerEvent::EditDone {
-                                    message: format!("Saved edits to {}", remote_path),
-                                    remote_path,
-                                });
-                            }
-                            Err(message) => {
-                                let _ = event_tx.send(WorkerEvent::Failed {
-                                    operation: TuiWorkerOperation::Edit,
-                                    identity,
-                                    message,
-                                });
-                            }
+                    Some(active) => match edit_commit_remote(active, &remote_path, staged).await {
+                        Ok(()) => {
+                            let _ = event_tx.send(WorkerEvent::EditDone {
+                                message: format!("Saved edits to {}", remote_path),
+                                remote_path,
+                            });
                         }
-                    }
+                        Err(message) => {
+                            let _ = event_tx.send(WorkerEvent::Failed {
+                                operation: TuiWorkerOperation::Edit,
+                                identity,
+                                message,
+                            });
+                        }
+                    },
                     None => {
-                        let _ = tokio::fs::remove_file(&temp_path).await;
                         let _ = event_tx.send(WorkerEvent::Failed {
                             operation: TuiWorkerOperation::Edit,
                             identity,
-                            message: "no active TUI session".to_string(),
+                            message: staged.failure("no active TUI session"),
                         });
                     }
                 }
@@ -23005,7 +22982,12 @@ fn run_tui_with_cli_worker(
             let _closing = Closing(&closing);
             cli_tui::run_tui_with_worker(context, worker_client)
         };
-        if worker_thread.join().is_err() && result.is_ok() {
+        let worker_panicked = worker_thread.join().is_err();
+        // The screen is gone, and with it what the status line said.
+        for path in cli_tui::worker::take_kept_edits() {
+            eprintln!("An edit that was not saved is kept in {}", path.display());
+        }
+        if worker_panicked && result.is_ok() {
             return Err(std::io::Error::other("TUI worker thread panicked"));
         }
         result
@@ -38471,7 +38453,7 @@ mod serve_sftp {
     /// dropped: a session that ends without CLOSE publishes nothing.
     struct SpooledWrite {
         remote: String,
-        spool: tempfile::TempPath,
+        spool: PrivateTemp,
         append: bool,
     }
 
@@ -38933,11 +38915,10 @@ mod serve_sftp {
                         }
                         _ => {}
                     }
-                    let spool = match tempfile::Builder::new()
-                        .prefix(".aeroftp-sftp-upload-")
-                        .tempfile()
+                    let spool = match PrivateTemp::new("upload")
+                        .and_then(|spool| std::fs::File::create_new(spool.path()).map(|_| spool))
                     {
-                        Ok(file) => file.into_temp_path(),
+                        Ok(spool) => spool,
                         Err(e) => {
                             return make_status(id, SSH_FX_FAILURE, &format!("open failed: {e}"))
                         }
@@ -38947,7 +38928,7 @@ mod serve_sftp {
                     // rewrite survive the upload at CLOSE.
                     if existing == Some(false) && flags & SSH_FXF_TRUNC == 0 {
                         let r = remote.clone();
-                        let local = spool.to_string_lossy().into_owned();
+                        let local = spool.path().to_string_lossy().into_owned();
                         if let Err(e) = prov!(provider, rt, async |p| p
                             .download_checked(&r, &local, None, None)
                             .await)
@@ -39029,8 +39010,9 @@ mod serve_sftp {
                     };
                     let written = (|| -> std::io::Result<()> {
                         use std::io::{Seek, SeekFrom, Write};
-                        let mut file =
-                            std::fs::OpenOptions::new().write(true).open(&write.spool)?;
+                        let mut file = std::fs::OpenOptions::new()
+                            .write(true)
+                            .open(write.spool.path())?;
                         if write.append {
                             file.seek(SeekFrom::End(0))?;
                         } else {
@@ -39055,7 +39037,7 @@ mod serve_sftp {
                     let Some(write) = self.writes.remove(&handle) else {
                         return make_status(id, SSH_FX_OK, "");
                     };
-                    let local = write.spool.to_string_lossy().into_owned();
+                    let local = write.spool.path().to_string_lossy().into_owned();
                     let remote = write.remote.clone();
                     let uploaded = prov!(provider, rt, async |p| p
                         .upload(&local, &remote, None)
@@ -60130,7 +60112,8 @@ async fn cmd_dedupe(
         // Delegates to shared engine (pHash / SimHash+MinHash / TLSH for Other). Phase 3 complete.
         use std::collections::HashMap as StdHashMap;
         let mut temp_map: StdHashMap<PathBuf, (String, u64, Option<String>)> = StdHashMap::new(); // temp -> (orig, size, mtime)
-        let temp_dir = match tempfile::tempdir() {
+        use ftp_client_gui_lib::util::scratch;
+        let temp_dir = match scratch::private_dir("aeroftp-dedupe-", &std::env::temp_dir()) {
             Ok(d) => d,
             Err(e) => {
                 eprintln!("Failed to create temp dir for non-identical dedupe: {}", e);
@@ -68243,14 +68226,14 @@ mod fuse_mount {
             let child_path = Self::child_path(&parent_path, &child_name);
             let child_ino = self.alloc_inode(&child_path);
 
-            // Create secure tempfile for write buffering
-            let tmp = tempfile::Builder::new()
-                .prefix("aeroftp_fuse_")
-                .tempfile()
-                .map(|f| f.into_temp_path().to_path_buf())
-                .unwrap_or_else(|_| {
-                    std::env::temp_dir().join(format!("aeroftp_fuse_{}", child_ino))
-                });
+            let tmp = match new_write_buffer() {
+                Ok(tmp) => tmp,
+                Err(e) => {
+                    eprintln!("create error: {}", e);
+                    reply.error(Errno::EIO);
+                    return;
+                }
+            };
             let _ = std::fs::write(&tmp, b"");
             self.write_buffers.lock().unwrap().insert(child_ino, tmp);
 
@@ -68312,17 +68295,21 @@ mod fuse_mount {
                 };
                 // Download existing content to tempfile
                 let provider = self.provider.clone();
-                let tmp = tempfile::Builder::new()
-                    .prefix("aeroftp_fuse_")
-                    .tempfile()
-                    .map(|f| f.into_temp_path().to_path_buf())
-                    .unwrap_or_else(|_| std::env::temp_dir().join(format!("aeroftp_fuse_{}", ino)));
+                let tmp = match new_write_buffer() {
+                    Ok(tmp) => tmp,
+                    Err(e) => {
+                        eprintln!("write error: {}", e);
+                        reply.error(Errno::EIO);
+                        return;
+                    }
+                };
                 let download_result = self.rt.block_on(async {
                     let mut p = provider.lock().await;
                     p.download_checked(&path, &tmp.to_string_lossy(), None, None)
                         .await
                 });
                 if !write_buffer_ready(download_result, &tmp) {
+                    remove_write_buffer(&tmp);
                     reply.error(Errno::EIO);
                     return;
                 }
@@ -68410,7 +68397,7 @@ mod fuse_mount {
             if let Some(tmp_path) = self.write_buffers.lock().unwrap().remove(&ino) {
                 if self.flush_ok.lock().unwrap().remove(&ino) {
                     // Flush succeeded - safe to delete tempfile
-                    let _ = std::fs::remove_file(tmp_path);
+                    remove_write_buffer(&tmp_path);
                 } else {
                     // Flush failed - keep tempfile for recovery
                     eprintln!(
@@ -68691,6 +68678,21 @@ mod fuse_mount {
                 info.free / BLOCK_SIZE as u64,
             ),
             None => (u64::MAX / 512, u64::MAX / 1024),
+        }
+    }
+
+    /// Where the writes to one open file are buffered, in a folder no other user
+    /// can enter. It is not removed on its own: after a failed upload it holds the
+    /// only copy of what was written, which outlives the mount.
+    fn new_write_buffer() -> std::io::Result<PathBuf> {
+        PrivateTemp::new("buffer").map(PrivateTemp::keep)
+    }
+
+    /// Remove a buffer of [`new_write_buffer`] and its folder.
+    fn remove_write_buffer(buffer: &std::path::Path) {
+        let _ = std::fs::remove_file(buffer);
+        if let Some(folder) = buffer.parent() {
+            let _ = std::fs::remove_dir(folder);
         }
     }
 
@@ -69155,6 +69157,19 @@ mod fuse_mount {
                 fs.get_cached(ROOT_INODE).unwrap().attr.kind,
                 FileType::Directory
             );
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn a_write_buffer_is_in_a_folder_of_its_owner_alone_and_both_are_removed() {
+            use std::os::unix::fs::PermissionsExt;
+            let buffer = new_write_buffer().unwrap();
+            let folder = buffer.parent().unwrap().to_path_buf();
+            std::fs::write(&buffer, b"kept until removed").unwrap();
+            let mode = std::fs::metadata(&folder).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+            remove_write_buffer(&buffer);
+            assert!(!folder.exists());
         }
 
         #[test]
@@ -111882,12 +111897,17 @@ mod tests {
         temp_then_wait: bool,
         /// Writes the `.aerotmp` part of a resumable download, then stalls.
         part_then_wait: bool,
+        /// Gives the finished file its name, as a real download does, then
+        /// stalls before it answers, or answers with `finish_download`.
+        publishes: bool,
         /// Rewrites the local file with as many bytes and puts its old mtime
         /// back, then fails: a change a (size, mtime) check cannot see.
         rewrite_same_length_then_refuse: bool,
         /// Never answers a `stat`, a `size` or an `exists`: a server that hangs before
         /// the transfer starts.
         stat_stalls: bool,
+        /// What `exists` answers.
+        is_there: bool,
         /// Has an append path for interrupted uploads.
         appends: bool,
         /// Counts the whole-file downloads started, across the clones.
@@ -111922,6 +111942,8 @@ mod tests {
         deny_version_listing: bool,
         /// Versions returned by `list_versions` when listing is allowed.
         listed_versions: Vec<FileVersion>,
+        /// Fails an upload instead of stalling.
+        refuse_upload: bool,
         /// Completes an upload instead of stalling.
         finish_upload: bool,
         /// The remote paths `stat`, an upload and the version calls were
@@ -112013,6 +112035,15 @@ mod tests {
                 }
                 return Err(ProviderError::TransferFailed("cut short".to_string()));
             }
+            if self.publishes {
+                ftp_client_gui_lib::providers::atomic_write::write_whole(local_path, b"secret")
+                    .await
+                    .unwrap();
+                if self.finish_download {
+                    return Ok(());
+                }
+                std::future::pending::<()>().await;
+            }
             if self.write_then_refuse {
                 std::fs::write(local_path, b"par").unwrap();
                 return Err(ProviderError::TransferFailed("cut short".to_string()));
@@ -112085,6 +112116,9 @@ mod tests {
             _progress: Option<Box<dyn Fn(u64, u64) + Send>>,
         ) -> Result<(), ProviderError> {
             self.asked.lock().unwrap().push(remote_path.to_string());
+            if self.refuse_upload {
+                return Err(ProviderError::TransferFailed("disk quota".to_string()));
+            }
             if self.finish_upload {
                 return Ok(());
             }
@@ -112178,7 +112212,7 @@ mod tests {
             if self.stat_stalls {
                 std::future::pending::<()>().await;
             }
-            Ok(false)
+            Ok(self.is_there)
         }
         async fn keep_alive(&mut self) -> Result<(), ProviderError> {
             Ok(())
@@ -112311,6 +112345,193 @@ mod tests {
             !std::path::Path::new(&scratch).exists(),
             "cancelled hash scratch must be removed"
         );
+    }
+
+    fn stalling_tui_session(provider: StallingProvider) -> cli_tui::session::TuiSession {
+        let identity = cli_tui::session::TuiSessionIdentity {
+            user_name: "u".to_string(),
+            profile_selector: "p".to_string(),
+            profile_name: "p".to_string(),
+            protocol: "sftp".to_string(),
+            host: "h".to_string(),
+        };
+        cli_tui::session::TuiSession::new(Box::new(provider), identity, "/")
+    }
+
+    /// Whether another user of the computer could open `file`, which neither
+    /// its own permissions nor those of its folder prevent.
+    #[cfg(unix)]
+    fn others_can_read(file: &std::path::Path) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        [file, file.parent().unwrap()].iter().all(|path| {
+            let mode = std::fs::metadata(path).unwrap().permissions().mode();
+            mode & 0o077 != 0
+        })
+    }
+
+    /// A file a client of `serve sftp` opens to write into is downloaded first
+    /// and stays here until it is closed: no other user can read it, and it
+    /// goes with the session.
+    #[cfg(unix)]
+    #[test]
+    fn no_other_user_can_read_the_file_serve_sftp_stages_for_a_write() {
+        let rt = Arc::new(serve_sftp::ProviderRuntime::new(1).expect("runtime"));
+        let provider = StallingProvider {
+            is_there: true,
+            publishes: true,
+            finish_download: true,
+            ranged_size: 6,
+            ..Default::default()
+        };
+        let downloading = provider.downloading.clone();
+        let provider: Box<dyn StorageProvider> = Box::new(provider);
+        let mut handler =
+            serve_sftp::AeroSftpHandler::for_tests(Arc::new(AsyncMutex::new(provider)), rt);
+        // SSH_FXF_WRITE alone: the content that is there is kept.
+        let handle = sftp_packets::handle_of(&handler.answer(&sftp_packets::open(1, "/f.bin", 2)));
+        let path = std::path::PathBuf::from(downloading.lock().unwrap().clone().unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), b"secret");
+        let readable = others_can_read(&path);
+        handler.answer(&sftp_packets::write(2, &handle, 0, b"S"));
+        let written = std::fs::read(&path).unwrap();
+        drop(handler);
+        assert!(!readable, "another user could read {}", path.display());
+        assert_eq!(written, b"Secret");
+        assert!(!path.exists(), "{} was left", path.display());
+    }
+
+    /// The remote file the TUI opens in the editor had the permissions of any
+    /// new file between the end of its download and the chmod after it, in a
+    /// temporary folder everybody can enter, and stayed there when the edit
+    /// was stopped meanwhile.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_other_user_can_read_the_file_an_edit_stages_and_a_stop_removes_it() {
+        let provider = StallingProvider {
+            publishes: true,
+            ..Default::default()
+        };
+        let downloading = provider.downloading.clone();
+        let mut session = stalling_tui_session(provider);
+        let published = async {
+            loop {
+                let path = downloading.lock().unwrap().clone();
+                if let Some(path) = path.map(std::path::PathBuf::from) {
+                    if std::fs::read(&path).is_ok_and(|body| body == b"secret") {
+                        // Read here: the edit is dropped before the arm runs.
+                        let readable = others_can_read(&path);
+                        return (path, readable);
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        let (path, readable) = tokio::select! {
+            _ = edit_fetch_remote(&mut session, "/f.txt") => unreachable!("the download stalls"),
+            staged = published => staged,
+        };
+        let left = path.exists();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(
+            (readable, left),
+            (false, false),
+            "(another user could read it, it was left): {}",
+            path.display()
+        );
+    }
+
+    /// The staged file of an edit goes with a failed download, and with an
+    /// edit nobody takes further.
+    #[tokio::test]
+    async fn the_file_an_edit_stages_is_gone_after_an_error_or_when_nobody_opens_it() {
+        for fails in [true, false] {
+            let provider = StallingProvider {
+                write_then_refuse: fails,
+                finish_download: !fails,
+                ..Default::default()
+            };
+            let downloading = provider.downloading.clone();
+            let mut session = stalling_tui_session(provider);
+            let staged = edit_fetch_remote(&mut session, "/f.txt").await;
+            assert_eq!(staged.is_err(), fails);
+            let path = downloading.lock().unwrap().clone().expect("a download");
+            assert_eq!(std::path::Path::new(&path).exists(), !fails);
+            drop(staged);
+            let left = std::path::Path::new(&path).exists();
+            let _ = std::fs::remove_file(&path);
+            assert!(!left, "failed download: {fails}: {path} was left");
+        }
+    }
+
+    /// An edit that does not reach the server was lost with its staged file: it
+    /// stays, and the message says where. A saved one leaves nothing.
+    #[tokio::test]
+    async fn an_edit_that_is_not_saved_is_kept_and_the_message_says_where() {
+        use cli_tui::worker::{StagedEdit, WorkerCommand, WorkerEvent};
+        let edited = || {
+            let staged = StagedEdit::new("f.txt").unwrap();
+            let path = std::path::PathBuf::from(staged.path());
+            std::fs::write(&path, b"what the user wrote").unwrap();
+            staged.opened();
+            (staged, path)
+        };
+        let kept = |path: &std::path::Path| {
+            let body = std::fs::read(path).unwrap_or_default();
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            body == b"what the user wrote"
+        };
+
+        let (staged, path) = edited();
+        let mut session = stalling_tui_session(StallingProvider {
+            finish_upload: true,
+            ..Default::default()
+        });
+        edit_commit_remote(&mut session, "/f.txt", staged)
+            .await
+            .unwrap();
+        let folder = path.parent().unwrap();
+        assert!(!folder.exists(), "a saved edit leaves nothing");
+
+        let (staged, path) = edited();
+        let mut session = stalling_tui_session(StallingProvider {
+            refuse_upload: true,
+            ..Default::default()
+        });
+        let error = edit_commit_remote(&mut session, "/f.txt", staged)
+            .await
+            .unwrap_err();
+        assert!(kept(&path), "the edit was lost: {error}");
+        assert!(error.contains(path.to_str().unwrap()), "{error}");
+        assert!(error.contains("disk quota"), "{error}");
+
+        // The connection went while the editor was open.
+        let (staged, path) = edited();
+        let (mut client, commands, events) = cli_tui::worker::worker_channels();
+        let commit = WorkerCommand::EditCommit {
+            remote_path: "/f.txt".to_string(),
+            staged,
+        };
+        client.commands.send(commit).unwrap();
+        let (sender, _) = tokio::sync::mpsc::unbounded_channel();
+        client.commands = sender;
+        let closing = Arc::new(AtomicBool::new(false));
+        run_cli_tui_worker(
+            &mut quiet_cli(),
+            OutputFormat::Text,
+            commands,
+            events,
+            closing,
+        )
+        .await;
+        let mut said = None;
+        while let Ok(event) = client.events.try_recv() {
+            if let WorkerEvent::Failed { message, .. } = event {
+                said = Some(message);
+            }
+        }
+        let said = said.expect("the failure is reported");
+        assert!(kept(&path), "the edit was lost: {said}");
+        assert!(said.contains(path.to_str().unwrap()), "{said}");
     }
 
     #[test]

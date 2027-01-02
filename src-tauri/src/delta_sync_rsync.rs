@@ -370,19 +370,15 @@ impl ClassicFallbackStage {
             .map_err(|e| format!("stage the download of {}: {e}", target.display()))?;
         // On macOS the ACL entries a folder inherits are evaluated before its
         // mode, so 0700 alone leaves another account whatever the parent
-        // grants for inheritance. They are removed, and read back, while the
-        // stage is still empty, as a private copy folder does
-        // (`macos_acl::PrivateFolder`); a stage that cannot be emptied of
-        // them is refused before anything is written in it.
+        // grants for inheritance. The stage is made again without them; one
+        // that cannot be is refused before anything is written in it.
         #[cfg(target_os = "macos")]
-        std::fs::File::open(dir.path())
-            .and_then(|folder| crate::macos_acl::clear(&folder))
-            .map_err(|e| {
-                format!(
-                    "stage the download of {}: the stage could not be kept private: {e}",
-                    target.display()
-                )
-            })?;
+        crate::macos_acl::create_folder_again(dir.path()).map_err(|e| {
+            format!(
+                "stage the download of {}: the stage could not be kept private: {e}",
+                target.display()
+            )
+        })?;
         // On Windows a new folder takes the access its parent hands down, so
         // an account granted inheritable write next to the target could
         // write in the stage and replace the staged file between the bind
@@ -1675,6 +1671,8 @@ mod tests {
         let stage = ClassicFallbackStage::open_owed(&owed, &target)
             .await
             .expect("a stage");
+        let cleared = crate::macos_acl::CLEARED.get();
+        assert_eq!(cleared, 0, "others could enter the stage until then");
         let folder = stage.path().parent().unwrap().to_path_buf();
         assert!(
             crate::macos_acl::read(&std::fs::File::open(&folder).unwrap())
