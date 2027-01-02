@@ -2350,6 +2350,72 @@ pub fn telnyx_export_credentials(
 mod tests {
     use super::*;
 
+    /// An export names the region the profile connects with, whatever the
+    /// endpoint, the host and the stored region say.
+    #[test]
+    fn s3_export_region_is_the_region_the_connection_signs_with() {
+        let proxy = "https://s3.custom-proxy.example.test";
+        for (provider, host, endpoint, stored, expected) in [
+            (
+                "wasabi",
+                "",
+                "https://s3.eu-central-1.wasabisys.com",
+                "us-west-1",
+                "eu-central-1",
+            ),
+            // The endpoint is the address used: the region of the host beside
+            // it, which nothing connects to, is not exported.
+            (
+                "wasabi",
+                "s3.eu-central-1.wasabisys.com",
+                proxy,
+                "us-west-1",
+                "us-west-1",
+            ),
+            (
+                "wasabi",
+                "s3.eu-central-1.wasabisys.com:443",
+                "",
+                "us-west-1",
+                "eu-central-1",
+            ),
+            (
+                "linode-object-storage",
+                "",
+                "us-ord-10.linodeobjects.com:443",
+                "us-east-1",
+                "us-ord-10",
+            ),
+            (
+                "amazon-s3",
+                "s3.amazonaws.com",
+                "",
+                "eu-west-1",
+                "eu-west-1",
+            ),
+            ("custom-s3", "nas.local:9000", "", "eu-west-1", "eu-west-1"),
+        ] {
+            let options = serde_json::json!({ "region": stored, "endpoint": endpoint });
+            let mut extra = HashMap::from([("region".to_string(), stored.to_string())]);
+            if !endpoint.is_empty() {
+                extra.insert("endpoint".to_string(), endpoint.to_string());
+            }
+            crate::profile_loader::apply_s3_profile_defaults(&mut extra, Some(provider), host);
+            let connected = extra.get("region").map(String::as_str);
+            let exported = s3_export_region(host, Some(&options), Some(provider));
+            assert_eq!(
+                connected,
+                Some(expected),
+                "connect: {provider} {host} {endpoint}"
+            );
+            assert_eq!(
+                exported.as_deref(),
+                connected,
+                "export: {provider} {host} {endpoint}"
+            );
+        }
+    }
+
     #[test]
     fn s3_export_region_names_the_endpoint_region_else_stored_non_blank() {
         use serde_json::json;

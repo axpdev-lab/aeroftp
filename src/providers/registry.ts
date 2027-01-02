@@ -3144,6 +3144,19 @@ export const s3OptionsForEdit = (
 };
 
 /**
+ * Entries of a preset's region menu, plus the profile's own region when the
+ * list lacks it (a region the provider opened later, a retired one): without
+ * it the menu reads as if no region were chosen.
+ */
+export const regionMenuOptions = (
+    menu: readonly { value: string; label: string }[],
+    region: unknown,
+): readonly { value: string; label: string }[] =>
+    typeof region !== 'string' || !region.trim() || menu.some(o => o.value === region)
+        ? menu
+        : [...menu, { value: region, label: region }];
+
+/**
  * Options after the user types an endpoint by hand: the typed endpoint, plus
  * the region it names when that region is one of the preset menu's options.
  * Otherwise (a half-typed host or custom host that names no region, or a label

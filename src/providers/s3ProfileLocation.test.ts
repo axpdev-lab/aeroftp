@@ -4,7 +4,8 @@
 import { describe, it, expect } from 'vitest';
 import type { ProviderOptions } from '../types';
 import { getConnectionPreset } from './connectionManifest';
-import { getAllProviders, getProviderById, presetDefaultS3Region, resolveProfileS3Location, resolveS3Endpoint, s3OptionsForEdit, s3OptionsWithTypedEndpoint } from './registry';
+import { getAllProviders, getProviderById, presetDefaultS3Region, resolveProfileS3Location, regionMenuOptions, resolveS3Endpoint, s3OptionsForEdit, s3OptionsWithTypedEndpoint } from './registry';
+import protocolSelectorSource from '../components/ProtocolSelector.tsx?raw';
 
 // One rule for every GUI path that turns a saved S3 profile into an address
 // (connect, speed test, edit): stored endpoint, then an explicit host, then
@@ -496,5 +497,24 @@ describe('s3OptionsWithTypedEndpoint', () => {
         // Cloudflare R2 has no {region} template.
         expect(s3OptionsWithTypedEndpoint('cloudflare-r2', { region: 'auto' }, 'https://acc.r2.cloudflarestorage.com'))
             .toEqual({ region: 'auto', endpoint: 'https://acc.r2.cloudflarestorage.com' });
+    });
+});
+
+describe('regionMenuOptions', () => {
+    const menu = getProviderById('wasabi')!.fields.find(f => f.key === 'region')!.options!;
+
+    it('offers a region the list lacks, so the form names the one the profile signs with', () => {
+        const endpoint = 'https://s3.eu-north-9.wasabisys.com';
+        const shown = s3OptionsForEdit('wasabi', { region: 'us-east-1', endpoint }, '');
+        expect(shown.region).toBe('eu-north-9');
+        expect(regionMenuOptions(menu, shown.region)).toEqual([...menu, { value: 'eu-north-9', label: 'eu-north-9' }]);
+    });
+
+    it('leaves the list alone for a listed or blank region', () => {
+        for (const region of [menu[0].value, '', '  ', undefined]) expect(regionMenuOptions(menu, region)).toBe(menu);
+    });
+
+    it('fills the region menu of the form', () => {
+        expect(protocolSelectorSource).toContain('{regionMenuOptions(regionField.options!, options.region).map(opt => (');
     });
 });

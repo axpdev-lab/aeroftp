@@ -30,7 +30,7 @@ import {
 import { ProviderType, FtpTlsMode, isSshProtocol } from '../types';
 import { scpFallbackAllowed, withScpFallback } from '../utils/scpFallback';
 import { useTranslation } from '../i18n';
-import { getProviderById, resolveS3Endpoint, s3RegionFromPresetHost, s3OptionsWithTypedEndpoint, jurisdictionSegment, s3TemplateParams, endpointNeedsCleartextConsent, presetNeedsUserEndpoint } from '../providers';
+import { getProviderById, resolveS3Endpoint, s3RegionFromPresetHost, regionMenuOptions, s3OptionsWithTypedEndpoint, jurisdictionSegment, s3TemplateParams, endpointNeedsCleartextConsent, presetNeedsUserEndpoint } from '../providers';
 import { resolvePresetText } from '../providers/presetText';
 import { fieldPatternIssue } from '../providers/fieldValidation';
 import { CopyLinkButton } from './common/CopyLinkButton';
@@ -1348,7 +1348,7 @@ export const ProtocolFields: React.FC<ProtocolFieldsProps> = ({
                                     className="w-full px-4 py-2.5 bg-gray-50 dark:bg-gray-700 border border-gray-300 dark:border-gray-600 rounded-lg text-sm"
                                 >
                                     <option value="">{t('protocol.selectRegion')}</option>
-                                    {regionField.options!.map(opt => (
+                                    {regionMenuOptions(regionField.options!, options.region).map(opt => (
                                         <option key={opt.value} value={opt.value}>{opt.label}</option>
                                     ))}
                                 </select>

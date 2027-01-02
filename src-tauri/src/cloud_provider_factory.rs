@@ -349,6 +349,12 @@ pub(crate) fn legacy_ftp_target_identity(server: &str, username: &str) -> String
     )
 }
 
+/// The region an S3 config named in its target before the one of its endpoint
+/// replaced it for signing ([`connection_extra`]); blank when it named none.
+/// The bucket is the same, so the target keeps the old name and with it the
+/// sync history made under it.
+const S3_TARGET_REGION_META_KEY: &str = "_aeroftp_s3_target_region";
+
 /// The login or namespace selector a builder consumes, and the options that
 /// can change the addressed namespace.
 fn target_selectors(
@@ -420,6 +426,13 @@ fn target_selectors(
         })
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
+    if let Some(region) = config.extra.get(S3_TARGET_REGION_META_KEY) {
+        if region.is_empty() {
+            options.remove("region");
+        } else {
+            options.insert("region", region);
+        }
+    }
     // Dosya: the workspace is the tree read, under one name whichever option
     // carries it, so one workspace is one target.
     if config.provider_type == ProviderType::Dosya {
@@ -1412,6 +1425,35 @@ fn connection_extra(
                 continue;
             };
             extra.insert(k.clone(), value);
+        }
+        if provider_type == ProviderType::S3 {
+            // A param region does not win over the one the endpoint names:
+            // the signature needs the endpoint's, as for a saved profile
+            // (`apply_s3_profile_defaults`). The sync target keeps the
+            // replaced one (`S3_TARGET_REGION_META_KEY`).
+            let endpoint = extra
+                .get("endpoint")
+                .map(|endpoint| endpoint.trim())
+                .filter(|endpoint| !endpoint.is_empty())
+                .unwrap_or(&host);
+            let provider_id = profile
+                .and_then(|p| p.get("providerId"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(crate::connection_manifest::canonical_preset_id)
+                .unwrap_or_else(|| crate::bridge_shared::map_s3_provider_from_endpoint(endpoint));
+            if let Some(region) =
+                crate::profile_loader::s3_region_from_endpoint(provider_id, endpoint)
+            {
+                let replaced = extra.insert("region".to_string(), region.clone());
+                if replaced.as_deref() != Some(region.as_str()) {
+                    extra.insert(
+                        S3_TARGET_REGION_META_KEY.to_string(),
+                        replaced.unwrap_or_default(),
+                    );
+                }
+            }
         }
     }
     if let Some(id) = profile
@@ -5758,6 +5800,101 @@ mod tests {
             Some("srv_1"),
             "a param must not redirect the per-profile token lookup"
         );
+    }
+
+    #[test]
+    fn connection_extra_signs_s3_with_the_region_the_endpoint_names() {
+        let wasabi = serde_json::json!({
+            "id": "srv_1",
+            "providerId": "wasabi",
+            "options": { "bucket": "b", "endpoint": "https://s3.eu-central-1.wasabisys.com" }
+        });
+        let custom = serde_json::json!({
+            "id": "srv_2",
+            "providerId": "wasabi",
+            "options": { "bucket": "b", "endpoint": "https://s3.example.com" }
+        });
+        let stale = serde_json::json!({ "region": "us-east-1" });
+        let moved = serde_json::json!({
+            "region": "us-east-1",
+            "endpoint": "https://s3.eu-west-1.wasabisys.com"
+        });
+        for (profile, host, params, expected) in [
+            (Some(&wasabi), "", &stale, "eu-central-1"),
+            (Some(&wasabi), "", &moved, "eu-west-1"),
+            (
+                None,
+                "s3.eu-central-2.wasabisys.com:443",
+                &stale,
+                "eu-central-2",
+            ),
+            // A host that names no region keeps the param.
+            (Some(&custom), "", &stale, "us-east-1"),
+            (None, "s3.example.com", &stale, "us-east-1"),
+        ] {
+            let (extra, _) = connection_extra(profile, ProviderType::S3, host, params);
+            assert_eq!(
+                extra.get("region").map(String::as_str),
+                Some(expected),
+                "{host} {params}"
+            );
+        }
+    }
+
+    /// The region is part of the sync target, so signing with the endpoint's
+    /// must not turn a config that already syncs into a new target.
+    #[test]
+    fn connection_extra_keeps_the_sync_target_when_it_corrects_the_s3_region() {
+        let host = "s3.eu-central-1.wasabisys.com";
+        let profile = serde_json::json!({
+            "id": "srv_1",
+            "providerId": "wasabi",
+            "options": { "bucket": "b", "endpoint": "https://s3.eu-central-1.wasabisys.com" }
+        });
+        let identity = |extra: HashMap<String, String>| {
+            let config = ProviderConfig {
+                name: "aerocloud".into(),
+                provider_type: ProviderType::S3,
+                host: host.into(),
+                port: Some(443),
+                username: Some("access-id".into()),
+                password: None,
+                initial_path: Some("/AeroCloud".into()),
+                extra,
+            };
+            resolved_target_identity(&config, &serde_json::Value::Null, None).unwrap()
+        };
+        for (profile, params) in [
+            (Some(&profile), serde_json::json!({ "region": "us-east-1" })),
+            (
+                Some(&profile),
+                serde_json::json!({ "region": "eu-central-1" }),
+            ),
+            (
+                None,
+                serde_json::json!({ "bucket": "b", "region": "us-east-1" }),
+            ),
+            (None, serde_json::json!({ "bucket": "b" })),
+        ] {
+            let (extra, _) = connection_extra(profile, ProviderType::S3, host, &params);
+            assert_eq!(
+                extra.get("region").map(String::as_str),
+                Some("eu-central-1"),
+                "{params}"
+            );
+            // What the same config recorded before: the params over the profile.
+            let mut before = match profile {
+                Some(profile) => {
+                    crate::profile_loader::profile_connection_extra(profile, ProviderType::S3, host)
+                        .0
+                }
+                None => HashMap::new(),
+            };
+            for (key, value) in params.as_object().unwrap() {
+                before.insert(key.clone(), value.as_str().unwrap().to_string());
+            }
+            assert_eq!(identity(extra), identity(before), "{params}");
+        }
     }
 
     #[test]
