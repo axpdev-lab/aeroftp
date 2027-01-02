@@ -4528,6 +4528,7 @@
                     "saveAsCopy": "Simpan Salinan",
                     "saveReplace": "Ganti Asal",
                     "saveReplaceConfirm": "Ini akan menimpa fail asal",
+                    "replaceFormatNote": "Yang asal hanya boleh diganti dalam formatnya sendiri. Simpan salinan untuk menggunakan format ini.",
                     "saveSaving": "Menyimpan...",
                     "saveSaved": "Imej berjaya disimpan",
                     "saveFailed": "Gagal menyimpan imej",
@@ -4538,7 +4539,9 @@
                     "formatLosslessNote": "Format tanpa kehilangan: piksel disimpan tepat. Suntingan dengan kehilangan di atas tetap mengubah imej.",
                     "formatLossyNote": "Format dengan kehilangan: pengekodan semula membuang sebahagian data imej, termasuk suntingan tanpa kehilangan.",
                     "reencodeWarnTitle": "Penukaran lossy ke lossy",
-                    "reencodeWarnNote": "Menukar satu format lossy kepada format lossy lain akan mengekod semula imej dan menambah generasi kehilangan kualiti kedua yang kekal. Mengekalkan format asal mengelakkannya.",
+                    "reencodeWarnNote": "Menukar satu format lossy kepada format lossy lain akan mengekod semula imej dan menambah generasi kehilangan kualiti kedua yang kekal. Menyimpan dalam format tanpa kehilangan, seperti PNG, mengelakkannya.",
+                    "oneFrameNote": "Fail ini mempunyai beberapa bingkai atau halaman. Hanya yang pertama disimpan.",
+                    "oneFrameAck": "Gantikan yang asal juga dan hilangkan bingkai atau halaman lain",
                     "reencodeAck": "Saya faham dan tetap mahu mengekod semula",
                     "undo": "Buat asal",
                     "redo": "Buat semula",
@@ -4549,7 +4552,8 @@
                     "cropRatioFree": "Bebas",
                     "cropRatioOriginal": "Asal",
                     "rotateCcw90Short": "90° ke kiri",
-                    "rotateCw90Short": "90° ke kanan"
+                    "rotateCw90Short": "90° ke kanan",
+                    "webpLimit": "WebP dengan kehilangan menyokong sehingga 16,383 piksel setiap sisi. Pilih Tanpa kehilangan atau ubah saiz imej."
                 },
                 "toggleTransparencyBg": "Latar kelutsinaran (kitar)"
             },

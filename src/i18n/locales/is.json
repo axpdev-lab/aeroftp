@@ -4528,6 +4528,7 @@
                     "saveAsCopy": "Vista afrit",
                     "saveReplace": "Skrifa yfir frumrit",
                     "saveReplaceConfirm": "Þetta mun skrifa yfir upprunalegu skrána",
+                    "replaceFormatNote": "Aðeins er hægt að skrifa yfir frumritið á þess eigin sniði. Vistaðu afrit til að nota þetta snið.",
                     "saveSaving": "Vista...",
                     "saveSaved": "Mynd vistuð",
                     "saveFailed": "Ekki tókst að vista mynd",
@@ -4538,7 +4539,9 @@
                     "formatLosslessNote": "Taplaust snið: pixlar eru vistaðir nákvæmlega. Tapsbreytingar að ofan breyta myndinni samt.",
                     "formatLossyNote": "Snið með tapi: endurkóðun hendir hluta myndgagna, einnig taplausum breytingum.",
                     "reencodeWarnTitle": "Umbreyting úr tapssniði í tapssnið",
-                    "reencodeWarnNote": "Að umbreyta einu tapssniði í annað endurkóðar myndina og bætir við annarri, varanlegri kynslóð gæðataps. Ef upprunalega sniðinu er haldið er komist hjá því.",
+                    "reencodeWarnNote": "Að umbreyta einu tapssniði í annað endurkóðar myndina og bætir við annarri, varanlegri kynslóð gæðataps. Ef vistað er á taplausu sniði, eins og PNG, er komist hjá því.",
+                    "oneFrameNote": "Þessi skrá hefur marga ramma eða síður. Aðeins sá fyrsti er vistaður.",
+                    "oneFrameAck": "Skrifa samt yfir frumritið og glata hinum römmunum eða síðunum",
                     "reencodeAck": "Ég skil þetta og vil endurkóða samt",
                     "undo": "Afturkalla",
                     "redo": "Endurgera",
@@ -4549,7 +4552,8 @@
                     "cropRatioFree": "Frjálst",
                     "cropRatioOriginal": "Upprunalegt",
                     "rotateCcw90Short": "90° rangsælis",
-                    "rotateCw90Short": "90° réttsælis"
+                    "rotateCw90Short": "90° réttsælis",
+                    "webpLimit": "WebP með tapi styður allt að 16.383 mynddíla á hlið. Veldu Taplaust eða breyttu stærð myndarinnar."
                 },
                 "toggleTransparencyBg": "Bakgrunnur gegnsæis (skipta)"
             },

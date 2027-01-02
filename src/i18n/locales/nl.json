@@ -4528,6 +4528,7 @@
                     "saveAsCopy": "Kopie opslaan",
                     "saveReplace": "Origineel vervangen",
                     "saveReplaceConfirm": "Dit overschrijft het originele bestand",
+                    "replaceFormatNote": "Het origineel kan alleen in zijn eigen formaat worden vervangen. Sla een kopie op om dit formaat te gebruiken.",
                     "saveSaving": "Opslaan...",
                     "saveSaved": "Afbeelding opgeslagen",
                     "saveFailed": "Afbeelding opslaan mislukt",
@@ -4538,7 +4539,9 @@
                     "formatLosslessNote": "Verliesvrij formaat: pixels worden exact opgeslagen. Bewerkingen met verlies hierboven veranderen de afbeelding alsnog.",
                     "formatLossyNote": "Formaat met verlies: bij hercoderen gaan sommige beeldgegevens verloren, ook verliesvrije bewerkingen.",
                     "reencodeWarnTitle": "Conversie van lossy naar lossy",
-                    "reencodeWarnNote": "Het converteren van het ene lossy-formaat naar het andere codeert de afbeelding opnieuw en voegt een tweede, permanente generatie kwaliteitsverlies toe. Het oorspronkelijke formaat behouden voorkomt dit.",
+                    "reencodeWarnNote": "Het converteren van het ene lossy-formaat naar het andere codeert de afbeelding opnieuw en voegt een tweede, permanente generatie kwaliteitsverlies toe. Opslaan in een verliesvrij formaat, zoals PNG, voorkomt dit.",
+                    "oneFrameNote": "Dit bestand heeft meerdere frames of pagina's. Alleen het eerste wordt opgeslagen.",
+                    "oneFrameAck": "Het origineel toch vervangen en de andere frames of pagina's verliezen",
                     "reencodeAck": "Ik begrijp het en wil toch opnieuw coderen",
                     "undo": "Ongedaan maken",
                     "redo": "Opnieuw",
@@ -4549,7 +4552,8 @@
                     "cropRatioFree": "Vrij",
                     "cropRatioOriginal": "Origineel",
                     "rotateCcw90Short": "90° linksom",
-                    "rotateCw90Short": "90° rechtsom"
+                    "rotateCw90Short": "90° rechtsom",
+                    "webpLimit": "WebP met verlies ondersteunt maximaal 16.383 pixels per zijde. Kies Verliesvrij of wijzig de grootte van de afbeelding."
                 },
                 "toggleTransparencyBg": "Transparantieachtergrond (wisselen)"
             },

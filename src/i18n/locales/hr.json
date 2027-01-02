@@ -4528,6 +4528,7 @@
                     "saveAsCopy": "Spremi kopiju",
                     "saveReplace": "Zamijeni original",
                     "saveReplaceConfirm": "Ovo će prebrisati izvornu datoteku",
+                    "replaceFormatNote": "Original se može zamijeniti samo u vlastitom formatu. Spremite kopiju da biste koristili ovaj.",
                     "saveSaving": "Spremanje...",
                     "saveSaved": "Slika uspješno spremljena",
                     "saveFailed": "Spremanje slike nije uspjelo",
@@ -4538,7 +4539,9 @@
                     "formatLosslessNote": "Format bez gubitaka: pikseli se pohranjuju točno. Uređivanja s gubitkom iznad ipak mijenjaju sliku.",
                     "formatLossyNote": "Format s gubitkom: ponovno kodiranje odbacuje dio podataka slike, i uređivanja bez gubitaka.",
                     "reencodeWarnTitle": "Pretvorba iz formata s gubitkom u drugi s gubitkom",
-                    "reencodeWarnNote": "Pretvaranje jednog formata s gubitkom u drugi ponovno kodira sliku i dodaje drugu, trajnu generaciju gubitka kvalitete. Zadržavanje izvornog formata to izbjegava.",
+                    "reencodeWarnNote": "Pretvaranje jednog formata s gubitkom u drugi ponovno kodira sliku i dodaje drugu, trajnu generaciju gubitka kvalitete. Spremanje u format bez gubitaka, kao što je PNG, to izbjegava.",
+                    "oneFrameNote": "Ova datoteka ima više sličica ili stranica. Sprema se samo prva.",
+                    "oneFrameAck": "Svejedno zamijeni original i izgubi ostale sličice ili stranice",
                     "reencodeAck": "Razumijem i svejedno želim ponovno kodirati",
                     "undo": "Poništi",
                     "redo": "Ponovi",
@@ -4549,7 +4552,8 @@
                     "cropRatioFree": "Slobodno",
                     "cropRatioOriginal": "Izvorno",
                     "rotateCcw90Short": "90° ulijevo",
-                    "rotateCw90Short": "90° udesno"
+                    "rotateCw90Short": "90° udesno",
+                    "webpLimit": "WebP s gubitkom podržava do 16.383 piksela po stranici. Odaberite Bez gubitaka ili promijenite veličinu slike."
                 },
                 "toggleTransparencyBg": "Pozadina prozirnosti (kruži)"
             },

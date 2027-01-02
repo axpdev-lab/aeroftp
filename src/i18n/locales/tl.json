@@ -4528,6 +4528,7 @@
                     "saveAsCopy": "I-save ang kopya",
                     "saveReplace": "Palitan ang orihinal",
                     "saveReplaceConfirm": "Ito ay mag-o-overwrite sa orihinal na file",
+                    "replaceFormatNote": "Mapapalitan lamang ang orihinal sa sarili nitong format. Mag-save ng kopya para magamit ang format na ito.",
                     "saveSaving": "Sine-save...",
                     "saveSaved": "Matagumpay na na-save ang larawan",
                     "saveFailed": "Hindi ma-save ang larawan",
@@ -4538,7 +4539,9 @@
                     "formatLosslessNote": "Format na walang lugi: tumpak na naiimbak ang mga pixel. Binabago pa rin ng mga lossy na pag-edit sa itaas ang larawan.",
                     "formatLossyNote": "Format na may lugi: ang muling pag-encode ay nagtatapon ng ilang data ng larawan, kasama ang mga pag-edit na walang lugi.",
                     "reencodeWarnTitle": "Pag-convert mula lossy patungong lossy",
-                    "reencodeWarnNote": "Ang pag-convert ng isang lossy na format patungo sa iba ay muling nag-e-encode ng larawan at nagdaragdag ng pangalawa at permanenteng henerasyon ng pagkawala ng kalidad. Naiiwasan ito kung pananatilihin ang orihinal na format.",
+                    "reencodeWarnNote": "Ang pag-convert ng isang lossy na format patungo sa iba ay muling nag-e-encode ng larawan at nagdaragdag ng pangalawa at permanenteng henerasyon ng pagkawala ng kalidad. Naiiwasan ito kapag nag-save sa format na walang lugi, tulad ng PNG.",
+                    "oneFrameNote": "Ang file na ito ay may ilang frame o pahina. Ang una lamang ang sine-save.",
+                    "oneFrameAck": "Palitan pa rin ang orihinal at mawala ang ibang mga frame o pahina",
                     "reencodeAck": "Naiintindihan ko at gusto ko pa ring i-encode muli",
                     "undo": "I-undo",
                     "redo": "I-redo",
@@ -4549,7 +4552,8 @@
                     "cropRatioFree": "Malaya",
                     "cropRatioOriginal": "Orihinal",
                     "rotateCcw90Short": "90° pakaliwa",
-                    "rotateCw90Short": "90° pakanan"
+                    "rotateCw90Short": "90° pakanan",
+                    "webpLimit": "Ang lossy WebP ay sumusuporta hanggang 16,383 pixel bawat gilid. Piliin ang Walang lugi o baguhin ang laki ng imahe."
                 },
                 "toggleTransparencyBg": "Background ng transparency (i-cycle)"
             },

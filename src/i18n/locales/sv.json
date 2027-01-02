@@ -4528,6 +4528,7 @@
                     "saveAsCopy": "Spara kopia",
                     "saveReplace": "Ersätt original",
                     "saveReplaceConfirm": "Detta kommer att skriva över originalfilen",
+                    "replaceFormatNote": "Originalet kan bara ersättas i sitt eget format. Spara en kopia för att använda det här.",
                     "saveSaving": "Sparar...",
                     "saveSaved": "Bilden har sparats",
                     "saveFailed": "Det gick inte att spara bilden",
@@ -4538,7 +4539,9 @@
                     "formatLosslessNote": "Förlustfritt format: pixlar lagras exakt. Förlustbehäftade redigeringar ovan ändrar ändå bilden.",
                     "formatLossyNote": "Förlustbehäftat format: omkodning kastar bort en del bilddata, även förlustfria redigeringar.",
                     "reencodeWarnTitle": "Konvertering från förstörande till förstörande format",
-                    "reencodeWarnNote": "Att konvertera ett förstörande format till ett annat omkodar bilden och lägger till ännu en permanent generation av kvalitetsförlust. Att behålla originalformatet undviker det.",
+                    "reencodeWarnNote": "Att konvertera ett förstörande format till ett annat omkodar bilden och lägger till ännu en permanent generation av kvalitetsförlust. Att spara i ett förlustfritt format, som PNG, undviker det.",
+                    "oneFrameNote": "Den här filen har flera bildrutor eller sidor. Bara den första sparas.",
+                    "oneFrameAck": "Ersätt originalet ändå och förlora de andra bildrutorna eller sidorna",
                     "reencodeAck": "Jag förstår och vill omkoda ändå",
                     "undo": "Ångra",
                     "redo": "Gör om",
@@ -4549,7 +4552,8 @@
                     "cropRatioFree": "Fri",
                     "cropRatioOriginal": "Original",
                     "rotateCcw90Short": "90° moturs",
-                    "rotateCw90Short": "90° medurs"
+                    "rotateCw90Short": "90° medurs",
+                    "webpLimit": "WebP med förlust stöder upp till 16 383 pixlar per sida. Välj Förlustfri eller ändra bildens storlek."
                 },
                 "toggleTransparencyBg": "Genomskinlighetsbakgrund (växla)"
             },

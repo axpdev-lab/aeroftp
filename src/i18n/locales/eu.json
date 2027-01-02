@@ -4528,6 +4528,7 @@
                     "saveAsCopy": "Kopia gorde",
                     "saveReplace": "Jatorrizkoa ordezkatu",
                     "saveReplaceConfirm": "Honek jatorrizko fitxategia gainidatziko du",
+                    "replaceFormatNote": "Jatorrizkoa bere formatuan bakarrik ordezka daiteke. Gorde kopia bat hau erabiltzeko.",
                     "saveSaving": "Gordetzen...",
                     "saveSaved": "Irudia ondo gorde da",
                     "saveFailed": "Ezin izan da irudia gorde",
@@ -4538,7 +4539,9 @@
                     "formatLosslessNote": "Galerarik gabeko formatua: pixelak zehazki gordetzen dira. Goiko galera-edizioek irudia aldatzen dute hala ere.",
                     "formatLossyNote": "Galeradun formatua: berriro kodetzean irudiaren datu batzuk galtzen dira, baita galerarik gabeko edizioak ere.",
                     "reencodeWarnTitle": "Galeradun formatutik galeradunerako bihurketa",
-                    "reencodeWarnNote": "Galeradun formatu bat beste batera bihurtzeak irudia berriro kodetzen du eta kalitate-galeraren bigarren belaunaldi iraunkorra gehitzen dio. Jatorrizko formatua mantentzeak saihesten du.",
+                    "reencodeWarnNote": "Galeradun formatu bat beste batera bihurtzeak irudia berriro kodetzen du eta kalitate-galeraren bigarren belaunaldi iraunkorra gehitzen dio. Galerarik gabeko formatu batean gordetzeak, PNG adibidez, saihesten du.",
+                    "oneFrameNote": "Fitxategi honek hainbat fotograma edo orri ditu. Lehenengoa bakarrik gordetzen da.",
+                    "oneFrameAck": "Ordezkatu jatorrizkoa hala ere eta galdu gainerako fotogramak edo orriak",
                     "reencodeAck": "Ulertzen dut eta hala ere berriro kodetu nahi dut",
                     "undo": "Desegin",
                     "redo": "Berregin",
@@ -4549,7 +4552,8 @@
                     "cropRatioFree": "Librea",
                     "cropRatioOriginal": "Jatorrizkoa",
                     "rotateCcw90Short": "90° erlojuaren aurka",
-                    "rotateCw90Short": "90° erlojuaren norabidean"
+                    "rotateCw90Short": "90° erlojuaren norabidean",
+                    "webpLimit": "Galerarekin WebP-k alde bakoitzean gehienez 16.383 pixel onartzen ditu. Aukeratu Galerarik gabe edo aldatu irudiaren tamaina."
                 },
                 "toggleTransparencyBg": "Gardentasun atzeko planoa (txandakatu)"
             },

@@ -4528,6 +4528,7 @@
                     "saveAsCopy": "Desar còpia",
                     "saveReplace": "Substituir original",
                     "saveReplaceConfirm": "Això sobreescriurà el fitxer original",
+                    "replaceFormatNote": "L'original només es pot substituir en el seu propi format. Desa una còpia per utilitzar aquest.",
                     "saveSaving": "Desant...",
                     "saveSaved": "Imatge desada correctament",
                     "saveFailed": "Error en desar la imatge",
@@ -4538,7 +4539,9 @@
                     "formatLosslessNote": "Format sense pèrdua: els píxels s'emmagatzemen exactament. Les edicions amb pèrdua de dalt canvien la imatge igualment.",
                     "formatLossyNote": "Format amb pèrdua: la recodificació descarta algunes dades de la imatge, incloses les edicions sense pèrdua.",
                     "reencodeWarnTitle": "Conversió amb pèrdua a amb pèrdua",
-                    "reencodeWarnNote": "Convertir un format amb pèrdua a un altre torna a codificar la imatge i afegeix una segona generació permanent de pèrdua. Mantenir el format original ho evita.",
+                    "reencodeWarnNote": "Convertir un format amb pèrdua a un altre torna a codificar la imatge i afegeix una segona generació permanent de pèrdua. Desar en un format sense pèrdua, com ara PNG, ho evita.",
+                    "oneFrameNote": "Aquest fitxer té diversos fotogrames o pàgines. Només es desa el primer.",
+                    "oneFrameAck": "Substitueix l'original igualment i perd els altres fotogrames o pàgines",
                     "reencodeAck": "Ho entenc i vull tornar a codificar igualment",
                     "undo": "Desfés",
                     "redo": "Refés",
@@ -4549,7 +4552,8 @@
                     "cropRatioFree": "Lliure",
                     "cropRatioOriginal": "Original",
                     "rotateCcw90Short": "90° antihorari",
-                    "rotateCw90Short": "90° horari"
+                    "rotateCw90Short": "90° horari",
+                    "webpLimit": "WebP amb pèrdua admet fins a 16.383 píxels per costat. Tria Sense pèrdua o redimensiona la imatge."
                 },
                 "toggleTransparencyBg": "Fons de transparència (alterna)"
             },
