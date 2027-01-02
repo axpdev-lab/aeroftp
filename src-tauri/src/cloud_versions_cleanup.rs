@@ -21,7 +21,6 @@ use crate::sync_versioning::{CleanupStats, SavedCopy, SyncVersioning, Versioning
 use chrono::{DateTime, SubsecRound, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
@@ -642,6 +641,7 @@ mod tests {
     use crate::cloud_pairs::with_cloud_pairs_mut;
     use crate::cloud_service::baseline_tests::with_isolated_index;
     use chrono::TimeDelta;
+    use std::cell::Cell;
 
     /// A sync folder whose versions older than 30 days are to be deleted.
     fn setup() -> (tempfile::TempDir, CloudConfig) {

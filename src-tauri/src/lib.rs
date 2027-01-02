@@ -31209,7 +31209,7 @@ fn with_saved_profiles(saved: fn() -> Vec<SavedCloudConfig>) -> Vec<SavedCloudCo
                 .moved(&unresolved, &cloud_scan_schedule::pair_key(config));
         }
     }
-    configs
+    pairs
 }
 
 /// The pairs that are on, or the main configuration without any, as they are
