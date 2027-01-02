@@ -28,6 +28,8 @@ describe('S3 Advanced endpoint shows the destination it connects to while blank'
     it('binds the input and the reset link to the connect rule, with the connection server', () => {
         expect(code).toContain('const s3EndpointShown = s3ShownEndpoint(providerConfig, options, server);');
         expect(code).toContain('value={s3EndpointShown}');
+        // The consent box judges the same destination, not the field as typed.
+        expect(code).toContain("asksCleartextConsent({ protocol, providerId: selectedProviderId ?? undefined, server: server ?? '', port, options })");
         expect(code).toContain('const s3EndpointPort = s3ConnectionPort(s3EndpointShown, port);');
         expect(code).toContain('params={{ port: s3EndpointPort, options: { ...options, endpoint: s3EndpointShown } }}');
         expect(code).toContain('onReset={(def) => onEndpointReset({ ...options, endpoint: def.server }, def.port ?? 443)}');

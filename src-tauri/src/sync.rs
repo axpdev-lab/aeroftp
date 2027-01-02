@@ -7879,7 +7879,7 @@ pub fn classify_sync_error(raw: &str, file_path: Option<&str>) -> SyncErrorInfo 
         };
     }
     // The address needs the user's consent: the same connect is refused again.
-    if crate::providers::swift::is_cleartext_sign_in_refusal(raw) {
+    if crate::cleartext_consent::is_cleartext_refusal(raw) {
         return SyncErrorInfo {
             kind: SyncErrorKind::Auth,
             message: raw.to_string(),

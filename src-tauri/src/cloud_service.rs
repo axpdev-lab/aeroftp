@@ -8685,7 +8685,7 @@ impl PairCycleError {
     /// False for a failure only the user can end: the server's address waits
     /// for their consent, and trying again is the same refusal.
     pub(crate) fn worth_retrying(&self) -> bool {
-        !crate::providers::swift::is_cleartext_sign_in_refusal(&self.message)
+        !crate::cleartext_consent::is_cleartext_refusal(&self.message)
     }
 }
 

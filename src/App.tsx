@@ -9348,7 +9348,7 @@ const App: React.FC = () => {
   };
 
   /**
-   * Asks before a connect that would send the password over plain HTTP to
+   * Asks before a connect that would send the sign-in over plain HTTP to
    * another machine, and keeps the answer on the saved profile. Resolves with
    * the parameters to connect with, or null when the user declined.
    */
@@ -11966,11 +11966,12 @@ const App: React.FC = () => {
           }
           const consentedParams = await acceptCleartextSignIn({
             protocol, providerId: cloudServer.providerId, savedServerId: cloudServer.id,
-            server: providerParams.server, username: '', password: '', options: cloudServer.options,
+            server: providerParams.server, port: providerParams.port, username: '', password: '', options: cloudServer.options,
           });
           if (!consentedParams) throw new Error(CONNECT_CANCELLED_MARKER);
           if (!ownsPhase()) throw new Error(AEROCLOUD_OPEN_SUPERSEDED);
           providerParams.allow_cleartext_auth = loadedOptionOn(consentedParams.options, 'allowCleartextAuth');
+          providerParams.allow_cleartext_endpoint = loadedOptionOn(consentedParams.options, 'allowCleartextEndpoint');
           await endCurrentConnection();
           if (!ownsPhase()) throw new Error(AEROCLOUD_OPEN_SUPERSEDED);
           await runConnect('provider_connect', providerParams);

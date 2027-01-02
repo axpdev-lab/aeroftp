@@ -11,9 +11,10 @@
 import { connectionProtocol } from '../providers/connectionManifest';
 import { endpointNeedsCleartextConsent } from '../providers/registry';
 import type { ConnectionParams, ProviderOptions, ServerProfile } from '../types';
-import { loadedOptionOn } from './profileSecurity';
+import { s3ConnectUrl } from './legacyStartFolder';
+import { loadedOptionOn, optionsWithout } from './profileSecurity';
 
-type ConsentKey = 'allowCleartextAuth';
+type ConsentKey = 'allowCleartextAuth' | 'allowCleartextEndpoint';
 type Target = Pick<ConnectionParams, 'protocol' | 'providerId' | 'server' | 'port' | 'options'>;
 
 interface ConsentRule {
@@ -31,6 +32,8 @@ const swiftAddress = ({ server = '', options }: Target): string => {
 const RULES: Record<string, ConsentRule> = {
     // The sign-in address carries its own port: the port field is not read.
     swift: { key: 'allowCleartextAuth', address: swiftAddress },
+    // The URL the connection dials, with its port and the scheme it resolves.
+    s3: { key: 'allowCleartextEndpoint', address: (target) => s3ConnectUrl(target) ?? 'https://s3.amazonaws.com' },
 };
 
 const ruleFor = (target: Target): ConsentRule | undefined => {
@@ -54,7 +57,8 @@ const hasConsent = (target: Target, key: ConsentKey): boolean => loadedOptionOn(
 
 const withConsent = <T extends Target>(target: T, key: ConsentKey, on: boolean): T => {
     if (hasConsent(target, key) === on) return target;
-    return { ...target, options: { ...target.options, [key]: on ? true : undefined } as ProviderOptions };
+    // Every spelling goes, or one the loader also reads would outlive the answer.
+    return { ...target, options: { ...optionsWithout(target.options, key), ...(on ? { [key]: true } : {}) } as ProviderOptions };
 };
 
 /**
@@ -83,7 +87,7 @@ export const followCleartextConsent = <T extends Target>(
     return { params: withConsent(next, rule.key, after !== undefined && after === held), granted: held };
 };
 
-/** Whether `target` signs in over plain HTTP to another machine: the form then shows the consent. */
+/** Whether `target` connects over plain HTTP to another machine: the form then shows the consent. */
 export const asksCleartextConsent = (target: Target): boolean => {
     const rule = ruleFor(target);
     return !!rule && endpointNeedsCleartextConsent(rule.address(target));
@@ -111,8 +115,15 @@ export const profileWithCleartextConsent = (profile: ServerProfile, host: string
 
 /**
  * The host a connect was refused for want of this consent, read from the
- * refusal `swift.rs` writes, or undefined for any other error.
- * Twin: `is_cleartext_sign_in_refusal`.
+ * refusal `swift.rs` or `s3.rs` writes, or undefined for any other error.
+ * Twin: `is_cleartext_refusal`.
  */
 export const refusedCleartextHost = (error: string): string | undefined =>
-    /^(?:[A-Za-z0-9 ]+: )*The Swift sign-in address (\S+) uses plain HTTP[^]*allowCleartextAuth/.exec(error.trim())?.[1];
+    /^(?:[A-Za-z0-9 ]+: )*The (?:Swift sign-in address|S3 endpoint) (\S+) uses plain HTTP[^]*allowCleartext(?:Auth|Endpoint)/.exec(error.trim())?.[1];
+
+/** The errors a failed "Sync now" joins in one text, without the folder it writes before the one of a pair (`sync_now` in Rust). */
+export const manualSyncErrors = (message: string, folders: string[]): string[] =>
+    message.replace(/^Sync failed: /, '').split('; ').map((error) => {
+        const folder = folders.find(name => error.startsWith(`${name}: `));
+        return folder === undefined ? error : error.slice(folder.length + 2);
+    });

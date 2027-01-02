@@ -20,7 +20,7 @@ export function CleartextSignInNotice({ errors, targets, onAccepted }: {
     errors: string[];
     /** The profiles AeroCloud syncs with, as its configuration names them. */
     targets: { profile: string; profileId?: string | null }[];
-    onAccepted: () => void;
+    onAccepted: (host: string) => void;
 }) {
     const t = useTranslation();
     const [saving, setSaving] = useState(false);
@@ -38,7 +38,7 @@ export function CleartextSignInNotice({ errors, targets, onAccepted }: {
             for (const profile of asked) {
                 await mergeSavedServerProfile(profile.id, current => profileWithCleartextConsent(current, host));
             }
-            onAccepted();
+            onAccepted(host);
         } catch (error) {
             setFailure(String(error));
         } finally {

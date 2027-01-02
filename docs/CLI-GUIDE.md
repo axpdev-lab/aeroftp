@@ -2209,7 +2209,7 @@ Headless equivalent of the GUI **MyServersPanel** confirmDelete action and of th
 
 Without `--yes` and with stdin attached to a TTY, the command prompts for `y/N` on stderr. **In non-TTY contexts** (CI, pipes, daemons) the absence of `--yes` is a hard error (exit 5) so a script never silently consumes stdin. Exit codes: 0 success or user cancellation, 2 selector not found, 5 vault read/write failure or missing `--yes` in a non-TTY shell.
 
-### profile-accept-cleartext - Accept a Plain HTTP Sign-in
+### profile-accept-cleartext - Accept a Plain HTTP Connection
 
 ```bash
 # Interactive: names the server and prompts for y/N on stderr
@@ -2222,9 +2222,9 @@ aeroftp-cli profile-accept-cleartext "Lab Swift" --yes
 aeroftp-cli profile-accept-cleartext "Lab Swift" --revoke
 ```
 
-A Swift profile whose sign-in address is `http://` on another machine sends its password, access token and files unencrypted. AeroFTP refuses that connection before it sends anything, until you accept it for that server: here, or with the checkbox in the connection form. An address on this machine (`localhost`, `127.0.0.1`) needs no consent.
+A Swift profile whose sign-in address is `http://` on another machine sends its password, access token and files unencrypted. An S3 profile whose endpoint is `http://` on another machine sends its signed credentials and files unencrypted. AeroFTP refuses that connection before it sends anything, until you accept it for that server: here, or with the checkbox in the connection form. An address on this machine (`localhost`, `127.0.0.1`) needs no consent.
 
-The answer is saved on the profile as `allowCleartextAuth` and belongs to the scheme, host and port it was given for: another path keeps it, another server drops it. `allowCleartextStorage`, which accepts a cleartext storage address after an HTTPS sign-in, does not cover the password. For a new profile, `profile-add --options-json '{"allowCleartextAuth":true}'` accepts it in the same step. With `--json` the result has `host`, `accepted` and `changed`.
+The answer is saved on the profile as `allowCleartextAuth` (Swift) or `allowCleartextEndpoint` (S3) and belongs to the scheme, host and port it was given for: another path keeps it, another server drops it. `allowCleartextStorage`, which accepts a cleartext storage address after an HTTPS sign-in, does not cover the password. For a new profile, `profile-add --options-json '{"allowCleartextAuth":true}'` accepts it in the same step. With `--json` the result has `host`, `accepted` and `changed`.
 
 Exit codes: 0 success or user cancellation, 2 selector not found, 5 nothing to accept (the address is not plain HTTP to another machine), vault read/write failure, or missing `--yes` in a non-TTY shell.
 

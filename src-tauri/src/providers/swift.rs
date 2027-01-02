@@ -75,16 +75,7 @@ pub struct SwiftConfig {
 pub const CLEARTEXT_AUTH_OPTION: &str = "allowCleartextAuth";
 
 /// How the refusal of an unaccepted plain-HTTP sign-in begins.
-const CLEARTEXT_SIGN_IN_REFUSAL: &str = "The Swift sign-in address ";
-
-/// Whether an error text is that refusal, alone or behind wrappers. It is
-/// final: the same connect is refused until the profile accepts the address.
-/// Twin: `isCleartextSignInRefusal` in `src/utils/cleartextConsent.ts`.
-pub fn is_cleartext_sign_in_refusal(raw: &str) -> bool {
-    raw.find(CLEARTEXT_SIGN_IN_REFUSAL).is_some_and(|at| {
-        super::types::is_wrappers_only(&raw[..at]) && raw[at..].contains(CLEARTEXT_AUTH_OPTION)
-    })
-}
+pub(crate) const CLEARTEXT_SIGN_IN_REFUSAL: &str = "The Swift sign-in address ";
 
 /// Presets whose object store genuinely offers no HTTPS, verified against the
 /// live service rather than assumed. Keep this list to deployments someone has
@@ -4741,6 +4732,7 @@ mod tests {
     /// cleartext storage is not accepting a password in clear.
     #[tokio::test]
     async fn an_http_sign_in_without_consent_sends_nothing() {
+        use crate::cleartext_consent::is_cleartext_refusal;
         for storage in [false, true] {
             let (outcome, requests) = sign_in_over_http(false, storage).await;
             assert_eq!(requests, 0, "storage consent: {storage}");
@@ -4769,9 +4761,9 @@ mod tests {
                 "failed to connect provider: {}",
                 ProviderError::InvalidConfig(message)
             );
-            assert!(is_cleartext_sign_in_refusal(&reported), "{reported}");
+            assert!(is_cleartext_refusal(&reported), "{reported}");
             assert!(!crate::sync::classify_sync_error(&reported, None).retryable);
-            assert!(!is_cleartext_sign_in_refusal(&format!(
+            assert!(!is_cleartext_refusal(&format!(
                 "failed to read \"/{reported}\""
             )));
         }

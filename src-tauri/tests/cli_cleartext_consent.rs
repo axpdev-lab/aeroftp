@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
-//! A saved Swift profile whose sign-in address is `http://` is refused until a
+//! A saved Swift or S3 profile whose address is `http://` is refused until a
 //! person accepts it, and the CLI alone can take that answer. Nothing leaves
 //! this machine: the address is under `.invalid`, which no resolver answers.
 
@@ -37,7 +37,7 @@ fn json(out: &Output) -> Value {
 
 /// A profile as one saved before the consent existed: nothing about it says
 /// the sign-in is accepted.
-fn add_swift(root: &Path, name: &str, host: &str) {
+fn add(root: &Path, protocol: &str, name: &str, host: &str) {
     let out = cli(
         root,
         &[
@@ -46,13 +46,15 @@ fn add_swift(root: &Path, name: &str, host: &str) {
             "--name",
             name,
             "--protocol",
-            "swift",
+            protocol,
             "--host",
             host,
             "--username",
             "user",
             "--credential-json",
             r#"{"password":"synthetic"}"#,
+            "--options-json",
+            r#"{"bucket":"b"}"#,
         ],
     );
     json(&out);
@@ -60,14 +62,28 @@ fn add_swift(root: &Path, name: &str, host: &str) {
 
 fn refused_for_consent(out: &Output) -> bool {
     let text = describe(out);
-    text.contains("The Swift sign-in address") && text.contains("profile-accept-cleartext")
+    (text.contains("The Swift sign-in address") || text.contains("The S3 endpoint"))
+        && text.contains("profile-accept-cleartext")
 }
 
 #[test]
 fn a_saved_profile_connects_over_http_only_while_it_is_accepted() {
+    for (protocol, address, host) in [
+        (
+            "swift",
+            "http://keystone.invalid:5000/v2.0",
+            "keystone.invalid:5000",
+        ),
+        ("s3", "http://minio.invalid:9000", "minio.invalid:9000"),
+    ] {
+        connects_only_while_accepted(protocol, address, host);
+    }
+}
+
+fn connects_only_while_accepted(protocol: &str, address: &str, host: &str) {
     let root = isolated_cli::root();
     let root = root.path();
-    add_swift(root, "Lab", "http://keystone.invalid:5000/v2.0");
+    add(root, protocol, "Lab", address);
     let connect = || cli(root, &["ls", "--profile", "Lab", "/"]);
 
     let refused = connect();
@@ -86,7 +102,7 @@ fn a_saved_profile_connects_over_http_only_while_it_is_accepted() {
 
     let accept = ["--json", "profile-accept-cleartext", "Lab", "--yes"];
     let accepted = json(&cli(root, &accept));
-    assert_eq!(accepted["host"], "keystone.invalid:5000");
+    assert_eq!(accepted["host"], host);
     assert_eq!(accepted["accepted"], true);
     assert_eq!(accepted["changed"], true);
     assert_eq!(json(&cli(root, &accept))["changed"], false);
@@ -108,7 +124,7 @@ fn a_saved_profile_connects_over_http_only_while_it_is_accepted() {
 fn there_is_nothing_to_accept_on_an_https_profile() {
     let root = isolated_cli::root();
     let root = root.path();
-    add_swift(root, "Safe", "https://keystone.invalid/v3");
+    add(root, "swift", "Safe", "https://keystone.invalid/v3");
     let out = cli(root, &["profile-accept-cleartext", "Safe", "--yes"]);
     assert_eq!(out.status.code(), Some(5), "{}", describe(&out));
     let out = cli(root, &["profile-accept-cleartext", "Absent", "--yes"]);

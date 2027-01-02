@@ -510,8 +510,8 @@ pub fn make_profile_safe(profile: &mut Value, keep: &[String]) -> Vec<String> {
 
 /// The relaxations of `incoming` that `existing` does not already carry with
 /// the same value: an overwrite that keeps a setting the user already has
-/// imports nothing new (Greptile on #1506 Requested 198). A consent to a
-/// plain-HTTP sign-in was given for one server: for another one it is new.
+/// imports nothing new (Greptile on #1506 Requested 198). A consent to
+/// connect over plain HTTP was given for one server: for another one it is new.
 pub fn new_relaxations(
     incoming: Vec<Relaxation>,
     profile: &Value,
@@ -523,8 +523,7 @@ pub fn new_relaxations(
         .into_iter()
         .filter(|relaxation| {
             !already.contains(relaxation)
-                || (relaxation.key == crate::providers::swift::CLEARTEXT_AUTH_OPTION
-                    && !same_server)
+                || (!same_server && crate::cleartext_consent::is_consent_option(&relaxation.key))
         })
         .collect()
 }
@@ -897,6 +896,19 @@ mod tests {
         assert_eq!(fresh("http://k.lan:5000/v3"), 0);
         assert_eq!(fresh("http://k.lan:5001/v2.0"), 1);
         assert_eq!(fresh("http://other.lan:5000/v2.0"), 1);
+
+        let s3 = |endpoint: &str| {
+            json!({"host": "", "protocol": "s3",
+                "options": {"endpoint": endpoint, "allowCleartextEndpoint": true}})
+        };
+        let existing = s3("http://minio.lan:9000");
+        let fresh = |endpoint: &str| {
+            let profile = s3(endpoint);
+            new_relaxations(security_relaxations(&profile), &profile, &existing).len()
+        };
+        assert_eq!(fresh("http://minio.lan:9000/base"), 0);
+        assert_eq!(fresh("http://minio.lan:9001"), 1);
+        assert_eq!(fresh("http://other.lan:9000"), 1);
     }
 
     #[test]

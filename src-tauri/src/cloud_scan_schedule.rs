@@ -1663,6 +1663,11 @@ mod tests {
                 false,
             ),
             (
+                "failed to connect provider: Connection failed: The S3 endpoint minio.lan:9000 \
+                 uses plain HTTP: accept it with allowCleartextEndpoint on the profile",
+                false,
+            ),
+            (
                 "failed to connect provider: Connection failed: timed out",
                 true,
             ),

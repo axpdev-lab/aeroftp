@@ -397,7 +397,7 @@
         "name": "pget"
       },
       {
-        "about": "Accept that a saved profile signs in over plain HTTP",
+        "about": "Accept that a saved profile connects over plain HTTP",
         "name": "profile-accept-cleartext"
       },
       {

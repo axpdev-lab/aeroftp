@@ -3861,11 +3861,11 @@ enum Commands {
         #[arg(long, value_name = "PATH")]
         credential_json_file: Option<String>,
     },
-    /// Accept that a saved profile signs in over plain HTTP
+    /// Accept that a saved profile connects over plain HTTP
     ///
-    /// A Swift profile whose sign-in address is `http://` on another machine
-    /// sends its password, access token and files unencrypted, so it does not
-    /// connect until you accept that for its server. The answer is saved on
+    /// A Swift sign-in address or an S3 endpoint on `http://` to another
+    /// machine sends the sign-in details and every file unencrypted, so the
+    /// profile does not connect until you accept that for its server. The answer is saved on
     /// the profile, as the connection form does, and is dropped when the
     /// profile is given another server. Asks on the terminal; without one,
     /// `--yes` is required.
@@ -32176,7 +32176,7 @@ fn cmd_profile_set_password(
 }
 
 /// `aeroftp profile-accept-cleartext <SELECTOR> [--revoke] [--yes]`: the
-/// connection form's consent to a plain-HTTP sign-in, for a saved profile.
+/// connection form's consent to connect over plain HTTP, for a saved profile.
 /// The answer is a person's: no MCP or AeroAgent tool gives it.
 fn cmd_profile_accept_cleartext(
     cli: &Cli,
@@ -32219,7 +32219,7 @@ fn cmd_profile_accept_cleartext(
         let Some(server) = &server else {
             return fail(
                 &format!(
-                    "'{}' does not sign in over plain HTTP to another machine: there is nothing to accept",
+                    "'{}' does not connect over plain HTTP to another machine: there is nothing to accept",
                     name
                 ),
                 5,
@@ -32234,7 +32234,7 @@ fn cmd_profile_accept_cleartext(
                 );
             }
             eprint!(
-                "'{}' signs in to {} over plain HTTP: its password, access token and files cross the network unencrypted. Accept this for {}? [y/N] ",
+                "'{}' connects to {} over plain HTTP: its sign-in details and every file cross the network unencrypted. Accept this for {}? [y/N] ",
                 name, server.host, server.host
             );
             std::io::stderr().flush().ok();
@@ -32291,8 +32291,8 @@ fn cmd_profile_accept_cleartext(
             "changed": changed,
         })),
         OutputFormat::Text => match (revoke, host) {
-            (false, Some(host)) => println!("'{}' may sign in to {} over plain HTTP.", name, host),
-            _ if changed => println!("'{}' no longer accepts a plain HTTP sign-in.", name),
+            (false, Some(host)) => println!("'{}' may connect to {} over plain HTTP.", name, host),
+            _ if changed => println!("'{}' no longer accepts plain HTTP.", name),
             _ => println!("'{}' had no such consent: nothing changed.", name),
         },
     }

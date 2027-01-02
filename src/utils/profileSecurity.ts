@@ -173,6 +173,14 @@ export const canonicalOptionsForEdit = (options: object | null | undefined, prot
     return normalized;
 };
 
+/** `options` without a guarded option, under every spelling the loader reads. */
+export const optionsWithout = (options: object | null | undefined, key: string): Record<string, unknown> => {
+    const rest = { ...(options ?? {}) } as Record<string, unknown>;
+    const rule = rules.find(r => r.key === key);
+    for (const spelling of rule ? spellings(rule) : [key]) delete rest[spelling];
+    return rest;
+};
+
 /** An off-by-default switch, read as the providers read it: on only for `true`. */
 export const loadedOptionOn = (options: object | null | undefined, key: string): boolean => {
     const value = loadedOption(options, key);

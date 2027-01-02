@@ -25,7 +25,7 @@ import { VersionBrowser } from './Sync/VersionBrowser';
 import { CloudPairsEditor } from './CloudPairsEditor';
 import type { CloudPathPair } from '../types';
 import { CleartextSignInNotice } from './CleartextSignInNotice';
-import { refusedCleartextHost } from '../utils/cleartextConsent';
+import { manualSyncErrors, refusedCleartextHost } from '../utils/cleartextConsent';
 import { CloudReviewNotice, type CloudSkippedEntry } from './CloudReviewNotice';
 import { ConfirmOverlay } from './common/ConfirmOverlay';
 import { MODAL_Z } from '../utils/modalLayers';
@@ -1311,9 +1311,13 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
                     </div>
                 )}
                 <CleartextSignInNotice
-                    errors={status.type === 'error' ? [...cycleErrors, status.message ?? ''] : cycleErrors}
+                    errors={status.type === 'error' ? [...cycleErrors, ...manualSyncErrors(status.message ?? '', (pairsOn ?? []).map(pair => pair.local))] : cycleErrors}
                     targets={hasCloudPairs && pairsOn ? pairsOn : config ? [{ profile: config.server_profile, profileId: config.server_profile_id }] : []}
-                    onAccepted={() => { void handleSyncNow(); }}
+                    onAccepted={(host) => {
+                        // The refusal is answered: one that still stands is told again by this sync.
+                        setWorkerErrors(previous => previous.filter(error => refusedCleartextHost(error) !== host));
+                        void handleSyncNow();
+                    }}
                 />
                 <CloudReviewNotice entries={reviewFiles} errors={cycleErrors.filter(error => !refusedCleartextHost(error))} />
                 <CloudDashboard

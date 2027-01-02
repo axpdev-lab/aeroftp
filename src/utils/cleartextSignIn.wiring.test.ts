@@ -102,6 +102,17 @@ it('asks nothing of a connection that sends no password in clear', async () => {
     expect(dialog).toBeNull();
 });
 
+it('asks an S3 profile the same way, and keeps the answer under its own option', async () => {
+    const minio = { ...saved, protocol: 's3', host: '', port: 9000, options: { bucket: 'b', endpoint: 'http://minio.lan' } } as ServerProfile;
+    stored = minio;
+    const pending = accept({ ...params(), protocol: 's3', server: '', port: 9000, options: { ...minio.options } });
+    expect(dialog?.message).toContain('minio.lan:9000');
+    dialog!.onConfirm();
+    const answered = { bucket: 'b', endpoint: 'http://minio.lan', allowCleartextEndpoint: true };
+    expect((await pending)?.options).toEqual(answered);
+    expect(stored.options).toEqual(answered);
+});
+
 it('a Quick Connect with no saved profile writes none', async () => {
     const pending = accept({ ...params(), savedServerId: undefined });
     dialog!.onConfirm();

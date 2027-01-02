@@ -121,6 +121,21 @@ describe('AeroCloud Update settings and cycle reporting', () => {
         await React.act(async () => accept.click());
         expect(mocks.saved).toEqual([{ ...saved('a', 'renamed', 'http://keystone.lan:5000/v2.0'), options: { allowCleartextAuth: true } }]);
         expect(mocks.invoke.mock.calls.some(([command]) => command === 'trigger_cloud_sync')).toBe(true);
+        // Answered: gone at once, not when the next cycle ends. The other error stays.
+        expect(host.textContent).not.toContain('connection.cleartextAuthConfirm');
+        expect(host.textContent).toContain('other.txt: refused');
+    });
+    it('takes the same answer for an S3 endpoint, under the option of S3', async () => {
+        const profile = { id: 's', name: 'minio', host: '', protocol: 's3', port: 9000, username: 'u', options: { endpoint: 'http://minio.lan' } };
+        mocks.profiles = async () => [profile];
+        await mount([{ id: 'p', enabled: true, server_profile: 'minio', server_profile_id: 's', local_path: '/local', remote_path: '/remote' }]);
+        await React.act(async () => mocks.listeners.get('cloud_sync_complete')!({ payload: {
+            errors: ['failed to connect provider: Connection failed: The S3 endpoint minio.lan:9000 uses plain HTTP. Use https://, or accept it (allowCleartextEndpoint).'],
+            uploaded: 0, downloaded: 0, skipped: 0, deleted: 0, conflicts: 0, skipped_details: [],
+        } }));
+        const accept = [...host.querySelectorAll('button')].find(button => button.textContent === 'connection.cleartextAuthAccept')!;
+        await React.act(async () => accept.click());
+        expect(mocks.saved).toEqual([{ ...profile, options: { endpoint: 'http://minio.lan', allowCleartextEndpoint: true } }]);
     });
     it('shows nothing of a cycle of the account that left the window', async () => {
         await mount([], vi.fn(), () => true, 2);

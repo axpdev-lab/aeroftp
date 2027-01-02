@@ -3,7 +3,7 @@
 
 import { describe, expect, it } from 'vitest';
 import type { ConnectionParams, ServerProfile } from '../types';
-import { addressOrigin, asksCleartextConsent, followCleartextConsent, profileWithCleartextConsent,
+import { addressOrigin, asksCleartextConsent, followCleartextConsent, manualSyncErrors, profileWithCleartextConsent,
     refusedCleartextHost, unansweredCleartextHost, withCleartextConsent } from './cleartextConsent';
 
 const swift = (server: string, consent?: boolean): ConnectionParams => ({
@@ -73,6 +73,80 @@ describe('the consent belongs to the server it was given for', () => {
         const webdav: ConnectionParams = { protocol: 'webdav', server: 'http://a.lan', username: '', password: '', options: { bucket: 'x' } };
         const next = { ...webdav, server: 'http://b.lan' };
         expect(followCleartextConsent(webdav, next, undefined).params).toBe(next);
+    });
+});
+
+describe('the S3 consent belongs to the endpoint it was given for', () => {
+    const s3 = (options: ConnectionParams['options'], port?: number, server = ''): ConnectionParams =>
+        ({ protocol: 's3', server, port, username: 'AKIA', password: 'p', options });
+    const accepted = s3({ bucket: 'b', endpoint: 'http://minio.lan:9000/base', allowCleartextEndpoint: true });
+    const flag = (params: ConnectionParams) => params.options?.allowCleartextEndpoint === true;
+    const edited = (start: ConnectionParams, endpoints: string[]): boolean[] => {
+        let params = start;
+        let granted: string | undefined;
+        return endpoints.map((endpoint) => {
+            ({ params, granted } = followCleartextConsent(params, { ...params, options: { ...params.options, endpoint } }, granted));
+            return flag(params);
+        });
+    };
+
+    it.each([
+        ['another host', 'http://other.lan:9000', false],
+        ['another port', 'http://minio.lan:9001', false],
+        ['https', 'https://minio.lan:9000', false],
+        ['no endpoint', '', false],
+        ['another path', 'http://minio.lan:9000/other', true],
+        // The connection reads a bare host on this port as plain HTTP.
+        ['the same server without a scheme', 'minio.lan:9000', true],
+    ])('%s', (_name, endpoint, keeps) => {
+        expect(edited(accepted, [endpoint])).toEqual([keeps]);
+    });
+
+    it('comes back with the endpoint it was given for', () => {
+        expect(edited(accepted, ['http://minio.la', 'http://minio.lan', 'http://minio.lan:9000'])).toEqual([false, false, true]);
+    });
+
+    it('follows the port field, which completes the endpoint', () => {
+        const byPort = s3({ endpoint: 'http://minio.lan', allowCleartextEndpoint: true }, 9000);
+        expect(flag(followCleartextConsent(byPort, { ...byPort, port: 9001 }, undefined).params)).toBe(false);
+    });
+
+    it('takes every spelling of the consent away', () => {
+        const old = s3({ endpoint: 'http://minio.lan', allow_cleartext_endpoint: 'true' } as ConnectionParams['options']);
+        const moved = followCleartextConsent(old, { ...old, options: { ...old.options, endpoint: 'http://other.lan' } }, undefined).params;
+        expect(unansweredCleartextHost(moved)).toBe('other.lan');
+    });
+
+    it.each([
+        ['an endpoint', s3({ endpoint: 'http://minio.lan:9000' }), 'minio.lan:9000'],
+        ['a host and a port that mean plain HTTP', s3({}, 9000, 'minio.lan'), 'minio.lan:9000'],
+        ['the same, accepted', accepted, undefined],
+        ['this computer', s3({ endpoint: 'http://127.0.0.1:9000' }), undefined],
+        ['https', s3({ endpoint: 'https://minio.lan:9000' }), undefined],
+        ['AWS', s3({ region: 'eu-west-1' }, 443), undefined],
+    ])('asks for %s only where the connect would be refused', (_name, params, host) => {
+        expect(unansweredCleartextHost(params)).toBe(host);
+    });
+
+    it('is saved on the profile AeroCloud was refused with', () => {
+        const refusal = 'failed to connect provider: Connection failed: The S3 endpoint minio.lan:9000 uses plain HTTP. Use https://, or accept it (allowCleartextEndpoint).';
+        const profile = { id: '1', name: 'n', protocol: 's3', host: 'minio.lan', port: 9000, username: 'u', options: { bucket: 'b' } } as ServerProfile;
+        const host = refusedCleartextHost(refusal);
+        expect(host).toBe('minio.lan:9000');
+        expect(profileWithCleartextConsent(profile, host!).options).toEqual({ bucket: 'b', allowCleartextEndpoint: true });
+    });
+});
+
+describe('a refused "Sync now"', () => {
+    const refusal = (host: string) => `failed to connect provider: Connection failed: The S3 endpoint ${host} uses plain HTTP. Use https:// (allowCleartextEndpoint)`;
+
+    it.each([
+        ['the one configuration', `Sync failed: ${refusal('a.lan')}`, ['a.lan']],
+        ['folder pairs, each after its folder', `Sync failed: /home/me/a: ${refusal('a.lan')}; /home/me/b c: ${refusal('b.lan:9000')}`, ['a.lan', 'b.lan:9000']],
+        ['another failure', 'Sync failed: /home/me/a: timed out', []],
+    ])('names the hosts of %s', (_name, message, hosts) => {
+        const found = manualSyncErrors(message, ['/home/me/a', '/home/me/b c']).map(refusedCleartextHost).filter(Boolean);
+        expect(found).toEqual(hosts);
     });
 });
 
