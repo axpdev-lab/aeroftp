@@ -1564,7 +1564,7 @@
             "versionsCleanupAsk": "წაიშალოს სამუდამოდ? ამის შემდეგ AeroFTP ამ საქაღალდეში ძველ ვერსიებს ავტომატურად წაშლის ამ წესით.",
             "versionsCleanupDelete": "სამუდამოდ წაშლა",
             "versionsCleanupNotNow": "ახლა არა",
-            "versionsCleanupChanged": "ამასობაში ვერსიები შეიცვალა, ამიტომ არაფერი წაშლილა. გადაამოწმეთ ახალი რაოდენობა.",
+            "versionsCleanupChanged": "ამასობაში ვერსიები შეიცვალა, ამიტომ არაფერი წაშლილა.",
             "versionsCleanupFailed": "ყველა ძველი ვერსია არ წაიშალა: {error}",
             "versionsNotCounted": "საქაღალდეში {folder} ძველი ვერსიების დათვლა ვერ მოხერხდა: {error}"
         },

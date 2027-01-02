@@ -24,11 +24,15 @@ use sha2::{Digest, Sha256};
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
 /// How often the cycles of a folder look for versions past their time.
 const LOOKED_EVERY: Duration = Duration::from_secs(86400);
+
+/// When they look again after a cleanup that failed. Not at each cycle: what is
+/// wrong with the folder can last, and it is read whole every time.
+const TRIED_AGAIN_AFTER: Duration = Duration::from_secs(3600);
 
 const FORMAT: u32 = 1;
 
@@ -37,25 +41,37 @@ const FORMAT: u32 = 1;
 pub struct Waiting {
     pub count: u64,
     pub bytes: u64,
-    /// Another one for other versions, as many and as large as they may be. The
-    /// user of the CLI confirms with it.
+    /// Another one for other versions, as many and as large as they may be, and for
+    /// the same ones under another rule or in another pair: the yes is to what the
+    /// rule deletes later too. The user of the CLI confirms with it.
     pub code: String,
     pub as_of: DateTime<Utc>,
 }
 
 impl Waiting {
     /// `None` where there is nothing to ask about.
-    fn of(copies: &[SavedCopy], as_of: DateTime<Utc>) -> Option<Self> {
+    fn of(config: &CloudConfig, copies: &[SavedCopy], as_of: DateTime<Utc>) -> Option<Self> {
+        let rule = serde_json::to_vec(&config.versioning_strategy).unwrap_or_default();
         let mut named: Vec<_> = copies
             .iter()
-            .map(|copy| (copy.path().as_os_str().as_encoded_bytes(), copy.size))
+            .map(|copy| {
+                let path = copy.path().as_os_str().as_encoded_bytes();
+                (path, copy.size, copy.modified())
+            })
             .collect();
         named.sort_unstable();
         let mut code = Sha256::new();
-        for (path, size) in named {
-            code.update((path.len() as u64).to_le_bytes());
-            code.update(path);
-            code.update(size.to_le_bytes());
+        let mut add = |bytes: &[u8]| {
+            code.update((bytes.len() as u64).to_le_bytes());
+            code.update(bytes);
+        };
+        add(config.local_folder.as_os_str().as_encoded_bytes());
+        add(config.remote_folder.as_bytes());
+        add(&rule);
+        for (path, size, modified) in named {
+            add(path);
+            add(&size.to_le_bytes());
+            add(&modified.to_le_bytes());
         }
         (!copies.is_empty()).then(|| Self {
             count: copies.len() as u64,
@@ -96,6 +112,10 @@ pub struct CleanupState {
     /// Why the versions could not be counted. What waits is not known then.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// What the last cleanup after a cycle could not delete, and why. Known to
+    /// the app that ran it, until one succeeds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub failed: Option<String>,
 }
 
 impl CleanupState {
@@ -108,6 +128,7 @@ impl CleanupState {
             not_now: record.is_some_and(|record| record.not_now),
             waiting: record.and_then(|record| record.waiting.clone()),
             error: None,
+            failed: None,
         }
     }
 }
@@ -179,10 +200,14 @@ impl Record {
         self.folder == config.local_folder && self.rule == config.versioning_strategy
     }
 
-    /// Whether the answer in the file is this yes. The settings can change, and
-    /// it be forgotten, while the versions are counted or deleted.
-    fn still_holds(&self, path: &Path) -> bool {
-        self.confirmed && matches!(Stored::read(path), Stored::Record(now) if now == *self)
+    /// If the answer in the file is still this yes, the lock that keeps it so, to
+    /// hold while one version is deleted. The settings can change, and it be
+    /// forgotten, while the versions are counted or deleted.
+    fn hold(&self, path: &Path) -> Result<Option<std::fs::File>, String> {
+        let answers = lock_answers()?;
+        let holds =
+            self.confirmed && matches!(Stored::read(path), Stored::Record(now) if now == *self);
+        Ok(holds.then_some(answers))
     }
 
     fn save(&self, path: &Path) -> Result<(), String> {
@@ -212,7 +237,14 @@ fn file_of(config: &CloudConfig) -> Result<PathBuf, String> {
 
 /// Held while the versions of a folder are counted or deleted, so that the app
 /// and the CLI do it one at a time. Two pairs can share the folder.
+///
+/// A pair can be saved before its folder is chosen. Its versions would be those
+/// of the folder AeroFTP runs in, so there is no lock for it, and without one
+/// nothing is counted or deleted.
 fn lock_file(config: &CloudConfig) -> Result<std::fs::File, String> {
+    if !config.local_folder.is_absolute() {
+        return Err("The local folder is not set, or is not a full path".to_string());
+    }
     let name = index_filename(&config.local_folder.to_string_lossy(), "");
     std::fs::File::options()
         .create(true)
@@ -238,9 +270,10 @@ fn try_lock(config: &CloudConfig) -> Result<Option<std::fs::File>, String> {
     }
 }
 
-/// Held for the moment in which a yes is written or an answer is forgotten, and
-/// never while the versions folder is read: the settings are saved meanwhile,
-/// and its disk can be slow. Who holds it takes no other lock.
+/// Held for the moment in which a yes is written, an answer is forgotten or one
+/// version is deleted, and never while the versions folder is read: the settings
+/// are saved meanwhile, and its disk can be slow. Who holds it takes no other
+/// lock.
 fn lock_answers() -> Result<std::fs::File, String> {
     let file = std::fs::File::options()
         .create(true)
@@ -297,7 +330,7 @@ fn look(config: &CloudConfig, path: &Path, now: DateTime<Utc>) -> Result<Option<
     };
     let found = match record.confirmed {
         true => None,
-        false => Waiting::of(&expired, now),
+        false => Waiting::of(config, &expired, now),
     };
     // The same versions are the same question, with the time it was asked.
     let code = |waiting: &Option<Waiting>| waiting.as_ref().map(|w| w.code.clone());
@@ -335,13 +368,18 @@ pub fn state(config: &CloudConfig) -> Result<CleanupState, String> {
 /// when its disk is away, says why and does not hide the others.
 pub fn states(configs: &[CloudConfig]) -> Vec<CleanupState> {
     let of = |config: &CloudConfig| {
-        state(config).unwrap_or_else(|e| {
+        let state = state(config).unwrap_or_else(|e| {
             tracing::warn!("Old versions were not counted: {e}");
             CleanupState {
                 error: Some(e),
                 ..CleanupState::of(config, None)
             }
-        })
+        });
+        let tried = Setting::of(config).and_then(|setting| tried().get(&setting).cloned());
+        CleanupState {
+            failed: tried.and_then(|tried| tried.failed),
+            ..state
+        }
     };
     configs.iter().map(of).collect()
 }
@@ -356,7 +394,9 @@ fn state_at(config: &CloudConfig, now: DateTime<Utc>) -> Result<CleanupState, St
 /// Waits for another cleanup of the folder, here or in the CLI.
 pub fn clean_now(config: &CloudConfig) -> Result<CleanupStats, String> {
     let _lock = lock(config)?;
-    versioning_of(config).cleanup()
+    let stats = versioning_of(config).cleanup()?;
+    worked(config, &stats);
+    Ok(stats)
 }
 
 /// Delete what the user was shown, `shown`, and let the cleanup run by itself
@@ -376,7 +416,7 @@ pub fn confirm(config: &CloudConfig, shown: &Waiting) -> Result<Confirmed, Strin
     };
     let versioning = versioning_of(config);
     let (expired, _) = versioning.expired(shown.as_of)?;
-    if Waiting::of(&expired, shown.as_of).as_ref() != Some(shown) {
+    if Waiting::of(config, &expired, shown.as_of).as_ref() != Some(shown) {
         return changed();
     }
     #[cfg(test)]
@@ -399,9 +439,15 @@ pub fn confirm(config: &CloudConfig, shown: &Waiting) -> Result<Confirmed, Strin
     };
     record.save(&path)?;
     drop(answers);
+    let stats = versioning.delete(expired, || record.hold(&path))?;
+    worked(config, &stats);
     Ok(Confirmed {
-        deleted: Some(versioning.delete(expired, || record.still_holds(&path))?),
-        state: CleanupState::of(config, Some(&record)),
+        deleted: Some(stats),
+        // The settings can have been changed since the yes, and it be forgotten.
+        state: match Stored::read(&path).about(config) {
+            Stored::Record(now) => CleanupState::of(config, Some(&now)),
+            _ => CleanupState::of(config, None),
+        },
     })
 }
 
@@ -420,28 +466,68 @@ pub fn not_now(config: &CloudConfig) -> Result<CleanupState, String> {
     Ok(CleanupState::of(config, record.as_ref()))
 }
 
-/// At the end of a full cycle, at the first one since the app started and then
-/// once a day. Never stops a cycle: what fails is logged and done next time.
-/// Nothing is deleted once `go_on` says no: AeroCloud was stopped, or the folder
-/// is not the one of the cycle any more. A cleanup that this ended, or that found
-/// another one at work, is left to the next cycle.
-pub(crate) fn after_cycle(config: &CloudConfig, go_on: impl Fn() -> bool) {
-    type Setting = (PathBuf, String);
-    static LOOKED: Mutex<Option<HashMap<Setting, Instant>>> = Mutex::new(None);
+/// A folder with its answer and its rule, which the cycles clean up.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Setting(PathBuf, String);
 
+impl Setting {
+    fn of(config: &CloudConfig) -> Option<Self> {
+        let rule = serde_json::to_string(&config.versioning_strategy).ok()?;
+        Some(Self(file_of(config).ok()?, rule))
+    }
+}
+
+/// The last cleanup of a setting after a cycle.
+#[derive(Clone)]
+struct Tried {
+    at: Instant,
+    failed: Option<String>,
+}
+
+fn tried() -> std::sync::MutexGuard<'static, HashMap<Setting, Tried>> {
+    static TRIED: LazyLock<Mutex<HashMap<Setting, Tried>>> = LazyLock::new(Mutex::default);
+    TRIED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A cleanup the user asked for deleted all it had to: what an earlier one could
+/// not do is done.
+fn worked(config: &CloudConfig, stats: &CleanupStats) {
+    if stats.failed_count > 0 {
+        return;
+    }
+    let Some(setting) = Setting::of(config) else {
+        return;
+    };
+    if let Some(last) = tried().get_mut(&setting) {
+        last.failed = None;
+    }
+}
+
+/// At the end of a full cycle, at the first one since the app started and then
+/// once a day. Never stops a cycle: what fails is logged, shown with the old
+/// versions of the folder, and tried again by a cycle an hour later. Nothing is
+/// deleted once `go_on` says no: AeroCloud was stopped, or the folder is not the
+/// one of the cycle any more. A cleanup that this ended, or that found another
+/// one at work, is left to the next cycle.
+pub(crate) fn after_cycle(config: &CloudConfig, go_on: impl Fn() -> bool) {
+    after_cycle_at(config, Instant::now(), go_on);
+}
+
+fn after_cycle_at(config: &CloudConfig, now: Instant, go_on: impl Fn() -> bool) {
     if !go_on() {
         return;
     }
-    let Ok(path) = file_of(config) else { return };
-    let rule = serde_json::to_string(&config.versioning_strategy).unwrap_or_default();
-    let setting = (path, rule);
-    let looked = || LOOKED.lock().unwrap_or_else(|e| e.into_inner());
-    let recent = |at: &Instant| at.elapsed() < LOOKED_EVERY;
-    if looked()
-        .get_or_insert_default()
-        .get(&setting)
-        .is_some_and(recent)
-    {
+    let Some(setting) = Setting::of(config) else {
+        return;
+    };
+    let too_early = |last: &Tried| {
+        let wait = match last.failed {
+            Some(_) => TRIED_AGAIN_AFTER,
+            None => LOOKED_EVERY,
+        };
+        now.saturating_duration_since(last.at) < wait
+    };
+    if tried().get(&setting).is_some_and(too_early) {
         return;
     }
     let lock = match try_lock(config) {
@@ -449,31 +535,26 @@ pub(crate) fn after_cycle(config: &CloudConfig, go_on: impl Fn() -> bool) {
         Ok(Some(lock)) => Ok(lock),
         Err(e) => Err(e),
     };
-    let ended = Cell::new(false);
-    let go_on = || {
-        let yes = go_on();
-        ended.set(ended.get() || !yes);
-        yes
-    };
+    let mut stopped = false;
     let cleaned = lock.and_then(|_lock| clean(config, Utc::now(), go_on));
-    if !ended.get() {
-        looked()
-            .get_or_insert_default()
-            .insert(setting, Instant::now());
-    }
-    match cleaned {
-        Ok(Some(stats)) => {
+    let failed = match cleaned {
+        Ok(stats) => {
+            let stats = stats.unwrap_or_default();
+            stopped = stats.stopped;
             if stats.deleted_count > 0 {
                 let (count, bytes) = (stats.deleted_count, stats.freed_bytes);
                 tracing::info!("Deleted {count} old versions, {bytes} bytes");
             }
-            if let Some(e) = stats.error {
-                let count = stats.failed_count;
-                tracing::warn!("{count} old versions could not be deleted: {e}");
-            }
+            let count = stats.failed_count;
+            stats.error.map(|e| format!("{count} ({e})"))
         }
-        Ok(None) => {}
-        Err(e) => tracing::warn!("Old versions were not cleaned up: {e}"),
+        Err(e) => Some(e),
+    };
+    if let Some(e) = &failed {
+        tracing::warn!("The old versions were not all deleted: {e}");
+    }
+    if !stopped {
+        tried().insert(setting, Tried { at: now, failed });
     }
 }
 
@@ -500,7 +581,10 @@ fn clean(
                 Some(expired) => expired,
                 None => versioning.expired(now)?.0,
             };
-            let go_on = || go_on() && found.record.still_holds(&path);
+            let go_on = || match go_on() {
+                true => found.record.hold(&path),
+                false => Ok(None),
+            };
             versioning.delete(expired, go_on).map(Some)
         }
         _ => Ok(None),
@@ -515,15 +599,27 @@ fn remove(path: &Path) -> Result<(), String> {
 }
 
 fn forget(path: &Path) -> Result<(), String> {
-    let _answers = lock_answers().inspect_err(|e| tracing::warn!("Not locked: {e}"));
+    // A confirmation writes its yes only over the question it answers.
+    if path.try_exists().is_ok_and(|there| !there) {
+        return Ok(());
+    }
+    // Without the lock, a confirmation that runs now could write it again.
+    let _answers = lock_answers()?;
     // An empty answer is a damaged one, which is no yes.
     remove(path).or_else(|e| std::fs::write(path, b"").map_err(|_| e))
 }
 
 /// Forget the answer for each setup of `before` that `after` does not have with
 /// the same folders and rule: versions turned off and on again are asked about
-/// again, and so is a folder that was removed and comes back.
-pub(crate) fn forget_changed(before: &[CloudConfig], after: &[CloudConfig]) {
+/// again, and so is a folder that was removed and comes back. To call before
+/// `after` is saved, and not to save it on an error: a yes would outlive the
+/// settings it was given for.
+pub(crate) fn forget_changed(before: &[CloudConfig], after: &[CloudConfig]) -> Result<(), String> {
+    // As in `file_of`.
+    #[cfg(test)]
+    if crate::portable::test_data_root_override().is_none() {
+        return Ok(());
+    }
     let same = |a: &CloudConfig, b: &CloudConfig| {
         a.local_folder == b.local_folder
             && a.remote_folder == b.remote_folder
@@ -533,10 +629,11 @@ pub(crate) fn forget_changed(before: &[CloudConfig], after: &[CloudConfig]) {
         if after.iter().any(|now| same(config, now)) {
             continue;
         }
-        if let Err(e) = file_of(config).and_then(|path| forget(&path)) {
-            tracing::warn!("The answer on old versions was not forgotten: {e}");
-        }
+        file_of(config)
+            .and_then(|path| forget(&path))
+            .map_err(|e| format!("The answer on old versions was not forgotten: {e}"))?;
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -808,7 +905,9 @@ mod tests {
                 ..config.clone()
             };
             let setting = config.clone();
-            BEFORE_YES.set(Some(Box::new(move || forget_changed(&[setting], &[off]))));
+            BEFORE_YES.set(Some(Box::new(move || {
+                forget_changed(&[setting], &[off]).unwrap()
+            })));
             assert!(confirm(&config, &shown).unwrap().deleted.is_none());
             assert!(old.exists() && !state(&config).unwrap().automatic);
         });
@@ -827,7 +926,7 @@ mod tests {
                 let (config, shown, done) = (config.clone(), shown.clone(), done.clone());
                 let at_it = std::thread::spawn(move || {
                     if forget {
-                        forget_changed(&[config], &[]);
+                        forget_changed(&[config], &[]).unwrap();
                     } else {
                         confirm(&config, &shown).unwrap();
                     }
@@ -862,7 +961,7 @@ mod tests {
                 let go_on = || {
                     asked.set(asked.get() + 1);
                     if asked.get() == at && !stopped {
-                        forget_changed(std::slice::from_ref(&config), &[]);
+                        forget_changed(std::slice::from_ref(&config), &[]).unwrap();
                     }
                     asked.get() < at || !stopped
                 };
@@ -893,15 +992,180 @@ mod tests {
             let allow = |mode| {
                 std::fs::set_permissions(&index, std::fs::Permissions::from_mode(mode)).unwrap();
             };
+            drop(lock_answers().unwrap());
             allow(0o500);
             if std::fs::write(index.join("probe"), b"").is_ok() {
                 allow(0o700);
                 return; // root writes anywhere
             }
-            forget_changed(std::slice::from_ref(&config), &[]);
+            // Neither removed nor emptied: what is said stops the save.
+            let answer = file_of(&config).unwrap();
+            let writable = std::fs::metadata(&answer).unwrap().permissions();
+            std::fs::set_permissions(&answer, std::fs::Permissions::from_mode(0o400)).unwrap();
+            assert!(forget_changed(std::slice::from_ref(&config), &[]).is_err());
+            std::fs::set_permissions(&answer, writable).unwrap();
+
+            forget_changed(std::slice::from_ref(&config), &[]).unwrap();
             allow(0o700);
             assert_eq!(cleaned_at(&config, in_days(40)), None);
             assert!(made_since.exists());
+        });
+    }
+
+    /// Where the answer cannot be forgotten safely, the new settings are not saved:
+    /// the yes would be there when the old ones come back.
+    #[test]
+    fn settings_are_not_saved_when_the_answer_cannot_be_forgotten() {
+        with_isolated_index(async {
+            let (_local, config) = setup();
+            crate::cloud_config::save_cloud_config(&config).unwrap();
+            let save_pair = |rule: &VersioningStrategy| {
+                with_cloud_pairs_mut(|stored| {
+                    let mut pair = crate::cloud_pairs::CloudPathPair::from_legacy(&config);
+                    pair.versioning_strategy = rule.clone();
+                    stored.pairs = vec![pair];
+                    Ok(())
+                })
+            };
+            save_pair(&config.versioning_strategy).unwrap();
+            assert_eq!(cleaned(&config), Some(0));
+            // Nobody can take this lock.
+            let lock = sync_index_dir().unwrap().join("versions-answers.lock");
+            let _ = std::fs::remove_file(&lock);
+            std::fs::create_dir(&lock).unwrap();
+
+            let off = CloudConfig {
+                versioning_strategy: VersioningStrategy::Disabled,
+                ..config.clone()
+            };
+            assert!(crate::cloud_config::save_cloud_config(&off).is_err());
+            assert!(save_pair(&VersioningStrategy::Disabled).is_err());
+            let rule = &config.versioning_strategy;
+            let main = crate::cloud_config::load_cloud_config();
+            let pairs = crate::cloud_pairs::load_cloud_pairs_config().pairs;
+            assert_eq!(&main.versioning_strategy, rule);
+            assert_eq!(&pairs[0].versioning_strategy, rule);
+
+            // What has no answer to forget is saved.
+            let (_elsewhere, other) = setup();
+            forget_changed(&[other], &[]).unwrap();
+        });
+    }
+
+    /// A change of the settings waits for the version that is being deleted, and
+    /// the next one is not: none is deleted after its yes is gone.
+    #[test]
+    fn a_version_is_deleted_while_its_yes_is_held() {
+        with_isolated_index(async {
+            for by_the_user in [true, false] {
+                let (_local, config) = setup();
+                let old = version(&config, 40);
+                let shown = state(&config).unwrap().waiting.unwrap();
+                let held = std::rc::Rc::new(Cell::new(None));
+                let seen = held.clone();
+                let look = move || {
+                    let file = std::fs::File::options()
+                        .write(true)
+                        .open(sync_index_dir().unwrap().join("versions-answers.lock"))
+                        .unwrap();
+                    seen.set(Some(matches!(
+                        file.try_lock(),
+                        Err(std::fs::TryLockError::WouldBlock)
+                    )));
+                };
+                if by_the_user {
+                    crate::sync_versioning::BEFORE_REMOVE.set(Some(Box::new(look)));
+                    confirm(&config, &shown).unwrap();
+                } else {
+                    confirm(&config, &shown).unwrap();
+                    version(&config, 40);
+                    crate::sync_versioning::BEFORE_REMOVE.set(Some(Box::new(look)));
+                    assert_eq!(cleaned(&config), Some(1));
+                }
+                assert!(!old.exists());
+                assert_eq!(held.get(), Some(true), "by the user: {by_the_user}");
+            }
+        });
+    }
+
+    /// A file put in the place of a version, as large as it was, is not what the
+    /// user was asked about.
+    #[test]
+    fn a_file_in_the_place_of_a_version_is_not_deleted() {
+        with_isolated_index(async {
+            let replace = |old: &Path| {
+                std::fs::write(old, b"new").unwrap();
+                let now = filetime::FileTime::from_unix_time(1_800_000_000, 0);
+                filetime::set_file_mtime(old, now).unwrap();
+            };
+            let (_local, config) = setup();
+            let old = version(&config, 40);
+            let shown = state(&config).unwrap().waiting.unwrap();
+            replace(&old);
+            let asked = confirm(&config, &shown).unwrap();
+            assert!(asked.deleted.is_none() && old.exists());
+        });
+    }
+
+    /// Settings changed while the versions are deleted take the yes back: the
+    /// reply says so, and the cleanup is not taken for the one of the day.
+    #[test]
+    fn a_yes_taken_back_halfway_is_not_reported_as_given() {
+        with_isolated_index(async {
+            let (_local, config) = setup();
+            let take_back = |answer: &Path| {
+                let answer = answer.to_path_buf();
+                let run = move || std::fs::remove_file(answer).unwrap();
+                crate::sync_versioning::BEFORE_REMOVE.set(Some(Box::new(run)));
+            };
+            let left = || {
+                versioning_of(&config)
+                    .list_versions("note.txt")
+                    .unwrap()
+                    .len()
+            };
+            version(&config, 40);
+            version(&config, 50);
+            let shown = state(&config).unwrap().waiting.unwrap();
+            let answer = file_of(&config).unwrap();
+            take_back(&answer);
+            let done = confirm(&config, &shown).unwrap();
+            assert_eq!(done.deleted.unwrap().deleted_count, 1);
+            assert!(!done.state.automatic && left() == 1);
+
+            let shown = state(&config).unwrap().waiting.unwrap();
+            confirm(&config, &shown).unwrap();
+            let yes = std::fs::read(&answer).unwrap();
+            version(&config, 40);
+            version(&config, 50);
+            let now = Instant::now();
+            take_back(&answer);
+            after_cycle_at(&config, now, || true);
+            assert_eq!(left(), 1);
+            std::fs::write(&answer, yes).unwrap();
+            after_cycle_at(&config, now, || true);
+            assert_eq!(left(), 0);
+        });
+    }
+
+    /// The same versions past another rule, or in another pair, are another
+    /// question: the yes is also to what that rule deletes later.
+    #[test]
+    fn the_code_is_of_one_rule_and_one_pair() {
+        with_isolated_index(async {
+            let (_local, config) = setup();
+            version(&config, 40);
+            (1..=5).for_each(|days| drop(version(&config, days)));
+            let shown = state(&config).unwrap().waiting.unwrap();
+            let mut rule = config.clone();
+            rule.versioning_strategy = VersioningStrategy::Simple { max_copies: 5 };
+            let mut pair = config.clone();
+            pair.remote_folder = "/elsewhere".to_string();
+            for other in [rule, pair] {
+                let asked = state(&other).unwrap().waiting.unwrap();
+                assert_eq!((asked.count, asked.bytes), (shown.count, shown.bytes));
+                assert_ne!(asked.code, shown.code);
+            }
         });
     }
 
@@ -1050,6 +1314,105 @@ mod tests {
                 after_cycle(&config, || true);
                 assert!(old.exists(), "{case}");
             }
+        });
+    }
+
+    /// A pair can be saved before its folder is chosen. Its versions are not those
+    /// of the folder AeroFTP runs in.
+    #[test]
+    fn without_a_full_path_nothing_is_counted_or_deleted() {
+        with_isolated_index(async {
+            for folder in ["", "docs"] {
+                let (_local, mut config) = setup();
+                config.local_folder = folder.into();
+                let shown = Waiting {
+                    count: 1,
+                    bytes: 3,
+                    code: String::new(),
+                    as_of: Utc::now(),
+                };
+                for refused in [
+                    state(&config).err(),
+                    confirm(&config, &shown).err(),
+                    not_now(&config).err(),
+                    clean_now(&config).err(),
+                ] {
+                    assert!(
+                        refused.is_some_and(|e| e.contains("local folder")),
+                        "{folder:?}"
+                    );
+                }
+            }
+        });
+    }
+
+    /// What a cycle could not clean up is said with the folder, and tried again
+    /// an hour later, not at each cycle and not a day later.
+    #[test]
+    fn a_cleanup_that_failed_is_shown_and_tried_again() {
+        with_isolated_index(async {
+            for fixed_by_the_button in [false, true] {
+                let (local, config) = setup();
+                version(&config, 40);
+                let shown = state(&config).unwrap().waiting.unwrap();
+                confirm(&config, &shown).unwrap();
+                let failed = || states(std::slice::from_ref(&config)).remove(0).failed;
+
+                let versions = local.path().join(".aeroversions");
+                let _ = std::fs::remove_dir_all(&versions);
+                std::fs::write(&versions, b"no folder").unwrap();
+                let start = Instant::now();
+                after_cycle_at(&config, start, || true);
+                assert!(failed().is_some());
+
+                std::fs::remove_file(&versions).unwrap();
+                let old = version(&config, 40);
+                let minutes = |m: u64| start + Duration::from_secs(60 * m);
+                after_cycle_at(&config, minutes(59), || true);
+                assert!(old.exists() && failed().is_some());
+                if fixed_by_the_button {
+                    clean_now(&config).unwrap();
+                } else {
+                    after_cycle_at(&config, minutes(60), || true);
+                }
+                assert!(!old.exists() && failed().is_none());
+
+                let old = version(&config, 40);
+                after_cycle_at(&config, minutes(60 * 24), || true);
+                assert_eq!(old.exists(), !fixed_by_the_button);
+                after_cycle_at(&config, minutes(60 * 25), || true);
+                assert!(!old.exists());
+            }
+        });
+    }
+
+    /// The same for versions that are found and cannot be deleted.
+    #[cfg(unix)]
+    #[test]
+    fn versions_that_cannot_be_deleted_are_tried_again() {
+        use std::os::unix::fs::PermissionsExt;
+        with_isolated_index(async {
+            let (_local, config) = setup();
+            version(&config, 40);
+            let shown = state(&config).unwrap().waiting.unwrap();
+            confirm(&config, &shown).unwrap();
+            let old = version(&config, 40);
+            let folder = old.parent().unwrap();
+            let allow = |mode| {
+                std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            let failed = || states(std::slice::from_ref(&config)).remove(0).failed;
+            allow(0o500);
+            if std::fs::write(folder.join("probe"), b"").is_ok() {
+                allow(0o700);
+                return; // root writes anywhere
+            }
+            let start = Instant::now();
+            after_cycle_at(&config, start, || true);
+            allow(0o700);
+            assert!(failed().is_some_and(|e| e.starts_with("1 (")) && old.exists());
+            after_cycle_at(&config, start + TRIED_AGAIN_AFTER, || true);
+            assert!(failed().is_none() && !old.exists());
         });
     }
 

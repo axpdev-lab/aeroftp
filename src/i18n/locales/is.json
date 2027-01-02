@@ -1564,7 +1564,7 @@
             "versionsCleanupAsk": "Eyða þeim varanlega? Eftir það eyðir AeroFTP gömlum útgáfum í þessari möppu sjálfkrafa samkvæmt þessari reglu.",
             "versionsCleanupDelete": "Eyða varanlega",
             "versionsCleanupNotNow": "Ekki núna",
-            "versionsCleanupChanged": "Útgáfurnar breyttust í millitíðinni og því var engu eytt. Athugaðu nýja fjöldann.",
+            "versionsCleanupChanged": "Útgáfurnar breyttust í millitíðinni og því var engu eytt.",
             "versionsCleanupFailed": "Ekki var öllum gömlu útgáfunum eytt: {error}",
             "versionsNotCounted": "Ekki tókst að telja gömlu útgáfurnar í {folder}: {error}"
         },

@@ -1564,7 +1564,7 @@
             "versionsCleanupAsk": "完全に削除しますか？以後、AeroFTP はこのルールに従って、このフォルダーの古いバージョンを自動的に削除します。",
             "versionsCleanupDelete": "完全に削除",
             "versionsCleanupNotNow": "後で",
-            "versionsCleanupChanged": "その間にバージョンが変更されたため、何も削除されませんでした。新しい件数を確認してください。",
+            "versionsCleanupChanged": "その間にバージョンが変更されたため、何も削除されませんでした。",
             "versionsCleanupFailed": "一部の古いバージョンを削除できませんでした: {error}",
             "versionsNotCounted": "{folder} 内の古いバージョンを数えられませんでした: {error}"
         },

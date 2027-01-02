@@ -1564,7 +1564,7 @@
             "versionsCleanupAsk": "Да се избришат трајно? Потоа AeroFTP автоматски ќе ги брише старите верзии во оваа папка според ова правило.",
             "versionsCleanupDelete": "Избриши трајно",
             "versionsCleanupNotNow": "Не сега",
-            "versionsCleanupChanged": "Верзиите во меѓувреме се променија, па ништо не беше избришано. Проверете го новиот број.",
+            "versionsCleanupChanged": "Верзиите во меѓувреме се променија, па ништо не беше избришано.",
             "versionsCleanupFailed": "Не беа избришани сите стари верзии: {error}",
             "versionsNotCounted": "Старите верзии во {folder} не можат да се избројат: {error}"
         },

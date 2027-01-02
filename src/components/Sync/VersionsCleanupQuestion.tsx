@@ -1,8 +1,8 @@
 /**
  * VersionsCleanupQuestion: the old versions that wait for a yes before AeroCloud
  * deletes them, by folder (`cloud_versions_cleanup` in Rust). Renders nothing
- * where there is nothing to ask. The versions window also names the folders that
- * could not be counted.
+ * where there is nothing to ask or to say. The versions window also names the
+ * folders that could not be counted.
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
@@ -27,6 +27,8 @@ interface CleanupState {
     waiting: Waiting | null;
     /** Why the versions could not be counted. */
     error?: string;
+    /** What the last automatic cleanup could not delete, and why. */
+    failed?: string;
 }
 
 export interface CleanupStats {
@@ -41,8 +43,8 @@ export const notDeleted = (stats: CleanupStats): string | null =>
     stats.failed_count > 0 ? `${stats.failed_count} (${stats.error ?? ''})` : null;
 
 interface VersionsCleanupQuestionProps {
-    /** Opens the versions window. Where it is given, "Not now" hides the question and a folder that could not be counted is not named. */
-    onShowVersions?: () => void;
+    /** Opens the versions window on the folder of `scope`. Where it is given, "Not now" hides the question and a folder that could not be counted is not named. */
+    onShowVersions?: (scope: string) => void;
     /** Versions were deleted, or are not the ones that were shown. */
     onChanged?: () => void;
     /** A request was sent (+1) or ended (-1). */
@@ -56,6 +58,7 @@ export const VersionsCleanupQuestion: React.FC<VersionsCleanupQuestionProps> = (
     const [states, setStates] = useState<CleanupState[]>([]);
     const [busy, setBusy] = useState(false);
     const [notice, setNotice] = useState<string | null>(null);
+    const [unread, setUnread] = useState<string | null>(null);
 
     // How many answers were given: a count asked for before one is out of date.
     const answers = useRef(0);
@@ -69,10 +72,14 @@ export const VersionsCleanupQuestion: React.FC<VersionsCleanupQuestionProps> = (
                 if (gone) return;
                 if (before !== answers.current) continue;
                 if (Array.isArray(found)) setStates(found);
+                setUnread(null);
                 return;
             }
         };
-        read().catch(e => console.error('Failed to count the old versions:', e));
+        read().catch(e => {
+            console.error('Failed to count the old versions:', e);
+            if (!gone) setUnread(e instanceof Error ? e.message : String(e));
+        });
         return () => { gone = true; };
     }, [refreshKey]);
 
@@ -125,7 +132,13 @@ export const VersionsCleanupQuestion: React.FC<VersionsCleanupQuestionProps> = (
 
     const asked = states.filter(state => state.waiting && !(onShowVersions && state.not_now));
     const notCounted = onShowVersions ? [] : states.filter(state => state.error);
-    if (asked.length === 0 && notCounted.length === 0 && !notice) return null;
+    const failed = states.filter(state => state.failed && !notCounted.includes(state));
+    const alerts = [
+        ...failed.map(({ folder, failed: why }) => t('cloud.versionsCleanupFailed', { error: `${folder}: ${why}` })),
+        ...(unread ? [`${t('cloud.cleanupVersions')}: ${unread}`] : []),
+        ...(notice ? [notice] : []),
+    ];
+    if (asked.length === 0 && notCounted.length === 0 && alerts.length === 0) return null;
 
     return (
         <div className="mb-4 space-y-2">
@@ -140,7 +153,7 @@ export const VersionsCleanupQuestion: React.FC<VersionsCleanupQuestionProps> = (
                     </div>
                     <div className="flex flex-wrap justify-end gap-2 text-xs font-medium">
                         {onShowVersions && (
-                            <button onClick={onShowVersions} className="px-3 py-1 rounded hover:bg-orange-100 dark:hover:bg-orange-900/40">{t('cloud.browseVersions')}</button>
+                            <button onClick={() => onShowVersions(state.scope)} className="px-3 py-1 rounded hover:bg-orange-100 dark:hover:bg-orange-900/40">{t('cloud.browseVersions')}</button>
                         )}
                         {!state.not_now && (
                             <button onClick={() => notNow(state)} disabled={busy} className="px-3 py-1 rounded bg-gray-200 dark:bg-gray-700 text-gray-800 dark:text-gray-200 hover:bg-gray-300 dark:hover:bg-gray-600 disabled:opacity-50">{t('cloud.versionsCleanupNotNow')}</button>
@@ -154,7 +167,7 @@ export const VersionsCleanupQuestion: React.FC<VersionsCleanupQuestionProps> = (
             {notCounted.map(({ scope, folder, error }) => (
                 <p key={scope} className="text-xs text-red-600 dark:text-red-400 break-words">{t('cloud.versionsNotCounted', { folder, error: error ?? '' })}</p>
             ))}
-            {notice && <p role="alert" className="text-xs text-red-600 dark:text-red-400 break-words">{notice}</p>}
+            {alerts.map(text => <p key={text} role="alert" className="text-xs text-red-600 dark:text-red-400 break-words">{text}</p>)}
         </div>
     );
 };

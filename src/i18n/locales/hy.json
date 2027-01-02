@@ -1564,7 +1564,7 @@
             "versionsCleanupAsk": "Ընդմիշտ ջնջե՞լ դրանք։ Դրանից հետո AeroFTP-ն ինքնաբերաբար կջնջի այս թղթապանակի հին վերսիաները՝ այս կանոնով։",
             "versionsCleanupDelete": "Ընդմիշտ ջնջել",
             "versionsCleanupNotNow": "Ոչ հիմա",
-            "versionsCleanupChanged": "Վերսիաներն այդ ընթացքում փոխվել են, ուստի ոչինչ չի ջնջվել։ Ստուգեք նոր քանակը։",
+            "versionsCleanupChanged": "Վերսիաներն այդ ընթացքում փոխվել են, ուստի ոչինչ չի ջնջվել։",
             "versionsCleanupFailed": "Ոչ բոլոր հին վերսիաներն են ջնջվել՝ {error}",
             "versionsNotCounted": "Չհաջողվեց հաշվել հին վերսիաները {folder} թղթապանակում՝ {error}"
         },

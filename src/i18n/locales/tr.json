@@ -1564,7 +1564,7 @@
             "versionsCleanupAsk": "Kalıcı olarak silinsin mi? Bundan sonra AeroFTP bu klasördeki eski sürümleri bu kurala göre otomatik olarak siler.",
             "versionsCleanupDelete": "Kalıcı olarak sil",
             "versionsCleanupNotNow": "Şimdi değil",
-            "versionsCleanupChanged": "Sürümler bu arada değişti, bu nedenle hiçbir şey silinmedi. Yeni sayıyı kontrol edin.",
+            "versionsCleanupChanged": "Sürümler bu arada değişti, bu nedenle hiçbir şey silinmedi.",
             "versionsCleanupFailed": "Eski sürümlerin tümü silinemedi: {error}",
             "versionsNotCounted": "{folder} içindeki eski sürümler sayılamadı: {error}"
         },

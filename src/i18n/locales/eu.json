@@ -1564,7 +1564,7 @@
             "versionsCleanupAsk": "Betiko ezabatu nahi dituzu? Hortik aurrera, AeroFTPk automatikoki ezabatuko ditu karpeta honetako bertsio zaharrak, arau honen arabera.",
             "versionsCleanupDelete": "Ezabatu betiko",
             "versionsCleanupNotNow": "Orain ez",
-            "versionsCleanupChanged": "Bertsioak aldatu egin dira bitartean, eta ez da ezer ezabatu. Egiaztatu kopuru berria.",
+            "versionsCleanupChanged": "Bertsioak aldatu egin dira bitartean, eta ez da ezer ezabatu.",
             "versionsCleanupFailed": "Ez dira bertsio zahar guztiak ezabatu: {error}",
             "versionsNotCounted": "Ezin izan dira {folder} karpetako bertsio zaharrak zenbatu: {error}"
         },

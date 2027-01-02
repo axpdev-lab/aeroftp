@@ -1564,7 +1564,7 @@
             "versionsCleanupAsk": "Excluí-las permanentemente? A partir de então, o AeroFTP excluirá automaticamente as versões antigas desta pasta com esta regra.",
             "versionsCleanupDelete": "Excluir permanentemente",
             "versionsCleanupNotNow": "Agora não",
-            "versionsCleanupChanged": "As versões mudaram nesse meio-tempo, por isso nada foi excluído. Verifique a nova contagem.",
+            "versionsCleanupChanged": "As versões mudaram nesse meio-tempo, por isso nada foi excluído.",
             "versionsCleanupFailed": "Nem todas as versões antigas foram excluídas: {error}",
             "versionsNotCounted": "Não foi possível contar as versões antigas em {folder}: {error}"
         },

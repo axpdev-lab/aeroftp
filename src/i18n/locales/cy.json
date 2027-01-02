@@ -1564,7 +1564,7 @@
             "versionsCleanupAsk": "Eu dileu'n barhaol? O hynny ymlaen bydd AeroFTP yn dileu hen fersiynau yn y ffolder hon yn awtomatig, yn ôl y rheol hon.",
             "versionsCleanupDelete": "Dileu'n barhaol",
             "versionsCleanupNotNow": "Nid nawr",
-            "versionsCleanupChanged": "Newidiodd y fersiynau yn y cyfamser, felly ni ddilëwyd dim. Gwiriwch y cyfrif newydd.",
+            "versionsCleanupChanged": "Newidiodd y fersiynau yn y cyfamser, felly ni ddilëwyd dim.",
             "versionsCleanupFailed": "Ni ddilëwyd pob un o'r hen fersiynau: {error}",
             "versionsNotCounted": "Methwyd cyfrif yr hen fersiynau yn {folder}: {error}"
         },

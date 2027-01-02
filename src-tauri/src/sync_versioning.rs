@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use tracing::info;
 
 /// The folder in `.aeroversions` for the copies of a file whose name leaves no
@@ -273,13 +274,16 @@ pub struct VersionEntry {
 }
 
 /// Statistics from a cleanup operation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CleanupStats {
     pub deleted_count: u32,
     pub freed_bytes: u64,
     /// Versions that could not be deleted, and why the first one could not.
     pub failed_count: u32,
     pub error: Option<String>,
+    /// It was told to go no further, so there may be more to delete.
+    #[serde(skip)]
+    pub stopped: bool,
 }
 
 /// A copy in `.aeroversions`, as a cleanup sees it.
@@ -287,6 +291,7 @@ pub(crate) struct SavedCopy {
     made: Made,
     path: PathBuf,
     pub(crate) size: u64,
+    modified: Option<SystemTime>,
 }
 
 impl SavedCopy {
@@ -297,21 +302,37 @@ impl SavedCopy {
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
+
+    /// When its contents were last written, in nanoseconds since 1970. 0 where
+    /// the disk does not say.
+    pub(crate) fn modified(&self) -> u128 {
+        let since = |time: SystemTime| time.duration_since(SystemTime::UNIX_EPOCH).ok();
+        self.modified.and_then(since).map_or(0, |d| d.as_nanos())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run once by [`SyncVersioning::delete`], right before it deletes a copy.
+    pub(crate) static BEFORE_REMOVE: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The stretch of time of which [`VersioningStrategy::Staggered`] keeps the
 /// newest copy: an hour in the last day, a day in the last 30, a week before.
-/// They are those of the calendar. Counted back from `now` they would move with
-/// it, and each cleanup would take one more of the copies the last one kept.
+/// They are those of the calendar, and a week begins on Monday. Counted back from
+/// `now` they would move with it, and each cleanup would take one more of the
+/// copies the last one kept.
 fn staggered_slot(now: DateTime<Utc>, made: DateTime<Utc>) -> (i64, i64) {
     const HOUR: i64 = 3600;
     const DAY: i64 = 24 * HOUR;
-    let length = match (now - made).num_seconds() {
-        age if age < DAY => HOUR,
-        age if age < 30 * DAY => DAY,
-        _ => 7 * DAY,
+    // Time is counted from a Thursday, three days into its week.
+    let (length, into) = match (now - made).num_seconds() {
+        age if age < DAY => (HOUR, 0),
+        age if age < 30 * DAY => (DAY, 0),
+        _ => (7 * DAY, 3 * DAY),
     };
-    (length, made.timestamp().div_euclid(length))
+    (length, (made.timestamp() + into).div_euclid(length))
 }
 
 /// File versioning engine for AeroCloud sync.
@@ -588,7 +609,10 @@ impl SyncVersioning {
     }
 
     fn cleanup_at(&self, now: DateTime<Utc>) -> Result<CleanupStats, String> {
-        self.delete(self.expired(now)?.0, || true)
+        if !self.is_enabled() {
+            return Ok(CleanupStats::default());
+        }
+        self.delete(self.expired(now)?.0, || Ok(Some(())))
     }
 
     /// The copies that the strategy no longer keeps as of `now`, and whether
@@ -611,6 +635,7 @@ impl SyncVersioning {
                     made,
                     path: path.to_path_buf(),
                     size: meta.len(),
+                    modified: meta.modified().ok(),
                 });
             }
         })?;
@@ -641,25 +666,41 @@ impl SyncVersioning {
     }
 
     /// Delete `copies`, what a stopped copy left and the folders that are left
-    /// empty. Asked before each copy, `go_on` ends it there with a no.
-    pub(crate) fn delete(
+    /// empty. Asked before each copy, `go_on` ends it there with `None`. What it
+    /// gives is held until that copy is deleted. Where it cannot say, the copies
+    /// that are left count as not deleted.
+    pub(crate) fn delete<Held>(
         &self,
         copies: Vec<SavedCopy>,
-        go_on: impl Fn() -> bool,
+        go_on: impl Fn() -> Result<Option<Held>, String>,
     ) -> Result<CleanupStats, String> {
-        let mut stats = CleanupStats {
-            deleted_count: 0,
-            freed_bytes: 0,
-            failed_count: 0,
-            error: None,
-        };
-        if !self.is_enabled() || !go_on() {
+        let mut stats = CleanupStats::default();
+        if !self.is_enabled() {
+            return Ok(stats);
+        }
+        stats.stopped = go_on()?.is_none();
+        if stats.stopped {
             return Ok(stats);
         }
         self.remove_stopped_restores();
+        let mut left = copies.len() as u32;
         for copy in copies {
-            if !go_on() {
-                return Ok(stats);
+            let _held = match go_on() {
+                Ok(Some(held)) => held,
+                Ok(None) => {
+                    stats.stopped = true;
+                    return Ok(stats);
+                }
+                Err(e) => {
+                    stats.failed_count += left;
+                    stats.error.get_or_insert(e);
+                    return Ok(stats);
+                }
+            };
+            left -= 1;
+            #[cfg(test)]
+            if let Some(run) = BEFORE_REMOVE.take() {
+                run();
             }
             match std::fs::remove_file(&copy.path) {
                 Ok(()) => {
@@ -1582,6 +1623,34 @@ mod tests {
                 "every {hours_between} h: {days:?}"
             );
         }
+    }
+
+    /// A week ends on Sunday: the copies of a Sunday and of the Monday after it
+    /// are of two weeks, those of the Monday and of the Sunday six days later of
+    /// one.
+    #[test]
+    fn a_staggered_cleanup_keeps_a_copy_of_each_calendar_week() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let stamps = ["20260104-120000", "20260105-120000", "20260111-120000"];
+        for stamp in stamps {
+            write_file(&root.join(format!(".aeroversions/a~{stamp}.txt")), "");
+        }
+        let now = made_at("20260401-120000").unwrap().0;
+        let versioning = SyncVersioning::new(root, VersioningStrategy::Staggered);
+        versioning.cleanup_at(now).unwrap();
+        let left = versioning.list_versions("a.txt").unwrap();
+        let left: Vec<_> = left.iter().map(|copy| copy.archived_at.as_str()).collect();
+        assert_eq!(left, [stamps[2], stamps[0]]);
+    }
+
+    /// Without versions there is nothing to clean up, and no folder is read: it
+    /// can be away.
+    #[test]
+    fn a_cleanup_without_versions_reads_no_folder() {
+        let tmp = tempdir().unwrap();
+        let away = SyncVersioning::new(&tmp.path().join("away"), VersioningStrategy::Disabled);
+        assert_eq!(away.cleanup().unwrap().deleted_count, 0);
     }
 
     /// What is past the rule as of a time does not change with what is saved

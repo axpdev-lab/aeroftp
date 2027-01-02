@@ -216,6 +216,13 @@ pub(crate) fn refuse_another_account(
     }
 }
 
+/// [`refuse_another_account`] for the active account, as far as it can be told
+/// with the vault closed: an entry that records its account always.
+pub fn refuse_inactive(config: &CloudConfig) -> Result<(), String> {
+    let user = active_user(&user_partitions::open_or_init_cli()?)?;
+    refuse_another_account(None, config, user)
+}
+
 /// Whether `config`, which names a server of the account `user`, is of that
 /// account. One of no account that can be told is refused, not answered.
 pub(crate) fn is_of(
@@ -1438,6 +1445,10 @@ pub(crate) mod tests {
             let stored = cloud_config::load_cloud_config();
             assert_eq!(stored.account, config.account);
             assert_eq!(stored.setup_id, config.setup_id);
+            assert_eq!(refuse_inactive(&config), Err(ANOTHER_ACCOUNT.to_string()));
+            bench.activate(bench.first);
+            assert_eq!(refuse_inactive(&config), Ok(()));
+            bench.activate(bench.second);
 
             config.account = Some("an account that is gone".to_string());
             save(&config);

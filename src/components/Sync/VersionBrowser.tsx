@@ -16,12 +16,25 @@ interface VersionEntry {
     size: number;
 }
 
+/** A folder whose versions can be browsed: a pair, on or off. */
+interface VersionsFolder {
+    scope: string;
+    folder: string;
+    remote: string;
+}
+
 interface VersionBrowserProps {
     /** File to show versions for (relative path), or null for overview */
     filePath?: string;
+    /** The pair whose versions are shown first. */
+    initialScope?: string;
+    /** Everything is read again when this changes. */
+    refreshKey?: unknown;
     /** Close handler for modal mode */
     onClose?: () => void;
 }
+
+const messageOf = (e: unknown): string => e instanceof Error ? e.message : String(e);
 
 function formatSize(bytes: number): string {
     if (bytes < 1024) return `${bytes} B`;
@@ -30,14 +43,13 @@ function formatSize(bytes: number): string {
     return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
-export const VersionBrowser: React.FC<VersionBrowserProps> = ({ filePath, onClose }) => {
-    const [versions, setVersions] = useState<VersionEntry[]>([]);
-    const [loading, setLoading] = useState(false);
-    const [diskUsage, setDiskUsage] = useState<number>(0);
-    const [cleanupResult, setCleanupResult] = useState<CleanupStats | null>(null);
-    const [cleanupError, setCleanupError] = useState<string | null>(null);
-    // Why the last restore of each file failed: the file is still the one that was there.
-    const [restoreErrors, setRestoreErrors] = useState<ReadonlyMap<string, string>>(new Map());
+export const VersionBrowser: React.FC<VersionBrowserProps> = ({ filePath, initialScope, refreshKey, onClose }) => {
+    const t = useTranslation();
+    const [folders, setFolders] = useState<VersionsFolder[] | null>(null);
+    const [shown, setShown] = useState<Partial<VersionsFolder> | undefined>({ scope: initialScope });
+    const [unread, setUnread] = useState<string | null>(null);
+    // Counts the changes made to the versions here: what shows them reads again.
+    const [changes, setChanges] = useState(0);
     // Restores and cleanups can overlap: the guard counts every pending
     // request, so the first one to finish cannot drop it while another runs.
     const [pendingOps, setPendingOps] = useState(0);
@@ -45,124 +57,152 @@ export const VersionBrowser: React.FC<VersionBrowserProps> = ({ filePath, onClos
     const guarded = useGuardedClose({ guard: pendingOps > 0 ? 'busy' : null, onClose: onClose ?? (() => {}) });
 
     const countPending = useCallback((change: 1 | -1) => setPendingOps(c => c + change), []);
-
-    const loadVersions = useCallback(async () => {
-        setLoading(true);
-        try {
-            let result: VersionEntry[];
-            if (filePath) {
-                result = await invoke<VersionEntry[]>('list_file_versions', {
-                    relativePath: filePath,
-                });
-            } else {
-                // Browse all versions across all files
-                result = await invoke<VersionEntry[]>('list_all_file_versions');
-            }
-            setVersions(result);
-        } catch (e) {
-            console.error('Failed to load versions:', e);
-        } finally {
-            setLoading(false);
-        }
-    }, [filePath]);
-
-    const loadDiskUsage = useCallback(async () => {
-        try {
-            const usage = await invoke<number>('versions_disk_usage');
-            setDiskUsage(usage);
-        } catch {
-            // ignore
-        }
-    }, []);
+    const countChange = useCallback(() => setChanges(c => c + 1), []);
 
     useEffect(() => {
-        loadVersions();
-        loadDiskUsage();
-    }, [loadVersions, loadDiskUsage]);
+        let gone = false;
+        invoke<VersionsFolder[]>('list_versions_folders').then(
+            found => {
+                if (gone) return;
+                setFolders(found);
+                setUnread(null);
+                // A sync can place the remote folder, and the pair then has another scope.
+                setShown(last => found.find(one => one.scope === last?.scope)
+                    ?? found.find(one => one.folder === last?.folder)
+                    ?? found[0]);
+            },
+            e => { if (!gone) setUnread(messageOf(e)); },
+        );
+        return () => { gone = true; };
+    }, [refreshKey]);
+
+    const round = `${refreshKey} ${changes}`;
+
+    const content = (
+        <div className="space-y-3">
+            <div className="flex items-center gap-2 pr-6 text-sm font-medium">
+                <History size={16} className="text-cyan-500" />
+                {t('cloud.versionHistory')}
+            </div>
+            {folders?.length === 1 && <p className="text-xs text-gray-500 dark:text-gray-400 break-words">{folders[0].folder}</p>}
+            {folders && folders.length > 1 && (
+                <select
+                    aria-label={t('cloud.localFolder')}
+                    value={shown?.scope ?? ''}
+                    // What was sent for this folder ends in its own view.
+                    disabled={pendingOps > 0}
+                    onChange={e => setShown(folders.find(one => one.scope === e.target.value))}
+                    className="w-full px-2 py-1 text-sm rounded border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 disabled:opacity-50"
+                >
+                    {folders.map(({ scope, folder, remote }) => <option key={scope} value={scope}>{`${folder} ↔ ${remote}`}</option>)}
+                </select>
+            )}
+            {/* The cleanup that waits for a yes is of whole folders, not of one file. */}
+            {!filePath && <VersionsCleanupQuestion refreshKey={round} onPending={countPending} onChanged={countChange} />}
+            {unread && <p role="alert" className="text-xs text-red-600 dark:text-red-400 break-words">{unread}</p>}
+            {folders && shown?.scope && <FolderVersions key={`${shown.scope} ${filePath}`} scope={shown.scope} filePath={filePath} round={round} onPending={countPending} onChanged={countChange} />}
+            {folders?.length === 0 && <p className="text-xs text-gray-500 text-center py-4">{t('cloud.noVersions')}</p>}
+        </div>
+    );
+    if (!onClose) return content;
+
+    return (
+        <div className="fixed inset-0 z-50 flex items-center justify-center">
+            <div className="absolute inset-0 bg-black/50" onClick={guarded.requestBackdropClose} />
+            <div className="relative bg-white dark:bg-gray-800 rounded-lg shadow-2xl w-full max-w-lg max-h-[80vh] overflow-y-auto p-4">
+                <button onClick={guarded.requestClose} className="absolute top-3 right-3 text-gray-400 hover:text-gray-200"><X size={16} /></button>
+                {content}
+            </div>
+            {guarded.confirmOpen && guarded.confirmKind && (
+                <GuardedCloseConfirm kind={guarded.confirmKind} canAbort={guarded.canAbort} onKeep={guarded.cancelConfirm} onConfirm={guarded.confirmAndClose} />
+            )}
+        </div>
+    );
+};
+
+/** The versions of one pair. Another one gets its own, with nothing of this one left. */
+const FolderVersions: React.FC<{
+    scope: string;
+    filePath?: string;
+    /** The versions are read again when this changes. */
+    round: string;
+    onPending: (change: 1 | -1) => void;
+    onChanged: () => void;
+}> = ({ scope, filePath, round, onPending, onChanged }) => {
+    const [versions, setVersions] = useState<VersionEntry[] | null>(null);
+    const [listError, setListError] = useState<string | null>(null);
+    const [diskUsage, setDiskUsage] = useState<number>(0);
+    const [cleanupResult, setCleanupResult] = useState<CleanupStats | null>(null);
+    const [cleanupError, setCleanupError] = useState<string | null>(null);
+    // Why the last restore of each file failed: the file is still the one that was there.
+    const [restoreErrors, setRestoreErrors] = useState<ReadonlyMap<string, string>>(new Map());
+
+    useEffect(() => {
+        let gone = false;
+        const list = filePath
+            ? invoke<VersionEntry[]>('list_file_versions', { scope, relativePath: filePath })
+            : invoke<VersionEntry[]>('list_all_file_versions', { scope });
+        list.then(
+            found => { if (!gone) { setVersions(found); setListError(null); } },
+            e => { if (!gone) setListError(messageOf(e)); },
+        );
+        invoke<number>('versions_disk_usage', { scope }).then(
+            usage => { if (!gone) setDiskUsage(usage); },
+            e => console.error('Failed to read how much the versions take:', e),
+        );
+        return () => { gone = true; };
+    }, [scope, filePath, round]);
 
     const handleRestore = async (version: VersionEntry) => {
-        setPendingOps(c => c + 1);
+        onPending(1);
         // A failure stays in view until its own file is restored or tried again.
         const clearOwnFailure = () =>
             setRestoreErrors(failed => new Map([...failed].filter(([file]) => file !== version.original_relative)));
         clearOwnFailure();
         try {
             await invoke('restore_file_version', {
+                scope,
                 archivePath: version.archive_path,
                 originalRelative: version.original_relative,
             });
             // Again: an earlier restore of it can have failed since this one began.
             clearOwnFailure();
-            loadVersions();
+            onChanged();
         } catch (e) {
-            const reason = e instanceof Error ? e.message : String(e);
-            setRestoreErrors(failed => new Map(failed).set(version.original_relative, reason));
+            setRestoreErrors(failed => new Map(failed).set(version.original_relative, messageOf(e)));
         } finally {
-            setPendingOps(c => c - 1);
+            onPending(-1);
         }
     };
 
     const handleCleanup = async () => {
-        setPendingOps(c => c + 1);
+        onPending(1);
         setCleanupError(null);
         try {
-            const stats = await invoke<CleanupStats>('cleanup_versions');
+            const stats = await invoke<CleanupStats>('cleanup_versions', { scope });
             setCleanupResult(stats);
             setCleanupError(notDeleted(stats));
-            loadDiskUsage();
-            loadVersions();
+            onChanged();
         } catch (e) {
-            setCleanupError(e instanceof Error ? e.message : String(e));
+            setCleanupError(messageOf(e));
         } finally {
-            setPendingOps(c => c - 1);
+            onPending(-1);
         }
     };
 
-    // The cleanup that waits for a yes is of whole folders, not of one file.
-    const question = !filePath && (
-        <VersionsCleanupQuestion
-            refreshKey={cleanupResult}
-            onPending={countPending}
-            onChanged={() => { loadDiskUsage(); loadVersions(); }}
-        />
-    );
-
-    if (onClose) {
-        return (
-            <div className="fixed inset-0 z-50 flex items-center justify-center">
-                <div className="absolute inset-0 bg-black/50" onClick={guarded.requestBackdropClose} />
-                <div className="relative bg-white dark:bg-gray-800 rounded-lg shadow-2xl w-full max-w-lg max-h-[80vh] overflow-y-auto p-4">
-                    <button onClick={guarded.requestClose} className="absolute top-3 right-3 text-gray-400 hover:text-gray-200"><X size={16} /></button>
-                    <VersionBrowserContent question={question} filePath={filePath} diskUsage={diskUsage} versions={versions} loading={loading} cleanupResult={cleanupResult} cleanupError={cleanupError} restoreErrors={restoreErrors} onRestore={handleRestore} onCleanup={handleCleanup} loadVersions={loadVersions} />
-                </div>
-                {guarded.confirmOpen && guarded.confirmKind && (
-                  <GuardedCloseConfirm kind={guarded.confirmKind} canAbort={guarded.canAbort} onKeep={guarded.cancelConfirm} onConfirm={guarded.confirmAndClose} />
-                )}
-            </div>
-        );
-    }
-
-    return (
-        <VersionBrowserContent question={question} filePath={filePath} diskUsage={diskUsage} versions={versions} loading={loading} cleanupResult={cleanupResult} cleanupError={cleanupError} restoreErrors={restoreErrors} onRestore={handleRestore} onCleanup={handleCleanup} loadVersions={loadVersions} />
-    );
+    return <VersionBrowserContent filePath={filePath} diskUsage={diskUsage} versions={versions} listError={listError} cleanupResult={cleanupResult} cleanupError={cleanupError} restoreErrors={restoreErrors} onRestore={handleRestore} onCleanup={handleCleanup} />;
 };
 
-function VersionBrowserContent({ question, filePath, diskUsage, versions, loading, cleanupResult, cleanupError, restoreErrors, onRestore, onCleanup, loadVersions }: {
-    question: React.ReactNode; filePath?: string; diskUsage: number; versions: VersionEntry[]; loading: boolean;
-    cleanupResult: CleanupStats | null; cleanupError: string | null; restoreErrors: ReadonlyMap<string, string>; onRestore: (v: VersionEntry) => void; onCleanup: () => void; loadVersions: () => void;
+function VersionBrowserContent({ filePath, diskUsage, versions, listError, cleanupResult, cleanupError, restoreErrors, onRestore, onCleanup }: {
+    filePath?: string; diskUsage: number; versions: VersionEntry[] | null; listError: string | null;
+    cleanupResult: CleanupStats | null; cleanupError: string | null; restoreErrors: ReadonlyMap<string, string>; onRestore: (v: VersionEntry) => void; onCleanup: () => void;
 }) {
     const t = useTranslation();
     return (
         <div className="space-y-3">
-            <div className="flex items-center justify-between pr-6">
-                <div className="flex items-center gap-2 text-sm font-medium">
-                    <History size={16} className="text-cyan-500" />
-                    {t('cloud.versionHistory')}
-                </div>
-                <div className="flex items-center gap-2 text-xs text-gray-400">
-                    <HardDrive size={12} />
-                    {formatSize(diskUsage)}
-                </div>
+            <div className="flex items-center justify-end gap-2 text-xs text-gray-400">
+                <HardDrive size={12} />
+                {formatSize(diskUsage)}
             </div>
 
             {filePath && (
@@ -171,9 +211,9 @@ function VersionBrowserContent({ question, filePath, diskUsage, versions, loadin
                 </div>
             )}
 
-            {question}
-
-            {loading ? (
+            {listError ? (
+                <p role="alert" className="text-xs text-red-600 dark:text-red-400 break-words">{listError}</p>
+            ) : !versions ? (
                 <div className="flex items-center justify-center py-4 text-gray-400">
                     <Loader2 size={16} className="animate-spin mr-2" />
                     {t('common.loading') || 'Loading...'}

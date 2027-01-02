@@ -1564,7 +1564,7 @@
             "versionsCleanupAsk": "Endgültig löschen? Danach löscht AeroFTP alte Versionen in diesem Ordner automatisch nach dieser Regel.",
             "versionsCleanupDelete": "Endgültig löschen",
             "versionsCleanupNotNow": "Nicht jetzt",
-            "versionsCleanupChanged": "Die Versionen haben sich inzwischen geändert, daher wurde nichts gelöscht. Überprüfen Sie die neue Anzahl.",
+            "versionsCleanupChanged": "Die Versionen haben sich inzwischen geändert, daher wurde nichts gelöscht.",
             "versionsCleanupFailed": "Es wurden nicht alle alten Versionen gelöscht: {error}",
             "versionsNotCounted": "Die alten Versionen in {folder} konnten nicht gezählt werden: {error}"
         },

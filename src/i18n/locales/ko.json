@@ -1564,7 +1564,7 @@
             "versionsCleanupAsk": "영구 삭제하시겠습니까? 이후 AeroFTP가 이 규칙에 따라 이 폴더의 이전 버전을 자동으로 삭제합니다.",
             "versionsCleanupDelete": "영구 삭제",
             "versionsCleanupNotNow": "나중에",
-            "versionsCleanupChanged": "그사이 버전이 변경되어 아무것도 삭제하지 않았습니다. 새 개수를 확인하세요.",
+            "versionsCleanupChanged": "그사이 버전이 변경되어 아무것도 삭제하지 않았습니다.",
             "versionsCleanupFailed": "이전 버전을 모두 삭제하지 못했습니다: {error}",
             "versionsNotCounted": "{folder}의 이전 버전 수를 셀 수 없습니다: {error}"
         },

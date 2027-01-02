@@ -1564,7 +1564,7 @@
             "versionsCleanupAsk": "要永久删除这些版本吗？此后，AeroFTP 会按此规则自动删除此文件夹中的旧版本。",
             "versionsCleanupDelete": "永久删除",
             "versionsCleanupNotNow": "暂不",
-            "versionsCleanupChanged": "版本在此期间发生了变化，因此未删除任何内容。请检查新的数量。",
+            "versionsCleanupChanged": "版本在此期间发生了变化，因此未删除任何内容。",
             "versionsCleanupFailed": "旧版本未能全部删除：{error}",
             "versionsNotCounted": "无法统计 {folder} 中的旧版本：{error}"
         },

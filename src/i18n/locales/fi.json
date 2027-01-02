@@ -1564,7 +1564,7 @@
             "versionsCleanupAsk": "Poistetaanko ne pysyvästi? Tämän jälkeen AeroFTP poistaa tämän kansion vanhat versiot automaattisesti tällä säännöllä.",
             "versionsCleanupDelete": "Poista pysyvästi",
             "versionsCleanupNotNow": "Ei nyt",
-            "versionsCleanupChanged": "Versiot muuttuivat sillä välin, joten mitään ei poistettu. Tarkista uusi määrä.",
+            "versionsCleanupChanged": "Versiot muuttuivat sillä välin, joten mitään ei poistettu.",
             "versionsCleanupFailed": "Kaikkia vanhoja versioita ei poistettu: {error}",
             "versionsNotCounted": "Vanhoja versioita kansiossa {folder} ei voitu laskea: {error}"
         },

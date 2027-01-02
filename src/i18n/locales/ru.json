@@ -1564,7 +1564,7 @@
             "versionsCleanupAsk": "Удалить их безвозвратно? После этого AeroFTP будет автоматически удалять старые версии в этой папке по этому правилу.",
             "versionsCleanupDelete": "Удалить безвозвратно",
             "versionsCleanupNotNow": "Не сейчас",
-            "versionsCleanupChanged": "За это время версии изменились, поэтому ничего не удалено. Проверьте новое количество.",
+            "versionsCleanupChanged": "За это время версии изменились, поэтому ничего не удалено.",
             "versionsCleanupFailed": "Удалены не все старые версии: {error}",
             "versionsNotCounted": "Не удалось подсчитать старые версии в {folder}: {error}"
         },

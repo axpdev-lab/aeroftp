@@ -18,7 +18,7 @@ vi.mock('../../i18n', () => ({
 }));
 
 const texts = english.translations.cloud;
-const waiting = { count: 120, bytes: 2048, as_of: '2026-12-31T10:00:00Z' };
+const waiting = { count: 120, bytes: 2048, code: 'c0de', as_of: '2026-12-31T10:00:00Z' };
 const state = (over = {}) => ({
     scope: 'one', folder: '/docs', rule: { type: 'trash_can', max_age_days: 30 }, automatic: false, not_now: false, waiting, ...over,
 });
@@ -33,7 +33,15 @@ const show = async (el: React.ReactElement) => {
 const button = (text: string) => [...host.querySelectorAll('button')].find(b => b.textContent?.trim() === text);
 const press = async (text: string) => { await act(async () => { button(text)!.click(); }); };
 const calls = (command: string) => vi.mocked(invoke).mock.calls.filter(([name]) => name === command).map(([, args]) => args);
-const answer = (replies: Record<string, unknown>) => vi.mocked(invoke).mockImplementation(async command => replies[command]);
+const pair = (folder: string, remote = folder) => ({ scope: `${folder}>${remote}`, folder, remote });
+const noVersions = { get_versions_cleanup: [], list_versions_folders: [pair('/docs')], list_all_file_versions: [], versions_disk_usage: 0 };
+/** What each command replies. An `Error` is thrown, as its message. */
+const answer = (replies: Record<string, unknown>) => vi.mocked(invoke).mockImplementation(async command => {
+    const reply = replies[command];
+    if (reply instanceof Error) throw reply.message;
+    return reply;
+});
+const alerts = () => [...host.querySelectorAll('[role="alert"]')].map(alert => alert.textContent);
 
 beforeEach(() => {
     (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
@@ -73,7 +81,7 @@ it('asks nothing where nothing waits', async () => {
 
 it('names a folder that could not be counted in the versions window, not in the panel', async () => {
     const away = state({ scope: 'two', folder: '/away', waiting: null, error: 'No such file or directory' });
-    answer({ get_versions_cleanup: [away, state()], list_all_file_versions: [], versions_disk_usage: 0 });
+    answer({ ...noVersions, get_versions_cleanup: [away, state()] });
     await show(createElement(VersionBrowser, {}));
     expect(host.textContent).toContain('The old versions in /away could not be counted: No such file or directory');
     expect(host.textContent).toContain('in /docs: 120,');
@@ -125,17 +133,16 @@ it('says why a cleanup failed, and the question stays', async () => {
 it('says how many versions could not be deleted, after a yes and with the button', async () => {
     const some = deleted({ deleted_count: 1, freed_bytes: 1, failed_count: 2, error: 'Read-only file system' });
     const text = texts.versionsCleanupFailed.replace('{error}', '2 (Read-only file system)');
-    const alerts = () => [...host.querySelectorAll('[role="alert"]')].map(alert => alert.textContent);
     answer({ get_versions_cleanup: [state()], confirm_versions_cleanup: { deleted: some, state: state({ automatic: true, waiting: null }) } });
     await show(createElement(VersionsCleanupQuestion, {}));
     await press(texts.versionsCleanupDelete);
     expect(alerts()).toEqual([text]);
 
-    answer({ get_versions_cleanup: [], list_all_file_versions: [], versions_disk_usage: 0, cleanup_versions: some });
+    answer({ ...noVersions, cleanup_versions: some });
     await show(createElement(VersionBrowser, {}));
     await press(texts.cleanupVersions);
     expect(alerts()).toEqual([text]);
-    answer({ get_versions_cleanup: [], list_all_file_versions: [], versions_disk_usage: 0, cleanup_versions: deleted() });
+    answer({ ...noVersions, cleanup_versions: deleted() });
     await press(texts.cleanupVersions);
     expect(alerts()).toEqual([]);
 });
@@ -148,7 +155,7 @@ it('"Not now" hides the question from the panel, and the versions window goes on
     expect(calls('postpone_versions_cleanup')).toEqual([{ scope: 'one' }]);
     expect(host.textContent).toBe('');
 
-    answer({ get_versions_cleanup: [later], list_all_file_versions: [], versions_disk_usage: 0 });
+    answer({ ...noVersions, get_versions_cleanup: [later] });
     await show(createElement(VersionBrowser, {}));
     expect(button(texts.versionsCleanupDelete)).toBeDefined();
     expect(button(texts.versionsCleanupNotNow)).toBeUndefined();
@@ -169,4 +176,101 @@ it('the versions window does not close while a confirmed cleanup runs', async ()
     await act(async () => finish({ deleted: deleted({ deleted_count: 1, freed_bytes: 1 }), state: state({ automatic: true, waiting: null }) }));
     await backdrop();
     expect(onClose).toHaveBeenCalledTimes(1);
+});
+
+it('asks for no check of a count that is not there any more', async () => {
+    answer({ get_versions_cleanup: [state()], confirm_versions_cleanup: { deleted: null, state: state({ waiting: null }) } });
+    await show(createElement(VersionsCleanupQuestion, {}));
+    await press(texts.versionsCleanupDelete);
+    expect(host.textContent).toBe('The versions changed meanwhile, so nothing was deleted.');
+});
+
+it('says what an automatic cleanup could not delete, in the panel too, until one works', async () => {
+    const quiet = { automatic: true, waiting: null };
+    for (const props of [{}, { onShowVersions: vi.fn() }]) {
+        answer({ get_versions_cleanup: [state({ ...quiet, failed: '2 (Read-only file system)' })] });
+        await show(createElement(VersionsCleanupQuestion, { ...props, refreshKey: 1 }));
+        expect(alerts()).toEqual([texts.versionsCleanupFailed.replace('{error}', '/docs: 2 (Read-only file system)')]);
+        answer({ get_versions_cleanup: [state(quiet)] });
+        await show(createElement(VersionsCleanupQuestion, { ...props, refreshKey: 2 }));
+        expect(host.textContent).toBe('');
+    }
+});
+
+it('says that the old versions could not be counted at all, until they are', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    answer({ get_versions_cleanup: new Error('task failed') });
+    await show(createElement(VersionsCleanupQuestion, { refreshKey: 1 }));
+    expect(alerts()).toEqual([`${texts.cleanupVersions}: task failed`]);
+    answer({ get_versions_cleanup: [] });
+    await show(createElement(VersionsCleanupQuestion, { refreshKey: 2 }));
+    expect(host.textContent).toBe('');
+});
+
+const version = { archive_path: '/b/.aeroversions/f~1.txt', original_relative: 'f.txt', archived_at: '1', size: 1 };
+const choose = async (scope: string) => {
+    const select = host.querySelector('select')!;
+    await act(async () => { select.value = scope; select.dispatchEvent(new Event('change', { bubbles: true })); });
+};
+
+it('the versions window lists, restores and cleans up the folder it was opened on, and then the one chosen', async () => {
+    const [a, b] = [pair('/a'), pair('/b')];
+    answer({ ...noVersions, list_versions_folders: [a, b], list_all_file_versions: [version], cleanup_versions: deleted({ deleted_count: 7 }) });
+    await show(createElement(VersionBrowser, { initialScope: b.scope }));
+    await act(async () => { host.querySelector<HTMLButtonElement>(`button[title="${texts.restoreVersion}"]`)!.click(); });
+    await press(texts.cleanupVersions);
+    expect(calls('restore_file_version')).toEqual([{ scope: b.scope, archivePath: version.archive_path, originalRelative: 'f.txt' }]);
+    expect(host.textContent).toContain('7 files');
+    for (const command of ['list_all_file_versions', 'versions_disk_usage', 'cleanup_versions']) {
+        expect(new Set(calls(command).map(args => (args as { scope: string }).scope)), command).toEqual(new Set([b.scope]));
+    }
+
+    await choose(a.scope);
+    // What was done in the other folder is not said of this one.
+    expect(host.textContent).not.toContain('7 files');
+    await press(texts.cleanupVersions);
+    expect(calls('cleanup_versions').pop()).toEqual({ scope: a.scope });
+});
+
+it('the versions window keeps its folder while something runs in it, and when a sync places its remote folder', async () => {
+    let finish!: (value: unknown) => void;
+    const [a, b, placed] = [pair('/a'), pair('/b', '~/b'), pair('/b', '/home/u/b')];
+    answer({ ...noVersions, list_versions_folders: [a, b] });
+    await show(createElement(VersionBrowser, { initialScope: b.scope, refreshKey: 1 }));
+    const replies = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation((command, args) => command === 'cleanup_versions'
+        ? new Promise(resolve => { finish = resolve; }) : replies(command, args));
+    await press(texts.cleanupVersions);
+    expect(host.querySelector('select')!.disabled).toBe(true);
+    await act(async () => finish(deleted()));
+    expect(host.querySelector('select')!.disabled).toBe(false);
+
+    answer({ ...noVersions, list_versions_folders: [a, placed] });
+    await show(createElement(VersionBrowser, { initialScope: b.scope, refreshKey: 2 }));
+    expect(host.querySelector('select')!.value).toBe(placed.scope);
+    expect(calls('list_all_file_versions').pop()).toEqual({ scope: placed.scope });
+});
+
+it('the versions window names its folder, and reads everything again after a cycle', async () => {
+    answer(noVersions);
+    await show(createElement(VersionBrowser, { refreshKey: 1 }));
+    expect(host.textContent).toContain('/docs');
+    expect(host.textContent).toContain(texts.noVersions);
+    answer({ ...noVersions, get_versions_cleanup: [state()], list_all_file_versions: [version], versions_disk_usage: 2048 });
+    await show(createElement(VersionBrowser, { refreshKey: 2 }));
+    expect(host.textContent).toContain('in /docs: 120,');
+    expect(host.textContent).toContain('f.txt');
+    expect(host.textContent).toContain('2.0 KB');
+});
+
+it('a list that could not be read is not one without versions', async () => {
+    answer({ ...noVersions, list_all_file_versions: new Error('Permission denied') });
+    await show(createElement(VersionBrowser, {}));
+    expect(alerts()).toEqual(['Permission denied']);
+    expect(host.textContent).not.toContain(texts.noVersions);
+
+    answer({ ...noVersions, list_versions_folders: new Error('task failed') });
+    await show(createElement(VersionBrowser, { key: 'again' }));
+    expect(alerts()).toEqual(['task failed']);
+    expect(host.textContent).not.toContain(texts.noVersions);
 });

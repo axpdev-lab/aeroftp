@@ -1564,7 +1564,7 @@
             "versionsCleanupAsk": "Видалити їх остаточно? Після цього AeroFTP автоматично видалятиме старі версії в цій папці за цим правилом.",
             "versionsCleanupDelete": "Видалити остаточно",
             "versionsCleanupNotNow": "Не зараз",
-            "versionsCleanupChanged": "Тим часом версії змінилися, тому нічого не видалено. Перевірте нову кількість.",
+            "versionsCleanupChanged": "Тим часом версії змінилися, тому нічого не видалено.",
             "versionsCleanupFailed": "Видалено не всі старі версії: {error}",
             "versionsNotCounted": "Не вдалося порахувати старі версії у {folder}: {error}"
         },

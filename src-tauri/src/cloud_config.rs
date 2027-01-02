@@ -1137,7 +1137,7 @@ fn save_cloud_config_unlocked_at_force(
     fs::write(&tmp_path, content).map_err(|e| format!("Failed to write temp config: {}", e))?;
     // Before the new settings hold: if they are not saved, the user is asked again.
     if let Some(before) = before {
-        crate::cloud_versions_cleanup::forget_changed(&[before], std::slice::from_ref(config));
+        crate::cloud_versions_cleanup::forget_changed(&[before], std::slice::from_ref(config))?;
     }
     fs::rename(&tmp_path, config_path)
         .map_err(|e| format!("Failed to rename temp config: {}", e))?;

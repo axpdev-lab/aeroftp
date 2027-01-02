@@ -1564,7 +1564,7 @@
             "versionsCleanupAsk": "Permanenteng burahin ang mga ito? Mula noon, awtomatikong buburahin ng AeroFTP ang mga lumang bersyon sa folder na ito ayon sa panuntunang ito.",
             "versionsCleanupDelete": "Permanenteng burahin",
             "versionsCleanupNotNow": "Hindi ngayon",
-            "versionsCleanupChanged": "Nagbago ang mga bersyon habang naghihintay, kaya walang nabura. Suriin ang bagong bilang.",
+            "versionsCleanupChanged": "Nagbago ang mga bersyon habang naghihintay, kaya walang nabura.",
             "versionsCleanupFailed": "Hindi nabura ang lahat ng lumang bersyon: {error}",
             "versionsNotCounted": "Hindi mabilang ang mga lumang bersyon sa {folder}: {error}"
         },

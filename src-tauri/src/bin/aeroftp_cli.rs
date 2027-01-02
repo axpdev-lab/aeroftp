@@ -17637,7 +17637,8 @@ fn aerocloud_versions(
     command: &VersionsCommands,
     json: bool,
 ) -> Result<(String, i32), (String, i32)> {
-    use ftp_client_gui_lib::{cloud_config, cloud_pairs, cloud_versions_cleanup as cleanup};
+    use ftp_client_gui_lib::cloud_versions_cleanup as cleanup;
+    use ftp_client_gui_lib::{cloud_account, cloud_config, cloud_pairs};
 
     let failed = |e: String| (e, 11);
     let usage = |e: String| (e, 5);
@@ -17668,8 +17669,21 @@ fn aerocloud_versions(
             return Err(usage(format!("no AeroCloud pair has the id {wanted}")));
         }
     }
+    // Only the cycles of a pair that is on clean up, and only for its account:
+    // about the others there is nothing to answer here.
+    let left_out = |config: &cloud_config::CloudConfig| {
+        let why = match cloud_account::refuse_inactive(config) {
+            Err(e) => cloud_account::cli_text(&e),
+            Ok(()) if config.enabled => return None,
+            Ok(()) => "off, so its old versions are not cleaned up".to_string(),
+        };
+        Some(format!("{}: {why}", config.local_folder.display()))
+    };
     let only_one = || match folders.as_slice() {
-        [(_, config)] => Ok(config),
+        [(_, config)] => match left_out(config) {
+            Some(why) => Err(usage(why)),
+            None => Ok(config),
+        },
         _ => Err(usage(
             "there is more than one AeroCloud pair: pass --pair <ID>".to_string(),
         )),
@@ -17696,19 +17710,27 @@ fn aerocloud_versions(
             let mut lines = Vec::new();
             let mut code = 0;
             for (id, config) in &folders {
-                // One on a disk that is away does not hide the others.
-                let mut value = match cleanup::state(config) {
-                    Ok(state) => {
-                        lines.push(line(&state));
-                        serde_json::json!(state)
-                    }
-                    Err(e) => {
-                        code = 11;
-                        lines.push(format!("{}: {e}", config.local_folder.display()));
-                        serde_json::json!({ "folder": config.local_folder, "error": e })
+                let folder = &config.local_folder;
+                let mut value = if let Some(why) = left_out(config) {
+                    let value = serde_json::json!({ "folder": folder, "left_out": why });
+                    lines.push(why);
+                    value
+                } else {
+                    // One on a disk that is away does not hide the others.
+                    match cleanup::state(config) {
+                        Ok(state) => {
+                            lines.push(line(&state));
+                            serde_json::json!(state)
+                        }
+                        Err(e) => {
+                            code = 11;
+                            lines.push(format!("{}: {e}", folder.display()));
+                            serde_json::json!({ "folder": folder, "error": e })
+                        }
                     }
                 };
                 value["pair"] = serde_json::json!(id);
+                value["enabled"] = serde_json::json!(config.enabled);
                 values.push(value);
             }
             let values = serde_json::json!({ "folders": values });
@@ -97678,6 +97700,100 @@ mod tests {
         assert_child_finishes_in(
             root.path(),
             "tests::a_mount_is_checked_against_the_account_its_profile_is_read_from",
+            &[
+                (CHILD, "1"),
+                ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),
+            ],
+        );
+    }
+
+    /// `aerocloud versions` counts and deletes the old versions of a pair that is
+    /// on and of the active account, and says why it leaves out any other. A code
+    /// is of one rule: after another was chosen it deletes nothing.
+    #[test]
+    fn old_versions_are_cleaned_up_only_for_the_active_account() {
+        const CHILD: &str = "AEROFTP_CLI_TEST_VERSIONS_ACCOUNT_CHILD";
+        if std::env::var(CHILD).is_ok() {
+            assert_child_data_root_is_private();
+            on_big_stack(|| {
+                use ftp_client_gui_lib::sync_versioning::VersioningStrategy;
+                use ftp_client_gui_lib::user_partitions as up;
+                use ftp_client_gui_lib::{cloud_account, cloud_config, cloud_pairs};
+                let store = open_vault(&test_cli()).expect("open CLI test vault");
+                let nas = serde_json::json!({"id": "srv_a", "name": "nas", "protocol": "sftp"});
+                let (owner, other) = two_accounts_one_profile_each(&store, nas);
+                let tmp = tempfile::tempdir().unwrap();
+                let root = tmp.path().canonicalize().unwrap();
+                let old = |id: &str| root.join(id).join(".aeroversions/a~20200101-120000.txt");
+                let add = |id: &str, user: i64, enabled: bool| {
+                    std::fs::create_dir_all(old(id).parent().unwrap()).unwrap();
+                    std::fs::write(old(id), b"old").unwrap();
+                    up::cli_set_active_user(&store, user).unwrap();
+                    let mut config = cloud_config::CloudConfig {
+                        enabled,
+                        local_folder: root.join(id),
+                        remote_folder: format!("/{id}"),
+                        server_profile: "nas".to_string(),
+                        versioning_strategy: VersioningStrategy::TrashCan { max_age_days: 30 },
+                        ..Default::default()
+                    };
+                    cloud_account::bind_to_active(None, &mut config).unwrap();
+                    cloud_pairs::with_cloud_pairs_mut(|list| {
+                        let mut pair = cloud_pairs::CloudPathPair::from_legacy(&config);
+                        pair.id = id.to_string();
+                        list.pairs.push(pair);
+                        Ok(())
+                    })
+                    .unwrap();
+                };
+                add("theirs", other, true);
+                add("off", owner, false);
+                add("mine", owner, true);
+                drop(store);
+
+                let status = || {
+                    let all = VersionsCommands::Status { pair: None };
+                    let (text, code) = aerocloud_versions(&all, true).unwrap();
+                    assert_eq!(code, 0, "{text}");
+                    serde_json::from_str::<serde_json::Value>(&text).unwrap()["folders"].take()
+                };
+                let confirm = |id: &str, code: &serde_json::Value| {
+                    let code = code.as_str().unwrap_or("none").to_string();
+                    let pair = Some(id.to_string());
+                    aerocloud_versions(&VersionsCommands::Confirm { code, pair }, true)
+                };
+                let folders = status();
+                let why = |at: usize| folders[at]["left_out"].as_str().unwrap_or_default();
+                assert!(why(0).contains("another account"), "{folders}");
+                assert!(why(1).contains("off"), "{folders}");
+                assert!(folders[0].get("waiting").is_none() && folders[1].get("waiting").is_none());
+                let code = &folders[2]["waiting"]["code"];
+                for id in ["theirs", "off"] {
+                    let pair = Some(id.to_string());
+                    let later = aerocloud_versions(&VersionsCommands::NotNow { pair }, true);
+                    assert_eq!(later.unwrap_err().1, 5);
+                    assert_eq!(confirm(id, code).unwrap_err().1, 5);
+                    assert!(old(id).exists());
+                }
+
+                cloud_pairs::with_cloud_pairs_mut(|list| {
+                    list.pairs[2].versioning_strategy =
+                        VersioningStrategy::TrashCan { max_age_days: 7 };
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(confirm("mine", code).unwrap_err().1, 5);
+                let folders = status();
+                assert!(old("mine").exists() && folders[2]["automatic"] == false);
+                let (text, done) = confirm("mine", &folders[2]["waiting"]["code"]).unwrap();
+                assert!(done == 0 && !old("mine").exists(), "{text}");
+            });
+            return;
+        }
+        let root = crate::isolated_cli::root();
+        assert_child_finishes_in(
+            root.path(),
+            "tests::old_versions_are_cleaned_up_only_for_the_active_account",
             &[
                 (CHILD, "1"),
                 ("AEROFTP_MASTER_PASSWORD", "test-vault-master-password"),

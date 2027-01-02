@@ -1564,7 +1564,7 @@
             "versionsCleanupAsk": "Véglegesen törli őket? Ezután az AeroFTP automatikusan törli a régi verziókat ebben a mappában, e szabály szerint.",
             "versionsCleanupDelete": "Végleges törlés",
             "versionsCleanupNotNow": "Most nem",
-            "versionsCleanupChanged": "A verziók időközben megváltoztak, ezért semmi sem lett törölve. Ellenőrizze az új darabszámot.",
+            "versionsCleanupChanged": "A verziók időközben megváltoztak, ezért semmi sem lett törölve.",
             "versionsCleanupFailed": "Nem sikerült az összes régi verziót törölni: {error}",
             "versionsNotCounted": "Nem sikerült megszámolni a régi verziókat itt: {folder}: {error}"
         },

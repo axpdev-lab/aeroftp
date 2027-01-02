@@ -435,7 +435,8 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
     const [refreshError, setRefreshError] = useState<string | null>(null);
     const [settingsSaveError, setSettingsSaveError] = useState<string | null>(null);
     const [showSettings, setShowSettings] = useState(false);
-    const [showVersionBrowser, setShowVersionBrowser] = useState(false);
+    // The versions window, and the pair it opens on where one was asked for.
+    const [versionsShown, setVersionsShown] = useState<{ scope?: string } | null>(null);
     const [showCloudPairs, setShowCloudPairs] = useState(false);
     const [pendingDisableConfirm, setPendingDisableConfirm] = useState(false);
     const [reauthRequired, setReauthRequired] = useState<{ provider: string; message: string } | null>(null);
@@ -957,7 +958,7 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
     }
 
     // Opened from the settings as well as from the dashboard.
-    const versionsWindow = showVersionBrowser && <VersionBrowser onClose={() => setShowVersionBrowser(false)} />;
+    const versionsWindow = versionsShown && <VersionBrowser initialScope={versionsShown.scope} refreshKey={config?.last_sync} onClose={() => setVersionsShown(null)} />;
 
     // Show settings panel
     if (showSettings) {
@@ -1192,7 +1193,7 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
                                 </p>
                                 <button
                                     className="mt-2 text-xs text-blue-500 hover:text-blue-400 flex items-center gap-1"
-                                    onClick={() => setShowVersionBrowser(true)}
+                                    onClick={() => setVersionsShown({})}
                                 >
                                     <History size={12} /> {t('cloud.browseVersions')}
                                 </button>
@@ -1320,7 +1321,7 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
                     </div>
                 )}
                 <CloudReviewNotice entries={reviewFiles} errors={cycleErrors} />
-                <VersionsCleanupQuestion onShowVersions={() => setShowVersionBrowser(true)} onPending={countCleanup} refreshKey={`${config.last_sync} ${showVersionBrowser}`} />
+                <VersionsCleanupQuestion onShowVersions={scope => setVersionsShown({ scope })} onPending={countCleanup} refreshKey={`${config.last_sync} ${!!versionsShown}`} />
                 <CloudDashboard
                     config={config}
                     status={shownStatus}

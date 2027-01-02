@@ -1564,7 +1564,7 @@
             "versionsCleanupAsk": "Трајно их обрисати? Након тога ће AeroFTP аутоматски брисати старе верзије у овој фасцикли према овом правилу.",
             "versionsCleanupDelete": "Трајно обриши",
             "versionsCleanupNotNow": "Не сада",
-            "versionsCleanupChanged": "Верзије су се у међувремену промениле, па ништа није обрисано. Проверите нови број.",
+            "versionsCleanupChanged": "Верзије су се у међувремену промениле, па ништа није обрисано.",
             "versionsCleanupFailed": "Нису обрисане све старе верзије: {error}",
             "versionsNotCounted": "Није могуће пребројати старе верзије у {folder}: {error}"
         },

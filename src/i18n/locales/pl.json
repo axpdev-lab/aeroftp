@@ -1564,7 +1564,7 @@
             "versionsCleanupAsk": "Usunąć je trwale? Od tej chwili AeroFTP będzie automatycznie usuwać stare wersje w tym folderze według tej reguły.",
             "versionsCleanupDelete": "Usuń trwale",
             "versionsCleanupNotNow": "Nie teraz",
-            "versionsCleanupChanged": "Wersje zmieniły się w międzyczasie, więc nic nie zostało usunięte. Sprawdź nową liczbę.",
+            "versionsCleanupChanged": "Wersje zmieniły się w międzyczasie, więc nic nie zostało usunięte.",
             "versionsCleanupFailed": "Nie wszystkie stare wersje zostały usunięte: {error}",
             "versionsNotCounted": "Nie udało się policzyć starych wersji w {folder}: {error}"
         },

@@ -1564,7 +1564,7 @@
             "versionsCleanupAsk": "Jih želite trajno izbrisati? Od takrat naprej bo AeroFTP samodejno brisal stare različice v tej mapi po tem pravilu.",
             "versionsCleanupDelete": "Trajno izbriši",
             "versionsCleanupNotNow": "Ne zdaj",
-            "versionsCleanupChanged": "Različice so se medtem spremenile, zato ni bilo nič izbrisano. Preverite novo število.",
+            "versionsCleanupChanged": "Različice so se medtem spremenile, zato ni bilo nič izbrisano.",
             "versionsCleanupFailed": "Vse stare različice niso bile izbrisane: {error}",
             "versionsNotCounted": "Starih različic v {folder} ni bilo mogoče prešteti: {error}"
         },

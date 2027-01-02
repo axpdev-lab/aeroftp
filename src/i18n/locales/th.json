@@ -1564,7 +1564,7 @@
             "versionsCleanupAsk": "ลบเวอร์ชันเหล่านี้อย่างถาวรหรือไม่ หลังจากนั้น AeroFTP จะลบเวอร์ชันเก่าในโฟลเดอร์นี้โดยอัตโนมัติตามกฎนี้",
             "versionsCleanupDelete": "ลบอย่างถาวร",
             "versionsCleanupNotNow": "ไว้ทีหลัง",
-            "versionsCleanupChanged": "เวอร์ชันมีการเปลี่ยนแปลงในระหว่างนั้น จึงไม่มีการลบใดๆ ตรวจสอบจำนวนใหม่",
+            "versionsCleanupChanged": "เวอร์ชันมีการเปลี่ยนแปลงในระหว่างนั้น จึงไม่มีการลบใดๆ",
             "versionsCleanupFailed": "ลบเวอร์ชันเก่าได้ไม่ครบทั้งหมด: {error}",
             "versionsNotCounted": "ไม่สามารถนับเวอร์ชันเก่าใน {folder} ได้: {error}"
         },

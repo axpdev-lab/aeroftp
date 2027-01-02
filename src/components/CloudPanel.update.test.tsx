@@ -455,8 +455,10 @@ describe('AeroCloud Update settings and cycle reporting', () => {
         await mount([], onClose);
         const others = mocks.invoke.getMockImplementation()!;
         mocks.invoke.mockImplementation(async (command: string) => command === 'get_versions_cleanup'
-            ? [{ scope: 'one', folder: '/local', rule: { type: 'trash_can', max_age_days: 30 }, automatic: false, not_now: false, waiting: { count: 1, bytes: 3, as_of: '' } }]
-            : command === 'cleanup_versions' ? { deleted_count: 1, freed_bytes: 3, failed_count: 0, error: null } : others(command));
+            ? [{ scope: 'one', folder: '/local', rule: { type: 'trash_can', max_age_days: 30 }, automatic: false, not_now: false, waiting: { count: 1, bytes: 3, code: 'c0de', as_of: '' } }]
+            : command === 'cleanup_versions' ? { deleted_count: 1, freed_bytes: 3, failed_count: 0, error: null }
+            : command === 'list_versions_folders' ? [{ scope: 'one', folder: '/local', remote: '/' }]
+            : command === 'list_all_file_versions' ? [] : others(command));
         for (const isOpen of [false, true]) await React.act(async () => root!.render(<CloudPanel isOpen={isOpen} onClose={onClose} />));
         const press = async (find: (button: HTMLButtonElement) => boolean) => React.act(async () => { [...host.querySelectorAll('button')].find(find)!.click(); });
         const open = () => host.textContent!.includes('cloud.versionHistory');
@@ -476,13 +478,27 @@ describe('AeroCloud Update settings and cycle reporting', () => {
         expect(onClose).toHaveBeenCalledTimes(1);
     });
 
+    it('opens the versions window on the folder whose question was pressed', async () => {
+        await mount([], vi.fn());
+        const others = mocks.invoke.getMockImplementation()!;
+        const folders = ['/a', '/b'].map(folder => ({ scope: folder, folder, remote: '/' }));
+        mocks.invoke.mockImplementation(async (command: string) => command === 'get_versions_cleanup'
+            ? folders.map(pair => ({ ...pair, rule: { type: 'staggered' }, automatic: false, not_now: false, waiting: { count: 1, bytes: 3, code: pair.folder, as_of: '' } }))
+            : command === 'list_versions_folders' ? folders
+            : command === 'list_all_file_versions' ? [] : others(command));
+        for (const isOpen of [false, true]) await React.act(async () => root!.render(<CloudPanel isOpen={isOpen} onClose={vi.fn()} />));
+        const browse = () => [...host.querySelectorAll('button')].filter(b => b.textContent!.includes('cloud.browseVersions'));
+        await React.act(async () => browse()[1].click());
+        expect(mocks.invoke.mock.calls.filter(([command]) => command === 'list_all_file_versions').map(([, args]) => args)).toEqual([{ scope: '/b' }]);
+    });
+
     it('stays open while an answered cleanup runs, and says what it could not delete', async () => {
         const onClose = vi.fn();
         await mount([], onClose);
         const others = mocks.invoke.getMockImplementation()!;
         let fail!: (reason: string) => void;
         mocks.invoke.mockImplementation((command: string) => command === 'get_versions_cleanup'
-            ? Promise.resolve([{ scope: 'one', folder: '/local', rule: { type: 'trash_can', max_age_days: 30 }, automatic: false, not_now: false, waiting: { count: 1, bytes: 3, as_of: '' } }])
+            ? Promise.resolve([{ scope: 'one', folder: '/local', rule: { type: 'trash_can', max_age_days: 30 }, automatic: false, not_now: false, waiting: { count: 1, bytes: 3, code: 'c0de', as_of: '' } }])
             : command === 'confirm_versions_cleanup' ? new Promise((_, reject) => { fail = reject; }) : others(command));
         for (const isOpen of [false, true]) await React.act(async () => root!.render(<CloudPanel isOpen={isOpen} onClose={onClose} />));
         const button = (text: string) => [...host.querySelectorAll('button')].find(b => b.textContent!.includes(text) || b.title === text)!;

@@ -1564,7 +1564,7 @@
             "versionsCleanupAsk": "Eliminalas permanentemente? A partir de entón, AeroFTP eliminará automaticamente as versións antigas deste cartafol con esta regra.",
             "versionsCleanupDelete": "Eliminar permanentemente",
             "versionsCleanupNotNow": "Agora non",
-            "versionsCleanupChanged": "As versións cambiaron mentres tanto, polo que non se eliminou nada. Comprobe o novo reconto.",
+            "versionsCleanupChanged": "As versións cambiaron mentres tanto, polo que non se eliminou nada.",
             "versionsCleanupFailed": "Non se eliminaron todas as versións antigas: {error}",
             "versionsNotCounted": "Non se puideron contar as versións antigas en {folder}: {error}"
         },

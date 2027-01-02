@@ -1564,7 +1564,7 @@
             "versionsCleanupAsk": "Vil du slette dem permanent? Derefter sletter AeroFTP automatisk gamle versioner i denne mappe efter denne regel.",
             "versionsCleanupDelete": "Slet permanent",
             "versionsCleanupNotNow": "Ikke nu",
-            "versionsCleanupChanged": "Versionerne er ændret i mellemtiden, så intet blev slettet. Kontroller det nye antal.",
+            "versionsCleanupChanged": "Versionerne er ændret i mellemtiden, så intet blev slettet.",
             "versionsCleanupFailed": "Ikke alle gamle versioner blev slettet: {error}",
             "versionsNotCounted": "De gamle versioner i {folder} kunne ikke tælles: {error}"
         },

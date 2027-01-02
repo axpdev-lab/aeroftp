@@ -1564,7 +1564,7 @@
             "versionsCleanupAsk": "Trvale je smazat? Od té chvíle bude AeroFTP mazat staré verze v této složce automaticky podle tohoto pravidla.",
             "versionsCleanupDelete": "Trvale smazat",
             "versionsCleanupNotNow": "Teď ne",
-            "versionsCleanupChanged": "Verze se mezitím změnily, proto nebylo nic smazáno. Zkontrolujte nový počet.",
+            "versionsCleanupChanged": "Verze se mezitím změnily, proto nebylo nic smazáno.",
             "versionsCleanupFailed": "Nepodařilo se smazat všechny staré verze: {error}",
             "versionsNotCounted": "Nepodařilo se spočítat staré verze v {folder}: {error}"
         },

@@ -6,7 +6,7 @@
         "enHash is the SHA-256 of the flattened current en.json. Change English and run --write in the same commit.",
         "A value listed here fails the gate when a locale still equals it and the current English does not."
     ],
-    "enHash": "5fd31d82a92c3a2b56759492d1f4b65cdd962afe83497530ca2b660dcd616b88",
+    "enHash": "2a117ba6511b966d237adcd76ad5d88ab804e185f375e22ecc6587104c8346fd",
     "former": {
         "about.aiCredits": [
             "AI: Claude Opus 4.5 + support models"
@@ -245,6 +245,9 @@
         "cloud.updateOnlyHint": [
             "One-way Update copies only from the source and keeps newer destination files. Turn off additive backup to also delete destination-only files, including files with no sync history. The conflict policy is ignored; unknown dates stay unresolved.",
             "One-way Update keeps newer destination files. With additive backup off, only previously synced destination-only files are deleted. Never-synced files are kept for review in AeroSync. The conflict policy is ignored; unknown dates stay unresolved."
+        ],
+        "cloud.versionsCleanupChanged": [
+            "The versions changed meanwhile, so nothing was deleted. Check the new count."
         ],
         "connection.aerocloudDesc": [
             "Turn any FTP server into your personal cloud with automatic sync"

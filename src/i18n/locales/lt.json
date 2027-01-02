@@ -1564,7 +1564,7 @@
             "versionsCleanupAsk": "Ištrinti jas visam laikui? Nuo tada AeroFTP automatiškai trins senas versijas šiame aplanke pagal šią taisyklę.",
             "versionsCleanupDelete": "Ištrinti visam laikui",
             "versionsCleanupNotNow": "Ne dabar",
-            "versionsCleanupChanged": "Versijos tuo metu pasikeitė, todėl niekas nebuvo ištrinta. Patikrinkite naują skaičių.",
+            "versionsCleanupChanged": "Versijos tuo metu pasikeitė, todėl niekas nebuvo ištrinta.",
             "versionsCleanupFailed": "Ne visos senos versijos buvo ištrintos: {error}",
             "versionsNotCounted": "Nepavyko suskaičiuoti senų versijų aplanke {folder}: {error}"
         },

@@ -1564,7 +1564,7 @@
             "versionsCleanupAsk": "এগুলি স্থায়ীভাবে মুছে ফেলবেন? এরপর থেকে AeroFTP এই নিয়ম অনুযায়ী এই ফোল্ডারের পুরোনো সংস্করণ নিজে থেকেই মুছে ফেলবে।",
             "versionsCleanupDelete": "স্থায়ীভাবে মুছে ফেলুন",
             "versionsCleanupNotNow": "এখন নয়",
-            "versionsCleanupChanged": "এর মধ্যে সংস্করণগুলি বদলে গেছে, তাই কিছুই মুছে ফেলা হয়নি। নতুন সংখ্যাটি দেখে নিন।",
+            "versionsCleanupChanged": "এর মধ্যে সংস্করণগুলি বদলে গেছে, তাই কিছুই মুছে ফেলা হয়নি।",
             "versionsCleanupFailed": "সব পুরোনো সংস্করণ মুছে ফেলা যায়নি: {error}",
             "versionsNotCounted": "{folder}-এ পুরোনো সংস্করণ গণনা করা যায়নি: {error}"
         },

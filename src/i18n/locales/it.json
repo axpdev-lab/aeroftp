@@ -2091,7 +2091,7 @@
             "versionsCleanupAsk": "Eliminarle definitivamente? Da quel momento AeroFTP eliminerà da solo le versioni vecchie in questa cartella, con questa regola.",
             "versionsCleanupDelete": "Elimina definitivamente",
             "versionsCleanupNotNow": "Non ora",
-            "versionsCleanupChanged": "Nel frattempo le versioni sono cambiate, quindi non è stato eliminato nulla. Controlla il nuovo conteggio.",
+            "versionsCleanupChanged": "Nel frattempo le versioni sono cambiate, quindi non è stato eliminato nulla.",
             "versionsCleanupFailed": "Non tutte le versioni vecchie sono state eliminate: {error}",
             "versionsNotCounted": "Impossibile contare le versioni vecchie in {folder}: {error}"
         },

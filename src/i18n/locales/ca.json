@@ -1564,7 +1564,7 @@
             "versionsCleanupAsk": "Voleu eliminar-les permanentment? A partir d'aleshores, AeroFTP eliminarà automàticament les versions antigues d'aquesta carpeta amb aquesta regla.",
             "versionsCleanupDelete": "Elimina permanentment",
             "versionsCleanupNotNow": "Ara no",
-            "versionsCleanupChanged": "Les versions han canviat mentrestant, de manera que no s'ha eliminat res. Comproveu el nou recompte.",
+            "versionsCleanupChanged": "Les versions han canviat mentrestant, de manera que no s'ha eliminat res.",
             "versionsCleanupFailed": "No s'han eliminat totes les versions antigues: {error}",
             "versionsNotCounted": "No s'han pogut comptar les versions antigues a {folder}: {error}"
         },

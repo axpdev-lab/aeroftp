@@ -1564,7 +1564,7 @@
             "versionsCleanupAsk": "Padamkan secara kekal? Selepas itu, AeroFTP akan memadamkan versi lama dalam folder ini secara automatik dengan peraturan ini.",
             "versionsCleanupDelete": "Padam secara kekal",
             "versionsCleanupNotNow": "Bukan sekarang",
-            "versionsCleanupChanged": "Versi telah berubah sementara itu, jadi tiada apa-apa yang dipadamkan. Semak jumlah baharu.",
+            "versionsCleanupChanged": "Versi telah berubah sementara itu, jadi tiada apa-apa yang dipadamkan.",
             "versionsCleanupFailed": "Tidak semua versi lama dipadamkan: {error}",
             "versionsNotCounted": "Versi lama dalam {folder} tidak dapat dikira: {error}"
         },

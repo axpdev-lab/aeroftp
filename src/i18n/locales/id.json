@@ -1564,7 +1564,7 @@
             "versionsCleanupAsk": "Hapus secara permanen? Setelah itu, AeroFTP akan menghapus versi lama di folder ini secara otomatis dengan aturan ini.",
             "versionsCleanupDelete": "Hapus secara permanen",
             "versionsCleanupNotNow": "Jangan sekarang",
-            "versionsCleanupChanged": "Versi telah berubah sementara itu, jadi tidak ada yang dihapus. Periksa jumlah yang baru.",
+            "versionsCleanupChanged": "Versi telah berubah sementara itu, jadi tidak ada yang dihapus.",
             "versionsCleanupFailed": "Tidak semua versi lama terhapus: {error}",
             "versionsNotCounted": "Versi lama di {folder} tidak dapat dihitung: {error}"
         },
