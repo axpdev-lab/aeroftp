@@ -4520,6 +4520,7 @@
                     "saveAsCopy": "Shrani kopijo",
                     "saveReplace": "Zamenjaj izvirnik",
                     "saveReplaceConfirm": "To bo prepisalo izvirno datoteko",
+                    "replaceFormatNote": "Izvirnik je mogoče zamenjati samo v njegovi obliki. Za uporabo te oblike shranite kopijo.",
                     "saveSaving": "Shranjevanje...",
                     "saveSaved": "Slika je bila uspešno shranjena",
                     "saveFailed": "Shranjevanje slike ni uspelo",
@@ -4530,7 +4531,9 @@
                     "formatLosslessNote": "Oblika brez izgub: slikovne pike se shranijo natančno. Zgornja urejanja z izgubo kljub temu spremenijo sliko.",
                     "formatLossyNote": "Oblika z izgubo: ponovno kodiranje zavrze nekaj slikovnih podatkov, tudi urejanja brez izgub.",
                     "reencodeWarnTitle": "Pretvorba iz izgubnega v izgubni format",
-                    "reencodeWarnNote": "Pretvorba enega izgubnega formata v drugega sliko znova kodira in doda drugo, trajno generacijo izgube kakovosti. Ohranitev izvirnega formata se temu izogne.",
+                    "reencodeWarnNote": "Pretvorba enega izgubnega formata v drugega sliko znova kodira in doda drugo, trajno generacijo izgube kakovosti. Shranjevanje v obliki brez izgub, kot je PNG, se temu izogne.",
+                    "oneFrameNote": "Ta datoteka ima več sličic ali strani. Shrani se samo prva.",
+                    "oneFrameAck": "Vseeno zamenjaj izvirnik in izgubi druge sličice ali strani",
                     "reencodeAck": "Razumem in vseeno želim znova kodirati",
                     "undo": "Razveljavi",
                     "redo": "Uveljavi",
@@ -4541,7 +4544,8 @@
                     "cropRatioFree": "Prosto",
                     "cropRatioOriginal": "Izvirnik",
                     "rotateCcw90Short": "90° v levo",
-                    "rotateCw90Short": "90° v desno"
+                    "rotateCw90Short": "90° v desno",
+                    "webpLimit": "WebP z izgubo podpira do 16 383 slikovnih pik na stran. Izberite Brez izgub ali spremenite velikost slike."
                 },
                 "toggleTransparencyBg": "Ozadje prosojnosti (preklopi)"
             },

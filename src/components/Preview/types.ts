@@ -165,6 +165,14 @@ export interface ImageOperation {
     [key: string]: unknown;
 }
 
+// Result from image_source_format command
+export interface ImageSource {
+    /** From the file's own bytes, never its name: a WebP says its bitstream. */
+    format: string;
+    /** The file holds other frames or pages. A save keeps only the first. */
+    multiFrame: boolean;
+}
+
 // Result from process_image command
 export interface ImageResult {
     path: string;
@@ -229,13 +237,13 @@ export function buildOperations(state: EditState): ImageOperation[] {
 
 export type LossKind = 'lossless' | 'lossy';
 
-// Output containers, classified for the AeroImage backend (image_edit.rs):
-// JPEG uses a quality-based encoder and GIF quantises truecolour down to a
-// 256-colour palette (both lossy); every other format round-trips pixels
-// exactly through image::save.
+// A plain WebP target defaults to lossless. The source probe and the
+// save dialog's switch distinguish VP8 from VP8L.
 const FORMAT_LOSS: Record<string, LossKind> = {
     png: 'lossless',
     webp: 'lossless',
+    'webp-lossless': 'lossless',
+    'webp-lossy': 'lossy',
     bmp: 'lossless',
     tiff: 'lossless',
     jpg: 'lossy',
@@ -243,28 +251,32 @@ const FORMAT_LOSS: Record<string, LossKind> = {
     gif: 'lossy',
 };
 
-function canonicalImageFormat(format: string): string {
-    const lower = format.toLowerCase();
-    if (lower === 'jpeg') return 'jpg';
+export function canonicalImageFormat(format: string): string {
+    const lower = format.toLowerCase().replace(/^\./, '');
+    if (lower === 'jpeg' || lower === 'jfif') return 'jpg';
     if (lower === 'tif') return 'tiff';
     return lower;
 }
 
-/** Lossless/lossy nature of an output container (defaults to lossy when unknown). */
-export function formatLossKind(format: string): LossKind {
-    return FORMAT_LOSS[canonicalImageFormat(format)] ?? 'lossy';
+/** Maximum side length accepted by the lossy WebP encoder. */
+export const WEBP_LOSSY_MAX_SIDE = 16383;
+
+/** WebP output follows the switch. Source tags come from the file header. */
+export function formatLossKind(format: string, webpLossless = true): LossKind {
+    const key = canonicalImageFormat(format);
+    if (key === 'webp' && !webpLossless) return 'lossy';
+    return FORMAT_LOSS[key] ?? 'lossy';
 }
 
-/** True when saving a lossy source as a DIFFERENT lossy format stacks a
- * second generation of loss (the guarded lossy->lossy re-encode). Pass-through
- * (same format) and any lossless target add no new loss; a lossless source only
- * ever earns an informational note, never this guard. */
-export function isLossyReencode(sourceFormat: string, targetFormat: string): boolean {
+/** Require acknowledgement only when changing between lossy formats.
+ * The probe distinguishes WebP bitstreams within the same container. */
+export function isLossyReencode(sourceFormat: string, targetFormat: string, webpLossless = true): boolean {
     const src = canonicalImageFormat(sourceFormat);
     const tgt = canonicalImageFormat(targetFormat);
-    if (src === tgt) return false; // pass-through, no conversion
-    if (formatLossKind(tgt) === 'lossless') return false; // lossless target: no NEW loss
-    return formatLossKind(src) === 'lossy'; // lossy -> lossy re-encode
+    const container = src === 'webp-lossy' || src === 'webp-lossless' ? 'webp' : src;
+    return container !== tgt
+        && formatLossKind(src) === 'lossy'
+        && formatLossKind(tgt, webpLossless) === 'lossy';
 }
 
 // Individual operations. Geometry permutations (rotate by a right angle, flip)

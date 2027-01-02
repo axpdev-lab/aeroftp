@@ -5012,6 +5012,7 @@
                     "saveAsCopy": "Salva copia",
                     "saveReplace": "Sostituisci originale",
                     "saveReplaceConfirm": "Questo sovrascriverà il file originale",
+                    "replaceFormatNote": "L'originale può essere sostituito solo nel suo formato. Salva una copia per usare questo.",
                     "saveSaving": "Salvataggio...",
                     "saveSaved": "Immagine salvata con successo",
                     "saveFailed": "Salvataggio immagine non riuscito",
@@ -5022,7 +5023,9 @@
                     "formatLosslessNote": "Formato senza perdita: i pixel sono memorizzati esattamente. Le modifiche con perdita qui sopra cambiano comunque l'immagine.",
                     "formatLossyNote": "Formato con perdita: la ricodifica scarta parte dei dati dell'immagine, incluse le modifiche senza perdita.",
                     "reencodeWarnTitle": "Conversione da formato con perdita a formato con perdita",
-                    "reencodeWarnNote": "Convertire un formato con perdita in un altro ricodifica l'immagine e aggiunge una seconda generazione di perdita di qualità permanente. Mantenere il formato originale lo evita.",
+                    "reencodeWarnNote": "Convertire un formato con perdita in un altro ricodifica l'immagine e aggiunge una seconda generazione di perdita di qualità permanente. Salvare in un formato senza perdita, come PNG, lo evita.",
+                    "oneFrameNote": "Questo file ha più fotogrammi o pagine. Viene salvato solo il primo.",
+                    "oneFrameAck": "Sostituisci comunque l'originale e perdi gli altri fotogrammi o pagine",
                     "reencodeAck": "Ho capito e voglio ricodificare comunque",
                     "undo": "Annulla",
                     "redo": "Ripeti",
@@ -5033,7 +5036,8 @@
                     "cropRatioFree": "Libero",
                     "cropRatioOriginal": "Originale",
                     "rotateCcw90Short": "90° antiorario",
-                    "rotateCw90Short": "90° orario"
+                    "rotateCw90Short": "90° orario",
+                    "webpLimit": "WebP con perdita supporta fino a 16.383 pixel per lato. Scegli Senza perdita o ridimensiona l'immagine."
                 }
             },
             "video": {

@@ -4520,6 +4520,7 @@
                     "saveAsCopy": "Hifadhi nakala",
                     "saveReplace": "Badilisha asili",
                     "saveReplaceConfirm": "Hii itaandika juu ya faili asili",
+                    "replaceFormatNote": "Asili inaweza kubadilishwa katika muundo wake pekee. Hifadhi nakala ili kutumia huu.",
                     "saveSaving": "Inahifadhi...",
                     "saveSaved": "Picha imehifadhiwa kwa mafanikio",
                     "saveFailed": "Imeshindwa kuhifadhi picha",
@@ -4530,7 +4531,9 @@
                     "formatLosslessNote": "Muundo bila hasara: pikseli huhifadhiwa sawasawa. Mabadiliko yenye hasara hapo juu bado hubadilisha picha.",
                     "formatLossyNote": "Muundo wenye hasara: kusimba upya hutupa baadhi ya data ya picha, ikijumuisha mabadiliko bila hasara.",
                     "reencodeWarnTitle": "Ubadilishaji kutoka muundo wenye hasara hadi muundo wenye hasara",
-                    "reencodeWarnNote": "Kubadilisha muundo mmoja wenye hasara hadi mwingine husimba upya picha na kuongeza kizazi cha pili cha kudumu cha upotevu wa ubora. Kuhifadhi muundo asili huepuka hilo.",
+                    "reencodeWarnNote": "Kubadilisha muundo mmoja wenye hasara hadi mwingine husimba upya picha na kuongeza kizazi cha pili cha kudumu cha upotevu wa ubora. Kuhifadhi katika muundo bila hasara, kama PNG, huepuka hilo.",
+                    "oneFrameNote": "Faili hii ina fremu au kurasa kadhaa. Ya kwanza pekee ndiyo huhifadhiwa.",
+                    "oneFrameAck": "Badilisha asili hata hivyo na upoteze fremu au kurasa nyingine",
                     "reencodeAck": "Naelewa na bado nataka kusimba upya",
                     "undo": "Tendua",
                     "redo": "Rudia",
@@ -4541,7 +4544,8 @@
                     "cropRatioFree": "Huru",
                     "cropRatioOriginal": "Asili",
                     "rotateCcw90Short": "90° kinyume cha saa",
-                    "rotateCw90Short": "90° mwelekeo wa saa"
+                    "rotateCw90Short": "90° mwelekeo wa saa",
+                    "webpLimit": "WebP yenye hasara inasaidia hadi pikseli 16,383 kwa upande. Chagua Bila hasara au badilisha ukubwa wa picha."
                 },
                 "toggleTransparencyBg": "Mandharinyuma ya uwazi (zungusha)"
             },

@@ -613,6 +613,20 @@ test('readPackageFiles: collects COPYRIGHT files into noticeFiles without suppre
   }
 });
 
+test('readPackageFiles: a patent grant named after what it covers is a notice file', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pkg-patents-test-'));
+  try {
+    const names = ['PATENTS', 'PATENTS-webp', 'PATENTS.txt', 'PATENTS_av1.md'];
+    for (const name of names) fs.writeFileSync(path.join(tmpDir, name), `Patent grant of ${name}`);
+    fs.writeFileSync(path.join(tmpDir, 'LICENSE'), 'MIT License text');
+    const { licenseFiles, noticeFiles } = readPackageFiles(tmpDir, 'test-patents-crate@1.0.0');
+    assert.deepStrictEqual(noticeFiles.map((f) => f.filename).sort(), names);
+    assert.deepStrictEqual(licenseFiles.map((f) => f.filename), ['LICENSE']);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
 test('readPackageFiles: the third-party notices a package collects are notice files, at the root, in a license folder and in vendored code', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'third-party-fixture-'));
   try {

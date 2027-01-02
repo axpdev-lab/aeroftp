@@ -4520,6 +4520,7 @@
                     "saveAsCopy": "Kopie speichern",
                     "saveReplace": "Original ersetzen",
                     "saveReplaceConfirm": "Dies überschreibt die Originaldatei",
+                    "replaceFormatNote": "Das Original kann nur in seinem eigenen Format ersetzt werden. Speichern Sie eine Kopie, um dieses zu verwenden.",
                     "saveSaving": "Speichern...",
                     "saveSaved": "Bild erfolgreich gespeichert",
                     "saveFailed": "Fehler beim Speichern des Bildes",
@@ -4527,10 +4528,12 @@
                     "lossy": "Verlustbehaftet",
                     "losslessHint": "Umkehrbar: Pixel bleiben exakt erhalten, wenn in einem verlustfreien Format gespeichert wird",
                     "lossyHint": "Verändert Pixel: Die Änderung kann nicht exakt rückgängig gemacht werden",
-                    "formatLosslessNote": "Verlustfreies Format: Pixel werden exakt gespeichert. Verlustbehaftete Bearbeitungen oben verandern das Bild dennoch.",
+                    "formatLosslessNote": "Verlustfreies Format: Pixel werden exakt gespeichert. Verlustbehaftete Bearbeitungen oben verändern das Bild dennoch.",
                     "formatLossyNote": "Verlustbehaftetes Format: Beim erneuten Kodieren gehen einige Bilddaten verloren, auch verlustfreie Bearbeitungen.",
                     "reencodeWarnTitle": "Umwandlung von verlustbehaftet zu verlustbehaftet",
-                    "reencodeWarnNote": "Das Umwandeln eines verlustbehafteten Formats in ein anderes kodiert das Bild neu und fügt einen zweiten, dauerhaften Qualitätsverlust hinzu. Wird das Originalformat beibehalten, wird dies vermieden.",
+                    "reencodeWarnNote": "Das Umwandeln eines verlustbehafteten Formats in ein anderes kodiert das Bild neu und fügt einen zweiten, dauerhaften Qualitätsverlust hinzu. Das Speichern in einem verlustfreien Format wie PNG vermeidet dies.",
+                    "oneFrameNote": "Diese Datei enthält mehrere Einzelbilder oder Seiten. Nur das erste Bild wird gespeichert.",
+                    "oneFrameAck": "Original trotzdem ersetzen und die übrigen Einzelbilder oder Seiten verlieren",
                     "reencodeAck": "Ich verstehe und möchte trotzdem neu kodieren",
                     "undo": "Rückgängig",
                     "redo": "Wiederholen",
@@ -4541,7 +4544,8 @@
                     "cropRatioFree": "Frei",
                     "cropRatioOriginal": "Original",
                     "rotateCcw90Short": "90° gegen UZS",
-                    "rotateCw90Short": "90° im UZS"
+                    "rotateCw90Short": "90° im UZS",
+                    "webpLimit": "WebP mit Verlust unterstützt bis zu 16.383 Pixel pro Seite. Wählen Sie Verlustfrei oder ändern Sie die Größe des Bildes."
                 },
                 "toggleTransparencyBg": "Transparenz-Hintergrund (wechseln)"
             },

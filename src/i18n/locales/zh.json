@@ -4520,6 +4520,7 @@
                     "saveAsCopy": "保存副本",
                     "saveReplace": "替换原始文件",
                     "saveReplaceConfirm": "此操作将覆盖原始文件",
+                    "replaceFormatNote": "原始文件只能以其自身格式替换。若要使用此格式，请保存副本。",
                     "saveSaving": "正在保存...",
                     "saveSaved": "图片保存成功",
                     "saveFailed": "图片保存失败",
@@ -4530,7 +4531,9 @@
                     "formatLosslessNote": "无损格式：像素被精确存储。上方的有损编辑仍会改变图像。",
                     "formatLossyNote": "有损格式：重新编码会丢弃部分图像数据，包括无损编辑。",
                     "reencodeWarnTitle": "有损格式转有损格式",
-                    "reencodeWarnNote": "将一种有损格式转换为另一种有损格式会重新编码图像，并叠加第二次永久性的质量损失。保留原始格式即可避免。",
+                    "reencodeWarnNote": "将一种有损格式转换为另一种有损格式会重新编码图像，并叠加第二次永久性的质量损失。以 PNG 等无损格式保存即可避免。",
+                    "oneFrameNote": "此文件包含多个帧或页面。仅保存第一个。",
+                    "oneFrameAck": "仍然替换原始文件，并丢失其他帧或页面",
                     "reencodeAck": "我已了解，仍要重新编码",
                     "undo": "撤销",
                     "redo": "重做",
@@ -4541,7 +4544,8 @@
                     "cropRatioFree": "自由",
                     "cropRatioOriginal": "原始",
                     "rotateCcw90Short": "逆时针 90°",
-                    "rotateCw90Short": "顺时针 90°"
+                    "rotateCw90Short": "顺时针 90°",
+                    "webpLimit": "有损 WebP 每边最多支持 16,383 像素。请选择无损或调整图像大小。"
                 },
                 "toggleTransparencyBg": "透明背景（循环切换）"
             },

@@ -102,12 +102,14 @@ dependencies = [
  "hyper",
  "hyper-util",
  "image",
+ "image-webp",
  "image_hasher",
  "indicatif",
  "jsonwebtoken",
  "keyring",
  "libc",
  "libunftp",
+ "libwebp-sys",
  "log",
  "md-5 0.10.6",
  "md4",
@@ -5694,6 +5696,17 @@ dependencies = [
  "tracing-attributes",
  "unftp-core",
  "uuid",
+]
+
+[[package]]
+name = "libwebp-sys"
+version = "0.14.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e9f5fb44f18054c7f3ceaab5c75ee33077edc79a25de3420eb8d7efda7b3de0e"
+dependencies = [
+ "cc",
+ "glob",
+ "pkg-config",
 ]
 
 [[package]]
