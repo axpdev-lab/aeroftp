@@ -39,6 +39,9 @@ pub(crate) struct ProbeFake {
     pub list_versions_error: Option<fn() -> ProviderError>,
     /// Version rows returned by `list_versions` when `list_versions_error` is `None`.
     pub versions: Vec<super::FileVersion>,
+    /// `list` names the folders the files sit in, as a server does. Off, a
+    /// scan never reaches a file below the folder it lists.
+    pub lists_folders: bool,
 }
 
 impl ProbeFake {
@@ -58,7 +61,13 @@ impl ProbeFake {
             delete_gate: None,
             list_versions_error: None,
             versions: Vec::new(),
+            lists_folders: false,
         }
+    }
+
+    pub fn listing_folders(mut self) -> Self {
+        self.lists_folders = true;
+        self
     }
 
     /// Folders on, with `existing` there already.
@@ -120,6 +129,12 @@ impl StorageProvider for ProbeFake {
             return Err(error());
         }
         let prefix = format!("{}/", path.trim_end_matches('/'));
+        let folders: std::collections::BTreeSet<&str> = self
+            .files
+            .keys()
+            .filter(|_| self.lists_folders)
+            .filter_map(|p| Some(p.strip_prefix(&prefix)?.split_once('/')?.0))
+            .collect();
         Ok(self
             .files
             .iter()
@@ -127,6 +142,11 @@ impl StorageProvider for ProbeFake {
                 let name = p.strip_prefix(&prefix)?;
                 (!name.contains('/')).then(|| RemoteEntry::file(name.to_string(), p.clone(), *size))
             })
+            .chain(
+                folders.into_iter().map(|name| {
+                    RemoteEntry::directory(name.to_string(), format!("{prefix}{name}"))
+                }),
+            )
             .collect())
     }
     async fn pwd(&mut self) -> Result<String, ProviderError> {

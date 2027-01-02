@@ -212,17 +212,37 @@ fn mirror_walk_keeps(
             .is_ok_and(|rel| excludes.is_excluded(&rel.to_string_lossy()))
 }
 
-/// Files the mirror walk visits, the progress denominator. Excluded files are
-/// counted (they are reported as skipped); files under an excluded directory
-/// are not.
+/// The relative path of a folder of saved versions the walk does not enter: the
+/// user did not exclude it, so the report names it as skipped.
+fn saved_versions_row(
+    source: &Path,
+    entry: &walkdir::DirEntry,
+    excludes: &crate::sync_exclude::ExcludeMatcher,
+) -> Option<String> {
+    let relative = entry.path().strip_prefix(source).ok()?.to_string_lossy();
+    excludes
+        .saved_versions_folder(&relative, entry.file_type().is_dir())
+        .map(str::to_string)
+}
+
+/// Rows the mirror walk reports, the progress denominator. Excluded files are
+/// counted (they are reported as skipped), and so is a folder of saved versions;
+/// files under an excluded directory are not.
 fn count_mirror_files(source: &Path, excludes: &crate::sync_exclude::ExcludeMatcher) -> u32 {
-    walkdir::WalkDir::new(source)
+    let mut total = 0;
+    let mut walk = walkdir::WalkDir::new(source)
         .follow_links(false)
-        .into_iter()
-        .filter_entry(|e| mirror_walk_keeps(source, e, excludes))
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file())
-        .count() as u32
+        .into_iter();
+    while let Some(entry) = walk.next() {
+        let Ok(entry) = entry else { continue };
+        if !mirror_walk_keeps(source, &entry, excludes) {
+            walk.skip_current_dir();
+            total += u32::from(saved_versions_row(source, &entry, excludes).is_some());
+        } else {
+            total += u32::from(entry.file_type().is_file());
+        }
+    }
+    total
 }
 
 /// Walk `source` and mirror every file into `destination`. Files at or above
@@ -254,7 +274,6 @@ pub async fn local_sync_run<R: tauri::Runtime>(
     // The matcher every sync surface shares: an invalid pattern is an error for
     // the dialog to show, never dropped.
     let excludes = crate::sync::compile_excludes(&request.exclude)?;
-    let keep_entry = |e: &walkdir::DirEntry| mirror_walk_keeps(&source, e, &excludes);
 
     // Pre-walk to count total files (for accurate progress denominator).
     let total_files = count_mirror_files(&source, &excludes);
@@ -282,11 +301,10 @@ pub async fn local_sync_run<R: tauri::Runtime>(
 
     let mut processed: u32 = 0;
     let mut cancelled = false;
-    for entry in walkdir::WalkDir::new(&source)
+    let mut walk = walkdir::WalkDir::new(&source)
         .follow_links(false)
-        .into_iter()
-        .filter_entry(keep_entry)
-    {
+        .into_iter();
+    while let Some(entry) = walk.next() {
         // Honour a cancel request at the file boundary: the bytes already
         // written stay on disk (a partial mirror), and the report status
         // flips to "cancelled" so the UI can distinguish it from a clean run.
@@ -302,6 +320,21 @@ pub async fn local_sync_run<R: tauri::Runtime>(
                 continue;
             }
         };
+        if !mirror_walk_keeps(&source, &entry, &excludes) {
+            walk.skip_current_dir();
+            if let Some(folder) = saved_versions_row(&source, &entry, &excludes) {
+                report.skipped += 1;
+                processed += 1;
+                // Past the row cap too: nobody asked for this one.
+                report.entries.push(LocalSyncEntry {
+                    name: folder,
+                    action: "skip".to_string(),
+                    bytes: 0,
+                    status: "skipped".to_string(),
+                });
+            }
+            continue;
+        }
         if !entry.file_type().is_file() {
             continue;
         }
@@ -593,6 +626,29 @@ mod tests {
         .unwrap();
 
         assert_eq!((report.uploaded, report.errors), (1, 0));
+        // Nobody excluded them, so the report names them, and the total counts
+        // the rows the run goes through.
+        let mut skipped: Vec<(&str, &str)> = report
+            .entries
+            .iter()
+            .filter(|row| row.status == "skipped")
+            .map(|row| (row.name.as_str(), row.action.as_str()))
+            .collect();
+        skipped.sort();
+        let nested = Path::new("cloud").join(".aeroversions");
+        assert_eq!(
+            skipped,
+            [
+                (".aeroversions", "skip"),
+                (nested.to_str().unwrap(), "skip")
+            ]
+        );
+        assert_eq!(report.skipped, 2);
+        let none = crate::sync::compile_excludes(&[]).unwrap();
+        assert_eq!(count_mirror_files(source.path(), &none), 3);
+        // Excluded by the user, they stay out without a word, as any folder is.
+        let chosen = crate::sync::compile_excludes(&[".aeroversions".to_string()]).unwrap();
+        assert_eq!(count_mirror_files(source.path(), &chosen), 1);
         assert_eq!(
             std::fs::read(destination.path().join("ordinary.txt")).unwrap(),
             b"ordinary"

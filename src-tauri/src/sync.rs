@@ -865,6 +865,9 @@ pub struct SyncReport {
     /// could not see them: a directory at the depth limit or one that failed to
     /// list, a local entry whose metadata could not be read.
     pub unseen_paths: Vec<crate::sync_core::UnseenPath>,
+    /// The folders of saved versions on a side the run reads from, left out
+    /// without anyone asking (see `ScanBoundaries::saved_versions`).
+    pub saved_versions: Vec<String>,
 }
 
 impl SyncReport {
@@ -1612,6 +1615,15 @@ pub async fn sync_tree_core(
     // below reads it as deleted, as missing or as safe to copy over (see
     // `ScanBound`).
     crate::sync_core::access::preflight(&scan, &locals, &remotes, &mut local_boundaries);
+    let reads_local = opts.direction != SyncDirection::Download;
+    let reads_remote = opts.direction != SyncDirection::Upload;
+    let saved_versions = crate::sync_core::saved_versions_left_out(
+        [
+            reads_local.then_some(&local_boundaries),
+            reads_remote.then_some(&remote_boundaries),
+        ],
+        scan.files_from.as_ref(),
+    );
     let bound = crate::sync_core::ScanBound::apply(
         local_root,
         &mut locals,
@@ -1626,6 +1638,7 @@ pub async fn sync_tree_core(
         dry_run: opts.dry_run,
         direction: Some(opts.direction),
         delta_policy: Some(opts.delta_policy),
+        saved_versions,
         skipped_links: bound.reported_links(&local_boundaries),
         unseen_paths: bound.unseen().to_vec(),
         modify_window,

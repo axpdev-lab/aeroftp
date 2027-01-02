@@ -101,11 +101,13 @@ const SAVED_VERSIONS_DIR: &str = ".aeroversions";
 /// `.aeroignore` say: the vault working files, and the saved versions. A mirror
 /// with deletions on took those away as files the other side did not have.
 fn is_never_synced(name: &str) -> bool {
-    is_vault_sync_artifact(name)
-        // Windows opens the same folder under a name that ends with dots or spaces.
-        || name
-            .trim_end_matches(['.', ' '])
-            .eq_ignore_ascii_case(SAVED_VERSIONS_DIR)
+    is_vault_sync_artifact(name) || is_saved_versions_name(name)
+}
+
+/// Windows opens the same folder under a name that ends with dots or spaces.
+fn is_saved_versions_name(name: &str) -> bool {
+    name.trim_end_matches(['.', ' '])
+        .eq_ignore_ascii_case(SAVED_VERSIONS_DIR)
 }
 
 /// True ONLY for the sync root's top-level `desktop.ini` (case-insensitive).
@@ -345,9 +347,32 @@ impl ExcludeMatcher {
     /// a separator too, which is how the GUI read a Windows path. Excluded
     /// under either reading is excluded.
     pub fn is_excluded(&self, rel_path: &str) -> bool {
-        if self.everything || self.excludes_reserved_path(rel_path) {
-            return true;
+        self.everything || self.excludes_reserved_path(rel_path) || self.is_listed(rel_path)
+    }
+
+    /// The folder of saved versions at or above `rel_path` that only the rule of
+    /// [`is_never_synced`] leaves out. The user did not ask for that, so a run
+    /// that copies names the folder. `None` when the exclude list covers it.
+    pub fn saved_versions_folder<'a>(&self, rel_path: &'a str, is_dir: bool) -> Option<&'a str> {
+        if !self.exclude_never_synced {
+            return None;
         }
+        let separators: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+        let mut start = 0;
+        for segment in rel_path.split(separators) {
+            let end = start + segment.len();
+            // A file of that name is no folder of versions.
+            if is_saved_versions_name(segment) && (is_dir || end < rel_path.len()) {
+                let folder = &rel_path[..end];
+                return (!self.is_listed(folder)).then_some(folder);
+            }
+            start = end + 1;
+        }
+        None
+    }
+
+    /// Whether the exclude list itself, without the built-in rules, covers the path.
+    fn is_listed(&self, rel_path: &str) -> bool {
         if self.patterns.is_empty() && self.as_written.is_empty() {
             return false;
         }
@@ -492,6 +517,33 @@ fn pattern_matches(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the rule is named, never a choice of the user, and only a folder.
+    #[test]
+    fn a_saved_versions_folder_is_named_unless_the_list_excludes_it() {
+        let named = |patterns: &[&str], path, is_dir| {
+            ExcludeMatcher::for_sync(patterns)
+                .unwrap()
+                .saved_versions_folder(path, is_dir)
+        };
+        assert_eq!(named(&[], ".aeroversions", true), Some(".aeroversions"));
+        assert_eq!(named(&[], ".aeroversions", false), None);
+        assert_eq!(
+            named(&[], "a/.AeroVersions/b/c.txt", false),
+            Some("a/.AeroVersions")
+        );
+        assert_eq!(named(&[], "a/b.txt", false), None);
+        assert_eq!(named(&[], "a/x.aerolock", false), None);
+        for pattern in [".aeroversions", ".aero*", "a", "a/**"] {
+            assert_eq!(
+                named(&[pattern], "a/.aeroversions", true),
+                None,
+                "{pattern}"
+            );
+        }
+        let plain = ExcludeMatcher::new::<&str>(&[]).unwrap();
+        assert_eq!(plain.saved_versions_folder(".aeroversions", true), None);
+    }
 
     /// The GUI engine before this module (`sync::should_exclude`), verbatim.
     fn old_gui(path: &str, patterns: &[&str]) -> bool {

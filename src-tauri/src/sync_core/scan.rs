@@ -134,6 +134,13 @@ pub struct ScanOptions {
 }
 
 impl ScanOptions {
+    /// A path the local-path policy refuses is counted, never named.
+    fn may_name(&self, rel_path: &str) -> bool {
+        self.local_access
+            .as_deref()
+            .is_none_or(|scope| scope.validate_relative(rel_path).is_ok())
+    }
+
     /// The compiled exclude list ([`crate::sync_exclude`], the matcher the GUI
     /// shares). The scans cannot return an error, so the CLI compiles the list
     /// before it scans and reports an invalid pattern; if one ever reaches a
@@ -317,6 +324,7 @@ async fn try_recursive_fastpath(
     remote_root: &str,
     opts: &ScanOptions,
     directory_rows: Option<&mut Vec<RemoteDirectoryEntry>>,
+    boundaries: &mut ScanBoundaries,
 ) -> Option<(Vec<RemoteEntry>, Vec<SkippedLink>, Vec<UnseenPath>, bool)> {
     if provider
         .as_any_mut()
@@ -342,6 +350,14 @@ async fn try_recursive_fastpath(
             return Some((Vec::new(), Vec::new(), Vec::new(), true));
         }
         file_options.max_entries = Some(room);
+    }
+    let excludes = opts.excludes_or_everything();
+    for entry in &listing.entries {
+        if let Some(rel) = rel_from_abs(&entry.path, remote_root) {
+            if opts.may_name(&rel) {
+                boundaries.note_saved_versions(&excludes, &rel, entry.is_dir);
+            }
+        }
     }
     let (results, links, unseen) =
         adapt_fastpath_entries(listing.entries, remote_root, &file_options)?;
@@ -560,9 +576,64 @@ pub struct ScanBoundaries {
     /// the side it reads from, which refuses the run (see
     /// `crate::sync::refuse_missing_source_roots`).
     pub root_missing: bool,
+    /// The folders of saved versions (`.aeroversions`) the walk left out by rule
+    /// and not by the exclude list, the first [`SAVED_VERSIONS_NAMED`] of them.
+    /// Not a gap: the scan is complete without them, and nothing is bounded
+    /// around them.
+    pub saved_versions: Vec<String>,
+}
+
+/// How many folders of saved versions a scan names.
+const SAVED_VERSIONS_NAMED: usize = 1000;
+
+/// The folders of saved versions a run did not copy, once and sorted: the ones
+/// on the sides it reads from (`None` for a side it only writes to). A run
+/// bounded by a list of files names a folder only when the list reaches into it.
+pub fn saved_versions_left_out(
+    sources: [Option<&ScanBoundaries>; 2],
+    files_from: Option<&HashSet<String>>,
+) -> Vec<String> {
+    let asked_for = |folder: &str| {
+        files_from.is_none_or(|files| {
+            files.iter().any(|file| {
+                file.strip_prefix(folder)
+                    .is_some_and(|rest| rest.starts_with('/'))
+            })
+        })
+    };
+    let mut folders: Vec<String> = sources
+        .into_iter()
+        .flatten()
+        .flat_map(|side| side.saved_versions.iter())
+        .filter(|folder| asked_for(folder))
+        .cloned()
+        .collect();
+    folders.sort();
+    folders.dedup();
+    folders
 }
 
 impl ScanBoundaries {
+    /// Name the folder of saved versions an excluded `rel_path` is, or sits in.
+    pub fn note_saved_versions(
+        &mut self,
+        excludes: &crate::sync_exclude::ExcludeMatcher,
+        rel_path: &str,
+        is_dir: bool,
+    ) {
+        if let Some(folder) = excludes.saved_versions_folder(rel_path, is_dir) {
+            self.add_saved_versions(folder);
+        }
+    }
+
+    fn add_saved_versions(&mut self, folder: &str) {
+        if self.saved_versions.len() < SAVED_VERSIONS_NAMED
+            && !self.saved_versions.iter().any(|named| named == folder)
+        {
+            self.saved_versions.push(folder.to_string());
+        }
+    }
+
     /// How many boundaries the scan recorded; they count against its entry cap.
     fn len(&self) -> usize {
         self.links.len() + self.unseen.len()
@@ -1084,6 +1155,10 @@ pub fn scan_local_tree_checked(
         {
             if walk_entry.file_type().is_dir() {
                 walk.skip_current_dir();
+                let relative = relative_of(walk_entry.path());
+                if opts.may_name(&relative) {
+                    boundaries.note_saved_versions(&excludes, &relative, true);
+                }
             }
             continue;
         }
@@ -1416,12 +1491,19 @@ async fn scan_remote_tree_inventory_internal(
     // ListObjectsV2 returns the whole subtree in one paginated call.
     // Skipped when checksums are requested or the scan is already cancelled.
     if uses_recursive_fastpath(opts, &cancel) {
+        let mut left_out = ScanBoundaries::default();
         let fast = {
             let mut guard = provider.lock().await;
             match guard.as_mut() {
                 Some(p) => {
-                    try_recursive_fastpath(p, remote_root, opts, directory_rows.as_deref_mut())
-                        .await
+                    try_recursive_fastpath(
+                        p,
+                        remote_root,
+                        opts,
+                        directory_rows.as_deref_mut(),
+                        &mut left_out,
+                    )
+                    .await
                 }
                 None => None,
             }
@@ -1437,7 +1519,10 @@ async fn scan_remote_tree_inventory_internal(
                         .fold(0u64, |sum, row| sum.saturating_add(row.size)),
                 );
             }
-            return fastpath_scan(results, links, unseen, raw_truncated, opts, &cancel);
+            let (results, completeness, mut boundaries) =
+                fastpath_scan(results, links, unseen, raw_truncated, opts, &cancel);
+            boundaries.saved_versions = left_out.saved_versions;
+            return (results, completeness, boundaries);
         }
         // An unusable flat listing must not leave rows in the BFS inventory.
         if let Some(rows) = directory_rows.as_deref_mut() {
@@ -1570,6 +1655,9 @@ async fn scan_remote_tree_inventory_internal(
                 }
                 // A row left out reads downstream as a deleted file.
                 completeness.list_errors += usize::from(batch.gaps);
+                for folder in &batch.saved_versions {
+                    boundaries.add_saved_versions(folder);
+                }
                 absorb_skipped_links(
                     &mut boundaries,
                     &mut completeness,
@@ -1822,6 +1910,9 @@ async fn scan_remote_tree_locked(
                 }
                 // A row left out reads downstream as a deleted file.
                 completeness.list_errors += usize::from(batch.gaps);
+                for folder in &batch.saved_versions {
+                    boundaries.add_saved_versions(folder);
+                }
                 absorb_skipped_links(
                     &mut boundaries,
                     &mut completeness,
@@ -2128,6 +2219,8 @@ struct RemoteScanBatch {
     policy_denied_over_budget: bool,
     /// The names this directory holds more than once (see [`doubled_names`]).
     doubled: Vec<UnseenPath>,
+    /// See [`ScanBoundaries::saved_versions`].
+    saved_versions: Vec<String>,
     /// The listing left out rows the provider could not read.
     gaps: bool,
 }
@@ -2208,6 +2301,7 @@ fn spawn_remote_scan_task(
                 policy_denied: Vec::new(),
                 policy_denied_over_budget: false,
                 doubled: Vec::new(),
+                saved_versions: Vec::new(),
                 gaps: false,
             });
         }
@@ -2380,6 +2474,7 @@ async fn scan_remote_dir(
     };
     let mut doubled: Vec<UnseenPath> = Vec::new();
     let mut doubled_done = HashSet::new();
+    let mut saved_versions = Vec::new();
     for entry in entries {
         if scan_cancelled(cancel) {
             cancelled = true;
@@ -2425,6 +2520,12 @@ async fn scan_remote_dir(
         // An excluded directory is not walked: its whole subtree is excluded.
         // The provider's own name is matched too: it may hold a `/`.
         if excludes.is_excluded_entry(&entry_rel, &entry.name) {
+            if entry.is_walkable_dir()
+                && excludes.saved_versions_folder(&entry_rel, true).is_some()
+                && opts.may_name(&entry_rel)
+            {
+                saved_versions.push(entry_rel);
+            }
             continue;
         }
         if let Some(scope) = opts.local_access.as_deref() {
@@ -2540,6 +2641,7 @@ async fn scan_remote_dir(
         policy_denied,
         policy_denied_over_budget,
         doubled,
+        saved_versions,
         gaps,
     })
 }

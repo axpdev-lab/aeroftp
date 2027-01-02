@@ -1599,6 +1599,15 @@ pub async fn execute_sync_dag(
     // What the scans did not see stays out of the plan on both sides, so no copy
     // or orphan delete reaches into it (see `ScanBound`).
     crate::sync_core::access::preflight(&scan, &locals, &remotes, &mut local_boundaries);
+    let reads_local = opts.direction != SyncDirection::Download;
+    let reads_remote = opts.direction != SyncDirection::Upload;
+    let saved_versions = crate::sync_core::saved_versions_left_out(
+        [
+            reads_local.then_some(&local_boundaries),
+            reads_remote.then_some(&remote_boundaries),
+        ],
+        scan.files_from.as_ref(),
+    );
     let bound = crate::sync_core::ScanBound::apply(
         local_root,
         &mut locals,
@@ -1616,6 +1625,7 @@ pub async fn execute_sync_dag(
         dry_run: opts.dry_run,
         direction: Some(opts.direction),
         delta_policy: Some(opts.delta_policy),
+        saved_versions,
         skipped_links: bound.reported_links(&local_boundaries),
         unseen_paths: bound.unseen().to_vec(),
         modify_window,

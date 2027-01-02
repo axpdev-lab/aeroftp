@@ -2212,10 +2212,21 @@ fn a_full_scan_never_touches_saved_versions() {
                 ..pair(root.path())
             };
             let mut remote = MemRemote::new();
+            {
+                let mut state = remote.state();
+                state.lists_dirs = true;
+                state.dirs.insert("/remote/.aeroversions".to_string());
+            }
             let mut index = empty_index(&config);
             for name in [key, "keep-1.txt", "keep-2.txt", "keep-3.txt"] {
                 synced(&mut index, &remote, root.path(), name, b"saved");
             }
+            // The server shows the folder and the version in it: only the rule
+            // keeps the scan out of them.
+            let listed = remote.list("/remote").await.unwrap();
+            assert!(listed.iter().any(|e| e.is_dir && e.name == ".aeroversions"));
+            let held = remote.list("/remote/.aeroversions").await.unwrap();
+            assert_eq!(held[0].path, format!("/remote/{key}"));
             crate::sync::save_sync_index(&index).unwrap();
             if presence == "local only" {
                 remote.state().files.remove(&format!("/remote/{key}"));
@@ -2238,6 +2249,7 @@ fn a_full_scan_never_touches_saved_versions() {
             );
             let on_server = remote.state().files.contains_key(&format!("/remote/{key}"));
             assert_eq!(on_server, presence == "remote only", "{presence}");
+            assert!(remote.state().downloads.is_empty(), "{presence}");
             assert_eq!(
                 root.path().join(key).exists(),
                 presence == "local only",
