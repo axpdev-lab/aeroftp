@@ -14,7 +14,7 @@ import { isLoginRelativeScope, profileOverlayScope, restoredTransferCryptScope, 
 import { displayPathForRestore } from './transferQueueJournal';
 import { formatTransferErrorReason } from './transferErrorClassifier';
 import { useResumeProfileGuard } from '../hooks/useResumeProfileGuard';
-import { savedPasswordStaysInRust } from './savedCredentialConnect';
+import { savedCredentialOf, savedPasswordStaysInRust } from './savedCredentialConnect';
 import type { FtpSession } from '../types';
 
 vi.mock('@tauri-apps/api/core', async importOriginal => ({ ...(await importOriginal<typeof import('@tauri-apps/api/core')>()), invoke: vi.fn(async () => ({})) }));
@@ -53,7 +53,7 @@ async function fixture() {
         restoredTransferCryptScope, restoredTransferRequiresOverlay, placeRemote: async (path: string) => path, restoredTransferLoginFolder: async () => null, sessions: current.sessions, isLiveOnProfile: readFromOriginalRender, waitForLiveProfile: guard.waitForLiveProfile, connectToFtp, switchSession,
         setQuickConnectDirs: vi.fn(), setShowConnectionScreen: vi.fn(), setShowRemotePanel: vi.fn(), setShowLocalPreview: vi.fn(), setIsConnected: vi.fn(),
         notify, t: (s: string) => s, isOAuthProvider: () => false, isFourSharedProvider: () => false,
-        savedPasswordStaysInRust,
+        savedPasswordStaysInRust, savedCredentialOf,
         getCredentialWithRetry: async () => 'fixture', logger: { error: vi.fn() }, isConnectCancelledError: () => false,
     };
     const connect = new Function(...Object.keys(context), `${connectCode}; return connectSavedProfileForResume;`)(...Object.values(context));

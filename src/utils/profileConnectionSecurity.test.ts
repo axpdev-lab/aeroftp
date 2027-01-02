@@ -3,6 +3,7 @@
 
 import { transformWithOxc } from 'vite';
 import { describe, expect, it, vi } from 'vitest';
+import { savedCredentialOf } from './savedCredentialConnect';
 import app from '../App.tsx?raw';
 import speedTestRaw from './speedTest.ts?raw';
 import { connectTlsMode, loadedCertificateCheck, loadedOption, loadedOptionOn, makeSafe, webdavConnectBasePath } from './profileSecurity';
@@ -104,6 +105,7 @@ describe('security options in the normal GUI connection payload', () => {
             cloudS3Location: { endpoint: null, signingRegion: undefined },
             cloudFilenApiKey: null,
             cloudPasswordStaysInRust: false,
+            savedCredentialOf,
             scpFallbackConnectParam,
             connectTlsMode,
             webdavConnectBasePath,
@@ -176,8 +178,11 @@ describe('security options in the normal GUI connection payload', () => {
             protocol: 'filen', providerId: 'filen', savedServerId: 'profile-1',
             server: 'filen.example.test', port: 443, username: 'user', password: '',
             useSavedCredential: true, options: {},
+            profileTarget: { protocol: 'filen', providerId: 'filen', host: '', port: 0, username: 'user', endpoint: null },
         };
         const built = await buildProviderParams(saved, null);
+        // The tab's own target, not one rebuilt from the normalized params.
+        expect(built.providerParams.profile_target).toEqual(saved.profileTarget);
         expect(built.providerParams).toMatchObject({ use_saved_credential: true, password: '', profile_id: 'profile-1', filen_api_key: null });
         expect(invoke.mock.calls.map(([command]) => command)).not.toContain('get_credential');
         // Without the flag the page still reads the key itself.

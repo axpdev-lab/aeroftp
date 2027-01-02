@@ -2495,6 +2495,12 @@ pub struct ProviderConnectionParams {
     /// launch handle is given, and without a profile id.
     #[serde(default, alias = "useSavedCredential")]
     pub use_saved_credential: Option<bool>,
+    /// Where the saved profile pointed when this connection was first made
+    /// (protocol, providerId, host, port, username, endpoint, as saved). Its
+    /// saved secrets are read only while it still points there
+    /// (`profile_loader::secret_for_target`).
+    #[serde(default, alias = "profileTarget")]
+    pub profile_target: Option<serde_json::Value>,
     /// Initial remote path to navigate to
     pub initial_path: Option<String>,
     /// S3 bucket name
@@ -2663,23 +2669,45 @@ impl ProviderConnectionParams {
         &self,
         user_id: Option<i64>,
     ) -> Result<ProviderConfig, String> {
-        self.to_provider_config_reading(user_id, &|key| {
-            let store = crate::credential_store::CredentialStore::from_cache().ok_or_else(|| {
-                "The credential vault is locked, so this profile's saved password cannot be read"
-                    .to_string()
-            })?;
-            crate::profile_loader::resolve_saved_secret_owner_aware(&store, user_id, key)
+        self.to_connect_config_for_user(user_id)
+            .map(|(config, _)| config)
+    }
+
+    /// [`Self::to_provider_config_for_user`], with why the saved password of an
+    /// SSH profile could not be read: the connect goes on without it.
+    fn to_connect_config_for_user(
+        &self,
+        user_id: Option<i64>,
+    ) -> Result<(ProviderConfig, Option<String>), String> {
+        self.to_connect_config_reading(user_id, &|key| {
+            crate::profile_loader::saved_secret_for_target(
+                user_id,
+                key,
+                self.profile_id.as_deref().unwrap_or_default(),
+                self.profile_target.as_ref(),
+            )
         })
     }
 
-    /// [`Self::to_provider_config_for_user`] with the reader of a saved
-    /// profile secret given by the caller: the vault in the app, a table in
-    /// a test.
+    #[cfg(test)]
     fn to_provider_config_reading(
         &self,
         user_id: Option<i64>,
         read_saved: &dyn Fn(&str) -> Result<Option<String>, String>,
     ) -> Result<ProviderConfig, String> {
+        self.to_connect_config_reading(user_id, read_saved)
+            .map(|(config, _)| config)
+    }
+
+    /// [`Self::to_connect_config_for_user`] with the reader of a saved
+    /// profile secret given by the caller: the vault in the app, a table in
+    /// a test.
+    fn to_connect_config_reading(
+        &self,
+        user_id: Option<i64>,
+        read_saved: &dyn Fn(&str) -> Result<Option<String>, String>,
+    ) -> Result<(ProviderConfig, Option<String>), String> {
+        let mut unread = None;
         // A saved profile whose password the webview does not hold: read here,
         // for the account this connect was captured for, before anything is
         // built from the username or the password (a provider's public key, a
@@ -2691,18 +2719,29 @@ impl ProviderConnectionParams {
             self.use_saved_credential,
             self.profile_id.as_deref(),
         ) {
-            if let Some((username, secret)) = crate::profile_loader::saved_profile_credential(
-                profile_id,
-                &self.username,
-                |key| read_saved(key),
-            )? {
+            let credential = if matches!(self.protocol.to_lowercase().as_str(), "sftp" | "scp") {
+                let (credential, why) = crate::profile_loader::saved_ssh_credential(
+                    profile_id,
+                    &self.username,
+                    read_saved,
+                )?;
+                unread = why;
+                credential
+            } else {
+                crate::profile_loader::saved_profile_credential(
+                    profile_id,
+                    &self.username,
+                    read_saved,
+                )?
+            };
+            if let Some((username, secret)) = credential {
                 let mut saved = self.clone();
                 saved.username = username;
                 saved.password = secret;
-                return saved.build_provider_config(user_id, read_saved);
+                return Ok((saved.build_provider_config(user_id, read_saved)?, None));
             }
         }
-        self.build_provider_config(user_id, read_saved)
+        Ok((self.build_provider_config(user_id, read_saved)?, unread))
     }
 
     /// The config of these params as they are: the username and the password
@@ -3301,23 +3340,20 @@ impl ProviderConnectionParams {
                 match crate::profile_loader::resolve_vault_s3_session_token_owner_aware(
                     &store, user_id, key,
                 ) {
+                    // Asked for with the saved password: the same check.
+                    Ok(Some(token)) if self.use_saved_credential == Some(true) => {
+                        crate::profile_loader::secret_for_target(
+                            self.profile_id.as_deref().unwrap_or_default(),
+                            self.profile_target.as_ref(),
+                            || Ok(Some(token)),
+                            || crate::profile_loader::saved_profiles_of(&store, user_id),
+                        )
+                    }
                     Ok(Some(token)) => Ok(Some(token)),
                     Ok(None) => {
                         let stored_flag = self.has_stored_session_token.is_none()
                             && self.profile_id.as_deref().is_some_and(|pid| {
-                                let profiles = match user_id {
-                                    Some(uid) => {
-                                        crate::user_partitions::cli_list_server_profiles_for_user(
-                                            &store, uid,
-                                        )
-                                    }
-                                    None => {
-                                        crate::user_partitions::mcp_list_active_server_profiles(
-                                            &store,
-                                        )
-                                    }
-                                };
-                                profiles
+                                crate::profile_loader::saved_profiles_of(&store, user_id)
                                     .map(|profiles| {
                                         profiles.iter().any(|p| {
                                             p.get("id").and_then(|v| v.as_str()) == Some(pid)
@@ -3601,6 +3637,16 @@ pub async fn provider_connect(
     Ok(connected)
 }
 
+/// The error of a connect whose provider did not connect. `unread_password` is
+/// why the saved password was not used, told only when the login was refused.
+fn connect_failure(error: &ProviderError, unread_password: Option<&str>) -> String {
+    let refused = matches!(error, ProviderError::AuthenticationFailed(_));
+    crate::profile_loader::with_unread_password(
+        format!("Connection failed: {error}"),
+        unread_password.filter(|_| refused),
+    )
+}
+
 /// Body of [`provider_connect`]. `prepare` runs the work the connect needs
 /// before its provider is built (the AeroShare replica), `went_on_over_scp`
 /// reports an SFTP profile that went on over SCP. `account_stamp` receives
@@ -3633,7 +3679,7 @@ where
     let connect_token = params.connect_token.clone();
     let registration = ConnectRegistration::new(cancel_registry, connect_token.as_deref());
 
-    let mut config = params.to_provider_config_for_user(owner.user())?;
+    let (mut config, unread_password) = params.to_connect_config_for_user(owner.user())?;
     owner.validate()?;
     let _ = account_stamp.set(crate::profile_loader::account_stamp(
         config.username.as_deref(),
@@ -3681,7 +3727,7 @@ where
             provider
                 .connect()
                 .await
-                .map_err(|e| format!("Connection failed: {}", e))
+                .map_err(|e| connect_failure(&e, unread_password.as_deref()))
         })
         .await?;
 
@@ -23740,6 +23786,45 @@ mod tests {
         assert!(err.contains("the vault is locked"), "{err}");
     }
 
+    /// A profile that logs in with its key alone connected with the vault locked
+    /// while the page read the password: in Rust the read that fails is told
+    /// only when the server refuses the login. Other protocols still stop
+    /// (`a_connect_reads_the_saved_password_only_when_it_asks`).
+    #[test]
+    fn an_ssh_connect_goes_on_without_a_saved_password_it_cannot_read() {
+        let mut params = s3_params(None);
+        params.username = "alice".to_string();
+        params.password = String::new();
+        params.profile_id = Some("srv_ssh".to_string());
+        params.use_saved_credential = Some(true);
+        for protocol in ["sftp", "SCP"] {
+            params.protocol = protocol.to_string();
+            let read = |answer: Result<Option<String>, String>| {
+                params
+                    .to_connect_config_reading(None, &move |_: &str| answer.clone())
+                    .unwrap()
+            };
+            let (config, unread) = read(Ok(Some("s3cret".to_string())));
+            assert_eq!(config.password.as_deref(), Some("s3cret"), "{protocol}");
+            assert_eq!(unread, None);
+
+            let (config, unread) = read(Ok(None));
+            assert_eq!(config.password.as_deref(), Some(""), "{protocol}");
+            assert_eq!(unread, None, "a profile with its key alone has none saved");
+
+            let (config, unread) = read(Err("the vault is locked".to_string()));
+            assert_eq!(config.password.as_deref(), Some(""), "{protocol}");
+            assert_eq!(unread.as_deref(), Some("the vault is locked"));
+            let refused = ProviderError::AuthenticationFailed("rejected".to_string());
+            let message = connect_failure(&refused, unread.as_deref());
+            assert!(message.contains("rejected"), "{message}");
+            assert!(message.contains("the vault is locked"), "{message}");
+            let unreachable = ProviderError::ConnectionFailed("no route".to_string());
+            let message = connect_failure(&unreachable, unread.as_deref());
+            assert!(!message.contains("the vault is locked"), "{message}");
+        }
+    }
+
     /// The form stores a password raw, so a saved password that happens to
     /// parse as JSON reconnects byte for byte: a numeric password keeps its
     /// digits and an object with no credential field is not emptied.
@@ -23864,6 +23949,11 @@ mod tests {
             .unwrap()
             .expect("legacy owner")
             .id;
+        // Whose secret it is, apart from where its profile points
+        // (`a_saved_secret_goes_only_to_the_server_its_profile_names`).
+        let vault_of = |user: i64| {
+            move |key: &str| crate::profile_loader::saved_secret_from_vault(Some(user), key)
+        };
         let account_b = crate::user_partitions::cli_create_user(&store, "bob", None, None, None)
             .unwrap()
             .id;
@@ -23891,7 +23981,7 @@ mod tests {
         bob_params.use_saved_credential = Some(true);
 
         let bob_config = bob_params
-            .to_provider_config_for_user(Some(account_b))
+            .to_provider_config_reading(Some(account_b), &vault_of(account_b))
             .unwrap();
         assert_eq!(
             bob_config.extra.get("filen_api_key").map(String::as_str),
@@ -23901,7 +23991,7 @@ mod tests {
 
         // Account A (legacy owner) must NOT read account B's key.
         let owner_probe = bob_params
-            .to_provider_config_for_user(Some(owner_id))
+            .to_provider_config_reading(Some(owner_id), &vault_of(owner_id))
             .unwrap();
         assert_eq!(
             owner_probe.extra.get("filen_api_key"),
@@ -23920,7 +24010,7 @@ mod tests {
         shared_params.use_saved_credential = Some(true);
 
         let b_reads_a = shared_params
-            .to_provider_config_for_user(Some(account_b))
+            .to_provider_config_reading(Some(account_b), &vault_of(account_b))
             .unwrap();
         assert_eq!(
             b_reads_a.extra.get("filen_api_key"),
@@ -23928,7 +24018,7 @@ mod tests {
             "non-owner B must not fall back to the shared vault for A's Filen API key"
         );
         let a_reads_a = shared_params
-            .to_provider_config_for_user(Some(owner_id))
+            .to_provider_config_reading(Some(owner_id), &vault_of(owner_id))
             .unwrap();
         assert_eq!(
             a_reads_a.extra.get("filen_api_key").map(String::as_str),
@@ -23982,7 +24072,7 @@ mod tests {
         carol_params.profile_id = Some("srv_carol_legacy".to_string());
         carol_params.use_saved_credential = Some(true);
         let carol_config = carol_params
-            .to_provider_config_for_user(Some(account_c))
+            .to_provider_config_reading(Some(account_c), &vault_of(account_c))
             .unwrap();
         assert_eq!(
             carol_config.extra.get("filen_api_key").map(String::as_str),
@@ -24003,7 +24093,7 @@ mod tests {
         orphan_params.profile_id = Some("srv_orphan".to_string());
         assert_eq!(
             orphan_params
-                .to_provider_config_for_user(Some(account_c))
+                .to_provider_config_reading(Some(account_c), &vault_of(account_c))
                 .unwrap()
                 .extra
                 .get("filen_api_key"),
@@ -24011,7 +24101,7 @@ mod tests {
         );
         assert_eq!(
             orphan_params
-                .to_provider_config_for_user(Some(owner_id))
+                .to_provider_config_reading(Some(owner_id), &vault_of(owner_id))
                 .unwrap()
                 .extra
                 .get("filen_api_key")
@@ -24027,6 +24117,98 @@ mod tests {
         match previous_passphrase {
             Some(v) => std::env::set_var("AEROFTP_USER_PASSPHRASE", v),
             None => std::env::remove_var("AEROFTP_USER_PASSPHRASE"),
+        }
+    }
+
+    /// A tab keeps the params of its connect. Its profile is then moved to
+    /// another server with new secrets: the reconnect of the old tab must not
+    /// send them to the old server.
+    #[test]
+    fn a_saved_secret_goes_only_to_the_server_its_profile_names() {
+        use crate::profile_loader::PROFILE_MOVED;
+        // On Windows the vault does not follow XDG_CONFIG_HOME: only the
+        // child's own folder keeps this test off the real one.
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "provider_commands::tests::a_saved_secret_goes_only_to_the_server_its_profile_names",
+        ) {
+            return;
+        }
+        let _env = crate::test_env::lock();
+        let _partition = crate::user_partitions::test_lock();
+        std::env::remove_var("AEROFTP_USER_PASSPHRASE");
+        crate::credential_store::CredentialStore::clear_cache();
+        crate::credential_store::CredentialStore::bootstrap_master_password("target-master")
+            .unwrap();
+        crate::credential_store::CredentialStore::unlock_with_master("target-master", None)
+            .unwrap();
+        let store = crate::credential_store::CredentialStore::from_cache().unwrap();
+        crate::user_partitions::init_or_migrate_cli(&store).unwrap();
+        let user = crate::user_partitions::cli_get_active_user(&store)
+            .unwrap()
+            .expect("the first account")
+            .id;
+        for (key, secret) in [
+            ("server_srv_p", "new-password"),
+            ("filen_api_key_srv_p", "new-key"),
+            ("aws_session_token_srv_p", "new-token"),
+        ] {
+            crate::user_partitions::store_credential_dual_as(&store, Some(user), key, secret)
+                .unwrap();
+        }
+        let save = |profiles: &[serde_json::Value]| {
+            crate::user_partitions::cli_replace_server_profiles_for_user(&store, user, profiles)
+                .unwrap();
+        };
+
+        for protocol in ["s3", "webdav", "ftp", "sftp", "filen"] {
+            let profile = |host: &str, name: &str| {
+                serde_json::json!({
+                    "id": "srv_p", "name": name, "protocol": protocol,
+                    "host": host, "port": 8443, "username": "u",
+                })
+            };
+            let mut tab = s3_params(None);
+            tab.protocol = protocol.to_string();
+            tab.server = match protocol {
+                "ftp" | "sftp" => "a.example",
+                _ => "https://a.example",
+            }
+            .to_string();
+            tab.username = "u".to_string();
+            tab.password = String::new();
+            tab.profile_id = Some("srv_p".to_string());
+            tab.use_saved_credential = Some(true);
+            tab.profile_target = Some(profile("a.example", "Nas"));
+
+            save(&[profile("a.example", "Renamed")]);
+            let config = tab.to_provider_config_for_user(Some(user)).unwrap();
+            assert_eq!(
+                config.password.as_deref(),
+                Some("new-password"),
+                "{protocol}"
+            );
+
+            save(&[profile("b.example", "Nas")]);
+            let refused = tab.to_provider_config_for_user(Some(user)).unwrap_err();
+            assert_eq!(refused, PROFILE_MOVED, "{protocol}, moved");
+
+            save(&[]);
+            let refused = tab.to_provider_config_for_user(Some(user)).unwrap_err();
+            assert_eq!(refused, PROFILE_MOVED, "{protocol}, deleted");
+
+            // The other secrets, with a password the user typed.
+            if matches!(protocol, "s3" | "filen") {
+                tab.password = "typed".to_string();
+                let refused = tab.to_provider_config_for_user(Some(user)).unwrap_err();
+                assert_eq!(refused, PROFILE_MOVED, "{protocol}, typed password");
+                save(&[profile("a.example", "Nas")]);
+                let config = tab.to_provider_config_for_user(Some(user)).unwrap();
+                let (key, secret) = match protocol {
+                    "s3" => ("session_token", "new-token"),
+                    _ => ("filen_api_key", "new-key"),
+                };
+                assert_eq!(config.extra.get(key).map(String::as_str), Some(secret));
+            }
         }
     }
 
@@ -24052,6 +24234,7 @@ mod tests {
             session_token: None,
             launch_secret: None,
             use_saved_credential: None,
+            profile_target: None,
             role_arn: None,
             role_external_id: None,
             role_session_name: None,

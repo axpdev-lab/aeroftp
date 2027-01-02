@@ -90,6 +90,16 @@ describe('reusedForAeroCloud', () => {
         expect(connectionSecurity(onScreen)?.level, 'setup: before').toBe(level);
         expect(connectionSecurity(reusedForAeroCloud(onScreen, target))?.level).toBe(level);
     });
+
+    it('takes the flag and the target of the profile from the same login', () => {
+        const at = (host: string) => ({ protocol: 's3', providerId: null, host, port: null, username: 'key', endpoint: null });
+        const target: ConnectionParams = { ...cloud, profileTarget: at('cloud') };
+        const saved = reusedForAeroCloud({ ...cloud, profileTarget: at('live') }, target);
+        expect(saved).toMatchObject({ useSavedCredential: true, profileTarget: at('cloud') });
+        const typed = reusedForAeroCloud({ ...cloud, password: 'typed', useSavedCredential: false }, target);
+        expect(typed.useSavedCredential).toBe(false);
+        expect(typed.profileTarget).toBeUndefined();
+    });
 });
 
 describe('savedProfileIdOf', () => {

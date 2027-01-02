@@ -461,20 +461,19 @@ function saveSettings(s: TerminalSettings) {
 
 // ============ Component ============
 
-export interface SshConnectionInfo {
-    host: string;
-    port: number;
-    username: string;
+export interface SshConnectionInfo extends ShellTarget {
     password?: string;
-    privateKeyPath?: string;
     keyPassphrase?: string;
 }
 
-/** The same user of the same server with the same key. A server can give each
- *  key other rights, so another key is another shell. */
+/** The same user of the same server with the same key and saved profile. A
+ *  server can give each key other rights, so another key is another shell, and
+ *  two profiles of one user can hold two passwords. */
 const sameLogin = (a: ShellTarget | null | undefined, b: ShellTarget | null | undefined): boolean => !!a && !!b
     && a.host === b.host && a.port === b.port && a.username === b.username
-    && (a.privateKeyPath ?? '') === (b.privateKeyPath ?? '');
+    && (a.privateKeyPath ?? '') === (b.privateKeyPath ?? '')
+    && a.savedProfileId === b.savedProfileId
+    && JSON.stringify(a.profileTarget) === JSON.stringify(b.profileTarget);
 
 interface SSHTerminalProps {
     className?: string;
@@ -991,6 +990,9 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
                         password: connection.password || null,
                         privateKeyPath: connection.privateKeyPath || null,
                         keyPassphrase: connection.keyPassphrase || null,
+                        profileId: connection.savedProfileId || null,
+                        useSavedCredential: !!connection.savedProfileId,
+                        profileTarget: connection.profileTarget ?? null,
                     });
                     const match = result.match(/\[session:([^\]]+)\]/);
                     sessionId = match ? match[1] : undefined;

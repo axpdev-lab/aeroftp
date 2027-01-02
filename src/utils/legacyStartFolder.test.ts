@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { savedCredentialOf } from './savedCredentialConnect';
 import { transformWithOxc } from 'vite';
 import appSource from '../App.tsx?raw';
 import cases from '../shared/start-and-scope-cases.json';
@@ -520,8 +521,8 @@ describe('the GUI connects', () => {
             return providerPayload.providerParams;
         `;
         const { code } = await transformWithOxc(body, 'restore-profile.ts');
-        const restore = new Function('tabConnectFolder', 'kind', 'initialPath', 'opened', `return (async () => { ${code} })()`);
-        expect(await restore(tabConnectFolder, kind, initialPath, opened)).toEqual({
+        const restore = new Function('savedCredentialOf', 'tabConnectFolder', 'kind', 'initialPath', 'opened', `return (async () => { ${code} })()`);
+        expect(await restore(savedCredentialOf, tabConnectFolder, kind, initialPath, opened)).toEqual({
             profile_start: initialPath ?? '',
             initial_path: '/photos/2026',
         });

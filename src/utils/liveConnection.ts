@@ -237,6 +237,7 @@ export async function openAeroCloudFolder(
  * alone knows. A typed login stays the credential, since the profile's empty
  * saved password would let a queued write bound to the saved account run on
  * the typed one; a login with the saved credential is the one `cloud` names.
+ * The flag and the profile's target always come from the same side.
  * Whether a session token is sent is the live login's too, whatever the
  * profile keeps.
  */
@@ -245,7 +246,7 @@ export function reusedForAeroCloud(live: ConnectionParams, cloud: ConnectionPara
         ...cloud,
         ...(live.useSavedCredential === true
             ? {}
-            : { password: live.password || '', useSavedCredential: live.useSavedCredential }),
+            : { password: live.password || '', useSavedCredential: live.useSavedCredential, profileTarget: live.profileTarget }),
         sendsSessionToken: sendsSessionToken(live),
     };
 }

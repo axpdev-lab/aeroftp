@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
-import { isFourSharedProvider, isOAuthProvider, isSshProtocol, usesProviderApi, type ProviderType } from '../types';
+import { isFourSharedProvider, isOAuthProvider, usesProviderApi, type ConnectionParams, type ProviderType, type SavedProfileTarget, type ServerProfile } from '../types';
 import { isFilenDesktopBridge } from './filenDesktopBridge';
 
 /**
@@ -16,8 +16,6 @@ export const savedPasswordStaysInRust = (protocol: ProviderType | undefined, pro
   if (!protocol || !usesProviderApi(protocol)) return false;
   // An OAuth or 4shared account has no password: its token is already in Rust.
   if (isOAuthProvider(protocol) || isFourSharedProvider(protocol)) return false;
-  // The DevTools SSH terminal opens with the session's password.
-  if (isSshProtocol(protocol)) return false;
   // GitHub blanks the password on purpose in its authorize and app modes, so
   // that the backend injects the token it holds: a saved one must not replace it.
   if (protocol === 'github') return false;
@@ -29,3 +27,27 @@ export const savedPasswordStaysInRust = (protocol: ProviderType | undefined, pro
   if (providerId === 'megacmd-webdav') return false;
   return true;
 };
+
+/** Where `profile` points, copied as it is saved (`SavedProfileTarget`). */
+export const savedProfileTarget = (
+  profile: Pick<ServerProfile, 'protocol' | 'providerId' | 'host' | 'port' | 'username' | 'options'>,
+): SavedProfileTarget => ({
+  protocol: profile.protocol ?? null,
+  providerId: profile.providerId ?? null,
+  host: profile.host ?? null,
+  port: profile.port ?? null,
+  username: profile.username ?? null,
+  endpoint: profile.options?.endpoint ?? null,
+});
+
+/**
+ * The params of a connect from `profile` that say who holds its password. The
+ * flag and the target go together: Rust refuses a saved password asked for
+ * without one.
+ */
+export const savedCredentialOf = (
+  profile: Parameters<typeof savedProfileTarget>[0],
+  staysInRust: boolean,
+): Pick<ConnectionParams, 'useSavedCredential' | 'profileTarget'> => staysInRust
+  ? { useSavedCredential: true, profileTarget: savedProfileTarget(profile) }
+  : { useSavedCredential: false };

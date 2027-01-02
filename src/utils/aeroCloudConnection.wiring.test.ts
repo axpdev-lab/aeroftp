@@ -9,7 +9,7 @@ import { scpFallbackConnectParam } from './scpFallback';
 import { connectTlsMode, loadedCertificateCheck, loadedOption, loadedOptionOn, makeSafe, webdavConnectBasePath } from './profileSecurity';
 import { CONNECT_CANCELLED_MARKER, isConnectCancelledError } from './connectCancel';
 import { isSshProtocol } from '../types';
-import { savedPasswordStaysInRust } from './savedCredentialConnect';
+import { savedCredentialOf, savedPasswordStaysInRust } from './savedCredentialConnect';
 import { AEROCLOUD_OPEN_SUPERSEDED, reusedForAeroCloud } from './liveConnection';
 import locationCases from '../shared/path-location-cases.json';
 import { LOCAL, REMOTE, fixture } from '../components/appTransfers.testkit';
@@ -42,7 +42,7 @@ it('forwards the saved S3 SSE policy through the real AeroCloud connection build
     resolveProfileS3Location: () => ({ endpoint: 'https://s3.example.test', signingRegion: 'eu-west-1' }),
     cloudConfig: { remote_folder: '/backups' },
     cloudPassword: 'dummy-password',
-    cloudFilenApiKey: null, cloudPasswordStaysInRust: false,
+    cloudFilenApiKey: null, cloudPasswordStaysInRust: false, savedCredentialOf,
     runConnect,
     scpFallbackConnectParam,
     connectTlsMode,
@@ -77,7 +77,7 @@ it('keeps an "SFTP only" profile on SFTP through the AeroCloud connection builde
       resolveProfileS3Location: () => ({ endpoint: null, signingRegion: 'us-east-1' }),
       cloudConfig: { remote_folder: '/' },
       cloudPassword: 'dummy-password',
-      cloudFilenApiKey: null, cloudPasswordStaysInRust: false,
+      cloudFilenApiKey: null, cloudPasswordStaysInRust: false, savedCredentialOf,
       runConnect,
       scpFallbackConnectParam,
       connectTlsMode,
@@ -115,7 +115,7 @@ it('asks for the host key of an SCP or SFTP profile before it connects', async (
       resolveProfileS3Location: () => ({ endpoint: null, signingRegion: 'us-east-1' }),
       cloudConfig: { remote_folder: '/' },
       cloudPassword: 'dummy-password',
-      cloudFilenApiKey: null, cloudPasswordStaysInRust: false,
+      cloudFilenApiKey: null, cloudPasswordStaysInRust: false, savedCredentialOf,
       runConnect,
       scpFallbackConnectParam,
       connectTlsMode,
@@ -159,7 +159,7 @@ it('forwards the effective scheme, S3 consent and preset id', async () => {
       isProvider: true, protocol,
       cloudServer: { id: 'profile', providerId, host: 'dav.example.test', port: 80, username: 'user', initialPath: '/photos', options },
       resolveProfileS3Location: () => ({ endpoint: options.endpoint ?? null, signingRegion: 'us-east-1' }),
-      cloudConfig: { remote_folder: '/' }, cloudPassword: 'secret', cloudFilenApiKey: null, cloudPasswordStaysInRust: false,
+      cloudConfig: { remote_folder: '/' }, cloudPassword: 'secret', cloudFilenApiKey: null, cloudPasswordStaysInRust: false, savedCredentialOf,
       runConnect, scpFallbackConnectParam, connectTlsMode, webdavConnectBasePath, loadedCertificateCheck, loadedOption, loadedOptionOn,
       isSshProtocol, checkSftpHostKey: vi.fn(async () => true), CONNECT_CANCELLED_MARKER,
       AEROCLOUD_OPEN_SUPERSEDED, ownsPhase: () => true, supersedeOlderConnects: () => undefined,
@@ -396,7 +396,7 @@ async function cloudTabApp(overrides: Record<string, unknown> = {}) {
     invoke: vi.fn(async () => null),
     loadSavedServerProfiles: vi.fn(async () => [{ id: 'srv_a', name: 'nas', host: 'dav.example.test', port: 443, username: 'u', protocol: 'webdav', options: {} }]),
     selectAeroCloudProfile, openAeroCloudFolder, AEROCLOUD_OPEN_SUPERSEDED, isListingCancelled,
-    CONNECT_CANCELLED_MARKER, isConnectCancelledError, isSshProtocol, scpFallbackConnectParam, savedPasswordStaysInRust,
+    CONNECT_CANCELLED_MARKER, isConnectCancelledError, isSshProtocol, scpFallbackConnectParam, savedPasswordStaysInRust, savedCredentialOf,
     loadedCertificateCheck, loadedOption, loadedOptionOn,
     usesProviderApi: () => true,
     connectionViaLabel: () => 'WebDAV',
@@ -648,6 +648,7 @@ it('connects the AeroCloud profile with its saved credential staying in Rust', a
   expect(invoke.mock.calls.map(([command]) => command)).not.toContain('get_credential');
   expect(runConnect).toHaveBeenCalledWith('provider_connect', expect.objectContaining({
     profile_id: 'srv_a', password: '', use_saved_credential: true,
+    profile_target: expect.objectContaining({ protocol: 'webdav', host: 'dav.example.test', username: 'u' }),
   }));
 });
 

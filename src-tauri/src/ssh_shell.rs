@@ -237,7 +237,9 @@ pub(crate) async fn connect_guarded<H: Handler<Error = russh::Error> + Send + 's
 /// Open an SSH shell session to a remote server.
 ///
 /// `opening_id` is the caller's own: [`ssh_shell_close`] with it ends the
-/// opening before there is a session id.
+/// opening before there is a session id. With `use_saved_credential` the
+/// password of the saved profile `profile_id` is read here: the page has none.
+/// `profile_target` is where that profile pointed when the session connected.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn ssh_shell_open(
@@ -250,16 +252,28 @@ pub async fn ssh_shell_open(
     password: Option<String>,
     private_key_path: Option<String>,
     key_passphrase: Option<String>,
+    profile_id: Option<String>,
+    use_saved_credential: Option<bool>,
+    profile_target: Option<serde_json::Value>,
 ) -> Result<String, String> {
-    let config = login_config(
-        host,
-        port,
-        username,
-        password,
-        private_key_path,
-        key_passphrase,
-    );
-    let open = connect_shell(&config);
+    let open = async move {
+        let profile = profile_id.as_deref();
+        let (username, password, unread) = crate::credential_store::off_async_worker(|| {
+            saved_login(username, password, use_saved_credential, profile, |key| {
+                let target = profile_target.as_ref();
+                read_for_account(key, profile.unwrap_or_default(), target)
+            })
+        })?;
+        let config = login_config(
+            host,
+            port,
+            username,
+            password,
+            private_key_path,
+            key_passphrase,
+        );
+        connect_shell(&config, unread.as_deref()).await
+    };
     let ((handle, channel, answered), place) =
         open_in_place(state.inner(), &opening_id, OPEN_LIMIT, open).await?;
 
@@ -305,6 +319,49 @@ pub async fn ssh_shell_open(
     drop(mgr);
 
     Ok(format!("SSH shell opened [session:{}]", session_id))
+}
+
+/// A saved secret of the account in use, which must still be in use after it is
+/// read: another account can have a profile of the same id.
+fn read_for_account(
+    key: &str,
+    profile_id: &str,
+    target: Option<&serde_json::Value>,
+) -> Result<Option<String>, String> {
+    let owner = crate::sync_owner::GuiOwnerContext::capture()?;
+    let secret =
+        crate::profile_loader::saved_secret_for_target(owner.user(), key, profile_id, target)?;
+    owner.validate()?;
+    Ok(secret)
+}
+
+/// The user and the password of a login, and why a saved one is missing.
+type TerminalLogin = (String, Option<String>, Option<String>);
+
+/// The user and password a terminal logs in with: those it is given, or the
+/// saved ones of its profile, as `provider_connect` takes them. The third value
+/// is why a saved password could not be read. A profile that now points to
+/// another server is an error.
+fn saved_login(
+    username: String,
+    password: Option<String>,
+    use_saved_credential: Option<bool>,
+    profile_id: Option<&str>,
+    read: impl FnOnce(&str) -> Result<Option<String>, String>,
+) -> Result<TerminalLogin, String> {
+    let Some(profile_id) = crate::profile_loader::saved_credential_profile(
+        password.as_deref().unwrap_or_default(),
+        None,
+        use_saved_credential,
+        profile_id,
+    ) else {
+        return Ok((username, password, None));
+    };
+    let login = crate::profile_loader::saved_ssh_credential(profile_id, &username, read)?;
+    Ok(match login {
+        (Some((username, secret)), _) => (username, Some(secret), None),
+        (None, unread) => (username, None, unread),
+    })
 }
 
 /// The login of a terminal: the profile's own, as SFTP uses it. A host key
@@ -365,9 +422,13 @@ async fn log_in(config: &SftpConfig) -> Result<(Handle<SshHandler>, Opening), Pr
     }
 }
 
-/// Connect, log in and get a shell from the server.
-async fn connect_shell(config: &SftpConfig) -> Result<OpenedShell, String> {
-    let (handle, opening) = log_in(config).await.map_err(|e| e.to_string())?;
+/// Connect, log in and get a shell from the server. `unread` is why the saved
+/// password is not in `config`, told when the login is refused.
+async fn connect_shell(config: &SftpConfig, unread: Option<&str>) -> Result<OpenedShell, String> {
+    let (handle, opening) = log_in(config).await.map_err(|e| {
+        let refused = matches!(e, ProviderError::AuthenticationFailed(_));
+        crate::profile_loader::with_unread_password(e.to_string(), unread.filter(|_| refused))
+    })?;
 
     // Open shell channel with PTY
     let mut channel = handle
@@ -732,11 +793,13 @@ mod tests {
         key_given: bool,
     }
 
-    /// Who may log in; with a credential, only the user `u`.
+    /// Who may log in; with a credential, only the user `u` or the one named.
     #[derive(Clone, Copy)]
     enum Accepts {
         Anyone,
         Password(&'static str),
+        /// This user, with this password.
+        Login(&'static str, &'static str),
         /// The public half of an Ed25519 key.
         Key([u8; 32]),
         /// That key, and then this password on the same connection.
@@ -793,14 +856,14 @@ mod tests {
             user: &str,
             password: &str,
         ) -> Result<russh::server::Auth, Self::Error> {
-            Ok(allow(
-                user == "u"
-                    && match self.accepts {
-                        Accepts::Password(right) => right == password,
-                        Accepts::KeyThenPassword(_, right) => self.key_given && right == password,
-                        _ => false,
-                    },
-            ))
+            Ok(allow(match self.accepts {
+                Accepts::Password(right) => user == "u" && right == password,
+                Accepts::Login(name, right) => user == name && right == password,
+                Accepts::KeyThenPassword(_, right) => {
+                    user == "u" && self.key_given && right == password
+                }
+                _ => false,
+            }))
         }
 
         async fn auth_publickey(
@@ -1406,6 +1469,29 @@ mod tests {
         password: Option<&str>,
         key: Option<(&std::path::Path, Option<&str>)>,
     ) -> Result<(), String> {
+        open_terminal_as("u", accepts, saved, password, key, None).await
+    }
+
+    /// [`open_terminal`] when the saved password could not be read, and why.
+    async fn open_terminal_without(
+        accepts: Accepts,
+        saved: Saved,
+        password: Option<&str>,
+        key: Option<(&std::path::Path, Option<&str>)>,
+        unread: Option<&str>,
+    ) -> Result<(), String> {
+        open_terminal_as("u", accepts, saved, password, key, unread).await
+    }
+
+    /// [`open_terminal_without`] for `user`.
+    async fn open_terminal_as(
+        user: &str,
+        accepts: Accepts,
+        saved: Saved,
+        password: Option<&str>,
+        key: Option<(&std::path::Path, Option<&str>)>,
+        unread: Option<&str>,
+    ) -> Result<(), String> {
         use crate::providers::sftp::TEST_KNOWN_HOSTS;
         let host_key = random_key();
         let address = start_server_with_key(
@@ -1436,12 +1522,12 @@ mod tests {
         let config = login_config(
             "127.0.0.1".into(),
             address.port(),
-            "u".into(),
+            user.into(),
             password.map(String::from),
             key.map(|(path, _)| path.to_str().unwrap().to_string()),
             key.and_then(|(_, phrase)| phrase).map(String::from),
         );
-        let opened = tokio::time::timeout(PLENTY, connect_shell(&config)).await;
+        let opened = tokio::time::timeout(PLENTY, connect_shell(&config, unread)).await;
         TEST_KNOWN_HOSTS.set(None);
         opened.expect("the login ends").map(|_| ())
     }
@@ -1457,6 +1543,91 @@ mod tests {
             message.contains("Authentication rejected by server"),
             "{message}"
         );
+    }
+
+    /// A terminal of a saved profile is given no password: it is read here, with
+    /// the user saved beside it. A typed one wins, and nothing is read for it.
+    #[tokio::test]
+    async fn the_terminal_logs_in_with_the_saved_password_of_its_profile() {
+        let read = |key: &str| {
+            assert_eq!(key, "server_srv_1");
+            Ok(Some(r#"{"username":"bob","password":"right"}"#.to_string()))
+        };
+        let (user, password, unread) =
+            saved_login("u".into(), None, Some(true), Some("srv_1"), read).unwrap();
+        assert_eq!(unread, None);
+        let accepts = Accepts::Login("bob", "right");
+        let secret = password.as_deref();
+        let opened = open_terminal_as(&user, accepts, Saved::ItsOwn, secret, None, None).await;
+        assert_eq!(opened, Ok(()));
+
+        let none = |_: &str| -> Result<Option<String>, String> { panic!("nothing to read") };
+        let typed = Some("typed".to_string());
+        let login = saved_login("u".into(), typed.clone(), Some(true), Some("srv_1"), none);
+        assert_eq!(login, Ok(("u".into(), typed, None)));
+        let login = saved_login("u".into(), None, Some(false), Some("srv_1"), none);
+        assert_eq!(login, Ok(("u".into(), None, None)));
+    }
+
+    /// The session's profile was moved to another server, or deleted, since it
+    /// connected: the terminal does not open, not even with a key. A profile
+    /// with no password saved has none to send and goes on.
+    #[test]
+    fn the_terminal_refuses_the_password_of_a_profile_that_was_moved() {
+        use crate::profile_loader::{secret_for_target, PROFILE_MOVED};
+        let profile = |host: &str| {
+            serde_json::json!({
+                "id": "srv_1", "protocol": "sftp", "host": host, "port": 22, "username": "u",
+            })
+        };
+        let sent = profile("a.example");
+        let login = |saved: Option<&str>, profiles: Vec<serde_json::Value>| {
+            let read = |_: &str| {
+                let secret = saved.map(String::from);
+                secret_for_target("srv_1", Some(&sent), || Ok(secret), || Ok(profiles))
+            };
+            saved_login("u".into(), None, Some(true), Some("srv_1"), read)
+        };
+        let given = Ok(("u".into(), Some("right".into()), None));
+        assert_eq!(login(Some("right"), vec![profile("a.example")]), given);
+        let moved = || Err(PROFILE_MOVED.to_string());
+        assert_eq!(login(Some("right"), vec![profile("b.example")]), moved());
+        assert_eq!(login(Some("right"), vec![]), moved());
+        let without = Ok(("u".into(), None, None));
+        assert_eq!(login(None, vec![profile("b.example")]), without);
+    }
+
+    /// With the vault locked a key still opens the terminal; only a server that
+    /// refuses the login makes the unread password worth telling.
+    #[tokio::test]
+    async fn the_terminal_goes_on_without_a_saved_password_it_cannot_read() {
+        let locked = |_: &str| Err("the vault is locked".to_string());
+        let (_, password, unread) =
+            saved_login("u".into(), None, Some(true), Some("srv_1"), locked).unwrap();
+        assert_eq!(password, None);
+        let unread = unread.as_deref();
+        assert_eq!(unread, Some("the vault is locked"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("key");
+        let key = random_key();
+        let text = key.to_openssh(keys::ssh_key::LineEnding::LF).unwrap();
+        std::fs::write(&path, text.as_bytes()).unwrap();
+        let file = Some((path.as_path(), None));
+        let accepts = Accepts::Key(key.public_key().key_data().ed25519().unwrap().0);
+        let opened = open_terminal_without(accepts, Saved::ItsOwn, None, file, unread).await;
+        assert_eq!(opened, Ok(()));
+
+        let accepts = Accepts::Password("right");
+        for (saved, file, told) in [
+            (Saved::ItsOwn, None, true),
+            (Saved::ItsOwn, file, true),
+            (Saved::Another, None, false),
+        ] {
+            let refused = open_terminal_without(accepts, saved, None, file, unread).await;
+            let message = refused.expect_err("the server wants the password");
+            assert_eq!(message.contains("the vault is locked"), told, "{message}");
+        }
     }
 
     /// A key opens the terminal, in the clear or behind its passphrase;

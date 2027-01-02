@@ -13,6 +13,7 @@ const state = vi.hoisted(() => ({
     invoke: vi.fn<(name: string, args?: Record<string, unknown>) => Promise<unknown>>(),
     refreshDevices: vi.fn<() => Promise<MtpDeviceInfo[]>>(async () => []),
     status: { isUnlocked: true, activeUserId: 1, unlockedUserId: 1 },
+    card: null as { server: ServerProfile; onConnect: (server: ServerProfile) => Promise<unknown> } | null,
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: state.invoke }));
 vi.mock('../../i18n', () => ({ useTranslation: () => (key: string) => key }));
@@ -38,7 +39,7 @@ vi.mock('../../hooks/useMyServersBreakdown', () => ({ useMyServersBreakdown: () 
 vi.mock('../../hooks/useResponsiveColumns', () => ({ useResponsiveColumns: () => [3, vi.fn()] }));
 vi.mock('./MyServersToolbar', () => ({ MyServersToolbar: () => null }));
 vi.mock('./MyServersSidebar', () => ({ MyServersSidebar: () => null }));
-vi.mock('./ServerCard', () => ({ ServerCard: () => null }));
+vi.mock('./ServerCard', () => ({ ServerCard: (props: typeof state.card) => { state.card = props; return null; } }));
 vi.mock('./MyServersTable', () => ({ MyServersTable: () => null }));
 vi.mock('./MyServersTableFooter', () => ({ MyServersTableFooter: () => null }));
 let root: Root; let host: HTMLDivElement; let connector: ProfileConnector;
@@ -64,9 +65,9 @@ async function until(check: () => boolean) {
     }
 }
 it('stops the actual saved-profile handler while its credential read is pending', async () => {
-    // SFTP keeps the page-side password read (`savedPasswordStaysInRust` is
-    // false for SSH protocols), so the read this test pends on still happens.
-    state.profiles[0].protocol = 'sftp';
+    // InfiniCloud keeps the page-side password read (`savedPasswordStaysInRust`
+    // is false for it), so the read this test pends on still happens.
+    Object.assign(state.profiles[0], { protocol: 'webdav', providerId: 'infinicloud' });
     let release!: (value: string) => void;
     state.invoke.mockImplementation(name => name === 'get_credential' ? new Promise(resolve => { release = resolve; }) : Promise.resolve(undefined));
     await mount(); const scope = new ConnectScope(); let pending!: ReturnType<ProfileConnector>;
@@ -115,8 +116,8 @@ it('prevents OAuth key continuations from opening authentication after Stop', as
     expect(connect).not.toHaveBeenCalled();
 });
 it('checks account changes after the actual credential wait without exposing the secret', async () => {
-    // SFTP keeps the page-side password read, as above.
-    state.profiles[0].protocol = 'sftp';
+    // InfiniCloud keeps the page-side password read, as above.
+    Object.assign(state.profiles[0], { protocol: 'webdav', providerId: 'infinicloud' });
     let release!: (value: string) => void;
     state.invoke.mockImplementation(name => name === 'get_credential' ? new Promise(resolve => { release = resolve; }) : Promise.resolve(undefined));
     await mount(); let pending!: ReturnType<ProfileConnector>;
@@ -176,14 +177,40 @@ it('connects a saved S3 profile without reading its password, leaving it to Rust
     await act(async () => { await connector('fixture', new ConnectScope()); });
     expect(connect).toHaveBeenCalledOnce();
     expect(connect.mock.calls[0][0]).toMatchObject({ password: '', useSavedCredential: true, savedServerId: 'fixture' });
+    // As saved, before the connect fills anything in.
+    const { protocol, host, username } = state.profiles[0] as unknown as ServerProfile;
+    expect(connect.mock.calls[0][0]).toMatchObject({ profileTarget: { protocol, host, username } });
     expect(state.invoke.mock.calls.map(([name]) => name)).not.toContain('get_credential');
 });
-it('still reads and sends the saved password of an SFTP profile', async () => {
-    state.profiles[0].protocol = 'sftp';
+it('still reads and sends the saved password of an InfiniCloud profile', async () => {
+    Object.assign(state.profiles[0], { protocol: 'webdav', providerId: 'infinicloud' });
     state.invoke.mockImplementation(name => name === 'get_credential' ? Promise.resolve('saved-secret') : Promise.resolve(undefined));
     await mount();
     await act(async () => { await connector('fixture', new ConnectScope()); });
     expect(connect).toHaveBeenCalledOnce();
     expect(connect.mock.calls[0][0]).toMatchObject({ password: 'saved-secret', savedServerId: 'fixture', useSavedCredential: false });
     expect(state.invoke.mock.calls.map(([name]) => name)).toContain('get_credential');
+});
+
+// Older profiles have no provider: the card shows the one their address stands
+// for, and its click sends it. Rust takes it for the same server
+// (`a_missing_provider_moves_a_profile_only_where_nothing_else_names_the_server`).
+it.each([
+    ['s3', 's3.eu-central-1.wasabisys.com', 'wasabi'],
+    ['s3', 's3.amazonaws.com', 'amazon-s3'],
+    ['webdav', 'https://app.koofr.net/dav/Koofr', 'koofr-webdav'],
+    ['filen', '', 'filen'],
+    // Nothing names a server: no provider is made up, and Rust compares none.
+    ['s3', '', null],
+    ['webdav', '', null],
+] as const)('sends where a profile saved without a provider points: %s %s', async (protocol, address, providerId) => {
+    state.card = null;
+    state.profiles = [{ id: 'fixture', name: 'Old', protocol, host: address, port: 443, username: 'u' } as ServerProfile];
+    await mount();
+    await until(() => state.card !== null);
+    await act(async () => { await state.card!.onConnect(state.card!.server); });
+    expect(connect).toHaveBeenCalledWith(expect.objectContaining({
+        useSavedCredential: true,
+        profileTarget: { protocol, providerId, host: address, port: 443, username: 'u', endpoint: null },
+    }), undefined, undefined, undefined, expect.anything());
 });
