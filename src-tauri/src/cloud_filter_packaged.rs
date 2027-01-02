@@ -3780,9 +3780,9 @@ pub fn update_packaged_directory_state_for_publication(
                         // What the scans left out, and what a pair still has in
                         // conflict or in error.
                         let mut left_out = crate::sync_badge::left_out_but_links();
-                        let open = crate::cloud_open_items::open_paths(
-                            &crate::saved_enabled_cloud_configs(),
-                        );
+                        let open = crate::cloud_open_items::open_paths(&crate::configs_of(
+                            crate::saved_enabled_cloud_configs(),
+                        ));
                         let can_promote = open.is_ok();
                         match open {
                             Ok(paths) => left_out.extend(paths),

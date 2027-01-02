@@ -45,7 +45,8 @@ thread_local! {
 /// One order, for every process: the profile-list lock first, then at most
 /// one settings file lock, and nothing else while that is held. A settings
 /// file lock is a leaf: its holder reads, merges and writes one file and
-/// takes no other lock, so no two processes can wait on each other. A second
+/// takes no other lock but the one of the answers on old versions, whose holder
+/// takes none, so no two processes can wait on each other. A second
 /// settings file lock in the same thread is refused ([`SETTINGS_LOCK_ORDER`]);
 /// a source check pins the rest (no profile-list lock, no other settings
 /// write, no await inside a mutation).
@@ -1127,9 +1128,17 @@ fn save_cloud_config_unlocked_at_force(
     let content = serde_json::to_string_pretty(config)
         .map_err(|e| format!("Failed to serialize config: {}", e))?;
 
+    let before = fs::read(config_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<CloudConfig>(&bytes).ok());
+
     // Atomic write: temp file + rename to prevent corruption on crash
     let tmp_path = config_path.with_extension("tmp");
     fs::write(&tmp_path, content).map_err(|e| format!("Failed to write temp config: {}", e))?;
+    // Before the new settings hold: if they are not saved, the user is asked again.
+    if let Some(before) = before {
+        crate::cloud_versions_cleanup::forget_changed(&[before], std::slice::from_ref(config))?;
+    }
     fs::rename(&tmp_path, config_path)
         .map_err(|e| format!("Failed to rename temp config: {}", e))?;
 

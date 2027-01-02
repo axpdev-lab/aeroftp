@@ -1557,7 +1557,16 @@
             "conflictsCount": "{count} salungatan ang nangangailangan ng pansin",
             "updateOnlyHint": "Pinapanatili ng isang direksiyong pag-update ang mas bagong mga file sa destinasyon. Kapag naka-off ang backup na nagdaragdag lang, tanging mga file na hindi nagbago, nasa destinasyon lang at may beripikadong resibo ng paglilipat sa AeroCloud ang binubura. Ang ibang mga file ay mananatili para sa pagsusuri sa AeroSync. Hindi sinusunod ang patakaran sa salungatan; nananatiling hindi nalulutas ang mga hindi kilalang petsa.",
             "untrackedDestinationFiles": "Pinanatili ang {count} file sa destinasyon para sa pagsusuri: hindi pa nabeberipika ang kasaysayan ng paglilipat ng mga ito o nabago ang mga ito matapos ang huling paglilipat sa AeroCloud. Suriin ang mga ito sa AeroSync bago magpasya kung buburahin.",
-            "remoteFolderNotPlain": "Ang remote folder ay may hakbang na \".\" o \"..\" o dobleng slash. Ginagamit ng AeroCloud ang folder ayon sa pagkakasulat at hindi nito nireresolba ang mga ito. Pumili ng sub-folder na wala ang mga ito, o alisin ang mga ito sa panimulang folder o overlay folder ng profile ng server."
+            "remoteFolderNotPlain": "Ang remote folder ay may hakbang na \".\" o \"..\" o dobleng slash. Ginagamit ng AeroCloud ang folder ayon sa pagkakasulat at hindi nito nireresolba ang mga ito. Pumili ng sub-folder na wala ang mga ito, o alisin ang mga ito sa panimulang folder o overlay folder ng profile ng server.",
+            "versionsCleanupAge": "Mga bersyong mas luma sa {days} araw sa {folder}: {count}, {size}.",
+            "versionsCleanupCopies": "Mga bersyong lampas sa {copies} pinakabago ng bawat file sa {folder}: {count}, {size}.",
+            "versionsCleanupStaggered": "Mga bersyon sa {folder} na lampas sa isa bawat oras sa loob ng isang araw, isa bawat araw sa loob ng 30 araw at isa bawat linggo: {count}, {size}.",
+            "versionsCleanupAsk": "Permanenteng burahin ang mga ito? Mula noon, awtomatikong buburahin ng AeroFTP ang mga lumang bersyon sa folder na ito ayon sa panuntunang ito.",
+            "versionsCleanupDelete": "Permanenteng burahin",
+            "versionsCleanupNotNow": "Hindi ngayon",
+            "versionsCleanupChanged": "Nagbago ang mga bersyon habang naghihintay, kaya walang nabura.",
+            "versionsCleanupFailed": "Hindi nabura ang lahat ng lumang bersyon: {error}",
+            "versionsNotCounted": "Hindi mabilang ang mga lumang bersyon sa {folder}: {error}"
         },
         "statusBar": {
             "connected": "Nakakonekta",

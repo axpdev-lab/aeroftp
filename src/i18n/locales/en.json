@@ -1484,7 +1484,16 @@
             "secondsAgo": "{count}s ago",
             "conflictsCount": "Conflicts needing attention: {count}",
             "updateOnlyHint": "One-way Update keeps newer destination files. With additive backup off, only unchanged destination-only files with a verified AeroCloud transfer receipt are deleted. Other files stay for review in AeroSync. The conflict policy is ignored; unknown dates stay unresolved.",
-            "untrackedDestinationFiles": "{count} destination files were kept for review: their transfer history is unverified or they changed after the last AeroCloud transfer. Review them in AeroSync before deciding on deletion."
+            "untrackedDestinationFiles": "{count} destination files were kept for review: their transfer history is unverified or they changed after the last AeroCloud transfer. Review them in AeroSync before deciding on deletion.",
+            "versionsCleanupAge": "Versions older than {days} days in {folder}: {count}, {size}.",
+            "versionsCleanupCopies": "Versions beyond the {copies} newest of each file in {folder}: {count}, {size}.",
+            "versionsCleanupStaggered": "Versions in {folder} beyond one per hour for a day, one per day for 30 days and one per week: {count}, {size}.",
+            "versionsCleanupAsk": "Delete them permanently? From then on AeroFTP deletes old versions in this folder by itself, with this rule.",
+            "versionsCleanupDelete": "Delete permanently",
+            "versionsCleanupNotNow": "Not now",
+            "versionsCleanupChanged": "The versions changed meanwhile, so nothing was deleted.",
+            "versionsCleanupFailed": "The old versions were not all deleted: {error}",
+            "versionsNotCounted": "The old versions in {folder} could not be counted: {error}"
         },
         "common": {
             "about": "About",

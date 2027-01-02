@@ -574,7 +574,7 @@
     "mcp_tools_aliases": 38,
     "mcp_tools_primary": 40,
     "mcp_tools_total": 78,
-    "tauri_commands": 842
+    "tauri_commands": 846
   },
   "mcp": {
     "count": 78,
@@ -972,7 +972,7 @@
     ]
   },
   "parity": {
-    "name_matched_count": 482,
+    "name_matched_count": 486,
     "name_unmatched": [
       "app_ready",
       "set_close_to_tray",
@@ -1500,10 +1500,14 @@
       "disable_aerocloud",
       "update_excluded_folders",
       "list_remote_folders_tree",
+      "list_versions_folders",
       "list_file_versions",
       "list_all_file_versions",
       "restore_file_version",
       "cleanup_versions",
+      "get_versions_cleanup",
+      "confirm_versions_cleanup",
+      "postpone_versions_cleanup",
       "versions_disk_usage",
       "sync_backup_validate",
       "sync_backup_run_stamp",
@@ -2184,6 +2188,6 @@
       "checkpoint_endpoints",
       "checkpoint_forget_endpoint"
     ],
-    "count": 842
+    "count": 846
   }
 }

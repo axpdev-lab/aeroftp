@@ -1557,7 +1557,16 @@
             "conflictsCount": "Spori, ki zahtevajo pozornost: {count}",
             "updateOnlyHint": "Enosmerno posodabljanje ohrani novejše ciljne datoteke. Ko je dodajalno varnostno kopiranje izklopljeno, se izbrišejo le nespremenjene datoteke, ki obstajajo izključno na cilju in imajo preverjeno potrdilo o prenosu prek AeroCloud. Druge datoteke ostanejo za pregled v AeroSync. Pravilnik o sporih se prezre; neznani datumi ostanejo nerazrešeni.",
             "untrackedDestinationFiles": "{count} ciljnih datotek je bilo ohranjenih za pregled: njihova zgodovina prenosov ni preverjena ali pa so bile spremenjene po zadnjem prenosu prek AeroCloud. Pred odločitvijo o izbrisu jih preglejte v AeroSync.",
-            "remoteFolderNotPlain": "Oddaljena mapa vsebuje korak \".\" ali \"..\" ali dvojno poševnico. AeroCloud uporablja mapo tako, kot je zapisana, in jih ne razreši. Izberite podmapo brez njih ali jih odstranite iz začetne mape ali mape prekrivanja v profilu strežnika."
+            "remoteFolderNotPlain": "Oddaljena mapa vsebuje korak \".\" ali \"..\" ali dvojno poševnico. AeroCloud uporablja mapo tako, kot je zapisana, in jih ne razreši. Izberite podmapo brez njih ali jih odstranite iz začetne mape ali mape prekrivanja v profilu strežnika.",
+            "versionsCleanupAge": "Različice, starejše od {days} dni, v {folder}: {count}, {size}.",
+            "versionsCleanupCopies": "Različice poleg {copies} najnovejših za vsako datoteko v {folder}: {count}, {size}.",
+            "versionsCleanupStaggered": "Različice v {folder}, ki presegajo eno na uro en dan, eno na dan 30 dni in eno na teden: {count}, {size}.",
+            "versionsCleanupAsk": "Jih želite trajno izbrisati? Od takrat naprej bo AeroFTP samodejno brisal stare različice v tej mapi po tem pravilu.",
+            "versionsCleanupDelete": "Trajno izbriši",
+            "versionsCleanupNotNow": "Ne zdaj",
+            "versionsCleanupChanged": "Različice so se medtem spremenile, zato ni bilo nič izbrisano.",
+            "versionsCleanupFailed": "Vse stare različice niso bile izbrisane: {error}",
+            "versionsNotCounted": "Starih različic v {folder} ni bilo mogoče prešteti: {error}"
         },
         "statusBar": {
             "connected": "Povezano",

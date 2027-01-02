@@ -1557,7 +1557,16 @@
             "conflictsCount": "{count} ütközés figyelmet igényel",
             "updateOnlyHint": "Az egyirányú frissítés megtartja az újabb célfájlokat. Ha a hozzáadó biztonsági mentés ki van kapcsolva, csak azok a változatlan, kizárólag a célhelyen lévő fájlok törlődnek, amelyekhez ellenőrzött AeroCloud-átviteli bizonylat tartozik. A többi fájl megmarad az AeroSyncben történő ellenőrzéshez. Az ütközési szabály figyelmen kívül marad; az ismeretlen dátumok megoldatlanok maradnak.",
             "untrackedDestinationFiles": "{count} célfájl megmaradt ellenőrzésre: az átviteli előzményeik nincsenek igazolva, vagy megváltoztak az utolsó AeroCloud-átvitel óta. Ellenőrizze őket az AeroSyncben, mielőtt a törlésükről dönt.",
-            "remoteFolderNotPlain": "A távoli mappa \".\" vagy \"..\" lépést, illetve dupla perjelet tartalmaz. Az AeroCloud a mappát úgy használja, ahogy meg van adva, és nem oldja fel ezeket. Válasszon olyan almappát, amely nem tartalmazza ezeket, vagy távolítsa el őket a szerverprofil kezdőmappájából vagy rétegmappájából."
+            "remoteFolderNotPlain": "A távoli mappa \".\" vagy \"..\" lépést, illetve dupla perjelet tartalmaz. Az AeroCloud a mappát úgy használja, ahogy meg van adva, és nem oldja fel ezeket. Válasszon olyan almappát, amely nem tartalmazza ezeket, vagy távolítsa el őket a szerverprofil kezdőmappájából vagy rétegmappájából.",
+            "versionsCleanupAge": "{days} napnál régebbi verziók itt: {folder}: {count}, {size}.",
+            "versionsCleanupCopies": "Az egyes fájlok {copies} legújabb verzióján felüli verziók itt: {folder}: {count}, {size}.",
+            "versionsCleanupStaggered": "Az egy napig óránként egy, 30 napig naponta egy és hetente egy verzión felüli verziók itt: {folder}: {count}, {size}.",
+            "versionsCleanupAsk": "Véglegesen törli őket? Ezután az AeroFTP automatikusan törli a régi verziókat ebben a mappában, e szabály szerint.",
+            "versionsCleanupDelete": "Végleges törlés",
+            "versionsCleanupNotNow": "Most nem",
+            "versionsCleanupChanged": "A verziók időközben megváltoztak, ezért semmi sem lett törölve.",
+            "versionsCleanupFailed": "Nem sikerült az összes régi verziót törölni: {error}",
+            "versionsNotCounted": "Nem sikerült megszámolni a régi verziókat itt: {folder}: {error}"
         },
         "statusBar": {
             "connected": "Csatlakozva",

@@ -450,6 +450,102 @@ describe('AeroCloud Update settings and cycle reporting', () => {
         await React.act(async () => { await Promise.resolve(); });
     });
 
+    it.each(['dashboard', 'settings'])('opens the versions window from the %s, and a click in it closes nothing', async view => {
+        const onClose = vi.fn();
+        await mount([], onClose);
+        const others = mocks.invoke.getMockImplementation()!;
+        mocks.invoke.mockImplementation(async (command: string) => command === 'get_versions_cleanup'
+            ? [{ scope: 'one', folder: '/local', rule: { type: 'trash_can', max_age_days: 30 }, automatic: false, not_now: false, waiting: { count: 1, bytes: 3, code: 'c0de', as_of: '' } }]
+            : command === 'cleanup_versions' ? { deleted_count: 1, freed_bytes: 3, failed_count: 0, error: null }
+            : command === 'list_versions_folders' ? [{ id: null, scope: 'one', folder: '/local', remote: '/' }]
+            : command === 'list_all_file_versions' ? [] : others(command));
+        for (const isOpen of [false, true]) await React.act(async () => root!.render(<CloudPanel isOpen={isOpen} onClose={onClose} />));
+        const press = async (find: (button: HTMLButtonElement) => boolean) => React.act(async () => { [...host.querySelectorAll('button')].find(find)!.click(); });
+        const open = () => host.textContent!.includes('cloud.versionHistory');
+        if (view === 'settings') await press(button => button.title === 'common.settings');
+        await press(button => button.textContent!.includes('cloud.browseVersions'));
+        expect(open()).toBe(true);
+
+        await press(button => button.textContent!.includes('cloud.cleanupVersions'));
+        expect(host.textContent).toContain('cloud.cleanupDone');
+        expect(onClose).not.toHaveBeenCalled();
+
+        await React.act(async () => { host.querySelector<HTMLElement>('.absolute.inset-0')!.click(); });
+        expect(open()).toBe(false);
+        expect(onClose).not.toHaveBeenCalled();
+
+        await React.act(async () => { host.querySelector<HTMLElement>('[role="dialog"]')!.click(); });
+        expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
+    it('opens the versions window on the folder whose question was pressed', async () => {
+        await mount([], vi.fn());
+        const others = mocks.invoke.getMockImplementation()!;
+        const folders = ['/a', '/b'].map(folder => ({ id: folder, scope: folder, folder, remote: '/' }));
+        mocks.invoke.mockImplementation(async (command: string) => command === 'get_versions_cleanup'
+            ? folders.map(pair => ({ ...pair, rule: { type: 'staggered' }, automatic: false, not_now: false, waiting: { count: 1, bytes: 3, code: pair.folder, as_of: '' } }))
+            : command === 'list_versions_folders' ? folders
+            : command === 'list_all_file_versions' ? [] : others(command));
+        for (const isOpen of [false, true]) await React.act(async () => root!.render(<CloudPanel isOpen={isOpen} onClose={vi.fn()} />));
+        const browse = () => [...host.querySelectorAll('button')].filter(b => b.textContent!.includes('cloud.browseVersions'));
+        await React.act(async () => browse()[1].click());
+        expect(mocks.invoke.mock.calls.filter(([command]) => command === 'list_all_file_versions').map(([, args]) => args)).toEqual([{ scope: '/b' }]);
+    });
+
+    it('shows what an automatic cleanup left once it has ended, after the end of the cycle', async () => {
+        await mount([], vi.fn());
+        const others = mocks.invoke.getMockImplementation()!;
+        let failed: string | undefined;
+        mocks.invoke.mockImplementation(async (command: string) => command === 'get_versions_cleanup'
+            ? [{ scope: 'one', folder: '/local', rule: { type: 'trash_can', max_age_days: 30 }, automatic: true, not_now: false, waiting: null, failed }]
+            : command === 'list_versions_folders' ? [{ id: null, scope: 'one', folder: '/local', remote: '/' }]
+            : command === 'list_all_file_versions' ? [] : others(command));
+        for (const isOpen of [false, true]) await React.act(async () => root!.render(<CloudPanel isOpen={isOpen} onClose={vi.fn()} />));
+        const told = (event: string, payload: unknown) => React.act(async () => mocks.listeners.get(event)!({ payload }));
+        const lists = () => mocks.invoke.mock.calls.filter(([command]) => command === 'list_all_file_versions').length;
+        await told('cloud_sync_complete', { uploaded: 0, downloaded: 0, errors: [] });
+        failed = '1 (disk is read-only)';
+        expect(host.textContent).not.toContain('cloud.versionsCleanupFailed');
+        await told('cloud_versions_cleanup', null);
+        expect(host.textContent).toContain('cloud.versionsCleanupFailed');
+
+        for (const name of ['common.settings', 'cloud.browseVersions']) {
+            await React.act(async () => [...host.querySelectorAll('button')].find(b => b.title === name || b.textContent!.includes(name))!.click());
+        }
+        const before = lists();
+        await told('cloud_versions_cleanup', null);
+        expect(lists()).toBe(before + 1);
+    });
+
+    it('stays open while an answered cleanup runs, and says what it could not delete', async () => {
+        const onClose = vi.fn();
+        await mount([], onClose);
+        const others = mocks.invoke.getMockImplementation()!;
+        let fail!: (reason: string) => void;
+        mocks.invoke.mockImplementation((command: string) => command === 'get_versions_cleanup'
+            ? Promise.resolve([{ scope: 'one', folder: '/local', rule: { type: 'trash_can', max_age_days: 30 }, automatic: false, not_now: false, waiting: { count: 1, bytes: 3, code: 'c0de', as_of: '' } }])
+            : command === 'confirm_versions_cleanup' ? new Promise((_, reject) => { fail = reject; }) : others(command));
+        for (const isOpen of [false, true]) await React.act(async () => root!.render(<CloudPanel isOpen={isOpen} onClose={onClose} />));
+        const button = (text: string) => [...host.querySelectorAll('button')].find(b => b.textContent!.includes(text) || b.title === text)!;
+        const settings = () => host.querySelector('[aria-label="cloud.dialogSettingsLabel"]');
+        await React.act(async () => button('cloud.versionsCleanupDelete').click());
+
+        await React.act(async () => host.querySelector<HTMLElement>('[role="dialog"]')!.click());
+        await React.act(async () => button('common.settings').click());
+        expect(settings()).toBeNull();
+        // These take the question away too.
+        for (const name of ['common.settings', 'cloud.managePairs', 'cloud.disable']) expect(button(name).disabled, name).toBe(true);
+        await React.act(async () => button('common.close').click());
+        expect(onClose).not.toHaveBeenCalled();
+        expect(host.querySelector('[role="alertdialog"]')).not.toBeNull();
+
+        await React.act(async () => fail('disk is read-only'));
+        expect(host.querySelector('[role="alertdialog"]')).toBeNull();
+        expect(host.querySelector('[role="alert"]')!.textContent).toBe('cloud.versionsCleanupFailed');
+        await React.act(async () => button('common.close').click());
+        expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
     it('keeps an open settings draft when the post-sync refresh cannot read the configuration', async () => {
         let resolveSync!: (v: unknown) => void;
         const syncPromise = new Promise(res => { resolveSync = res; });

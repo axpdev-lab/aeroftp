@@ -1557,7 +1557,16 @@
             "conflictsCount": "Konflikty vyžadujúce pozornosť: {count}",
             "updateOnlyHint": "Jednosmerná aktualizácia zachováva novšie cieľové súbory. Keď je prídavné zálohovanie vypnuté, odstránia sa iba nezmenené súbory, ktoré existujú výlučne v cieli a majú overený doklad o prenose cez AeroCloud. Ostatné súbory zostávajú na kontrolu v AeroSync. Zásady konfliktov sa ignorujú; neznáme dátumy zostávajú nevyriešené.",
             "untrackedDestinationFiles": "{count} cieľových súborov bolo zachovaných na kontrolu: ich história prenosov nie je overená alebo sa zmenili od posledného prenosu cez AeroCloud. Pred rozhodnutím o odstránení ich skontrolujte v AeroSync.",
-            "remoteFolderNotPlain": "Vzdialený priečinok obsahuje krok \".\" alebo \"..\" alebo zdvojenú lomku. AeroCloud používa priečinok presne tak, ako je zapísaný, a tieto časti nevyhodnocuje. Vyberte podpriečinok bez nich alebo ich odstráňte z počiatočného priečinka či priečinka prekrytia v profile servera."
+            "remoteFolderNotPlain": "Vzdialený priečinok obsahuje krok \".\" alebo \"..\" alebo zdvojenú lomku. AeroCloud používa priečinok presne tak, ako je zapísaný, a tieto časti nevyhodnocuje. Vyberte podpriečinok bez nich alebo ich odstráňte z počiatočného priečinka či priečinka prekrytia v profile servera.",
+            "versionsCleanupAge": "Verzie staršie ako {days} dní v {folder}: {count}, {size}.",
+            "versionsCleanupCopies": "Verzie nad rámec {copies} najnovších pri každom súbore v {folder}: {count}, {size}.",
+            "versionsCleanupStaggered": "Verzie v {folder} nad rámec jednej za hodinu počas jedného dňa, jednej denne počas 30 dní a jednej týždenne: {count}, {size}.",
+            "versionsCleanupAsk": "Natrvalo ich odstrániť? Od tej chvíle bude AeroFTP odstraňovať staré verzie v tomto priečinku automaticky podľa tohto pravidla.",
+            "versionsCleanupDelete": "Natrvalo odstrániť",
+            "versionsCleanupNotNow": "Teraz nie",
+            "versionsCleanupChanged": "Verzie sa medzitým zmenili, preto sa nič neodstránilo.",
+            "versionsCleanupFailed": "Nepodarilo sa odstrániť všetky staré verzie: {error}",
+            "versionsNotCounted": "Nepodarilo sa spočítať staré verzie v {folder}: {error}"
         },
         "statusBar": {
             "connected": "Pripojený",

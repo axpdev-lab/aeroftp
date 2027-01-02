@@ -1557,7 +1557,16 @@
             "conflictsCount": "주의가 필요한 충돌 {count}개",
             "updateOnlyHint": "단방향 업데이트는 대상의 더 최신 파일을 유지합니다. 추가 백업을 끄면 대상에만 있는 파일 중 변경되지 않았으며 검증된 AeroCloud 전송 확인서가 있는 파일만 삭제됩니다. 다른 파일은 AeroSync에서 검토할 수 있도록 남습니다. 충돌 정책은 무시되며 알 수 없는 날짜는 미해결 상태로 남습니다.",
             "untrackedDestinationFiles": "대상 파일 {count}개가 검토를 위해 유지되었습니다. 전송 기록이 확인되지 않았거나 마지막 AeroCloud 전송 이후 변경되었습니다. 삭제 여부를 결정하기 전에 AeroSync에서 검토하세요.",
-            "remoteFolderNotPlain": "원격 폴더에 \".\" 또는 \"..\" 단계나 이중 슬래시가 포함되어 있습니다. AeroCloud는 폴더를 입력된 그대로 사용하며 이를 해석하지 않습니다. 이러한 요소가 없는 하위 폴더를 선택하거나 서버 프로필의 시작 폴더 또는 오버레이 폴더에서 제거하세요."
+            "remoteFolderNotPlain": "원격 폴더에 \".\" 또는 \"..\" 단계나 이중 슬래시가 포함되어 있습니다. AeroCloud는 폴더를 입력된 그대로 사용하며 이를 해석하지 않습니다. 이러한 요소가 없는 하위 폴더를 선택하거나 서버 프로필의 시작 폴더 또는 오버레이 폴더에서 제거하세요.",
+            "versionsCleanupAge": "{folder}에서 {days}일보다 오래된 버전: {count}, {size}.",
+            "versionsCleanupCopies": "{folder}에서 각 파일의 최신 {copies}개를 제외한 버전: {count}, {size}.",
+            "versionsCleanupStaggered": "{folder}에서 하루 동안 시간당 1개, 30일 동안 하루 1개, 주당 1개를 초과하는 버전: {count}, {size}.",
+            "versionsCleanupAsk": "영구 삭제하시겠습니까? 이후 AeroFTP가 이 규칙에 따라 이 폴더의 이전 버전을 자동으로 삭제합니다.",
+            "versionsCleanupDelete": "영구 삭제",
+            "versionsCleanupNotNow": "나중에",
+            "versionsCleanupChanged": "그사이 버전이 변경되어 아무것도 삭제하지 않았습니다.",
+            "versionsCleanupFailed": "이전 버전을 모두 삭제하지 못했습니다: {error}",
+            "versionsNotCounted": "{folder}의 이전 버전 수를 셀 수 없습니다: {error}"
         },
         "statusBar": {
             "connected": "연결됨",

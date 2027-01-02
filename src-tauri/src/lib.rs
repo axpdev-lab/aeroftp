@@ -120,6 +120,7 @@ pub mod cloud_pairs;
 pub mod cloud_provider_factory;
 mod cloud_scan_schedule;
 pub mod cloud_service;
+pub mod cloud_versions_cleanup;
 mod coding_checkpoints;
 mod coding_checks;
 mod coding_context;
@@ -28916,60 +28917,79 @@ fn update_excluded_folders_blocking(excluded_folders: Vec<String>) -> Result<(),
     })
 }
 
+/// A folder whose versions can be browsed.
+#[derive(serde::Serialize)]
+struct VersionsFolder {
+    /// The pair, also after a change of its folders or server. `None`: the main
+    /// configuration, where there are no pairs.
+    id: Option<String>,
+    /// The pair as it is now, as the cleanup of its old versions names it.
+    scope: String,
+    folder: std::path::PathBuf,
+    remote: String,
+}
+
+/// The pairs of this account whose versions can be browsed, also those that are
+/// off: their versions are still there.
+#[tauri::command]
+async fn list_versions_folders() -> Result<Vec<VersionsFolder>, String> {
+    let list = || {
+        let of = |(id, config): SavedCloudConfig| VersionsFolder {
+            id,
+            scope: cloud_service::CloudService::review_scope(&config),
+            folder: config.local_folder,
+            remote: config.remote_folder,
+        };
+        cloud_pairs_of_this_account().into_iter().map(of).collect()
+    };
+    tokio::task::spawn_blocking(list)
+        .await
+        .map_err(|err| format!("list_versions_folders task failed: {err}"))
+}
+
+/// The versions of the pair that `scope` names.
+fn versioning_in_scope(scope: &str) -> Result<sync_versioning::SyncVersioning, String> {
+    let config = cloud_config_in_scope(scope)?;
+    Ok(sync_versioning::SyncVersioning::new(
+        &config.local_folder,
+        config.versioning_strategy,
+    ))
+}
+
 #[tauri::command]
 async fn list_file_versions(
+    scope: String,
     relative_path: String,
 ) -> Result<Vec<sync_versioning::VersionEntry>, String> {
-    tokio::task::spawn_blocking(move || list_file_versions_blocking(relative_path))
+    tokio::task::spawn_blocking(move || versioning_in_scope(&scope)?.list_versions(&relative_path))
         .await
         .unwrap_or_else(|err| Err(format!("list_file_versions task failed: {err}")))
 }
 
-/// The body of `list_file_versions`, kept synchronous and run on the blocking pool.
-fn list_file_versions_blocking(
-    relative_path: String,
-) -> Result<Vec<sync_versioning::VersionEntry>, String> {
-    let config = cloud_config::load_cloud_config();
-    let v = sync_versioning::SyncVersioning::new(&config.local_folder, config.versioning_strategy);
-    v.list_versions(&relative_path)
-}
-
 #[tauri::command]
-async fn list_all_file_versions() -> Result<Vec<sync_versioning::VersionEntry>, String> {
-    tokio::task::spawn_blocking(list_all_file_versions_blocking)
+async fn list_all_file_versions(
+    scope: String,
+) -> Result<Vec<sync_versioning::VersionEntry>, String> {
+    tokio::task::spawn_blocking(move || versioning_in_scope(&scope)?.list_all_versions())
         .await
         .unwrap_or_else(|err| Err(format!("list_all_file_versions task failed: {err}")))
 }
 
-/// The body of `list_all_file_versions`, kept synchronous and run on the blocking pool.
-fn list_all_file_versions_blocking() -> Result<Vec<sync_versioning::VersionEntry>, String> {
-    let config = cloud_config::load_cloud_config();
-    let v = sync_versioning::SyncVersioning::new(&config.local_folder, config.versioning_strategy);
-    v.list_all_versions()
-}
-
 #[tauri::command]
 async fn restore_file_version(
+    scope: String,
     archive_path: String,
     original_relative: String,
 ) -> Result<(), String> {
     tokio::task::spawn_blocking(move || {
-        restore_file_version_blocking(archive_path, original_relative)
+        restore_version_in(
+            cloud_config_in_scope(&scope)?,
+            archive_path,
+            original_relative,
+        )
     })
     .await
     .unwrap_or_else(|err| Err(format!("restore_file_version task failed: {err}")))
-}
-
-/// The body of `restore_file_version`, kept synchronous and run on the blocking pool.
-fn restore_file_version_blocking(
-    archive_path: String,
-    original_relative: String,
-) -> Result<(), String> {
-    restore_version_in(
-        cloud_config::load_cloud_config(),
-        archive_path,
-        original_relative,
-    )
 }
 
 /// Restore `archive_path` in the sync folder of `config`, as `original_relative`.
@@ -29112,34 +29132,126 @@ mod restore_version_tests {
 }
 
 #[tauri::command]
-async fn cleanup_versions() -> Result<sync_versioning::CleanupStats, String> {
-    tokio::task::spawn_blocking(cleanup_versions_blocking)
-        .await
-        .unwrap_or_else(|err| Err(format!("cleanup_versions task failed: {err}")))
+async fn cleanup_versions(scope: String) -> Result<sync_versioning::CleanupStats, String> {
+    tokio::task::spawn_blocking(move || {
+        let configs = cloud_configs_of_this_account();
+        cloud_versions_cleanup::clean_now(&in_scope_with_one_rule(configs, &scope)?)
+    })
+    .await
+    .unwrap_or_else(|err| Err(format!("cleanup_versions task failed: {err}")))
 }
 
-/// The body of `cleanup_versions`, kept synchronous and run on the blocking pool.
-fn cleanup_versions_blocking() -> Result<sync_versioning::CleanupStats, String> {
-    let config = cloud_config::load_cloud_config();
-    let v = sync_versioning::SyncVersioning::new(&config.local_folder, config.versioning_strategy);
-    v.cleanup()
+/// The pairs of this account, on or off.
+fn cloud_pairs_of_this_account() -> Vec<SavedCloudConfig> {
+    let Some(store) = credential_store::CredentialStore::from_cache() else {
+        return Vec::new();
+    };
+    let mut pairs = with_saved_profiles(saved_cloud_configs);
+    pairs.retain(|(_, config)| !cloud_account::waits(&store, config));
+    pairs
+}
+
+/// Their configs.
+fn cloud_configs_of_this_account() -> Vec<cloud_config::CloudConfig> {
+    configs_of(cloud_pairs_of_this_account())
+}
+
+/// Those that are on: only their cycles clean up old versions.
+fn cloud_configs_on_of_this_account() -> Vec<cloud_config::CloudConfig> {
+    let mut configs = cloud_configs_of_this_account();
+    configs.retain(|config| config.enabled);
+    configs
+}
+
+/// The one of `configs`, just read, that `scope` names. Its versions are read
+/// and restored in its folder: one that is no full path would be looked for in
+/// the folder AeroFTP runs in.
+fn in_scope(
+    configs: Vec<cloud_config::CloudConfig>,
+    scope: &str,
+) -> Result<cloud_config::CloudConfig, String> {
+    let config = configs
+        .into_iter()
+        .find(|config| cloud_service::CloudService::review_scope(config) == scope)
+        .ok_or("This AeroCloud folder is not configured any more")?;
+    if !config.local_folder.is_absolute() {
+        return Err("The local folder is not set, or is not a full path".to_string());
+    }
+    Ok(config)
+}
+
+/// [`in_scope`] for what deletes versions by the rule of the pair. Two pairs can
+/// have the same folders and server: nobody can tell whose rule was meant where
+/// theirs are not the same.
+fn in_scope_with_one_rule(
+    configs: Vec<cloud_config::CloudConfig>,
+    scope: &str,
+) -> Result<cloud_config::CloudConfig, String> {
+    let found = in_scope(configs.clone(), scope)?;
+    let another_rule = configs.iter().any(|config| {
+        cloud_service::CloudService::review_scope(config) == scope
+            && config.versioning_strategy != found.versioning_strategy
+    });
+    if another_rule {
+        return Err(
+            "Two AeroCloud pairs have these folders, with different rules for old \
+             versions. Give them the same rule, or remove one of them."
+                .to_string(),
+        );
+    }
+    Ok(found)
+}
+
+/// The pair that `scope` names, on or off, as it is now.
+fn cloud_config_in_scope(scope: &str) -> Result<cloud_config::CloudConfig, String> {
+    in_scope(cloud_configs_of_this_account(), scope)
+}
+
+/// Where the automatic cleanup of old versions stands, for each pair of this
+/// account that is on.
+#[tauri::command]
+async fn get_versions_cleanup() -> Result<Vec<cloud_versions_cleanup::CleanupState>, String> {
+    tokio::task::spawn_blocking(|| {
+        cloud_versions_cleanup::states(&cloud_configs_on_of_this_account())
+    })
+    .await
+    .map_err(|err| format!("get_versions_cleanup task failed: {err}"))
+}
+
+/// Delete the old versions the user was shown, and let the cleanup of that pair
+/// run by itself from now on.
+#[tauri::command]
+async fn confirm_versions_cleanup(
+    scope: String,
+    shown: cloud_versions_cleanup::Waiting,
+) -> Result<cloud_versions_cleanup::Confirmed, String> {
+    tokio::task::spawn_blocking(move || {
+        cloud_versions_cleanup::confirm(
+            &in_scope_with_one_rule(cloud_configs_on_of_this_account(), &scope)?,
+            &shown,
+        )
+    })
+    .await
+    .unwrap_or_else(|err| Err(format!("confirm_versions_cleanup task failed: {err}")))
+}
+
+/// "Not now": nothing is deleted, and only the versions window goes on asking.
+#[tauri::command]
+async fn postpone_versions_cleanup(
+    scope: String,
+) -> Result<cloud_versions_cleanup::CleanupState, String> {
+    tokio::task::spawn_blocking(move || {
+        cloud_versions_cleanup::not_now(&in_scope(cloud_configs_on_of_this_account(), &scope)?)
+    })
+    .await
+    .unwrap_or_else(|err| Err(format!("postpone_versions_cleanup task failed: {err}")))
 }
 
 #[tauri::command]
-async fn versions_disk_usage() -> u64 {
-    tokio::task::spawn_blocking(versions_disk_usage_blocking)
+async fn versions_disk_usage(scope: String) -> Result<u64, String> {
+    tokio::task::spawn_blocking(move || Ok(versioning_in_scope(&scope)?.disk_usage()))
         .await
-        .unwrap_or_else(|err| {
-            tracing::warn!("versions_disk_usage task failed: {err}");
-            0
-        })
-}
-
-/// The body of `versions_disk_usage`, kept synchronous and run on the blocking pool.
-fn versions_disk_usage_blocking() -> u64 {
-    let config = cloud_config::load_cloud_config();
-    let v = sync_versioning::SyncVersioning::new(&config.local_folder, config.versioning_strategy);
-    v.disk_usage()
+        .unwrap_or_else(|err| Err(format!("versions_disk_usage task failed: {err}")))
 }
 
 /// What the Plan tab learns about a backup folder before a run.
@@ -31083,14 +31195,27 @@ const WATCHER_CHANNEL_CAPACITY: usize = 1024;
 /// scan. The id keys the pair in the scheduler
 /// ([`cloud_scan_schedule::pair_key`]), as the connect then keys it.
 fn enabled_cloud_configs() -> Vec<cloud_config::CloudConfig> {
+    configs_of(with_saved_profiles(saved_enabled_cloud_configs))
+}
+
+/// A pair as a sync config, with its id. `None`: the main configuration.
+type SavedCloudConfig = (Option<String>, cloud_config::CloudConfig);
+
+fn configs_of(pairs: Vec<SavedCloudConfig>) -> Vec<cloud_config::CloudConfig> {
+    pairs.into_iter().map(|(_, config)| config).collect()
+}
+
+/// What `saved` reads, with the account and the saved profile of each once the
+/// vault is open.
+fn with_saved_profiles(saved: fn() -> Vec<SavedCloudConfig>) -> Vec<SavedCloudConfig> {
     if let Some(store) = credential_store::CredentialStore::from_cache() {
         if let Err(e) = cloud_account::record_known_accounts(&store) {
             warn!("AeroCloud: the accounts of its folders were not recorded: {e}");
         }
     }
-    let mut configs = saved_enabled_cloud_configs();
+    let mut pairs = saved();
     if let Some(store) = credential_store::CredentialStore::from_cache() {
-        for config in &mut configs {
+        for (_, config) in &mut pairs {
             // The active account's list says nothing of a config that waits
             // for another one: its protocol and its key stay as saved.
             if cloud_account::waits(&store, config) {
@@ -31109,17 +31234,24 @@ fn enabled_cloud_configs() -> Vec<cloud_config::CloudConfig> {
                 .moved(&unresolved, &cloud_scan_schedule::pair_key(config));
         }
     }
-    configs
+    pairs
 }
 
 /// The pairs that are on, or the main configuration without any, as they are
 /// saved: the vault and the scan ledger are not read.
-pub(crate) fn saved_enabled_cloud_configs() -> Vec<cloud_config::CloudConfig> {
+fn saved_enabled_cloud_configs() -> Vec<SavedCloudConfig> {
+    let mut pairs = saved_cloud_configs();
+    pairs.retain(|(_, config)| config.enabled);
+    pairs
+}
+
+/// The same, with the pairs that are off.
+fn saved_cloud_configs() -> Vec<SavedCloudConfig> {
     let pc = cloud_pairs::load_cloud_pairs_config();
     if pc.pairs.is_empty() {
         let legacy = cloud_config::load_cloud_config();
         if legacy.enabled {
-            vec![legacy]
+            vec![(None, legacy)]
         } else {
             vec![]
         }
@@ -31129,8 +31261,8 @@ pub(crate) fn saved_enabled_cloud_configs() -> Vec<cloud_config::CloudConfig> {
         // all the others.
         pc.pairs
             .iter()
-            .filter(|p| p.enabled && !p.local_path.as_os_str().is_empty())
-            .map(|p| p.to_cloud_config())
+            .filter(|p| !p.local_path.as_os_str().is_empty())
+            .map(|p| (Some(p.id.clone()), p.to_cloud_config()))
             .collect()
     }
 }
@@ -35239,6 +35371,89 @@ mod background_sync_quit_guard_tests {
         let exited = teardown.await.unwrap().expect("teardown should succeed");
         assert!(exited);
         assert!(mounts_called2.load(Ordering::SeqCst));
+    }
+
+    /// The versions window works on the pair it was opened on, and also on one that
+    /// is off. A pair without a folder yet has no versions.
+    #[test]
+    fn a_pair_is_found_by_its_scope_on_or_off() {
+        crate::cloud_service::baseline_tests::with_isolated_index(async {
+            let root = std::env::temp_dir();
+            let pair = |folder: &str, enabled: bool| {
+                let mut pair =
+                    cloud_pairs::CloudPathPair::from_legacy(&cloud_config::CloudConfig::default());
+                pair.id = folder.to_string();
+                pair.local_path = match folder {
+                    "" => std::path::PathBuf::new(),
+                    name => root.join(name),
+                };
+                pair.enabled = enabled;
+                pair
+            };
+            cloud_pairs::with_cloud_pairs_mut(|list| {
+                list.pairs = vec![pair("a", true), pair("b", false), pair("", true)];
+                Ok(())
+            })
+            .unwrap();
+            let folders = |configs: Vec<cloud_config::CloudConfig>| -> Vec<_> {
+                let of = |config: cloud_config::CloudConfig| config.local_folder;
+                configs.into_iter().map(of).collect()
+            };
+            assert_eq!(
+                folders(configs_of(saved_enabled_cloud_configs())),
+                [root.join("a")]
+            );
+            let pairs = saved_cloud_configs();
+            let ids: Vec<_> = pairs.iter().map(|(id, _)| id.as_deref()).collect();
+            assert_eq!(ids, [Some("a"), Some("b")]);
+            let all = configs_of(pairs);
+            for config in &all {
+                let scope = cloud_service::CloudService::review_scope(config);
+                let found = in_scope(all.clone(), &scope).unwrap();
+                assert_eq!(found.local_folder, config.local_folder);
+            }
+            assert!(in_scope(all, "another").is_err());
+        });
+    }
+
+    /// Two pairs with the same folders and server are one scope. Their versions
+    /// can be looked at; they are deleted by a rule only where it is one.
+    #[test]
+    fn versions_are_not_deleted_by_the_rule_of_another_pair() {
+        use sync_versioning::VersioningStrategy;
+        let keeps = |max_copies: u32, enabled: bool| cloud_config::CloudConfig {
+            enabled,
+            local_folder: std::env::temp_dir().join("same"),
+            versioning_strategy: VersioningStrategy::Simple { max_copies },
+            ..Default::default()
+        };
+        let scope = cloud_service::CloudService::review_scope(&keeps(1, true));
+        for first_is_on in [true, false] {
+            let two = vec![keeps(1, first_is_on), keeps(10, true)];
+            assert!(in_scope(two.clone(), &scope).is_ok());
+            assert!(in_scope_with_one_rule(two, &scope).is_err());
+        }
+        let alike = vec![keeps(10, false), keeps(10, true)];
+        let found = in_scope_with_one_rule(alike, &scope).unwrap();
+        assert_eq!(
+            found.versioning_strategy,
+            keeps(10, true).versioning_strategy
+        );
+    }
+
+    /// A pair can be saved with "." as its folder: that is the one AeroFTP runs
+    /// in, where no version is read and nothing is restored.
+    #[test]
+    fn a_folder_that_is_no_full_path_is_not_in_scope() {
+        let of = |folder: &std::path::Path| cloud_config::CloudConfig {
+            local_folder: folder.to_path_buf(),
+            ..Default::default()
+        };
+        let full = std::env::temp_dir();
+        for (folder, found) in [(std::path::Path::new("."), false), (full.as_path(), true)] {
+            let scope = cloud_service::CloudService::review_scope(&of(folder));
+            assert_eq!(in_scope(vec![of(folder)], &scope).is_ok(), found);
+        }
     }
 
     /// CodeRabbit #1685 (7AYfRO): watcher stop cleanup must resolve enabled
@@ -44769,10 +44984,14 @@ pub fn run() {
             disable_aerocloud,
             update_excluded_folders,
             list_remote_folders_tree,
+            list_versions_folders,
             list_file_versions,
             list_all_file_versions,
             restore_file_version,
             cleanup_versions,
+            get_versions_cleanup,
+            confirm_versions_cleanup,
+            postpone_versions_cleanup,
             versions_disk_usage,
             sync_backup_validate,
             sync_backup_run_stamp,

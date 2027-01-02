@@ -1557,7 +1557,16 @@
             "conflictsCount": "Konflikty vyžadující pozornost: {count}",
             "updateOnlyHint": "Jednosměrná aktualizace zachovává novější soubory v cíli. Při vypnutém přírůstkovém zálohování se odstraní pouze nezměněné soubory existující jen v cíli s ověřeným dokladem o přenosu přes AeroCloud. Ostatní soubory zůstanou ke kontrole v AeroSync. Zásady řešení konfliktů se ignorují; neznámá data zůstávají nevyřešena.",
             "untrackedDestinationFiles": "{count} cílových souborů bylo zachováno ke kontrole: jejich historie přenosů není ověřena nebo se změnily od posledního přenosu přes AeroCloud. Než rozhodnete o odstranění, zkontrolujte je v AeroSync.",
-            "remoteFolderNotPlain": "Vzdálená složka obsahuje krok \".\" nebo \"..\" nebo zdvojené lomítko. AeroCloud používá složku přesně tak, jak je zapsaná, a tyto části nevyhodnocuje. Zvolte podsložku bez nich nebo je odstraňte z počáteční složky či složky překryvu v profilu serveru."
+            "remoteFolderNotPlain": "Vzdálená složka obsahuje krok \".\" nebo \"..\" nebo zdvojené lomítko. AeroCloud používá složku přesně tak, jak je zapsaná, a tyto části nevyhodnocuje. Zvolte podsložku bez nich nebo je odstraňte z počáteční složky či složky překryvu v profilu serveru.",
+            "versionsCleanupAge": "Verze starší než {days} dní v {folder}: {count}, {size}.",
+            "versionsCleanupCopies": "Verze nad rámec {copies} nejnovějších u každého souboru v {folder}: {count}, {size}.",
+            "versionsCleanupStaggered": "Verze v {folder} nad rámec jedné za hodinu po dobu jednoho dne, jedné denně po dobu 30 dní a jedné týdně: {count}, {size}.",
+            "versionsCleanupAsk": "Trvale je smazat? Od té chvíle bude AeroFTP mazat staré verze v této složce automaticky podle tohoto pravidla.",
+            "versionsCleanupDelete": "Trvale smazat",
+            "versionsCleanupNotNow": "Teď ne",
+            "versionsCleanupChanged": "Verze se mezitím změnily, proto nebylo nic smazáno.",
+            "versionsCleanupFailed": "Nepodařilo se smazat všechny staré verze: {error}",
+            "versionsNotCounted": "Nepodařilo se spočítat staré verze v {folder}: {error}"
         },
         "statusBar": {
             "connected": "Připojeno",

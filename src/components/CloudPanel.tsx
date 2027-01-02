@@ -17,11 +17,13 @@ import {
 } from 'lucide-react';
 import { useTraySync } from '../hooks/useTraySync';
 import { useGuardedClose } from '../hooks/useGuardedClose';
+import { GuardedCloseConfirm } from './GuardedCloseConfirm';
 import { saveCloudSettings } from '../hooks/useCloudSync';
 import { SyncScheduler } from './SyncScheduler';
 import { WatcherStatus } from './WatcherStatus';
 import { SelectiveSyncTree } from './Sync/SelectiveSyncTree';
 import { VersionBrowser } from './Sync/VersionBrowser';
+import { VersionsCleanupQuestion } from './Sync/VersionsCleanupQuestion';
 import { CloudPairsEditor } from './CloudPairsEditor';
 import type { CloudPathPair } from '../types';
 import { CloudReviewNotice, type CloudSkippedEntry } from './CloudReviewNotice';
@@ -229,8 +231,8 @@ const CloudDashboard: React.FC<{
     onOpenFolder: () => void;
     onSettings: () => void;
     onManagePairs: () => void;
-    settingsDisabled?: boolean;
-}> = ({ config, status, leftOut, stopping, onSyncNow, onPause, onResume, onDisable, onOpenFolder, onSettings, onManagePairs, settingsDisabled, lifecycleBusy }) => {
+    leaveDisabled?: boolean;
+}> = ({ config, status, leftOut, stopping, onSyncNow, onPause, onResume, onDisable, onOpenFolder, onSettings, onManagePairs, leaveDisabled, lifecycleBusy }) => {
     const t = useTranslation();
     const caveatFor = useAeroCloudCaveat();
     const [countdown, setCountdown] = useState<string>('');
@@ -318,10 +320,10 @@ const CloudDashboard: React.FC<{
                         {countdown && <span className="countdown"> • {t('common.next')}: {countdown}</span>}
                     </p>
                 </div>
-                <button onClick={onSettings} disabled={settingsDisabled} className="btn-icon disabled:opacity-50 disabled:cursor-not-allowed" title={t('common.settings')}>
+                <button onClick={onSettings} disabled={leaveDisabled} className="btn-icon disabled:opacity-50 disabled:cursor-not-allowed" title={t('common.settings')}>
                     <Settings size={20} />
                 </button>
-                <button onClick={onManagePairs} disabled={lifecycleBusy} className="btn-icon disabled:opacity-50 disabled:cursor-not-allowed" title={t('cloud.managePairs') || 'Manage pairs'} style={{ marginLeft: 4 }}>
+                <button onClick={onManagePairs} disabled={leaveDisabled} className="btn-icon disabled:opacity-50 disabled:cursor-not-allowed" title={t('cloud.managePairs') || 'Manage pairs'} style={{ marginLeft: 4 }}>
                     <Server size={20} />
                 </button>
             </div>
@@ -411,7 +413,7 @@ const CloudDashboard: React.FC<{
                     </button>
                 )}
 
-                <button onClick={onDisable} disabled={lifecycleBusy} className="px-4 py-2 text-sm rounded-lg text-red-500 hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors flex items-center gap-1.5 border border-red-200 dark:border-red-500/30 disabled:opacity-50 disabled:cursor-not-allowed">
+                <button onClick={onDisable} disabled={leaveDisabled} className="px-4 py-2 text-sm rounded-lg text-red-500 hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors flex items-center gap-1.5 border border-red-200 dark:border-red-500/30 disabled:opacity-50 disabled:cursor-not-allowed">
                     <CloudOff size={16} /> {t('cloud.disable')}
                 </button>
             </div>
@@ -433,7 +435,11 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
     const [refreshError, setRefreshError] = useState<string | null>(null);
     const [settingsSaveError, setSettingsSaveError] = useState<string | null>(null);
     const [showSettings, setShowSettings] = useState(false);
-    const [showVersionBrowser, setShowVersionBrowser] = useState(false);
+    // The versions window, and the pair it opens on where one was asked for.
+    const [versionsShown, setVersionsShown] = useState<{ scope?: string } | null>(null);
+    // The automatic cleanup runs after the cycle has told how it ended.
+    const [cleanups, setCleanups] = useState(0);
+    useTauriListener('cloud_versions_cleanup', () => setCleanups(count => count + 1));
     const [showCloudPairs, setShowCloudPairs] = useState(false);
     const [pendingDisableConfirm, setPendingDisableConfirm] = useState(false);
     const [reauthRequired, setReauthRequired] = useState<{ provider: string; message: string } | null>(null);
@@ -508,7 +514,7 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
     // would drop a draft opened meanwhile. Every entry (the dashboard button,
     // the re-authorize banner) goes through here.
     const openSettings = () => {
-        if (pendingLifecycle > 0) return;
+        if (pendingLifecycle > 0 || pendingCleanup > 0) return;
         setSettingsSaveError(null);
         setBaseline(config);
         setShowSettings(true);
@@ -539,6 +545,11 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
     // A save cannot be stopped: while it runs the whole settings view is busy,
     // so the backdrop stays inert even when there are no unsaved edits.
     const settingsGuard = useGuardedClose({ guard: savingSettings ? 'busy' : settingsEdited ? 'dirty' : null, onClose });
+    // An answer about the old versions already sent goes on after a close, and
+    // says here what it could not delete.
+    const [pendingCleanup, setPendingCleanup] = React.useState(0);
+    const countCleanup = React.useCallback((change: 1 | -1) => setPendingCleanup(pending => pending + change), []);
+    const dashboardGuard = useGuardedClose({ guard: pendingCleanup > 0 ? 'busy' : null, onClose });
     // A settings session belongs to one configuration: when the configuration
     // is cleared or replaced from outside the settings view (Disable
     // resolving, setup completing, a reload), an open settings must close and
@@ -949,6 +960,9 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
         );
     }
 
+    // Opened from the settings as well as from the dashboard.
+    const versionsWindow = versionsShown && <VersionBrowser initialScope={versionsShown.scope} refreshKey={`${config?.last_sync} ${cleanups}`} onClose={() => setVersionsShown(null)} />;
+
     // Show settings panel
     if (showSettings) {
         const syncSecs = config?.sync_interval_secs || 300;
@@ -1182,7 +1196,7 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
                                 </p>
                                 <button
                                     className="mt-2 text-xs text-blue-500 hover:text-blue-400 flex items-center gap-1"
-                                    onClick={() => setShowVersionBrowser(true)}
+                                    onClick={() => setVersionsShown({})}
                                 >
                                     <History size={12} /> {t('cloud.browseVersions')}
                                 </button>
@@ -1276,17 +1290,18 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
                         </button>
                     </div>
                 </div>
+                {versionsWindow}
             </div>
         );
     }
 
     // Show dashboard
     return (
-        <div className="fixed inset-0 bg-black/60 z-[9999] flex items-center justify-center backdrop-blur-sm" onClick={onClose} role="dialog" aria-modal="true" aria-label={t('cloud.dialogDashboardLabel')}>
-            <div className="bg-white dark:bg-gray-800 rounded-lg shadow-2xl p-6 max-w-2xl w-full mx-4 max-h-[90vh] overflow-hidden" onClick={e => e.stopPropagation()}>
+        <div className="fixed inset-0 bg-black/60 z-[9999] flex items-center justify-center backdrop-blur-sm" onClick={dashboardGuard.onBackdropClick} role="dialog" aria-modal="true" aria-label={t('cloud.dialogDashboardLabel')}>
+            <div className="bg-white dark:bg-gray-800 rounded-lg shadow-2xl p-6 max-w-2xl w-full mx-4 max-h-[90vh] overflow-y-auto" onClick={e => e.stopPropagation()}>
                 <div className="flex items-center justify-between mb-4">
                     <h2 className="text-xl font-semibold flex items-center gap-2"><Cloud className="text-cyan-500" /> {t('cloud.title')}</h2>
-                    <button onClick={onClose} className="p-2 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg" title={t('common.close')}><X size={20} /></button>
+                    <button onClick={dashboardGuard.requestClose} className="p-2 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg" title={t('common.close')}><X size={20} /></button>
                 </div>
                 {reauthRequired && (
                     <div className="mb-4 p-3 rounded-lg bg-red-100 dark:bg-red-900/30 border border-red-300 dark:border-red-700 flex items-center justify-between">
@@ -1296,7 +1311,7 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
                         </div>
                         <button
                             onClick={() => { setReauthRequired(null); openSettings(); }}
-                            disabled={pendingLifecycle > 0}
+                            disabled={pendingLifecycle > 0 || pendingCleanup > 0}
                             className="px-3 py-1 text-xs font-medium rounded bg-red-600 text-white hover:bg-red-700 disabled:opacity-50 disabled:cursor-not-allowed"
                         >
                             {t('cloud.reauthorize') || 'Re-authorize'}
@@ -1309,6 +1324,7 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
                     </div>
                 )}
                 <CloudReviewNotice entries={reviewFiles} errors={cycleErrors} />
+                <VersionsCleanupQuestion onShowVersions={scope => setVersionsShown({ scope })} onPending={countCleanup} refreshKey={`${config.last_sync} ${cleanups} ${!!versionsShown}`} />
                 <CloudDashboard
                     config={config}
                     status={shownStatus}
@@ -1322,11 +1338,12 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
                     onOpenFolder={handleOpenFolder}
                     onSettings={openSettings}
                     onManagePairs={() => { if (!lifecycleRunning.current) setShowCloudPairs(true); }}
-                    settingsDisabled={pendingLifecycle > 0}
+                    leaveDisabled={pendingLifecycle > 0 || pendingCleanup > 0}
                 />
             </div>
-            {showVersionBrowser && (
-                <VersionBrowser onClose={() => setShowVersionBrowser(false)} />
+            {versionsWindow}
+            {dashboardGuard.confirmOpen && dashboardGuard.confirmKind && (
+                <GuardedCloseConfirm kind={dashboardGuard.confirmKind} canAbort={dashboardGuard.canAbort} onKeep={dashboardGuard.cancelConfirm} onConfirm={dashboardGuard.confirmAndClose} />
             )}
             <CloudPairsEditor
                 isOpen={showCloudPairs}

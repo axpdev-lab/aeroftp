@@ -1557,7 +1557,16 @@
             "conflictsCount": "Conflitos por revisar: {count}",
             "updateOnlyHint": "A actualización unidireccional conserva os ficheiros de destino máis recentes. Coa copia de seguranza aditiva desactivada, só se eliminan os ficheiros exclusivos do destino que non cambiaron e teñen un comprobante de transferencia de AeroCloud verificado. Os demais ficheiros quedan para revisalos en AeroSync. Ignórase a política de conflitos; as datas descoñecidas quedan sen resolver.",
             "untrackedDestinationFiles": "Conserváronse {count} ficheiros de destino para revisalos: o seu historial de transferencias non está verificado ou cambiaron desde a última transferencia de AeroCloud. Revísanos en AeroSync antes de decidir se os queres eliminar.",
-            "remoteFolderNotPlain": "O cartafol remoto contén un paso \".\" ou \"..\" ou unha barra dobre. AeroCloud usa o cartafol tal como está escrito e non os resolve. Escolle un subcartafol sen eles ou quítaos do cartafol inicial ou do cartafol de superposición do perfil do servidor."
+            "remoteFolderNotPlain": "O cartafol remoto contén un paso \".\" ou \"..\" ou unha barra dobre. AeroCloud usa o cartafol tal como está escrito e non os resolve. Escolle un subcartafol sen eles ou quítaos do cartafol inicial ou do cartafol de superposición do perfil do servidor.",
+            "versionsCleanupAge": "Versións de máis de {days} días en {folder}: {count}, {size}.",
+            "versionsCleanupCopies": "Versións que exceden as {copies} máis recentes de cada ficheiro en {folder}: {count}, {size}.",
+            "versionsCleanupStaggered": "Versións en {folder} que exceden unha por hora durante un día, unha por día durante 30 días e unha por semana: {count}, {size}.",
+            "versionsCleanupAsk": "Eliminalas permanentemente? A partir de entón, AeroFTP eliminará automaticamente as versións antigas deste cartafol con esta regra.",
+            "versionsCleanupDelete": "Eliminar permanentemente",
+            "versionsCleanupNotNow": "Agora non",
+            "versionsCleanupChanged": "As versións cambiaron mentres tanto, polo que non se eliminou nada.",
+            "versionsCleanupFailed": "Non se eliminaron todas as versións antigas: {error}",
+            "versionsNotCounted": "Non se puideron contar as versións antigas en {folder}: {error}"
         },
         "statusBar": {
             "connected": "Conectado",

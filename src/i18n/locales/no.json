@@ -1557,7 +1557,16 @@
             "conflictsCount": "Konflikter som krever oppmerksomhet: {count}",
             "updateOnlyHint": "Enveisoppdatering beholder nyere målfiler. Når additiv sikkerhetskopiering er slått av, slettes bare uendrede filer som kun finnes på målet og har en bekreftet kvittering for en AeroCloud-overføring. Andre filer blir liggende til gjennomgang i AeroSync. Konfliktregelen ignoreres; ukjente datoer forblir uavklarte.",
             "untrackedDestinationFiles": "{count} målfiler ble beholdt for gjennomgang: Overføringshistorikken er ikke bekreftet, eller de er endret etter den siste AeroCloud-overføringen. Gå gjennom dem i AeroSync før du avgjør om de skal slettes.",
-            "remoteFolderNotPlain": "Den eksterne mappen inneholder et \".\"- eller \"..\"-trinn eller en dobbel skråstrek. AeroCloud bruker mappen slik den er skrevet og løser dem ikke opp. Velg en undermappe uten dem, eller fjern dem fra startmappen eller overleggsmappen i serverprofilen."
+            "remoteFolderNotPlain": "Den eksterne mappen inneholder et \".\"- eller \"..\"-trinn eller en dobbel skråstrek. AeroCloud bruker mappen slik den er skrevet og løser dem ikke opp. Velg en undermappe uten dem, eller fjern dem fra startmappen eller overleggsmappen i serverprofilen.",
+            "versionsCleanupAge": "Versjoner eldre enn {days} dager i {folder}: {count}, {size}.",
+            "versionsCleanupCopies": "Versjoner utover de {copies} nyeste av hver fil i {folder}: {count}, {size}.",
+            "versionsCleanupStaggered": "Versjoner i {folder} utover én i timen i ett døgn, én om dagen i 30 dager og én i uken: {count}, {size}.",
+            "versionsCleanupAsk": "Vil du slette dem permanent? Deretter sletter AeroFTP gamle versjoner i denne mappen automatisk etter denne regelen.",
+            "versionsCleanupDelete": "Slett permanent",
+            "versionsCleanupNotNow": "Ikke nå",
+            "versionsCleanupChanged": "Versjonene ble endret i mellomtiden, så ingenting ble slettet.",
+            "versionsCleanupFailed": "Ikke alle gamle versjoner ble slettet: {error}",
+            "versionsNotCounted": "De gamle versjonene i {folder} kunne ikke telles: {error}"
         },
         "statusBar": {
             "connected": "Tilkoblet",

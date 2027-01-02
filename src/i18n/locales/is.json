@@ -1557,7 +1557,16 @@
             "conflictsCount": "Árekstrar sem þarfnast athygli: {count}",
             "updateOnlyHint": "Einstefnuuppfærsla heldur nýrri skrám á áfangastað. Þegar slökkt er á viðbótarafritun er aðeins eytt óbreyttum skrám sem eru eingöngu á áfangastað og hafa staðfesta AeroCloud-flutningskvittun. Aðrar skrár bíða yfirferðar í AeroSync. Árekstrareglan er hunsuð; óþekktar dagsetningar eru áfram óleystar.",
             "untrackedDestinationFiles": "{count} skrár á áfangastað voru varðveittar til yfirferðar: flutningssaga þeirra er óstaðfest eða þær hafa breyst frá síðasta AeroCloud-flutningi. Farðu yfir þær í AeroSync áður en þú ákveður hvort eyða eigi þeim.",
-            "remoteFolderNotPlain": "Fjartengda mappan inniheldur skrefið \".\" eða \"..\" eða tvöfalt skástrik. AeroCloud notar möppu eins og hún er skrifuð og leysir þau ekki upp. Veldu undirmöppu án þeirra eða fjarlægðu þau úr upphafsmöppu eða yfirlagsmöppu netþjónssniðsins."
+            "remoteFolderNotPlain": "Fjartengda mappan inniheldur skrefið \".\" eða \"..\" eða tvöfalt skástrik. AeroCloud notar möppu eins og hún er skrifuð og leysir þau ekki upp. Veldu undirmöppu án þeirra eða fjarlægðu þau úr upphafsmöppu eða yfirlagsmöppu netþjónssniðsins.",
+            "versionsCleanupAge": "Útgáfur eldri en {days} daga í {folder}: {count}, {size}.",
+            "versionsCleanupCopies": "Útgáfur umfram {copies} nýjustu af hverri skrá í {folder}: {count}, {size}.",
+            "versionsCleanupStaggered": "Útgáfur í {folder} umfram eina á klukkustund í einn dag, eina á dag í 30 daga og eina á viku: {count}, {size}.",
+            "versionsCleanupAsk": "Eyða þeim varanlega? Eftir það eyðir AeroFTP gömlum útgáfum í þessari möppu sjálfkrafa samkvæmt þessari reglu.",
+            "versionsCleanupDelete": "Eyða varanlega",
+            "versionsCleanupNotNow": "Ekki núna",
+            "versionsCleanupChanged": "Útgáfurnar breyttust í millitíðinni og því var engu eytt.",
+            "versionsCleanupFailed": "Ekki var öllum gömlu útgáfunum eytt: {error}",
+            "versionsNotCounted": "Ekki tókst að telja gömlu útgáfurnar í {folder}: {error}"
         },
         "statusBar": {
             "connected": "Tengt",

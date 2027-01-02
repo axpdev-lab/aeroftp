@@ -1557,7 +1557,16 @@
             "conflictsCount": "{count} xung đột cần xử lý",
             "updateOnlyHint": "Cập nhật một chiều giữ lại các tệp đích mới hơn. Khi tắt sao lưu bổ sung, chỉ những tệp không thay đổi, chỉ có ở đích và có biên nhận truyền AeroCloud đã được xác minh mới bị xóa. Các tệp khác được giữ lại để xem xét trong AeroSync. Chính sách xung đột bị bỏ qua; các ngày không xác định vẫn chưa được giải quyết.",
             "untrackedDestinationFiles": "{count} tệp đích đã được giữ lại để xem xét: lịch sử truyền của chúng chưa được xác minh hoặc chúng đã thay đổi sau lần truyền AeroCloud gần nhất. Hãy xem xét chúng trong AeroSync trước khi quyết định xóa.",
-            "remoteFolderNotPlain": "Thư mục từ xa chứa bước \".\" hoặc \"..\" hoặc dấu gạch chéo kép. AeroCloud dùng thư mục đúng như được viết và không phân giải chúng. Hãy chọn một thư mục con không có chúng, hoặc xóa chúng khỏi thư mục bắt đầu hoặc thư mục lớp phủ của hồ sơ máy chủ."
+            "remoteFolderNotPlain": "Thư mục từ xa chứa bước \".\" hoặc \"..\" hoặc dấu gạch chéo kép. AeroCloud dùng thư mục đúng như được viết và không phân giải chúng. Hãy chọn một thư mục con không có chúng, hoặc xóa chúng khỏi thư mục bắt đầu hoặc thư mục lớp phủ của hồ sơ máy chủ.",
+            "versionsCleanupAge": "Các phiên bản cũ hơn {days} ngày trong {folder}: {count}, {size}.",
+            "versionsCleanupCopies": "Các phiên bản ngoài {copies} bản mới nhất của mỗi tệp trong {folder}: {count}, {size}.",
+            "versionsCleanupStaggered": "Các phiên bản trong {folder} vượt quá một bản mỗi giờ trong một ngày, một bản mỗi ngày trong 30 ngày và một bản mỗi tuần: {count}, {size}.",
+            "versionsCleanupAsk": "Xóa vĩnh viễn các phiên bản này? Từ đó trở đi, AeroFTP sẽ tự động xóa các phiên bản cũ trong thư mục này theo quy tắc này.",
+            "versionsCleanupDelete": "Xóa vĩnh viễn",
+            "versionsCleanupNotNow": "Không phải bây giờ",
+            "versionsCleanupChanged": "Các phiên bản đã thay đổi trong lúc đó nên không có gì bị xóa.",
+            "versionsCleanupFailed": "Chưa xóa được hết các phiên bản cũ: {error}",
+            "versionsNotCounted": "Không thể đếm các phiên bản cũ trong {folder}: {error}"
         },
         "statusBar": {
             "connected": "Đã kết nối",

@@ -312,9 +312,12 @@ where
     // A mutation that changed nothing writes nothing: the file keeps its
     // bytes, and a save that would fail cannot fail a no-op.
     if before.is_none() || serde_json::to_value(&config).ok() != before {
+        let saved = setups(&config);
+        // Before the new list holds: if it is not saved, the user is asked again.
+        crate::cloud_versions_cleanup::forget_changed(&stored, &saved)?;
         save_cloud_pairs_config_unlocked_at(&config, path)?;
         if forget {
-            crate::cloud_open_items::forget_ended(&stored, &setups(&config));
+            crate::cloud_open_items::forget_ended(&stored, &saved);
         }
     }
     Ok((out, config))
