@@ -713,9 +713,10 @@ async fn live_real_rsync_native_upload_verifies_whole_file() {
     native_upload_verifies_whole_file(&baseline, &expected).await;
 }
 
-/// New data longer than one piece of the sender (2 MiB), with what the server
-/// has after it. Each piece is compressed by itself, and a server that reads
-/// zlib (rsync 3.1.x) needs all of them to be one stream.
+/// New data longer than what the sender reads at a time (4 MiB), with what the
+/// server has after it: one run of literals made of several records. They are
+/// one compressed stream, and a server that reads zlib (rsync 3.1.x) needs each
+/// record to go on from the one before.
 #[tokio::test]
 #[ignore = "requires the Docker real-rsync SSH fixture"]
 async fn live_real_rsync_native_upload_of_a_long_run_verifies_whole_file() {

@@ -721,6 +721,7 @@ pub(crate) struct Recall(std::sync::Arc<std::sync::atomic::AtomicU8>);
 
 impl Recall {
     const OPEN: u8 = 0;
+    #[cfg(feature = "aerorsync")]
     const PUBLISHED: u8 = 1;
     const CALLED_BACK: u8 = 2;
 

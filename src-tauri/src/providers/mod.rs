@@ -1422,6 +1422,13 @@ pub fn was_applied(error: &ProviderError) -> bool {
     matches!(error, ProviderError::TransferFailed(m) if m.starts_with(APPLIED_UNCONFIRMED))
 }
 
+/// Whether a rendered error is one of [`applied_unconfirmed`], also behind the
+/// words its callers put in front of it (`delta hard rejection: ...`).
+pub(crate) fn is_applied_unconfirmed_text(raw: &str) -> bool {
+    raw.find(APPLIED_UNCONFIRMED)
+        .is_some_and(|at| types::is_wrappers_only(&raw[..at]))
+}
+
 /// After a restore the server answered with success: the file's current
 /// version, listed again, must hold what the selected one held, as far as a
 /// listing tells (its size, and not a deletion), and must not be the row

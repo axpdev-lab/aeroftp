@@ -571,8 +571,9 @@ impl TransferError {
             TransferError::Native { error, committed } => {
                 Some(classify_fallback(error, *committed))
             }
-            TransferError::Unconfirmed { error } => Some(classify_fallback(error, false)),
-            TransferError::Link { error } => Some(classify_fallback(error, true)),
+            TransferError::Unconfirmed { error } | TransferError::Link { error } => {
+                Some(classify_fallback(error, true))
+            }
             _ => None,
         }
     }
@@ -1073,6 +1074,13 @@ mod tests {
                 );
             }
         }
+        // The whole file was sent, so another transport must not take over, also
+        // for a failure that would let it before any data.
+        let error = AerorsyncError::new(AerorsyncErrorKind::RemoteCommandFailed, "detail");
+        assert_eq!(
+            TransferError::Unconfirmed { error }.verdict(),
+            Some(FallbackVerdict::HardError)
+        );
         assert_eq!(TransferError::Soft { detail: "s".into() }.verdict(), None);
         assert_eq!(TransferError::Hard { detail: "h".into() }.verdict(), None);
         assert_eq!(

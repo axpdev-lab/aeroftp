@@ -255,8 +255,9 @@ pub struct RsyncStats {
     /// Baseline blocks directly reused by the native delta stream.
     /// Crate-private so production UI/API surfaces remain unchanged.
     pub(crate) copy_blocks: u64,
-    /// How it is known that an upload of the native transport arrived:
-    /// `"confirmed"` by the receiving rsync, or from its `"exit-status"`.
+    /// How it is known that an upload over SSH arrived: `"confirmed"` by the
+    /// receiving rsync, or from the `"exit-status"`. The `rsync` program says no
+    /// more than the latter.
     pub upload_proof: Option<&'static str>,
     /// Warnings collected during transfer (non-fatal). Empty on a clean run.
     /// `pub(crate)` because entries may contain remote file paths and must
@@ -898,7 +899,19 @@ pub async fn rsync_upload(
     cmd.arg(local_path);
     cmd.arg(&remote_spec);
 
-    run_rsync(cmd, progress).await
+    run_rsync_upload(cmd, progress).await
+}
+
+/// [`run_rsync`] for an upload: the status 0 it ended with is the proof that
+/// the file arrived.
+#[cfg(unix)]
+async fn run_rsync_upload(
+    cmd: Command,
+    progress: Option<DeltaProgressSink>,
+) -> Result<RsyncStats, RsyncError> {
+    let mut stats = run_rsync(cmd, progress).await?;
+    stats.upload_proof = Some("exit-status");
+    Ok(stats)
 }
 
 /// Process rsync stdout lines, dispatching parsed events to stats and the
@@ -973,6 +986,25 @@ async fn process_rsync_stdout<R: AsyncBufRead + Unpin>(
     sent_summary.unwrap_or(stats)
 }
 
+/// A running `rsync`, asked to end when this is dropped before it did: Stop
+/// drops the transfer, and the program would go on and replace the file. By
+/// SIGTERM, which `rsync` answers by ending the processes it started and
+/// removing its temporary; a kill would reach the first process alone.
+#[cfg(unix)]
+struct RunningRsync(tokio::process::Child);
+
+#[cfg(unix)]
+impl Drop for RunningRsync {
+    fn drop(&mut self) {
+        // `None` once its end was waited for: the number may be another's then.
+        if let Some(pid) = self.0.id().and_then(|pid| libc::pid_t::try_from(pid).ok()) {
+            // SAFETY: `kill` takes no pointer, and `pid` is a child of this
+            // process that nobody has waited for.
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+        }
+    }
+}
+
 /// Execute a configured rsync [`Command`], streaming stdout through the parser
 /// and collecting stats.
 #[cfg(unix)]
@@ -991,13 +1023,16 @@ async fn run_rsync(
     let start = Instant::now();
     let mut child = cmd
         .spawn()
+        .map(RunningRsync)
         .map_err(|e| RsyncError::SpawnFailed(e.to_string()))?;
 
     let stdout = child
+        .0
         .stdout
         .take()
         .ok_or_else(|| RsyncError::SpawnFailed("no stdout pipe".into()))?;
     let stderr = child
+        .0
         .stderr
         .take()
         .ok_or_else(|| RsyncError::SpawnFailed("no stderr pipe".into()))?;
@@ -1014,7 +1049,7 @@ async fn run_rsync(
         buf
     });
 
-    let exit = child.wait().await.map_err(RsyncError::Io)?;
+    let exit = child.0.wait().await.map_err(RsyncError::Io)?;
     let mut stats = stdout_task.await.unwrap_or_default();
     let stderr_output = stderr_task.await.unwrap_or_default();
 
@@ -1034,6 +1069,55 @@ mod tests {
     use super::*;
     use crate::delta_transport::DeltaProgressSink;
     use std::sync::{Arc, Mutex};
+
+    /// Stop drops the transfer. The program it runs must not go on and replace
+    /// the file: here a shell stands in for it, and writes one after a while.
+    #[tokio::test]
+    async fn a_dropped_transfer_ends_the_program_it_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (started, wrote) = (dir.path().join("started"), dir.path().join("wrote"));
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg(r#": > "$1"; sleep 2; : > "$2""#)
+            .arg("sh");
+        cmd.arg(&started).arg(&wrote);
+        {
+            let transfer = run_rsync(cmd, None);
+            tokio::pin!(transfer);
+            let started = async {
+                while !started.exists() {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            };
+            let limit = std::time::Duration::from_secs(20);
+            tokio::select! {
+                ended = &mut transfer => panic!("it ended by itself: {ended:?}"),
+                up = tokio::time::timeout(limit, started) => up.expect("the program never ran"),
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        assert!(!wrote.exists(), "the program went on after Stop");
+    }
+
+    /// The status is all that the program says of an upload, and a download has
+    /// no upload to prove.
+    #[tokio::test]
+    async fn an_upload_by_the_program_is_proved_by_its_status() {
+        let ends_with = |status: &str| {
+            let mut cmd = Command::new("sh");
+            cmd.arg("-c").arg(format!("exit {status}"));
+            cmd
+        };
+        let upload = run_rsync_upload(ends_with("0"), None).await.unwrap();
+        assert_eq!(upload.upload_proof, Some("exit-status"));
+        let download = run_rsync(ends_with("0"), None).await.unwrap();
+        assert_eq!(download.upload_proof, None);
+        let refused = run_rsync_upload(ends_with("23"), None).await;
+        assert!(
+            matches!(refused, Err(RsyncError::TransferFailed { exit: 23, .. })),
+            "{refused:?}"
+        );
+    }
 
     #[test]
     fn extract_version_full_banner() {

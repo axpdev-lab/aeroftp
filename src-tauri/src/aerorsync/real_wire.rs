@@ -6640,6 +6640,11 @@ fn deflate_final_block_error() -> RealWireError {
 
 /// Same stream, but keeping one output `Vec` per input payload.
 ///
+/// A payload is a whole run of literals: its records joined as they came, up to
+/// the next copied block or the end of the file. Only the last record of a run
+/// lacks its sync-flush tail, and each payload gets one back here, so records of
+/// one run handed over apart would be completed twice.
+///
 /// The delta path needs this: it maps literal *runs* back onto the wire
 /// ops that produced them, and a single concatenated blob loses that.
 pub fn decompress_deflate_literal_stream_boundaries(

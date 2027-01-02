@@ -1602,7 +1602,9 @@ where
         if is_symlink_mode(entry.mode) {
             let stats_snapshot = driver.session_stats().clone();
             discard_streaming_temp(writer).await;
-            // No checksum vouches for a link: the exit status alone does.
+            // No checksum vouches for a link, so a status other than 0 refuses
+            // it. An end without a status does not: libssh2 cannot tell one from
+            // status 0, and there every link would be refused.
             if let Some(e) = remote_end {
                 if e.transport_class != Some(TransportErrorClass::NoExitStatus) {
                     return Err(download_broke_off(e, driver.committed(), Some(entry)));

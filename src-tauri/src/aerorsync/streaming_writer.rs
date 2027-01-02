@@ -13,7 +13,7 @@
 //!
 //! # Atomicity model
 //!
-//! The writer opens `<target>.aerotmp` and writes to it. The caller
+//! The writer opens `<target>.aerodelta.aerotmp` and writes to it. The caller
 //! drives the bytes through `AsyncWrite::poll_write`. `finalize`
 //! commits with the same shape used by `write_atomic_chunked`:
 //!
@@ -22,34 +22,34 @@
 //!   3. optional `chmod` (Unix only) and `mtime` on the temp.
 //!   4. `rename` temp → target. This is the atomic cutover.
 //!
+//! A writer dropped before `finalize()` committed, as a stopped download
+//! drops it, removes its temp (see `ClaimedFile`).
+//!
 //! On a kill-9 between `new()` and `finalize()`:
 //! * the original `target` is untouched (we never wrote to it directly),
-//! * the `.aerotmp` is left on disk as an orphan,
-//! * the next CLI `cleanup` sweep removes orphans.
-//!
-//! **Drop intentionally does NOT remove the temp file.** Doing so would
-//! require synchronous I/O in `Drop`, which is incompatible with the
-//! tokio runtime, and would also paper over crashes that the cleanup
-//! tool is designed to surface. The orphan is the diagnostic.
+//! * the temp is left on disk as an orphan,
+//! * the next download of the same file reuses it, or the CLI `cleanup`
+//!   sweep removes it.
 //!
 //! # Temp path naming
 //!
 //! The plan documents `target.with_extension("aerotmp")`. That helper
 //! *replaces* the extension, which would map both `data.csv` and
 //! `data.json` to the same `data.aerotmp` and silently destroy one of
-//! them. We instead **append** `.aerotmp` so `data.csv` becomes
-//! `data.csv.aerotmp`: same naming convention used by
+//! them. We instead **append** `.aerodelta.aerotmp` so `data.csv` becomes
+//! `data.csv.aerodelta.aerotmp`: same naming convention used by
 //! `temp_path_for` (minus its uniqueness salt).
-//! The single-`.aerotmp`-per-target shape is intentional: it gives the
+//! The one-temp-per-target shape is intentional: it gives the
 //! W2.3 acceptance test 7 (orphan recovery via truncate) a deterministic
 //! filename to find, and it matches the kill-9 invariant the test pins.
 //!
 //! # Concurrency
 //!
-//! Two writers targeting the same `target` will race on the same
-//! `.aerotmp` filename. This is acceptable because the only production
-//! caller (W2.5 `download_inner`) is gated by the sync orchestration
-//! layer, which never concurrently downloads the same destination file.
+//! Two writers of the same `target` share one temp name. On a local Linux
+//! filesystem the writer locks its temp, and a second one is refused (see
+//! `claim_temp`). Elsewhere no lock is taken, and keeping two writers apart
+//! is up to the caller: AeroFTP reserves the name for its app and its CLI
+//! before it starts a download.
 //! `write_atomic_chunked` carries a per-instance pid/counter/nanos salt
 //! for that reason; `StreamingAtomicWriter` deliberately does not, so the
 //! orphan cleanup story stays simple.

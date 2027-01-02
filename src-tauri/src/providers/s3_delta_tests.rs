@@ -1781,6 +1781,8 @@ async fn a_stopped_copy_drops_its_delta_upload_and_sends_nothing_else() {
     let before = file_digest(&dest.dir.path().join("remote.bin")).await;
     let seen = Arc::clone(&dest.seen);
     let completes = seen.completes.load(Ordering::SeqCst);
+    let creates = seen.creates.load(Ordering::SeqCst);
+    let aborts = seen.aborts.load(Ordering::SeqCst);
     seen.fault.lock().unwrap().hold_first_put = true;
 
     let options = CrossProfileCopyOptions::default();
@@ -1806,6 +1808,17 @@ async fn a_stopped_copy_drops_its_delta_upload_and_sends_nothing_else() {
         .to_string();
     assert!(error.contains("cancelled by user"), "{error}");
     assert_eq!(seen.completes.load(Ordering::SeqCst), completes);
+    assert_eq!(seen.creates.load(Ordering::SeqCst), creates + 1, "setup");
+    // The abort leaves by itself after the copy has ended.
+    let aborted = async {
+        while seen.aborts.load(Ordering::SeqCst) == aborts {
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), aborted)
+        .await
+        .expect("the parts of the stopped upload stay in the bucket");
+    assert_eq!(seen.aborts.load(Ordering::SeqCst), aborts + 1);
     assert_eq!(
         file_digest(&dest.dir.path().join("remote.bin")).await,
         before,

@@ -700,6 +700,24 @@ mod tests {
         assert_eq!(event, AerorsyncEvent::Redo { flist_index: 0 });
     }
 
+    /// The index says which file the server confirmed: a payload of another
+    /// length names none, and is not read as file 0.
+    #[test]
+    fn a_confirmation_of_another_length_names_no_file() {
+        for (payload, flist_index) in [
+            (&[][..], None),
+            (&[1, 0, 0][..], None),
+            (&[1, 0, 0, 0][..], Some(1)),
+            (&[1, 0, 0, 0, 0][..], None),
+        ] {
+            assert_eq!(
+                classify_oob_frame(MuxTag::Success, payload),
+                AerorsyncEvent::Success { flist_index },
+                "{payload:?}"
+            );
+        }
+    }
+
     #[test]
     fn classify_stats_decodes_le_u64() {
         let event = classify_oob_frame(

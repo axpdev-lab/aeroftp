@@ -293,9 +293,11 @@ impl DeltaSyncResult {
 
     /// The remote rsync did not end well ([`RsyncError::RemoteEnded`]). The one
     /// place that decides what comes next. An upload is an error once data was
-    /// sent: nothing says what the server did with it. The rest may go the
-    /// ordinary way. A link never comes here: its failure is a hard rejection
-    /// already, because the ordinary upload would follow it.
+    /// sent: nothing says what the server did with it, and it opens with the
+    /// marker that keeps every caller from sending the file again on its own
+    /// ([`crate::providers::was_applied`]). The rest may go the ordinary way. A
+    /// link never comes here: its failure is a hard rejection already, because
+    /// the ordinary upload would follow it.
     fn remote_ended(direction: SyncDirection, message: &str, sent: bool) -> Self {
         tracing::warn!("delta {direction:?}: {}", sanitize_rsync_message(message));
         if direction == SyncDirection::Download || !sent {
@@ -304,8 +306,8 @@ impl DeltaSyncResult {
         Self {
             delta_refused: true,
             ..Self::hard_error(format!(
-                "the server did not confirm the upload, so the file there may be the old one \
-                 or the new one: {message}"
+                "{} the file on the server may be the old one or the new one: {message}",
+                crate::providers::APPLIED_UNCONFIRMED
             ))
         }
     }
@@ -4610,7 +4612,8 @@ mod tests {
         assert_eq!(
             found,
             [
-                ("bin/aeroftp_cli.rs", "DeltaStop::Flag(&cancelled)", 4),
+                // One of the five is the session a test of `put` brings.
+                ("bin/aeroftp_cli.rs", "DeltaStop::Flag(&cancelled)", 5),
                 ("cross_profile_transfer.rs", "dest_path, stop)", 1),
                 ("lib.rs", "DeltaStop::Flag(&cancel_flag_upload)", 1),
                 ("lib.rs", "DeltaStop::OnDrop", 1),
@@ -4787,6 +4790,15 @@ mod tests {
                 assert_eq!(
                     result.hard_error.as_ref().is_some_and(unsure),
                     hint,
+                    "{label}"
+                );
+                // No caller sends it again on its own, the app's retries included.
+                let again = |error: &String| {
+                    let told = format!("delta hard rejection: {error}");
+                    crate::sync::classify_sync_error(&told, None).retryable
+                };
+                assert!(
+                    !hint || !result.hard_error.as_ref().is_some_and(again),
                     "{label}"
                 );
                 assert_eq!(result.cancelled, label.ends_with("cancelled"), "{label}");

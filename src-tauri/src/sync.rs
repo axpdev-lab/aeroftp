@@ -8098,7 +8098,8 @@ pub fn classify_sync_error(raw: &str, file_path: Option<&str>) -> SyncErrorInfo 
         // message goes to logs and over IPC (`classify_transfer_error`), so
         // credentials a provider echoed into its error are masked first.
         message: crate::debug_tests::redact(raw),
-        retryable,
+        // The server may already have the file: nothing sends it again on its own.
+        retryable: retryable && !crate::providers::is_applied_unconfirmed_text(raw),
         file_path: file_path.map(|s| s.to_string()),
     }
 }
@@ -13378,6 +13379,28 @@ mod tests {
         let status = compare_file_pair(Some(&local), None, &options);
 
         assert_eq!(status, SyncStatus::LocalOnly);
+    }
+
+    /// An upload the server may already have is not sent again on its own, also
+    /// behind the words of who reports it. Its kind stays what its text says, and
+    /// a file named after the marker changes nothing.
+    #[test]
+    fn an_unconfirmed_upload_is_not_retried() {
+        let marker = crate::providers::APPLIED_UNCONFIRMED;
+        let lost = "the connection was closed: connection reset by peer";
+        let plain = classify_sync_error(lost, None);
+        assert!(plain.retryable, "setup: {plain:?}");
+        for raw in [
+            format!("{marker} {lost}"),
+            format!("Transfer failed: {marker} {lost}"),
+            format!("delta hard rejection: {marker} {lost}"),
+        ] {
+            let info = classify_sync_error(&raw, Some("a.bin"));
+            assert!(!info.retryable, "{raw}");
+            assert_eq!(info.kind, plain.kind, "{raw}");
+        }
+        let named = format!("connection reset while uploading /{marker} a.bin");
+        assert!(classify_sync_error(&named, None).retryable, "{named}");
     }
 
     /// The refusal of a changed target is final for the session, whatever
