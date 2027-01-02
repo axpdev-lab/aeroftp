@@ -144,6 +144,31 @@ fn assert_confined(file: &str, source: &str, needle: &str, allowed: &[&str]) {
 
 /// A Windows checkout with CRLF line endings has no LF-only marker: the cut
 /// found none and the guard panicked before reading a line.
+/// Checks `resolve`, the path rule of a provider of this type whose session
+/// stands in `opened`, against what a sync history takes it to be
+/// (`sync::opened_folder`): absolute paths do not depend on `opened`, and
+/// neither does `/` unless the type is listed as reading it from there.
+pub(super) fn assert_opened_folder(
+    provider: super::ProviderType,
+    opened: &str,
+    resolve: impl Fn(&str) -> String,
+) {
+    use crate::sync::OpenedFolder;
+    let named = |path: &str| resolve(path).trim_matches('/').to_string();
+    let opened = opened.trim_matches('/');
+    assert_eq!(named("/docs"), "docs", "{provider}");
+    assert_eq!(named("/docs/a b"), "docs/a b", "{provider}");
+    assert_eq!(named(""), opened, "{provider}: the current folder");
+    let top = named("/");
+    let found = if top.is_empty() {
+        OpenedFolder::Start
+    } else {
+        assert_eq!(top, opened, "{provider}: the top");
+        OpenedFolder::StartAndTop
+    };
+    assert_eq!(crate::sync::opened_folder(provider), found, "{provider}");
+}
+
 #[test]
 fn a_crlf_checkout_is_cut_at_its_test_module() {
     assert_eq!(

@@ -4,6 +4,12 @@
 // AeroFTP Sync Module
 // File comparison and synchronization logic
 
+mod target;
+
+pub use target::SyncTarget;
+#[cfg(test)]
+pub(crate) use target::{opened_folder, OpenedFolder};
+
 use crate::delta_transport::DeltaBatch;
 use crate::error_correction::aerosync::{
     generate_sync_sidecar_for_file_capped, parse_sha256_hex, sync_error_correction_sidecar_path,
@@ -4401,10 +4407,20 @@ fn recovery_only_view(mut index: SyncIndex) -> Option<SyncIndex> {
 /// and AeroCloud's) cannot say which server its entries describe: it is kept,
 /// but every entry is untrusted, so Compare may copy and never delete from it
 /// until a run re-establishes the entry (see `retire_unproven_baselines`).
-pub fn bind_index_to_target(index: Option<SyncIndex>, current: &str) -> Option<SyncIndex> {
+///
+/// The index returned names `target` as the next save will, which can differ
+/// from the identity on disk ([`SyncTarget::owns`]); nothing is written here.
+pub fn bind_index_to_target(
+    index: Option<SyncIndex>,
+    target: impl Into<SyncTarget>,
+) -> Option<SyncIndex> {
     let mut index = index?;
-    match index.target_identity.clone().as_deref() {
-        Some(recorded) if recorded == current => {}
+    let target = target.into();
+    let current = target.identity_for(&index.remote_path);
+    match index.target_identity.as_deref() {
+        Some(recorded) if target.owns(recorded, &index.remote_path) => {
+            index.target_identity = Some(current);
+        }
         Some(_) => {
             // No path: a configured folder can carry a secret (review on #1712).
             tracing::info!("a sync index written for another target: compared without history");
@@ -4413,7 +4429,7 @@ pub fn bind_index_to_target(index: Option<SyncIndex>, current: &str) -> Option<S
             // of this target that failed before it published): its keys stay,
             // so an equal pair still reads as an interrupted sync.
             let mut kept = recovery_only_view(index)?;
-            kept.target_identity = Some(current.to_string());
+            kept.target_identity = Some(current);
             return Some(kept);
         }
         None => {
@@ -4471,7 +4487,7 @@ pub fn load_gui_sync_index(
     local_path: &str,
     remote_path: &str,
     profile_id: Option<&str>,
-    target: &str,
+    target: impl Into<SyncTarget>,
     dav_folder: Option<&DavFolderTarget>,
 ) -> Result<Option<SyncIndex>, String> {
     Ok(bind_index_to_target(
@@ -5675,7 +5691,17 @@ fn save_index_with_trust_in(
     tokens: &[String],
     page_target: Option<&str>,
 ) -> Result<(), String> {
-    save_index_with_trust_and_fence_in(conn, path, index, tokens, &[], page_target, false, None)
+    let page_target = page_target.map(SyncTarget::from);
+    save_index_with_trust_and_fence_in(
+        conn,
+        path,
+        index,
+        tokens,
+        &[],
+        page_target.as_ref(),
+        false,
+        None,
+    )
 }
 
 /// Core index save; when `keep_active` is true, records the retirement tick and
@@ -5697,7 +5723,7 @@ fn save_index_with_trust_and_fence_in(
     index: &SyncIndex,
     tokens: &[String],
     conditional_retire_tokens: &[String],
-    page_target: Option<&str>,
+    page_target: Option<&SyncTarget>,
     keep_active: bool,
     pre_commit_check: Option<&dyn Fn() -> Result<(), String>>,
 ) -> Result<(), String> {
@@ -5755,12 +5781,12 @@ fn save_index_with_trust_and_fence_in(
     let mut index = index.clone();
     // Only a page save records the target; any other publisher's index says
     // nothing of which server it describes.
-    index.target_identity = page_target.map(str::to_string);
+    index.target_identity = page_target.map(|target| target.identity_for(&index.remote_path));
     let on_disk = page_target.and(stored.clone());
     if let Some(target) = page_target {
         // The stored index as the page's load bound it: another target's is
         // no history of this one, and one with no target is untrusted.
-        stored = bind_index_to_target(stored, target);
+        stored = bind_index_to_target(stored, target.clone());
         // A page carries no trust state (`unverified_keys` does not cross IPC):
         // what is still untrusted is what the stored index says.
         index.unverified_keys = stored
@@ -5968,7 +5994,7 @@ pub fn save_sync_index_from_page(
     index: &SyncIndex,
     tokens: &[String],
     conditional_retire_tokens: &[String],
-    target: &str,
+    target: impl Into<SyncTarget>,
     dav_folder: Option<&str>,
 ) -> Result<(), String> {
     let mut index = index.clone();
@@ -5980,7 +6006,7 @@ pub fn save_sync_index_from_page(
         &index,
         tokens,
         conditional_retire_tokens,
-        Some(target),
+        Some(&target.into()),
         false,
         None,
     )
@@ -17944,6 +17970,130 @@ mod profile_history_tests {
         // Control: a connection with no binding never serves a probed history.
         assert!(local_pair.files.is_empty());
         assert!(local_pair.pending_recovery_keys.contains("pending.txt"));
+    }
+
+    /// What a bidirectional run plans for a file that is on this computer and
+    /// not on the server, over the stored history read for `target`.
+    fn plan_for_a_file_gone_from_the_server(local_root: &str, target: &SyncTarget) -> SyncAction {
+        let index = load_gui_sync_index(local_root, "/docs", Some("p1"), target.clone(), None);
+        let file = FileInfo {
+            name: "x.txt".into(),
+            path: "x.txt".into(),
+            size: 7,
+            modified: None,
+            is_dir: false,
+            checksum: None,
+            checksum_alg: None,
+        };
+        let report = classify_with_summary(
+            HashMap::from([("x.txt".to_string(), file)]),
+            HashMap::new(),
+            &CompareOptions::default(),
+            index.unwrap().as_ref(),
+        );
+        let row = &report.differences[0];
+        decide_sync_action(
+            &row.status,
+            &CompareDirection::Bidirectional,
+            row.previously_synced,
+            false,
+        )
+    }
+
+    /// A history 4.3.1 saved from a reopened tab is used by its profile opened
+    /// anywhere, rewritten by the next save and by no read; that of a folder
+    /// it cannot have been made in, of another server or of another user is
+    /// not used, and then the file is copied and never deleted.
+    #[test]
+    fn the_history_of_a_reopened_tab_is_read_and_rewritten_by_the_next_save() {
+        let _data_root = isolated_data_root();
+        let local_root = format!("/aeroftp-test/{}", uuid::Uuid::new_v4());
+        let target = |provider_type, host: &str, username: &str, folder: Option<&str>| {
+            let config = crate::providers::ProviderConfig {
+                name: "server".into(),
+                provider_type,
+                host: host.into(),
+                port: None,
+                username: Some(username.into()),
+                password: None,
+                initial_path: folder.map(str::to_string),
+                extra: HashMap::from([("profile_start".to_string(), String::new())]),
+            };
+            crate::cloud_provider_factory::gui_sync_target(
+                Some(&config),
+                provider_type,
+                None,
+                None,
+                &serde_json::Value::Null,
+            )
+            .unwrap()
+        };
+        let sftp = crate::providers::ProviderType::Sftp;
+        let alice = |folder| target(sftp, "files.example", "alice", folder);
+        let mut page = SyncIndex::new(local_root.clone(), "/docs".to_string());
+        page.profile_id = Some("p1".to_string());
+        page.files.insert(
+            "x.txt".to_string(),
+            SyncIndexEntry {
+                size: 7,
+                modified: None,
+                is_dir: false,
+                uploaded_at: None,
+            },
+        );
+        let file = sync_index_dir()
+            .unwrap()
+            .join(index_filename(&local_root, "/docs"));
+        // What 4.3.1 wrote: the identity of the connection as it was opened.
+        let saved_as = |target: &SyncTarget| {
+            save_sync_index_from_page(&page, &[], &[], target.connection(), None).unwrap()
+        };
+        let recorded = || {
+            let index = read_sync_index_file(&file).unwrap().unwrap();
+            index.target_identity.unwrap()
+        };
+        let plan = |target: &SyncTarget| plan_for_a_file_gone_from_the_server(&local_root, target);
+
+        for (made_in, read_in) in [
+            (Some("/"), None),
+            (None, Some("/")),
+            (Some("/docs"), None),
+            (None, Some("/docs/2026")),
+            (Some("/tab"), Some("/tab")),
+        ] {
+            let (old, now) = (alice(made_in), alice(read_in));
+            saved_as(&old);
+            let before = std::fs::read(&file).unwrap();
+            assert_eq!(
+                plan(&now),
+                SyncAction::DeleteLocal,
+                "{made_in:?} {read_in:?}"
+            );
+            assert_eq!(
+                std::fs::read(&file).unwrap(),
+                before,
+                "a read writes nothing"
+            );
+            save_sync_index_from_page(&page, &[], &[], now.clone(), None).unwrap();
+            assert_eq!(recorded(), now.identity_for("/docs"));
+            assert_eq!(recorded(), alice(None).connection());
+        }
+
+        let dav = |folder| {
+            let dav = crate::providers::ProviderType::WebDav;
+            target(dav, "https://files.example", "alice", folder)
+        };
+        for (old, now) in [
+            (alice(Some("/tab")), alice(None)),
+            (target(sftp, "other.example", "alice", None), alice(None)),
+            (target(sftp, "files.example", "bob", Some("/")), alice(None)),
+            (dav(Some("/")), dav(None)),
+        ] {
+            saved_as(&old);
+            assert_eq!(plan(&now), SyncAction::Upload);
+            save_sync_index_from_page(&page, &[], &[], now.clone(), None).unwrap();
+            assert_eq!(recorded(), now.identity_for("/docs"));
+        }
     }
 
     /// Review on #1712 (O1, inverse): a history made before the folder was

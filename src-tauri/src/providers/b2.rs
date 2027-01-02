@@ -4829,6 +4829,24 @@ async fn first_body_bytes(
 
 #[cfg(test)]
 mod tests {
+    /// What each path names in a tab opened in a folder, which is what a sync
+    /// history of this provider relies on.
+    #[test]
+    fn an_absolute_path_is_read_from_the_same_place_in_every_opened_folder() {
+        let mut provider = B2Provider::new(B2Config {
+            application_key_id: "id".into(),
+            application_key: secrecy::SecretString::from("p".to_string()),
+            bucket: "b".into(),
+            initial_path: None,
+        });
+        provider.current_path = "/opened".to_string();
+        crate::providers::path_resolution_guard::assert_opened_folder(
+            crate::providers::ProviderType::Backblaze,
+            "/opened",
+            |path| provider.resolved_path(path),
+        );
+    }
+
     #[tokio::test]
     async fn probe_contract_b2_does_not_miss_a_directory_after_a_prefix_sibling() {
         let app = axum::Router::new().fallback(axum::routing::post(

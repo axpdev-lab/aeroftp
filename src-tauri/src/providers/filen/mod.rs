@@ -3685,6 +3685,20 @@ async fn restore_answer(resp: reqwest::Response, what: &str) -> Result<(), Provi
 
 #[cfg(test)]
 mod tests {
+    /// What each path names in a tab opened in a folder, which is what a sync
+    /// history of this provider relies on.
+    #[tokio::test]
+    async fn the_top_is_the_root_of_the_account_in_every_opened_folder() {
+        let mut provider = FilenProvider::new(demo_cfg());
+        provider.root_uuid = "root".to_string();
+        provider.current_path = "/opened".to_string();
+        provider.current_folder_uuid = "opened".to_string();
+        assert_eq!(provider.resolve_folder_uuid("/").await.unwrap(), "root");
+        assert_eq!(
+            crate::sync::opened_folder(crate::providers::ProviderType::Filen),
+            crate::sync::OpenedFolder::Start
+        );
+    }
 
     /// A restore refused with a 4xx (an HTML page here) is a definite
     /// refusal, its body not shown; a 5xx or a success cut short may have

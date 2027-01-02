@@ -3179,6 +3179,19 @@ fn finish_staged_read(
 
 #[cfg(test)]
 mod tests {
+    /// What each path names in a tab opened in a folder, which is what a sync
+    /// history of this provider relies on.
+    #[test]
+    fn an_absolute_path_is_read_from_the_same_place_in_every_opened_folder() {
+        let mut provider = test_provider();
+        provider.current_path = "/opened".to_string();
+        crate::providers::path_resolution_guard::assert_opened_folder(
+            crate::providers::ProviderType::Internxt,
+            "/opened",
+            |path| provider.resolve_path(path),
+        );
+    }
+
     #[test]
     fn staged_read_never_hides_a_cleanup_failure() {
         let gone = || std::io::Error::other("busy");

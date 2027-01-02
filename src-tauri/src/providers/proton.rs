@@ -2585,6 +2585,25 @@ pub(crate) fn link_reconnect_shim(dir: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
+    /// What each path names in a tab opened in a folder, which is what a sync
+    /// history of this provider relies on.
+    #[test]
+    fn an_absolute_path_is_read_from_the_same_place_in_every_opened_folder() {
+        let mut provider = ProtonCliProvider::new(ProtonConfig {
+            display_name: "t".into(),
+            binary_path: None,
+            connection_mode: ProtonConnectionMode::Cli,
+            profile_id: None,
+            username: None,
+        });
+        provider.current_path = "/opened".to_string();
+        crate::providers::path_resolution_guard::assert_opened_folder(
+            crate::providers::ProviderType::Proton,
+            "/opened",
+            |path| provider.resolve_path(path),
+        );
+    }
+
     /// The Proton Drive CLI renames and moves without an overwrite, so there is
     /// no one-step replace. The answer is no, so the callers that need one (CLI
     /// `edit`, MCP `remote_edit`, the crypt marker paths) refuse before they

@@ -26,6 +26,7 @@ use crate::providers::{
     StorageInfo, StorageProvider,
 };
 use crate::sftp_download_tuning::SftpDownloadPreset;
+use crate::sync::SyncTarget;
 use crate::transfer_dag::{DagObserver, TransferDagBuilder};
 use crate::transfer_domain::{TransferBatchConfig, TransferDirection, TransferEntry};
 use crate::transfer_event_sink::{AppHandleSink, GuiDagObserver, TransferEventSink};
@@ -876,14 +877,15 @@ impl ProviderState {
     /// no index it saves serves another connection as a baseline. The caller
     /// holds the GUI target pin, so it is the target the run's plan was made
     /// against.
-    pub(crate) async fn gui_target_identity(&self, is_provider: bool) -> Result<String, String> {
+    pub(crate) async fn gui_sync_target(&self, is_provider: bool) -> Result<SyncTarget, String> {
         if !is_provider {
             return Ok(self
                 .legacy_target_identity
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .clone()
-                .unwrap_or_else(|| LOCAL_PAIR_TARGET_IDENTITY.to_string()));
+                .as_deref()
+                .unwrap_or(LOCAL_PAIR_TARGET_IDENTITY)
+                .into());
         }
         let provider = self.provider.lock().await;
         let provider = provider
@@ -898,11 +900,14 @@ impl ProviderState {
         // connection, and each is another target (K7). An unlock does not: the
         // same account is back on the same target, and its history still holds.
         let this_connection = || {
-            format!(
-                "target-v1:connection:{}:{}:{}",
-                self.gui_process_nonce,
-                self.connection_generation.load(Ordering::SeqCst),
-                self.gui_overlay_epoch()
+            SyncTarget::from(
+                format!(
+                    "target-v1:connection:{}:{}:{}",
+                    self.gui_process_nonce,
+                    self.connection_generation.load(Ordering::SeqCst),
+                    self.gui_overlay_epoch()
+                )
+                .as_str(),
             )
         };
         let overlay = if self.active_crypt_overlay.load(Ordering::SeqCst) {
@@ -956,7 +961,7 @@ impl ProviderState {
         }) {
             return Ok(this_connection());
         }
-        Ok(crate::cloud_provider_factory::gui_target_identity(
+        Ok(crate::cloud_provider_factory::gui_sync_target(
             config.as_ref(),
             provider.provider_type(),
             account.as_deref(),
@@ -964,6 +969,13 @@ impl ProviderState {
             &overlay,
         )
         .unwrap_or_else(this_connection))
+    }
+
+    /// [`Self::gui_sync_target`] as the identity of this connection, the folder
+    /// it opened included: two reads that agree saw one connection.
+    pub(crate) async fn gui_target_identity(&self, is_provider: bool) -> Result<String, String> {
+        let target = self.gui_sync_target(is_provider).await?;
+        Ok(target.connection().to_string())
     }
 
     /// [`Self::gui_target_identity`] with the GUI target epoch, which every
@@ -1022,15 +1034,15 @@ impl ProviderState {
     pub(crate) async fn gui_history_snapshot(
         &self,
         is_provider: bool,
-    ) -> Result<(String, u64, crate::cloud_provider_factory::GuiDavFolder), String> {
+    ) -> Result<(SyncTarget, u64, crate::cloud_provider_factory::GuiDavFolder), String> {
         self.observe_target_poison();
         let epoch = self.gui_target_epoch.load(Ordering::SeqCst);
-        let identity = self.gui_target_identity(is_provider).await?;
+        let target = self.gui_sync_target(is_provider).await?;
         let binding = self.gui_dav_folder(is_provider);
         if self.gui_target_epoch.load(Ordering::SeqCst) != epoch {
             return Err(ProviderError::TargetChanged.to_string());
         }
-        Ok((identity, epoch, binding))
+        Ok((target, epoch, binding))
     }
 
     /// The naming the live overlay of this connection applies, with its scope.
@@ -12660,7 +12672,7 @@ async fn hash_then_confirm_target(
     remote_files: &HashMap<String, crate::sync::FileInfo>,
     options: &crate::sync::CompareOptions,
     cancel: &AtomicBool,
-) -> Result<crate::cloud_provider_factory::GuiDavFolder, String> {
+) -> Result<(SyncTarget, crate::cloud_provider_factory::GuiDavFolder), String> {
     if options.compare_checksum {
         crate::hash_local_like_remote(local_files, remote_files, cancel).await;
         if cancel.load(Ordering::Relaxed) {
@@ -12671,10 +12683,10 @@ async fn hash_then_confirm_target(
         .gui_history_snapshot(true)
         .await
         .map_err(|_| compare_target_refusal())?;
-    if (target.as_str(), epoch) != (scanned_target.0.as_str(), scanned_target.1) {
+    if (target.connection(), epoch) != (scanned_target.0.as_str(), scanned_target.1) {
         return Err(compare_target_refusal());
     }
-    Ok(dav_folder)
+    Ok((target, dav_folder))
 }
 
 /// Resolve the keys a crypt-aware compare must normalize the RAW remote listing
@@ -13225,7 +13237,7 @@ pub async fn provider_compare_directories(
         }),
     );
 
-    let dav_folder = hash_then_confirm_target(
+    let (target, dav_folder) = hash_then_confirm_target(
         &state,
         &scanned_target,
         &mut local_files,
@@ -13243,7 +13255,7 @@ pub async fn provider_compare_directories(
         &local_path,
         &remote_path,
         profile_id.as_deref(),
-        &scanned_target.0,
+        target,
         dav_folder_for_compare(&dav_folder)?,
     )
     .ok()
@@ -36461,6 +36473,52 @@ mod restored_transfer_owner_tests {
         drop(_change);
     }
 
+    /// The target of a connection is installed with the folder it opened, and
+    /// one profile writes one identity: opened from My Servers, or by its tab
+    /// at the top or in a folder. The connection itself still tells them apart.
+    #[tokio::test]
+    async fn a_reopened_tab_writes_the_identity_of_its_profile() {
+        let state = ProviderState::new();
+        let connect = |provider_type, folder: Option<&str>| {
+            let config = crate::providers::ProviderConfig {
+                name: "server".into(),
+                provider_type,
+                host: "files.example.com".into(),
+                port: None,
+                username: Some("alice".into()),
+                password: None,
+                initial_path: folder.map(str::to_string),
+                extra: HashMap::from([("profile_start".to_string(), String::new())]),
+            };
+            let state = &state;
+            async move {
+                install_connected_provider_with_config(
+                    state,
+                    Box::new(crate::providers::probe_fake::ProbeFake::new()),
+                    Some("p".into()),
+                    Some(config),
+                    Duration::from_secs(10),
+                    None,
+                )
+                .await
+                .unwrap();
+                state.gui_sync_target(true).await.unwrap()
+            }
+        };
+        for (provider, one_history) in [(ProviderType::Sftp, true), (ProviderType::WebDav, false)] {
+            let first = connect(provider, None).await;
+            for folder in ["/", "/docs"] {
+                let reopened = connect(provider, Some(folder)).await;
+                assert_ne!(reopened.connection(), first.connection());
+                assert_eq!(
+                    reopened.identity_for("/docs/2026") == first.identity_for("/docs/2026"),
+                    one_history,
+                    "{provider} {folder}"
+                );
+            }
+        }
+    }
+
     /// H1: tokens whose app is unknown (a record from before the app was
     /// kept) give each connection an identity of its own: two such
     /// connections on one account (two "app folder" apps) never share a
@@ -36550,7 +36608,7 @@ mod restored_transfer_owner_tests {
                 },
             );
             assert!(
-                crate::sync::bind_index_to_target(Some(index), &second).is_none(),
+                crate::sync::bind_index_to_target(Some(index), second.as_str()).is_none(),
                 "{}: no baseline from the previous connection",
                 bridge.host
             );
@@ -36618,7 +36676,7 @@ mod restored_transfer_owner_tests {
             },
         );
         assert!(
-            crate::sync::bind_index_to_target(Some(index), &second).is_none(),
+            crate::sync::bind_index_to_target(Some(index), second.as_str()).is_none(),
             "no baseline from the other connection"
         );
         // K7: an overlay transition on the same connection (each of them
@@ -36639,7 +36697,7 @@ mod restored_transfer_owner_tests {
                 uploaded_at: None,
             },
         );
-        assert!(crate::sync::bind_index_to_target(Some(index), &after_overlay).is_none());
+        assert!(crate::sync::bind_index_to_target(Some(index), after_overlay.as_str()).is_none());
         // A recorded app: the same target on every connection.
         assert_eq!(connect("app-a").await, connect("app-a").await);
         assert_ne!(connect("app-a").await, connect("app-b").await);
