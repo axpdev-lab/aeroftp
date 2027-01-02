@@ -623,6 +623,13 @@ impl StreamingLiteralEncoder {
             Self::None => Ok(literal.to_vec()),
         }
     }
+
+    /// A copied block ends a run of literals.
+    fn end_run(&mut self) {
+        if let Self::Deflate(encoder) = self {
+            encoder.end_run();
+        }
+    }
 }
 
 /// Literal bytes [`AerorsyncDriver::pump_delta_stream`] collects into
@@ -4084,8 +4091,17 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 LiteralCompression::Zstd => compress_zstd_literal_stream(&pending_raw)
                     .map_err(|e| map_realwire_error(e, "zstd compress literal stream"))?,
                 LiteralCompression::Deflate => {
-                    crate::aerorsync::real_wire::compress_deflate_literal_stream(&pending_raw)
-                        .map_err(|e| map_realwire_error(e, "deflate compress literal stream"))?
+                    let mut encoder = StreamingLiteralEncoder::new(LiteralCompression::Deflate)?;
+                    let mut blobs = Vec::with_capacity(pending_raw.len());
+                    for op in &plan.ops {
+                        match op {
+                            EngineDeltaOp::Literal(raw) => {
+                                blobs.push(encoder.compress_literal(raw)?)
+                            }
+                            EngineDeltaOp::CopyBlock(_) => encoder.end_run(),
+                        }
+                    }
+                    blobs
                 }
                 LiteralCompression::None => pending_raw.iter().map(|p| p.to_vec()).collect(),
                 LiteralCompression::Unsupported(name) => {
@@ -4274,6 +4290,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                     }
                 }
                 EngineDeltaOp::CopyBlock(idx) => {
+                    encoder.end_run();
                     self.session_stats.copy_blocks =
                         self.session_stats.copy_blocks.saturating_add(1);
                     let wire_op = copy_block_op(idx, block_count)?;
@@ -14043,42 +14060,80 @@ mod tests {
 
     /// Source long enough to span multiple reads: incremental emission may
     /// introduce protocol-equivalent literal/codec/mux boundaries, so the
-    /// invariant is reconstructed plaintext + whole-file trailer, not byte
-    /// identity with the intentionally bulk legacy path.
+    /// invariant is what the receiver rebuilds + the whole-file trailer, not
+    /// byte identity with the intentionally bulk legacy path. Literals that
+    /// follow each other and literals after a copied block must both decode.
     #[tokio::test]
     async fn streaming_send_multi_chunk_round_trips_protocol_equivalent() {
+        for codec in ["zstd", "zlibx"] {
+            for streaming in [true, false] {
+                multi_chunk_send_round_trips(codec, streaming).await;
+            }
+        }
+    }
+
+    async fn multi_chunk_send_round_trips(codec: &str, streaming: bool) {
+        use crate::aerorsync::delta_engine::compute_signatures;
         use crate::aerorsync::engine_adapter::CurrentDeltaSyncBridge;
 
+        let label = format!("{codec}, streaming {streaming}");
+        // 5 MiB of pseudo-random bytes, more than one read, with the block the
+        // receiver has in the last MiB.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let source: Vec<u8> = (0..5 * 1024 * 1024)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 32) as u8
+            })
+            .collect();
+        let at = 4 * 1024 * 1024 + 300_000;
+        let block = &source[at..at + 1024];
+        let md5 = BlockStrongAlgo::Md5 {
+            seed: 0xDEAD_BEEF,
+            proper_seed_order: false,
+        };
         let head = SumHead {
             count: 1,
             block_length: 1024,
-            checksum_length: 2,
+            checksum_length: 16,
             remainder_length: 0,
         };
-        let blocks = vec![make_sig_block(0xAAAAAAAA, 0x11, 2)];
-        // 5 MiB pseudo-random source → 2 streaming reads of 4 MiB and
-        // 1 MiB respectively.
-        let len = 5 * 1024 * 1024;
-        let source: Vec<u8> = (0..len as u32)
-            .map(|i| (i.wrapping_mul(2654435761) >> 24) as u8)
-            .collect();
+        let blocks = vec![SumBlock {
+            rolling: compute_signatures(block, 1024).signatures[0].rolling,
+            strong: wire_block_strong_for(md5, 0, block),
+        }];
 
-        let inbound = build_streaming_parity_inbound(head, blocks);
+        let mut inbound = encode_server_preamble(&ServerPreamble {
+            protocol_version: 31,
+            compat_flags: 0x87,
+            checksum_algos: "md5".to_string(),
+            compression_algos: codec.to_string(),
+            checksum_seed: 0xDEAD_BEEF,
+            consumed: 0,
+        });
+        let signatures = build_sig_phase_payload(1, 0x8002, &head, &blocks);
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &signatures));
         let transport = mock_transport_with_raw_inbound(inbound);
         let last = transport.last_raw_outbound.clone();
-        let mut driver = make_driver(transport);
+        let mut driver = make_driver(transport).with_preamble_profile(PreambleProfile::default());
         let mut sink = CollectingSink::default();
-        driver
-            .drive_upload_through_delta_streaming(
-                RemoteCommandSpec::capture_upload("/remote/target.bin"),
-                sample_file_list_entry("target.bin"),
-                std::io::Cursor::new(source.clone()),
-                source.len() as u64,
-                &CurrentDeltaSyncBridge::new(),
-                &mut sink,
-            )
-            .await
-            .expect("multi-slab streaming upload");
+        let spec = RemoteCommandSpec::capture_upload("/remote/target.bin");
+        let entry = sample_file_list_entry("target.bin");
+        let bridge = CurrentDeltaSyncBridge::new();
+        if streaming {
+            let reader = std::io::Cursor::new(source.clone());
+            let len = source.len() as u64;
+            driver
+                .drive_upload_through_delta_streaming(spec, entry, reader, len, &bridge, &mut sink)
+                .await
+        } else {
+            driver
+                .drive_upload_through_delta(spec, entry, &source, &bridge, &mut sink)
+                .await
+        }
+        .expect(&label);
 
         let outbound = {
             let guard = last.lock().unwrap();
@@ -14092,26 +14147,29 @@ mod tests {
         };
         let (_, report) =
             decode_upload_entry_and_delta_report(&outbound, 16, DeltaStreamGrammar::Compressed);
-        assert!(
-            report
-                .ops
-                .iter()
-                .all(|op| matches!(op, DeltaOp::Literal { .. })),
-            "synthetic disjoint baseline must reconstruct from literals only"
-        );
-        let compressed: Vec<&[u8]> = report
-            .ops
-            .iter()
-            .filter_map(|op| match op {
-                DeltaOp::Literal { compressed_payload } => Some(compressed_payload.as_slice()),
-                DeltaOp::CopyRun { .. } => None,
-            })
-            .collect();
-        let reconstructed =
-            crate::aerorsync::real_wire::decompress_zstd_literal_stream(&compressed)
-                .expect("streaming zstd literals decode");
-        assert_eq!(reconstructed, source);
         assert_eq!(report.file_checksum, FileChecksumKind::Md5.digest(&source));
+        // As rsync reads it: one decoder, told where a run of literals ends.
+        let mut decoder = DeltaReceiveDecoder::new(driver.literal_compression());
+        let mut ops = Vec::new();
+        for op in report.ops {
+            decoder.push(op).expect(&label);
+            ops.extend(drain_receive_decoder(&mut decoder));
+        }
+        decoder.finish();
+        ops.extend(drain_receive_decoder(&mut decoder));
+        let mut copies = 0;
+        let mut rebuilt = Vec::with_capacity(source.len());
+        for op in ops {
+            match op {
+                EngineDeltaOp::Literal(bytes) => rebuilt.extend(bytes),
+                EngineDeltaOp::CopyBlock(_) => {
+                    copies += 1;
+                    rebuilt.extend_from_slice(block);
+                }
+            }
+        }
+        assert_eq!(copies, 1, "{label}");
+        assert!(rebuilt == source, "{label}: {} bytes", rebuilt.len());
     }
 
     /// A slow uplink takes seconds per source slab, so the GUI sink must hear

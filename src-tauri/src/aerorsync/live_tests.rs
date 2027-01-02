@@ -705,18 +705,35 @@ async fn live_real_rsync_native_upload_completes_for_xxh64_and_xxh3_peers() {
 #[tokio::test]
 #[ignore = "requires the Docker real-rsync SSH fixture"]
 async fn live_real_rsync_native_upload_verifies_whole_file() {
-    if !real_lane_active() {
-        return;
-    }
-    let _fixture_files = FIXTURE_FILES.lock().await;
-    let (transport, remote, local, remote_bind) = real_rsync_delta_upload_inputs();
     let baseline = make_incompressible_payload(1024 * 1024, 0xC0FF_EE11_2233_4455);
     let mut expected = baseline.clone();
     for byte in &mut expected[512 * 1024..512 * 1024 + 4096] {
         *byte ^= 0xA5;
     }
-    write_bytes(&remote_bind, &baseline);
-    write_bytes(&local, &expected);
+    native_upload_verifies_whole_file(&baseline, &expected).await;
+}
+
+/// New data longer than one piece of the sender (2 MiB), with what the server
+/// has after it. Each piece is compressed by itself, and a server that reads
+/// zlib (rsync 3.1.x) needs all of them to be one stream.
+#[tokio::test]
+#[ignore = "requires the Docker real-rsync SSH fixture"]
+async fn live_real_rsync_native_upload_of_a_long_run_verifies_whole_file() {
+    let baseline = make_incompressible_payload(1024 * 1024, 0xC0FF_EE11_2233_4455);
+    let mut expected = make_incompressible_payload(5 * 1024 * 1024, 0x1099_0000_5A5A_0001);
+    expected.extend_from_slice(&baseline);
+    native_upload_verifies_whole_file(&baseline, &expected).await;
+}
+
+/// Upload `expected` natively over `baseline`.
+async fn native_upload_verifies_whole_file(baseline: &[u8], expected: &[u8]) {
+    if !real_lane_active() {
+        return;
+    }
+    let _fixture_files = FIXTURE_FILES.lock().await;
+    let (transport, remote, local, remote_bind) = real_rsync_delta_upload_inputs();
+    write_bytes(&remote_bind, baseline);
+    write_bytes(&local, expected);
 
     let report = transport
         .upload_inner(&local, &remote, None)
