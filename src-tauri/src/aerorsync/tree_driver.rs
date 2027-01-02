@@ -2642,7 +2642,9 @@ pub struct TreeDownloadOutcome {
     /// single-file transport returns them in its `TransferReport`.
     pub warnings: Vec<String>,
     /// Set when the remote rsync did not end well, or never said how it
-    /// ended. It has one exit status for the whole tree: this does not say
+    /// ended (`TransportErrorClass::NoExitStatus`). The latter is also what a
+    /// good end looks like on a login with a key file: libssh2 does not tell
+    /// a status 0 from none. It has one exit status for the whole tree: this does not say
     /// which entries it is about, `results` says what arrived.
     pub remote_end: Option<AerorsyncError>,
 }
@@ -6144,6 +6146,7 @@ mod tests {
             SshHostKeyPolicy, SshRemoteShellTransport, SshTransportConfig,
         };
         use crate::aerorsync::transport::RemoteExecRequest;
+        use crate::aerorsync::types::TransportErrorClass;
         use std::io::{Seek, Write};
 
         if tokio::net::TcpStream::connect("127.0.0.1:2224")
@@ -6258,7 +6261,13 @@ mod tests {
             act_slot.lock().unwrap().is_none(),
             "the basis was changed while its request was out"
         );
-        assert!(outcome.remote_end.is_none(), "{:?}", outcome.remote_end);
+        // This login runs on libssh2, which cannot tell a status 0 from none.
+        let said = outcome.remote_end.as_ref().map(|end| end.transport_class);
+        assert!(
+            matches!(said, None | Some(Some(TransportErrorClass::NoExitStatus))),
+            "{:?}",
+            outcome.remote_end
+        );
         for (ndx, result) in &outcome.results {
             assert_eq!(*result, EntryResult::Committed, "entry {ndx}");
         }

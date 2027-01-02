@@ -1260,7 +1260,7 @@ fn spawn_raw_worker(
                                 let status = channel.exit_status().unwrap_or(-1);
                                 let signal = channel.exit_signal().ok().and_then(|s| s.exit_signal);
                                 if close_error.is_none() && signal.is_none() {
-                                    outcome.status = Some(status as u32);
+                                    outcome.status = told_status(&channel);
                                 }
                                 outcome.signal = signal.clone();
                                 ended = Some(outcome);
@@ -1307,6 +1307,14 @@ fn spawn_raw_worker(
     Ok(())
 }
 
+/// The status the server sent for a command that has closed, as far as it can be
+/// known: libssh2 also answers 0 when none came, and `ssh2` does not say which
+/// it was.
+fn told_status(channel: &ssh2::Channel) -> Option<u32> {
+    let status = channel.exit_status().ok()?;
+    (status != 0).then_some(status as u32)
+}
+
 /// How often what has already come is read before the clock is looked at. The
 /// count is for a command that never stops writing.
 const READS_WITHOUT_WAITING: usize = 256;
@@ -1344,10 +1352,7 @@ fn wait_command_end(
             if closing && channel.wait_close().is_ok() {
                 outcome.signal = channel.exit_signal().ok().and_then(|s| s.exit_signal);
                 if outcome.signal.is_none() {
-                    // libssh2 also answers 0 when the server sent no status,
-                    // and `ssh2` does not say which it was.
-                    let status = channel.exit_status().ok();
-                    outcome.status = status.filter(|s| *s != 0).map(|s| s as u32);
+                    outcome.status = told_status(channel);
                 }
                 break;
             }
@@ -2154,9 +2159,12 @@ mod host_key_decision_tests {
     /// A server that answers every command with `ok`, writes `words` on stderr
     /// and `done` on stdout when it is sent something, and keeps the channel open.
     /// With `mute` it never answers, and says there that it was sent something.
+    /// With `ends` the command is over after its answer, with that status or
+    /// without any.
     #[derive(Default)]
     struct AnswersAndStays {
         mute: Option<std::sync::Arc<tokio::sync::Notify>>,
+        ends: Option<Option<u32>>,
     }
 
     impl russh::server::Handler for AnswersAndStays {
@@ -2199,7 +2207,15 @@ mod host_key_decision_tests {
                 return Ok(());
             }
             session.extended_data(channel, 1, b"noise\n".to_vec())?;
-            session.data(channel, b"ok".to_vec())
+            session.data(channel, b"ok".to_vec())?;
+            if let Some(status) = self.ends {
+                if let Some(status) = status {
+                    session.exit_status_request(channel, status)?;
+                }
+                session.eof(channel)?;
+                session.close(channel)?;
+            }
+            Ok(())
         }
 
         async fn data(
@@ -2278,6 +2294,42 @@ mod host_key_decision_tests {
         transport.cancel_handle().cancel();
     }
 
+    /// A command that is over says how it ended only where libssh2 knows it, no
+    /// matter whether a read came to its end first or the end was waited for. A
+    /// status 0 may as well be one that never came.
+    #[tokio::test]
+    async fn an_end_without_a_status_is_not_known() {
+        use crate::aerorsync::transport::{
+            RawByteStream, RawRemoteShellTransport, RemoteExecRequest,
+        };
+        for (sent, known) in [(None, None), (Some(0), None), (Some(23), Some(23))] {
+            for reads_first in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let server = AnswersAndStays {
+                    ends: Some(sent),
+                    ..Default::default()
+                };
+                let (login, _connection) = answers_and_stays(dir.path(), server).await;
+                let transport = super::SshRemoteShellTransport::new(login);
+                let request = RemoteExecRequest {
+                    program: "rsync".into(),
+                    args: Vec::new(),
+                    environment: Vec::new(),
+                };
+                let mut stream = transport.open_raw_stream(request).await.expect("a stream");
+                assert_eq!(stream.read_bytes(16).await.unwrap(), b"ok");
+                if reads_first {
+                    assert!(stream.read_bytes(16).await.is_err(), "{sent:?}");
+                }
+                let limit = std::time::Duration::from_secs(10);
+                let end = stream.wait_end(limit).await.unwrap();
+                assert_eq!(end.status, known, "{sent:?} {reads_first}");
+                assert_eq!(end.is_known(), known.is_some(), "{sent:?} {reads_first}");
+                assert_eq!(end.stderr_text(), "noise", "{sent:?} {reads_first}");
+            }
+        }
+    }
+
     /// The greeting was sent, and the client has had the time to start reading.
     async fn waits_for_an_answer(sent: &tokio::sync::Notify) {
         sent.notified().await;
@@ -2295,6 +2347,7 @@ mod host_key_decision_tests {
             let sent = std::sync::Arc::new(tokio::sync::Notify::new());
             let server = AnswersAndStays {
                 mute: Some(sent.clone()),
+                ..Default::default()
             };
             let (login, connection) = answers_and_stays(dir.path(), server).await;
             let local = dir.path().join("f.bin");
@@ -2335,6 +2388,7 @@ mod host_key_decision_tests {
             let sent = std::sync::Arc::new(tokio::sync::Notify::new());
             let server = AnswersAndStays {
                 mute: Some(sent.clone()),
+                ..Default::default()
             };
             let (mut login, connection) = answers_and_stays(dir.path(), server).await;
             // libssh2 gives up on a read after the first of these.
