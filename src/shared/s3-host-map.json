@@ -36,7 +36,8 @@
     { "providerId": "yandex-storage", "preset": true, "domains": ["storage.yandexcloud.net", "storage.yandexcloud.kz"] },
     { "providerId": "linode-object-storage", "preset": true, "domains": ["linodeobjects.com"] },
     { "providerId": "scaleway", "preset": true, "domains": ["scw.cloud"] },
-    { "providerId": "ionos-s3", "preset": false, "domains": ["ionoscloud.com"] }
+    { "providerId": "ionos-s3", "preset": false, "domains": ["ionoscloud.com"] },
+    { "providerId": "supabase", "preset": false, "domains": ["supabase.co"] }
   ],
   "cases": [
     { "host": "s3.us-east-1.amazonaws.com", "providerId": "amazon-s3" },
@@ -118,6 +119,12 @@
     { "host": "u3.altare.global.example", "providerId": null },
     { "host": "notaltare.global", "providerId": null },
     { "host": "myidrivee2-2.com.evil", "providerId": null },
-    { "host": "minio.example.com", "providerId": null }
+    { "host": "minio.example.com", "providerId": null },
+    { "host": "abcdefghijklmnop.storage.supabase.co", "providerId": "supabase" },
+    { "host": "abcdefghijklmnop.supabase.co", "providerId": "supabase" },
+    { "host": "supabase.co", "providerId": "supabase" },
+    { "host": "backblaze-backup.x.storage.supabase.co", "providerId": "supabase" },
+    { "host": "notsupabase.co", "providerId": null },
+    { "host": "supabase.co.evil.com", "providerId": null }
   ]
 }

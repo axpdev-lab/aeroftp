@@ -24,7 +24,7 @@ use crate::providers::types::{ProviderError, ProviderType};
 /// Human-readable rendering of the offending character for the error message:
 /// printable characters are quoted (`":"`), control characters are shown by
 /// code point (`U+0009`) since they would be invisible otherwise.
-fn display_char(c: char) -> String {
+pub(crate) fn display_char(c: char) -> String {
     if c.is_control() {
         format!("U+{:04X}", c as u32)
     } else {
