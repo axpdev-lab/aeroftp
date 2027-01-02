@@ -20,6 +20,7 @@ use secrecy::ExposeSecret;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::time::{Duration, Instant};
 use tracing::info;
 
 use super::{
@@ -29,14 +30,18 @@ use super::{
 };
 
 const API_BASE: &str = "https://filelu.com/api";
-const API_V2_BASE: &str = "https://filelu.com/apiv2";
 /// Maximum number of cached path entries to prevent unbounded memory growth.
 const PATH_CACHE_MAX: usize = 10_000;
-/// Maximum pages to retrieve per listing (100 items/page → 10 000 items max)
-const MAX_LIST_PAGES: u32 = 100;
-
-const PAGE_SIZE: usize = 100;
-const MAX_LIST_ENTRIES: usize = MAX_LIST_PAGES as usize * PAGE_SIZE;
+/// Files asked per page of a listing, and the most a listing reads.
+const LIST_PAGE: usize = 1_000;
+/// Codes asked in one `file/info`: it leaves out those after the fiftieth
+/// without saying so (measured 2027-01-02).
+const INFO_CODES: usize = 50;
+const MAX_LIST_ENTRIES: usize = 10_000;
+/// How long the id or code read for a path is used again. FileLu answers the
+/// id of a folder that was moved or deleted elsewhere with its content all
+/// the same (measured 2027-01-02), so an old one would name another place.
+const CACHE_TRUST: Duration = Duration::from_secs(60);
 
 fn incomplete_listing_error() -> ProviderError {
     ProviderError::ParseError("FileLu listing is incomplete or inconsistent".into())
@@ -100,7 +105,7 @@ struct FolderEntry {
     fld_id: u64,
     name: Option<String>,
     /// Folder token used for password-protecting the folder
-    code: Option<String>,
+    fld_token: Option<String>,
     #[serde(
         default,
         deserialize_with = "deserialize_opt_boolish",
@@ -153,19 +158,20 @@ pub struct TrashEmptied {
 struct FileEntry {
     file_code: Option<String>,
     name: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_size")]
-    size: u64,
+    /// Only `file/list` states it: `folder/list` leaves it out.
+    #[serde(default, deserialize_with = "deserialize_stated_size")]
+    size: Option<u64>,
     /// A UTC instant (see [`filelu_time_to_utc`]).
     #[serde(default, deserialize_with = "deserialize_filelu_time")]
     uploaded: Option<String>,
     /// Content hash returned by FileLu API: used for sync comparison
     /// since FileLu does not preserve original file mtime on upload.
     hash: Option<String>,
-    /// Folder ID this file belongs to (used to filter file/list which may return cross-folder results)
+    /// Folder ID this file belongs to. `file/list` answers an id it does not
+    /// know with files of the whole account (see [`refuse_other_folders`]).
     /// FileLu API returns this as string "0" or number 0: use flexible deserializer
     #[serde(default, deserialize_with = "deserialize_opt_u64")]
     fld_id: Option<u64>,
-    direct_link: Option<String>,
     link: Option<String>,
     #[serde(default, deserialize_with = "deserialize_opt_boolish")]
     only_me: Option<bool>,
@@ -186,19 +192,28 @@ struct FileEntry {
     password_protected: Option<bool>,
 }
 
-/// Only file/list in v1 pages this collection.
+/// `file/list`: the files of a folder with their sizes. Its `results_total`
+/// is not read: it counted 723 for a folder of 250 files (2027-01-02).
 #[derive(Debug, Deserialize)]
 struct FileListResult {
     files: Vec<FileEntry>,
-    results: Option<usize>,
-    results_total: Option<usize>,
 }
 
+/// A row of `file/info`.
+#[derive(Debug, Deserialize)]
+struct FileInfoEntry {
+    filecode: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_stated_size")]
+    size: Option<u64>,
+}
+
+/// `folder/list` by folder id.
 #[derive(Debug, Deserialize)]
 struct FolderListResult {
     files: Vec<FileEntry>,
     folders: Vec<FolderEntry>,
-    #[serde(alias = "results_total")]
+    /// The files of the folder, over all pages. Folders are not counted, and
+    /// every page lists all of them.
     total_files: Option<usize>,
     /// Derived locally, never accepted from the API response.
     #[serde(skip)]
@@ -206,9 +221,9 @@ struct FolderListResult {
 }
 
 impl FolderListResult {
-    /// Keep a bounded, unique prefix for display. A duplicate, wrong parent,
-    /// or inconsistent count invalidates the entire proof of absence.
-    fn validate(&mut self, fld_id: u64) {
+    /// Keep a bounded, unique prefix for display. Only a listing with as many
+    /// different files as the total it states proves that a name is absent.
+    fn validate(&mut self) {
         let mut codes = HashSet::new();
         let mut ids = HashSet::new();
         let before = (self.files.len(), self.folders.len());
@@ -216,45 +231,15 @@ impl FolderListResult {
         self.folders.truncate(MAX_LIST_ENTRIES);
         self.files.retain(|f| {
             f.name.as_deref().is_some_and(|name| !name.is_empty())
-                && f.fld_id.is_none_or(|id| id == fld_id)
                 && f.file_code
                     .as_ref()
-                    .is_none_or(|code| code.is_empty() || codes.insert(code.clone()))
+                    .is_some_and(|code| !code.is_empty() && codes.insert(code.clone()))
         });
         self.folders.retain(|d| {
             d.name.as_deref().is_some_and(|name| !name.is_empty()) && ids.insert(d.fld_id)
         });
         self.truncated |= before != (self.files.len(), self.folders.len())
-            || self
-                .total_files
-                .is_some_and(|total| total != self.files.len())
-            || (self.files.len() >= PAGE_SIZE && codes.len() != self.files.len());
-    }
-
-    fn contains_first_page(&self, page: &[FileEntry]) -> bool {
-        if page.len() != self.files.len().min(PAGE_SIZE) {
-            return false;
-        }
-        let mut files: HashSet<_> = self
-            .files
-            .iter()
-            .filter_map(|f| Some((f.file_code.as_deref()?, f.name.as_deref()?)))
-            .collect();
-        page.iter().all(|f| match (&f.file_code, &f.name) {
-            (Some(code), Some(name)) => files.remove(&(code.as_str(), name.as_str())),
-            _ => false,
-        })
-    }
-
-    fn matches_summary(&self, summary: &Self) -> bool {
-        let mut folders: HashSet<_> = self.folders.iter().map(|d| (d.fld_id, &d.name)).collect();
-        summary.total_files == Some(self.files.len())
-            && self.contains_first_page(&summary.files)
-            && summary.folders.len() == folders.len()
-            && summary
-                .folders
-                .iter()
-                .all(|d| folders.remove(&(d.fld_id, &d.name)))
+            || self.total_files != Some(self.files.len());
     }
 
     fn require_complete(self) -> Result<Self, ProviderError> {
@@ -264,6 +249,19 @@ impl FolderListResult {
             Ok(self)
         }
     }
+}
+
+/// Stop on a file of another folder in the listing of `fld_id`: its code
+/// would make the operation act on a file the path does not name.
+fn refuse_other_folders(files: &[FileEntry], fld_id: u64) -> Result<(), ProviderError> {
+    if files.iter().any(|f| f.fld_id != Some(fld_id)) {
+        return Err(ProviderError::ServerError(
+            "FileLu answered the listing of a folder with files of another one: the operation \
+             was stopped"
+                .to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Top-level upload server response from /upload/server
@@ -279,10 +277,6 @@ struct UploadServerResponse {
 #[derive(Debug, Deserialize)]
 struct StatusOnlyResponse {
     status: Option<u32>,
-    // Inspect the one known missing-file message without echoing response
-    // text. Other message shapes remain irrelevant to a status-only reply.
-    #[serde(default)]
-    msg: serde_json::Value,
 }
 
 /// Upload response entry returned by upload CGI endpoint
@@ -359,6 +353,18 @@ fn versions_in_dialog_order(versions: Vec<VersionEntry>, entry: &CacheEntry) -> 
 struct FolderCreateResult {
     #[serde(default, deserialize_with = "deserialize_opt_u64")]
     fld_id: Option<u64>,
+}
+
+/// [`deserialize_size`] of a `size` that is stated: `None` otherwise, never 0.
+fn deserialize_stated_size<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<u64>, D::Error> {
+    match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Null => Ok(None),
+        size => deserialize_size(size)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+    }
 }
 
 /// Deserializer for `size` which FileLu sometimes returns as string, sometimes as integer.
@@ -570,6 +576,24 @@ struct CacheEntry {
     /// Content hash returned by FileLu: enables hash-based sync comparison
     /// for files whose `modified` reflects upload time rather than original mtime.
     hash: Option<String>,
+    /// When the path was read, from the root down (see [`CACHE_TRUST`]).
+    read_at: Instant,
+}
+
+impl CacheEntry {
+    fn is_recent(&self) -> bool {
+        self.read_at.elapsed() < CACHE_TRUST
+    }
+
+    /// The file code of the file `path`.
+    fn code(&self, path: &str) -> Result<&str, ProviderError> {
+        if self.is_dir || self.file_code.is_empty() {
+            return Err(ProviderError::InvalidPath(format!(
+                "Path is a directory: {path}"
+            )));
+        }
+        Ok(&self.file_code)
+    }
 }
 
 /// The MD5 of a file's content, taken from the `hash` FileLu returns for it.
@@ -611,6 +635,16 @@ enum NameOp {
 /// `settle_upload` still checks the name an upload produced, for a change
 /// not listed here.
 fn filelu_name_refusal(name: &str, op: NameOp) -> Option<String> {
+    // Measured 2027-01-02: only the upload converts, so an NFD name became a
+    // new version of the file with the NFC one; folder/create and both
+    // renames keep the form they are given.
+    if op == NameOp::Upload && !unicode_normalization::is_nfc(name) {
+        return Some(format!(
+            "FileLu cannot store the name '{name}': it is written with separate accents (Unicode \
+             NFD), and its upload joins them to the letters (NFC), which is another name. Rename \
+             the file, typing the accented letters again."
+        ));
+    }
     let mut reasons: Vec<&str> = Vec::new();
     if name.chars().any(|c| c > '\u{FFFF}') {
         reasons.push("it stores characters such as emoji as '?'");
@@ -638,20 +672,6 @@ fn filelu_name_refusal(name: &str, op: NameOp) -> Option<String> {
             reasons.join("; ")
         )
     })
-}
-
-/// FileLu's answer to a path-based (`/apiv2`) call on a file that is not
-/// there, "No file found in specified folder", names neither the file nor
-/// the folder. It becomes `NotFound` with the path asked for, which is what
-/// the caller and the user need; any other error passes through unchanged.
-fn name_missing_path(err: ProviderError, path: &str) -> ProviderError {
-    match err {
-        // Kept as text (#1506 row 164): FileLu's fixed API string; the mutation path pairs it with status 404.
-        ProviderError::ServerError(msg) if msg.trim() == "No file found in specified folder" => {
-            ProviderError::NotFound(path.to_string())
-        }
-        other => other,
-    }
 }
 
 // ─── Provider ────────────────────────────────────────────────────────────
@@ -721,7 +741,7 @@ impl FileLuProvider {
         }
     }
 
-    /// `API_BASE` or `API_V2_BASE`, pointed at a local server in tests.
+    /// `API_BASE`, pointed at a local server in tests.
     fn api_base(&self, base: &'static str) -> String {
         #[cfg(test)]
         if let Some(origin) = API_ORIGIN_OVERRIDE_FOR_TEST.with(|override_origin| {
@@ -748,33 +768,6 @@ impl FileLuProvider {
             endpoint,
             self.api_key()
         )
-    }
-
-    /// Build URL for v2 path-based API endpoints
-    fn api_v2_url(&self, endpoint: &str, params: &[(&str, &str)]) -> String {
-        let mut url = format!(
-            "{}/{}?key={}",
-            self.api_base(API_V2_BASE),
-            endpoint,
-            self.api_key()
-        );
-        for (k, v) in params {
-            url.push('&');
-            url.push_str(k);
-            url.push('=');
-            for ch in v.chars() {
-                match ch {
-                    'A'..='Z' | 'a'..='z' | '0'..='9' | '-' | '_' | '.' | '~' | '/' => url.push(ch),
-                    ' ' => url.push('+'),
-                    _ => {
-                        for byte in ch.to_string().as_bytes() {
-                            url.push_str(&format!("%{:02X}", byte));
-                        }
-                    }
-                }
-            }
-        }
-        url
     }
 
     fn api_url_with(&self, endpoint: &str, params: &[(&str, &str)]) -> String {
@@ -922,11 +915,6 @@ impl FileLuProvider {
             // seen to quote the request in it, a bare API key included
             // (no `key=` in front, so `redact_key` does not see it).
             Some(s) if s != 200 => Err(ProviderError::ServerError(match api_resp.msg {
-                // FileLu's fixed not-found string is kept, so path-aware
-                // callers still name the path (`name_missing_path`).
-                Some(m) if s == 404 && m.trim() == "No file found in specified folder" => {
-                    "No file found in specified folder".to_string()
-                }
                 Some(m) => format!("API error {s} (a message of {} bytes, not shown)", m.len()),
                 None => format!("API error {s}"),
             })),
@@ -992,15 +980,6 @@ impl FileLuProvider {
         })?;
         match parsed.status {
             Some(200) => Ok(()),
-            Some(404)
-                if parsed.msg.as_str().map(str::trim)
-                    == Some("No file found in specified folder") =>
-            {
-                // Fixed text only: path-aware callers map it to NotFound.
-                Err(ProviderError::ServerError(
-                    "No file found in specified folder".into(),
-                ))
-            }
             Some(status) => Err(ProviderError::ServerError(format!(
                 "FileLu mutation returned API error {status}"
             ))),
@@ -1030,149 +1009,136 @@ impl FileLuProvider {
         }
     }
 
-    /// FileLu v2 returns both collections in one response. Even explicit
-    /// page=2 repeats all 250 files or 120 folders in the measured directories.
-    /// At a possible page boundary check the independent v1 count and folder
-    /// identities before trusting absence. A failed check is not a new listing.
-    async fn list_folder_v2_with_status(
-        &self,
-        folder_path: &str,
-        fld_id: u64,
-    ) -> Result<FolderListResult, ProviderError> {
-        let path = if folder_path.is_empty() {
-            "/"
-        } else {
-            folder_path
-        };
-        let url = self.api_v2_url("folder/list", &[("folder_path", path)]);
-        let read = async || {
-            let mut listing =
-                Self::parse_api::<FolderListResult>(self.get_with_retry(&url).await?).await?;
-            listing.validate(fld_id);
-            Ok::<_, ProviderError>(listing)
-        };
-        let mut listing = read().await?;
-        if listing.truncated
-            || (listing.files.len() < PAGE_SIZE && listing.folders.len() < PAGE_SIZE)
-        {
-            return Ok(listing);
-        }
-
-        // A parallel upload can land between the two reads. Only retry
-        // a disagreement between successful replies, once, and compare
-        // both sides again even if the directory has since shrunk.
-        for attempt in 0..2 {
-            if listing.truncated {
-                break;
-            }
-            listing.truncated = true;
-            let Ok(summary) = self.folder_summary(fld_id).await else {
-                break;
-            };
-            if listing.matches_summary(&summary) {
-                listing.truncated = false;
-                break;
-            }
-            if attempt == 1 || summary.total_files.is_none() {
-                break;
-            }
-            let Ok(fresh) = read().await else {
-                break;
-            };
-            listing = fresh;
-        }
-        Ok(listing)
-    }
-
-    /// v1 folder/list pages the files only. Every page includes the same
-    /// folders. total_files excludes folders, even when total_pages is zero.
-    async fn folder_summary(&self, fld_id: u64) -> Result<FolderListResult, ProviderError> {
-        let url = self.api_url_with(
-            "folder/list",
+    /// One listing endpoint of the folder `fld_id`, a page.
+    fn listing_url(&self, endpoint: &str, fld_id: u64, per_page: usize, page: usize) -> String {
+        self.api_url_with(
+            endpoint,
             &[
                 ("fld_id", &fld_id.to_string()),
-                ("per_page", &PAGE_SIZE.to_string()),
-                ("page", "1"),
+                ("per_page", &per_page.to_string()),
+                ("page", &page.to_string()),
             ],
-        );
-        // A failed summary, including a rate limit, ends verification.
-        let policy = HttpRetryConfig {
-            max_retries: 0,
-            ..Default::default()
-        };
-        Self::parse_api(self.get_with_policy(&url, policy).await?).await
+        )
     }
 
-    /// Fall back by ID only when the preferred request failed. Check every
-    /// file page against the same total, including the last full page.
-    async fn list_folder_by_id(&self, fld_id: u64) -> Result<FolderListResult, ProviderError> {
-        let summary = self.folder_summary(fld_id).await?;
-        let mut files = Vec::new();
-        let mut codes = HashSet::new();
-        let mut truncated = false;
-        for page in 1..=MAX_LIST_PAGES {
-            let url = self.api_url_with(
-                "file/list",
-                &[
-                    ("fld_id", &fld_id.to_string()),
-                    ("per_page", &PAGE_SIZE.to_string()),
-                    ("page", &page.to_string()),
-                ],
-            );
-            let result =
-                Self::parse_api::<FileListResult>(self.get_with_retry(&url).await?).await?;
-            let count = result.files.len();
-            if result.results_total != summary.total_files
-                || result.results_total.is_none()
-                || result.results.is_some_and(|n| n != count)
-                || count > PAGE_SIZE
-            {
-                truncated = true;
-                break;
-            }
-            for file in result.files {
-                if file.fld_id.is_some_and(|id| id != fld_id)
-                    || !file
-                        .file_code
-                        .as_ref()
-                        .is_some_and(|c| !c.is_empty() && codes.insert(c.clone()))
-                {
-                    truncated = true;
-                    break;
-                }
-                files.push(file);
-            }
-            if truncated
-                || Some(files.len()) == result.results_total
-                || count < PAGE_SIZE
-                || result
-                    .results_total
-                    .is_some_and(|total| files.len() > total)
-            {
-                break;
-            }
+    /// The folders and files of `fld_id`, without the sizes. Always by id:
+    /// FileLu looks a path up without regard to case, so the listing of
+    /// `docs` by path was that of `Docs`, and a delete in one folder reached
+    /// the other. An upload can land between two pages: a listing that does
+    /// not add up is read once more.
+    async fn list_folder(&self, fld_id: u64) -> Result<FolderListResult, ProviderError> {
+        let listing = self.read_folder(fld_id).await?;
+        if listing.truncated && listing.total_files.is_some_and(|n| n <= MAX_LIST_ENTRIES) {
+            return self.read_folder(fld_id).await;
         }
-        let mut listing = FolderListResult {
-            files,
-            folders: summary.folders,
-            total_files: summary.total_files,
-            truncated,
-        };
-        // v1 total_files excludes folders. Without v2 to cross-check a full
-        // folder array, keep positive matches but never infer absence.
-        listing.truncated |= listing.folders.len() >= PAGE_SIZE;
-        listing.validate(fld_id);
-        listing.truncated |= !listing.contains_first_page(&summary.files);
         Ok(listing)
     }
 
-    async fn populate_cache_for(
-        &mut self,
-        parent_path: &str,
-        parent_fld_id: u64,
-    ) -> Result<Vec<RemoteEntry>, ProviderError> {
-        self.populate_cache_for_mode(parent_path, parent_fld_id, false, None, true)
-            .await
+    async fn read_page(
+        &self,
+        fld_id: u64,
+        per_page: usize,
+        page: usize,
+    ) -> Result<FolderListResult, ProviderError> {
+        let url = self.listing_url("folder/list", fld_id, per_page, page);
+        let listing: FolderListResult = Self::parse_api(self.get_with_retry(&url).await?).await?;
+        refuse_other_folders(&listing.files, fld_id)?;
+        Ok(listing)
+    }
+
+    async fn read_folder(&self, fld_id: u64) -> Result<FolderListResult, ProviderError> {
+        let mut listing = self.read_page(fld_id, LIST_PAGE, 1).await?;
+        let total = listing.total_files.unwrap_or(0).min(MAX_LIST_ENTRIES);
+        // The size of a page is what the first one held.
+        let per_page = listing.files.len();
+        let mut page = 1;
+        while per_page > 0 && listing.files.len() < total {
+            page += 1;
+            let next = self.read_page(fld_id, per_page, page).await?;
+            if next.files.is_empty() || next.total_files != listing.total_files {
+                break;
+            }
+            listing.files.extend(next.files);
+        }
+        listing.validate();
+        Ok(listing)
+    }
+
+    /// [`list_folder`](Self::list_folder) with the sizes, which only
+    /// `file/list` states. The two are separate answers: when a file is in
+    /// one and not in the other, both are read again once, and a listing that
+    /// still does not add up is incomplete. A size is never guessed.
+    async fn list_folder_sized(&self, fld_id: u64) -> Result<FolderListResult, ProviderError> {
+        let mut listing = self.list_folder(fld_id).await?;
+        if listing.files.is_empty() || self.add_sizes(&mut listing, fld_id).await? {
+            return Ok(listing);
+        }
+        if listing.total_files.is_some_and(|n| n > MAX_LIST_ENTRIES) {
+            // Incomplete already, and as incomplete if read again.
+            return Ok(listing);
+        }
+        listing = self.read_folder(fld_id).await?;
+        let agree = self.add_sizes(&mut listing, fld_id).await?;
+        listing.truncated |= !agree;
+        Ok(listing)
+    }
+
+    /// Join the sizes to `listing` by file code. Whether both hold the same
+    /// files, each with its size. In the root `file/list` answers files of the
+    /// whole account, so there the files are asked by their codes.
+    async fn add_sizes(
+        &self,
+        listing: &mut FolderListResult,
+        fld_id: u64,
+    ) -> Result<bool, ProviderError> {
+        if fld_id == 0 {
+            return self.add_root_sizes(listing).await;
+        }
+        let mut sized: HashMap<String, FileEntry> = HashMap::new();
+        let (mut page, mut per_page) = (1, LIST_PAGE);
+        loop {
+            let url = self.listing_url("file/list", fld_id, per_page, page);
+            let answer: FileListResult = Self::parse_api(self.get_with_retry(&url).await?).await?;
+            refuse_other_folders(&answer.files, fld_id)?;
+            let (count, known) = (answer.files.len(), sized.len());
+            let coded = answer.files.into_iter();
+            sized.extend(coded.filter_map(|f| Some((f.file_code.clone()?, f))));
+            // Nothing new: the last page, or one answered twice.
+            if sized.len() == known || sized.len() >= listing.files.len() {
+                break;
+            }
+            per_page = if page == 1 { count } else { per_page };
+            page += 1;
+        }
+        let mut agree = sized.len() == listing.files.len();
+        for file in &mut listing.files {
+            let code = file.file_code.as_deref().unwrap_or_default();
+            if let Some(other) = sized.remove(code) {
+                file.size = other.size;
+                file.is_public = other.is_public;
+            }
+            agree &= file.size.is_some();
+        }
+        Ok(agree)
+    }
+
+    async fn add_root_sizes(&self, listing: &mut FolderListResult) -> Result<bool, ProviderError> {
+        for files in listing.files.chunks_mut(INFO_CODES) {
+            let codes: Vec<&str> = files
+                .iter()
+                .filter_map(|f| f.file_code.as_deref())
+                .collect();
+            let url = self.api_url_with("file/info", &[("file_code", &codes.join(","))]);
+            let rows: Vec<FileInfoEntry> =
+                Self::parse_api(self.get_with_retry(&url).await?).await?;
+            for file in files {
+                file.size = rows
+                    .iter()
+                    .find(|row| row.filecode.is_some() && row.filecode == file.file_code)
+                    .and_then(|row| row.size);
+            }
+        }
+        Ok(listing.files.iter().all(|f| f.size.is_some()))
     }
 
     async fn populate_cache_for_mode(
@@ -1182,44 +1148,46 @@ impl FileLuProvider {
         for_display: bool,
         cache_only: Option<&str>,
         require_complete: bool,
+        mut read_at: Instant,
     ) -> Result<Vec<RemoteEntry>, ProviderError> {
         let allow_partial = for_display || (!require_complete && cache_only.is_some());
-        let first = self
-            .list_folder_v2_with_status(parent_path, parent_fld_id)
-            .await;
-        // A moved or replaced directory can leave a stale ID even when v2
-        // succeeds by path. Segment walks already have a fresh parent ID.
-        let previous_id = parent_fld_id;
-        if cache_only.is_none()
-            && Self::normalize_path(parent_path) != "/"
-            && !matches!(&first, Ok(listing) if !listing.truncated)
-        {
-            self.invalidate_cache_under(parent_path);
-            let folder = Box::pin(self.resolve_path_entry_with(parent_path, false, false)).await?;
-            if !folder.is_dir {
-                return Err(ProviderError::InvalidPath(format!(
-                    "Not a directory: {parent_path}"
-                )));
-            }
-            parent_fld_id = folder.fld_id;
-        }
-        // A changed ID warrants one fresh read. Either v2 failure falls
-        // back to the resolved ID. A partial success stays partial.
-        let listing = if first.is_ok() && previous_id != parent_fld_id {
-            self.list_folder_v2_with_status(parent_path, parent_fld_id)
-                .await
-        } else {
-            first
+        // The whole listing is shown with the sizes. A walk reads them only
+        // for a wanted file, not on the way down to a folder.
+        let first = match cache_only {
+            None => self.list_folder_sized(parent_fld_id).await,
+            Some(_) => self.list_folder(parent_fld_id).await,
         };
-        let result = match listing {
+        let mut result = match first {
             Ok(result) => result,
-            Err(error) => {
-                filelu_log(&format!(
-                    "v2 folder/list failed, falling back to v1 by ID: {error}"
-                ));
-                self.list_folder_by_id(parent_fld_id).await?
+            // The id may be that of a folder replaced since: look it up again
+            // from the root, and read again only under another id.
+            Err(error) if cache_only.is_none() && Self::normalize_path(parent_path) != "/" => {
+                self.invalidate_cache_under(parent_path);
+                let folder =
+                    Box::pin(self.resolve_path_entry_with(parent_path, false, false)).await?;
+                if !folder.is_dir || folder.fld_id == parent_fld_id {
+                    return Err(error);
+                }
+                parent_fld_id = folder.fld_id;
+                read_at = folder.read_at;
+                self.list_folder_sized(parent_fld_id).await?
             }
+            Err(error) => return Err(error),
         };
+        let parent_norm = Self::normalize_path(parent_path);
+        let prefix = if parent_norm == "/" {
+            String::new()
+        } else {
+            parent_norm
+        };
+        if cache_only.is_some_and(|wanted| {
+            result.files.iter().any(|f| {
+                let name = f.name.as_deref().unwrap_or_default();
+                Self::normalize_path(&format!("{prefix}/{name}")) == wanted
+            })
+        }) {
+            result = self.list_folder_sized(parent_fld_id).await?;
+        }
         let result = if allow_partial {
             result
         } else {
@@ -1234,38 +1202,32 @@ impl FileLuProvider {
         }
         let mut entries: Vec<RemoteEntry> = Vec::new();
 
-        let parent_norm = Self::normalize_path(parent_path);
-        let prefix = if parent_norm == "/" {
-            String::new()
-        } else {
-            parent_norm.clone()
-        };
-
         // A refreshed lookup must not fall back to a stale cached child when
         // the new response no longer contains it. Fetch errors above preserve
         // the positive cache, while incomplete absence still errors below.
         if let Some(wanted) = cache_only {
             self.path_cache.remove(wanted);
         }
+        let mut wanted_entry = None;
 
         for folder in &result.folders {
             let name = folder.name.clone().unwrap_or_else(|| "unnamed".to_string());
             let child_norm = Self::normalize_path(&format!("{}/{}", prefix, name));
 
-            if cache_only.is_none_or(|wanted| wanted == child_norm) {
-                self.cache_insert(
-                    child_norm.clone(),
-                    CacheEntry {
-                        is_dir: true,
-                        fld_id: folder.fld_id,
-                        fld_token: folder.code.clone(),
-                        file_code: String::new(),
-                        size: 0,
-                        modified: None,
-                        hash: None,
-                    },
-                );
+            let entry = CacheEntry {
+                is_dir: true,
+                fld_id: folder.fld_id,
+                fld_token: folder.fld_token.clone(),
+                file_code: String::new(),
+                size: 0,
+                modified: None,
+                hash: None,
+                read_at,
+            };
+            if cache_only == Some(child_norm.as_str()) {
+                wanted_entry = Some(entry.clone());
             }
+            self.cache_insert(child_norm.clone(), entry);
 
             let mut metadata = HashMap::new();
             if let Some(is_password_protected) = folder.password_protected {
@@ -1296,20 +1258,24 @@ impl FileLuProvider {
             let code = file.file_code.clone().unwrap_or_default();
             let child_norm = Self::normalize_path(&format!("{}/{}", prefix, name));
 
-            if cache_only.is_none_or(|wanted| wanted == child_norm) {
-                self.cache_insert(
-                    child_norm.clone(),
-                    CacheEntry {
-                        is_dir: false,
-                        fld_id: parent_fld_id,
-                        fld_token: None,
-                        file_code: code,
-                        size: file.size,
-                        modified: file.uploaded.clone(),
-                        hash: file.hash.clone(),
-                    },
-                );
+            let Some(size) = file.size else {
+                // On the way down to a folder the sizes were not read.
+                continue;
+            };
+            let entry = CacheEntry {
+                is_dir: false,
+                fld_id: parent_fld_id,
+                fld_token: None,
+                file_code: code,
+                size,
+                modified: file.uploaded.clone(),
+                hash: file.hash.clone(),
+                read_at,
+            };
+            if cache_only == Some(child_norm.as_str()) {
+                wanted_entry = Some(entry.clone());
             }
+            self.cache_insert(child_norm.clone(), entry);
 
             let mime = Path::new(&name)
                 .extension()
@@ -1326,9 +1292,6 @@ impl FileLuProvider {
             if let Some(ref h) = file.hash {
                 metadata.insert("content_hash".to_string(), h.clone());
             }
-            if let Some(ref direct_link) = file.direct_link {
-                metadata.insert("filelu_direct_link".to_string(), direct_link.clone());
-            }
             if let Some(ref public_link) = file.link {
                 metadata.insert("filelu_public_link".to_string(), public_link.clone());
             }
@@ -1340,7 +1303,7 @@ impl FileLuProvider {
                 name,
                 path: child_norm,
                 is_dir: false,
-                size: file.size,
+                size,
                 modified: file.uploaded.clone(),
                 permissions: file.only_me.map(|is_private| {
                     if is_private {
@@ -1358,6 +1321,11 @@ impl FileLuProvider {
             });
         }
 
+        // Last, so that a listing that fills the bounded cache leaves it there.
+        if let (Some(wanted), Some(entry)) = (cache_only, wanted_entry) {
+            self.cache_insert(wanted.to_string(), entry);
+        }
+
         if truncated
             && !for_display
             && (require_complete
@@ -1368,6 +1336,8 @@ impl FileLuProvider {
         Ok(entries)
     }
 
+    /// The item at `path`, which may have been read up to [`CACHE_TRUST`] ago:
+    /// for reads, and for a change of a file, which its code names alone.
     async fn resolve_path_entry(&mut self, path: &str) -> Result<CacheEntry, ProviderError> {
         self.resolve_path_entry_mode(path, false).await
     }
@@ -1402,13 +1372,14 @@ impl FileLuProvider {
                 size: 0,
                 modified: None,
                 hash: None,
+                read_at: Instant::now(),
             });
         }
 
         // Display and positive lookups may cache entries from a capped prefix.
         // A protected destination needs a fresh, complete parent listing.
         if cached {
-            if let Some(entry) = self.path_cache.get(&norm) {
+            if let Some(entry) = self.path_cache.get(&norm).filter(|e| e.is_recent()) {
                 return Ok(entry.clone());
             }
         }
@@ -1417,8 +1388,22 @@ impl FileLuProvider {
         let segments: Vec<&str> = norm.trim_start_matches('/').split('/').collect();
         let mut current_fld_id: u64 = 0;
         let mut current_virtual = String::new();
+        let mut read_at = Instant::now();
+        let mut known = 0;
+        // Go on from the nearest folder above read not long ago.
+        if cached {
+            for depth in (1..segments.len()).rev() {
+                let above = format!("/{}", segments[..depth].join("/"));
+                let entry = self.path_cache.get(&above);
+                if let Some(entry) = entry.filter(|e| e.is_dir && e.is_recent()) {
+                    (current_fld_id, read_at, known) = (entry.fld_id, entry.read_at, depth);
+                    current_virtual = above;
+                    break;
+                }
+            }
+        }
 
-        for (i, seg) in segments.iter().enumerate() {
+        for (i, seg) in segments.iter().enumerate().skip(known) {
             let parent_virtual = if current_virtual.is_empty() {
                 "/".to_string()
             } else {
@@ -1428,14 +1413,23 @@ impl FileLuProvider {
             let child_virtual = Self::normalize_path(&format!("{}/{}", parent_virtual, seg));
             // Retain the requested match even when a full sibling listing would
             // evict earlier names from the bounded cache.
-            self.populate_cache_for_mode(
-                &parent_virtual,
-                current_fld_id,
-                false,
-                Some(&child_virtual),
-                strict_leaf && i == segments.len() - 1,
-            )
-            .await?;
+            let read = self
+                .populate_cache_for_mode(
+                    &parent_virtual,
+                    current_fld_id,
+                    false,
+                    Some(&child_virtual),
+                    strict_leaf && i == segments.len() - 1,
+                    read_at,
+                )
+                .await;
+            if let Err(error) = read {
+                if known == 0 || matches!(error, ProviderError::ParseError(_)) {
+                    return Err(error);
+                }
+                // The folder above may have been replaced since it was read.
+                return Box::pin(self.resolve_path_entry_with(path, strict_leaf, false)).await;
+            }
             let Some(entry) = self.path_cache.get(&child_virtual).cloned() else {
                 // The listing succeeded without it (an incomplete one errors
                 // above), so nothing cached below it exists either.
@@ -1465,9 +1459,40 @@ impl FileLuProvider {
     }
 
     async fn resolve_fld_id(&mut self, path: &str) -> Result<u64, ProviderError> {
+        Ok(self.resolve_folder(path).await?.fld_id)
+    }
+
+    /// The item at `path` for a change that depends on where a folder is now:
+    /// read again from the root, since a folder in the trash still answers
+    /// by its id and what is uploaded or moved there is lost to view.
+    async fn resolve_now(&mut self, path: &str) -> Result<CacheEntry, ProviderError> {
+        self.resolve_path_entry_with(path, false, false).await
+    }
+
+    /// The id of the folder that an upload, a copy or a move goes into.
+    async fn destination_id(&mut self, path: &str) -> Result<u64, ProviderError> {
+        let entry = self.resolve_now(path).await?;
+        if !entry.is_dir {
+            return Err(ProviderError::InvalidPath(format!(
+                "Not a directory: {path}"
+            )));
+        }
+        Ok(entry.fld_id)
+    }
+
+    /// The item a delete or a move takes from `path`.
+    async fn resolve_to_take(&mut self, path: &str) -> Result<CacheEntry, ProviderError> {
         let entry = self.resolve_path_entry(path).await?;
         if entry.is_dir {
-            Ok(entry.fld_id)
+            return self.resolve_now(path).await;
+        }
+        Ok(entry)
+    }
+
+    async fn resolve_folder(&mut self, path: &str) -> Result<CacheEntry, ProviderError> {
+        let entry = self.resolve_path_entry(path).await?;
+        if entry.is_dir {
+            Ok(entry)
         } else {
             Err(ProviderError::InvalidPath(format!(
                 "Not a directory: {}",
@@ -1478,14 +1503,7 @@ impl FileLuProvider {
 
     async fn resolve_file_code(&mut self, path: &str) -> Result<String, ProviderError> {
         let entry = self.resolve_path_entry(path).await?;
-        if entry.is_dir {
-            Err(ProviderError::InvalidPath(format!(
-                "Path is a directory: {}",
-                path
-            )))
-        } else {
-            Ok(entry.file_code)
-        }
+        entry.code(path).map(str::to_string)
     }
 
     /// Move and/or rename `entry` from `norm_from` to `norm_to`, whose
@@ -1613,43 +1631,33 @@ impl FileLuProvider {
     }
 
     /// Move `entry`, now at `current_path`, into the folder `to_parent`
-    /// under the name it has. A folder moves by id (v1 `folder/move`, v2 has
-    /// no folder move), a file by path (v2 `file/set_folder`).
+    /// under the name it has: a folder by its id, a file by its code.
     async fn move_entry(
         &mut self,
         entry: &CacheEntry,
         current_path: &str,
         to_parent: &str,
     ) -> Result<(), ProviderError> {
+        let dest_fld_id = self.destination_id(to_parent).await?.to_string();
         let url = if entry.is_dir {
-            let dest_fld_id = self.resolve_fld_id(to_parent).await?;
             self.api_url_with(
                 "folder/move",
                 &[
                     ("fld_id", &entry.fld_id.to_string()),
-                    ("dest_fld_id", &dest_fld_id.to_string()),
+                    ("dest_fld_id", &dest_fld_id),
                 ],
             )
         } else {
-            let dest_folder = format!("{}/", to_parent.trim_end_matches('/'));
-            self.api_v2_url(
+            self.api_url_with(
                 "file/set_folder",
                 &[
-                    ("file_path", current_path),
-                    ("destination_folder_path", &dest_folder),
+                    ("file_code", entry.code(current_path)?),
+                    ("fld_id", &dest_fld_id),
                 ],
             )
         };
-        // Fixed IDs select the same item on every attempt. A path can name
-        // another item after the first operation moved/renamed its occupant.
-        let resp = if entry.is_dir {
-            self.get_with_retry(&url).await?
-        } else {
-            self.get_after_refusal(&url).await?
-        };
-        Self::ensure_api_ok(resp)
-            .await
-            .map_err(|e| name_missing_path(e, current_path))
+        // Fixed ids select the same item on every attempt.
+        Self::ensure_api_ok(self.get_with_retry(&url).await?).await
     }
 
     /// Rename `entry`, now at `current_path`, to `new_name` in the folder it
@@ -1669,27 +1677,14 @@ impl FileLuProvider {
                 "folder/rename",
                 &[("fld_id", &entry.fld_id.to_string()), ("name", new_name)],
             )
-        } else if !entry.file_code.is_empty() {
+        } else {
             self.api_url_with(
                 "file/rename",
-                &[("file_code", &entry.file_code), ("name", new_name)],
-            )
-        } else {
-            self.api_v2_url(
-                "file/rename",
-                &[("file_path", current_path), ("name", new_name)],
+                &[("file_code", entry.code(current_path)?), ("name", new_name)],
             )
         };
-        // Fixed IDs select the same item on every attempt. A path can name
-        // another item after the first operation moved/renamed its occupant.
-        let resp = if entry.is_dir || !entry.file_code.is_empty() {
-            self.get_with_retry(&url).await?
-        } else {
-            self.get_after_refusal(&url).await?
-        };
-        Self::ensure_api_ok(resp)
-            .await
-            .map_err(|e| name_missing_path(e, current_path))
+        // Fixed ids select the same item on every attempt.
+        Self::ensure_api_ok(self.get_with_retry(&url).await?).await
     }
 
     /// Read the folder back once after an upload and settle what it shows.
@@ -1698,7 +1693,9 @@ impl FileLuProvider {
     ///   `>`, a tab and edge spaces, and stores emoji as `?`). Under another
     ///   name the file cannot be found by the one asked for, so every later
     ///   run uploaded it again: the copy is moved to the trash and the upload
-    ///   fails, saying so.
+    ///   fails, saying so. Only when no file had that other name `before`:
+    ///   the upload became a new version of it, and trashing the copy took
+    ///   the file that was there along with all its versions.
     /// - The replaced file is still listed only where the folder keeps no
     ///   versions, and then it is a duplicate name: it is removed now that the
     ///   new copy is in place. Where versions are kept it is gone from the
@@ -1710,9 +1707,10 @@ impl FileLuProvider {
         filename: &str,
         uploaded_code: &str,
         replaced_code: Option<String>,
+        before: &FolderListResult,
     ) -> Result<(), ProviderError> {
         let target = format!("{}/{}", dest_dir.trim_end_matches('/'), filename);
-        let listing = match self.list_folder_v2_with_status(dest_dir, fld_id).await {
+        let listing = match self.list_folder(fld_id).await {
             Ok(listing) => listing,
             Err(e) => {
                 warn_user(format!(
@@ -1748,6 +1746,31 @@ impl FileLuProvider {
         }
         if let Some(stored) = listed(uploaded_code).and_then(|f| f.name.clone()) {
             if stored != filename {
+                if before
+                    .files
+                    .iter()
+                    .any(|f| f.name.as_deref() == Some(&stored))
+                {
+                    let url = self.api_url_with("file/versions", &[("file_code", uploaded_code)]);
+                    let answer =
+                        async { Self::parse_versions_api(self.get_with_retry(&url).await?).await };
+                    // Said only when the versions were read and are there.
+                    let kept = answer
+                        .await
+                        .is_ok_and(|a| a.versions.is_some_and(|v| !v.is_empty()));
+                    self.invalidate_cache_under(dest_dir);
+                    return Err(ProviderError::InvalidPath(format!(
+                        "FileLu cannot store the name of {target}: it saved the file as \
+                         '{stored}'. {}",
+                        if kept {
+                            "A file with that name was there: it has the new content now, and \
+                             its previous content is among its versions."
+                        } else {
+                            "A file with that name was there, and its versions could not be read: \
+                             nothing was removed, check it on FileLu."
+                        }
+                    )));
+                }
                 let url = self.api_url_with(
                     "file/remove",
                     &[("file_code", uploaded_code), ("remove", "1")],
@@ -1810,16 +1833,20 @@ impl FileLuProvider {
             .retain(|k, _| !k.starts_with(&prefix_slash) && k != &prefix);
     }
 
-    /// Get direct download URL: v2 path-based (file_path), fallback to v1 (file_code)
-    async fn get_direct_url_v2(&self, file_path: &str) -> Result<String, ProviderError> {
-        let url = self.api_v2_url("file/direct_link", &[("file_path", file_path)]);
-        let resp = self.get_with_retry(&url).await?;
-        let result = Self::parse_api::<DirectLinkResult>(resp)
-            .await
-            .map_err(|e| name_missing_path(e, file_path))?;
-        result
-            .url
-            .ok_or_else(|| ProviderError::TransferFailed("No download URL returned".to_string()))
+    /// Direct download URL of the file at `path`, by its code. A code that is
+    /// refused is read again once: the file may have been replaced since.
+    async fn direct_url(&mut self, path: &str) -> Result<String, ProviderError> {
+        let code = self.resolve_file_code(path).await?;
+        match self.direct_url_by_code(&code).await {
+            Ok(url) => Ok(url),
+            Err(error) => {
+                let now = self.resolve_path_entry_with(path, false, false).await?;
+                if now.code(path)? == code {
+                    return Err(error);
+                }
+                self.direct_url_by_code(&now.file_code).await
+            }
+        }
     }
 
     /// Direct download URL of the item with this file code: a file, or one
@@ -2068,7 +2095,7 @@ impl FileLuProvider {
             Some(idx) => norm[..idx].to_string(),
             None => "/".to_string(),
         };
-        let source_parent_fld_id = self.resolve_fld_id(&source_parent).await?;
+        let source_parent_fld_id = self.destination_id(&source_parent).await?;
 
         let url = self.api_url_with("file/clone", &[("file_code", &file_code)]);
         let resp = self.get_after_refusal(&url).await?;
@@ -2129,7 +2156,7 @@ impl FileLuProvider {
             return Err(ProviderError::NotConnected);
         }
         let norm = self.resolve_path(path);
-        let entry = self.resolve_path_entry(&norm).await?;
+        let entry = self.resolve_now(&norm).await?;
         if !entry.is_dir {
             return Err(ProviderError::InvalidPath(
                 "Path is not a folder".to_string(),
@@ -2159,7 +2186,7 @@ impl FileLuProvider {
             return Err(ProviderError::NotConnected);
         }
         let norm = self.resolve_path(path);
-        let fld_id = self.resolve_fld_id(&norm).await?;
+        let fld_id = self.destination_id(&norm).await?;
         let fd = if filedrop { "1" } else { "0" };
         let pub_ = if is_public { "1" } else { "0" };
         let url = self.api_url_with(
@@ -2230,7 +2257,7 @@ impl FileLuProvider {
             return Err(ProviderError::NotConnected);
         }
         let norm = self.resolve_path(dest_path);
-        let fld_id = self.resolve_fld_id(&norm).await?;
+        let fld_id = self.destination_id(&norm).await?;
         // URL-encode the remote URL ourselves via api_url_with
         let url = self.api_url_with(
             "upload/url",
@@ -2391,8 +2418,9 @@ impl StorageProvider for FileLuProvider {
             return Err(ProviderError::NotConnected);
         }
         let norm = self.resolve_path(path);
-        let fld_id = self.resolve_fld_id(&norm).await?;
-        self.populate_cache_for(&norm, fld_id).await
+        let folder = self.resolve_folder(&norm).await?;
+        self.populate_cache_for_mode(&norm, folder.fld_id, false, None, true, folder.read_at)
+            .await
     }
 
     async fn list_for_display(&mut self, path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
@@ -2400,8 +2428,8 @@ impl StorageProvider for FileLuProvider {
             return Err(ProviderError::NotConnected);
         }
         let norm = self.resolve_path(path);
-        let fld_id = self.resolve_fld_id(&norm).await?;
-        self.populate_cache_for_mode(&norm, fld_id, true, None, false)
+        let folder = self.resolve_folder(&norm).await?;
+        self.populate_cache_for_mode(&norm, folder.fld_id, true, None, false, folder.read_at)
             .await
     }
 
@@ -2444,9 +2472,8 @@ impl StorageProvider for FileLuProvider {
         if !self.connected {
             return Err(ProviderError::NotConnected);
         }
-        // v2: download by path: no file_code resolution needed
         let norm = self.resolve_path(remote_path);
-        let direct_url = self.get_direct_url_v2(&norm).await?;
+        let direct_url = self.direct_url(&norm).await?;
         self.fetch_to_file(&direct_url, local_path, on_progress)
             .await
     }
@@ -2603,14 +2630,16 @@ impl StorageProvider for FileLuProvider {
             return Err(ProviderError::NotConnected);
         }
         let norm = self.resolve_path(remote_path);
-        let direct_url = self.get_direct_url_v2(&norm).await?;
+        let direct_url = self.direct_url(&norm).await?;
 
         // FileLu CDN URLs don't need auth headers
         super::http_resumable_download(
             local_path,
             &super::atomic_write::ResumeSource::new(
                 "filelu",
-                &self.api_base(API_V2_BASE),
+                // Not the base of 4.3.1 and earlier, which fetched by path: a
+                // part they left may come from the folder's twin.
+                &self.api_base(API_BASE),
                 &self.resume_account,
                 &norm,
             ),
@@ -2630,9 +2659,8 @@ impl StorageProvider for FileLuProvider {
         if !self.connected {
             return Err(ProviderError::NotConnected);
         }
-        // v2: download by path: no file_code resolution needed
         let norm = self.resolve_path(remote_path);
-        let direct_url = self.get_direct_url_v2(&norm).await?;
+        let direct_url = self.direct_url(&norm).await?;
 
         let resp = Self::download_response(self.get_with_retry(&direct_url).await?).await?;
 
@@ -2678,22 +2706,21 @@ impl StorageProvider for FileLuProvider {
             return Err(ProviderError::InvalidPath(refusal));
         }
 
-        let fld_id = self.resolve_fld_id(&dest_dir).await?;
+        let fld_id = self.destination_id(&dest_dir).await?;
 
         // The file this upload replaces, if any. A folder that keeps versions
         // (the default since 2026) turns a same-name upload into a new version
         // of that file, so it is not removed first: removing it sent the old
         // content to the trash instead of the versions, and left the name
         // empty while the upload ran. Whether it is still listed afterwards
-        // decides (see below). A lookup that fails for any reason but NotFound
-        // stops the upload: going on could leave a second file with the name.
-        let replaced_code = match self.resolve_path_entry_mode(&norm, true).await {
-            Ok(existing) if !existing.is_dir && !existing.file_code.is_empty() => {
-                Some(existing.file_code)
-            }
-            Ok(_) | Err(ProviderError::NotFound(_)) => None,
-            Err(e) => return Err(e),
-        };
+        // decides (see below). A listing that fails or is incomplete stops the
+        // upload: going on could leave a second file with the name.
+        let before = self.list_folder(fld_id).await?.require_complete()?;
+        let replaced_code = before
+            .files
+            .iter()
+            .find(|f| f.name.as_deref() == Some(filename.as_str()))
+            .and_then(|f| f.file_code.clone());
 
         // Step 1: Get upload server
         // FileLu response: { status, sess_id, result: "<upload_url>", msg }
@@ -2840,6 +2867,7 @@ impl StorageProvider for FileLuProvider {
             &filename,
             &uploaded_file_code,
             replaced_code,
+            &before,
         ))
         .await?;
 
@@ -2857,7 +2885,7 @@ impl StorageProvider for FileLuProvider {
         // Check if folder already exists: FileLu creates duplicates on every mkdir call.
         // Only an answer about the name lets the create go ahead: a lookup that
         // failed (timeout, server) would turn the create into a duplicate.
-        match self.resolve_fld_id(&norm).await {
+        match self.destination_id(&norm).await {
             Ok(_) => return Ok(()), // Already exists, skip creation
             Err(ProviderError::NotFound(_)) | Err(ProviderError::InvalidPath(_)) => {}
             Err(e) => return Err(e),
@@ -2901,6 +2929,7 @@ impl StorageProvider for FileLuProvider {
                 size: 0,
                 modified: None,
                 hash: None,
+                read_at: Instant::now(),
             },
         );
         self.invalidate_cache_under(&parent_path);
@@ -2912,7 +2941,7 @@ impl StorageProvider for FileLuProvider {
             return Err(ProviderError::NotConnected);
         }
         let norm = self.resolve_path(path);
-        let entry = self.resolve_path_entry(&norm).await?;
+        let entry = self.resolve_to_take(&norm).await?;
         self.remove_entry(&entry).await?;
         if !entry.is_dir && !entry.file_code.is_empty() {
             // Bounded like the path cache. A lost record only means a later
@@ -2943,7 +2972,10 @@ impl StorageProvider for FileLuProvider {
     async fn rmdir(&mut self, path: &str) -> Result<(), ProviderError> {
         // Round 2 of the 4.2.1 review: the API's delete takes a folder's
         // content along, so a folder that lists anything is refused here and
-        // only one that listed empty reaches it.
+        // only one that listed empty reaches it. The path is read again first,
+        // so that the folder listed is the one there now.
+        let norm = self.resolve_path(path);
+        self.resolve_now(&norm).await?;
         self.refuse_non_empty_dir(path).await?;
         self.delete(path).await
     }
@@ -3041,7 +3073,7 @@ impl StorageProvider for FileLuProvider {
             })
             .unwrap_or_else(|| "/".to_string());
 
-        let entry = self.resolve_path_entry(&norm_from).await?;
+        let entry = self.resolve_to_take(&norm_from).await?;
         let renames_a_file =
             !entry.is_dir && norm_from.rsplit('/').next() != Some(new_name.as_str());
         if renames_a_file {
@@ -3091,7 +3123,7 @@ impl StorageProvider for FileLuProvider {
             Err(e) => return Err(e),
         };
         // The source must be there before anything changes.
-        let source = self.resolve_path_entry(&norm_from).await?;
+        let source = self.resolve_to_take(&norm_from).await?;
         super::refuse_replace_across_types(to, source.is_dir, occupant.is_dir)?;
         let (to_parent, to_name) = match norm_to.rsplit_once('/') {
             Some(("", name)) => ("/".to_string(), name.to_string()),
@@ -3356,7 +3388,7 @@ impl StorageProvider for FileLuProvider {
         // Resolve both paths before cloning: a failed destination lookup must
         // not leave a new copy next to the source.
         let file_code = self.resolve_file_code(&norm_from).await?;
-        let dest_fld_id = self.resolve_fld_id(&dest_dir).await?;
+        let dest_fld_id = self.destination_id(&dest_dir).await?;
         let fld_id_str = dest_fld_id.to_string();
         // Step 1: Clone the file (creates copy in same folder)
         let clone_url = self.api_url_with("file/clone", &[("file_code", &file_code)]);
@@ -3528,6 +3560,10 @@ fn mime_from_ext(ext: &str) -> &'static str {
 }
 
 #[cfg(test)]
+#[path = "filelu_by_id_tests.rs"]
+mod by_id_tests;
+
+#[cfg(test)]
 mod tests {
     /// FileLu lists only past versions; the versions dialog reads row 0 as
     /// the current one, so the file comes first, then newest first.
@@ -3546,6 +3582,7 @@ mod tests {
             size: 16,
             modified: None,
             hash: None,
+            read_at: Instant::now(),
         };
         let versions = super::versions_in_dialog_order(listed, &file);
         let ids: Vec<&str> = versions.iter().map(|v| v.id.as_str()).collect();
@@ -3553,15 +3590,15 @@ mod tests {
         assert_eq!(versions[0].size, 16);
     }
 
-    /// Retry a fixed-ID update, but never reinterpret a path after an
-    /// ambiguous move/rename: it may then refer to a different occupant.
+    /// A move and a rename name the item by its id or its code, which select
+    /// the same one on every attempt, so an uncertain answer is tried again.
     #[tokio::test]
-    async fn fixed_id_updates_recover_but_path_updates_are_not_repeated() {
+    async fn a_move_or_a_rename_by_id_is_tried_again() {
         use std::sync::{
             atomic::{AtomicUsize, Ordering},
             Arc,
         };
-        for mode in ["rename-id", "move-id", "rename-path", "move-path"] {
+        for mode in ["rename-file", "rename-folder", "move-file", "move-folder"] {
             let calls = Arc::new(AtomicUsize::new(0));
             let seen = calls.clone();
             let app = axum::Router::new().fallback(axum::routing::get(move || {
@@ -3587,17 +3624,14 @@ mod tests {
             p.connected = true;
             p.api_origin_override = Some(format!("http://{addr}"));
             let entry = CacheEntry {
-                is_dir: mode == "move-id",
+                is_dir: mode.ends_with("folder"),
                 fld_id: 77,
                 fld_token: None,
-                file_code: if mode == "rename-id" {
-                    "ABC".into()
-                } else {
-                    String::new()
-                },
+                file_code: "ABC".into(),
                 size: 0,
                 modified: None,
                 hash: None,
+                read_at: Instant::now(),
             };
             let result = if mode.starts_with("rename") {
                 p.rename_entry(&entry, "/old", "new").await
@@ -3605,13 +3639,8 @@ mod tests {
                 p.move_entry(&entry, "/old", "/").await
             };
             server.abort();
-            let fixed = mode.ends_with("-id");
-            assert_eq!(result.is_ok(), fixed, "{mode}: {result:?}");
-            assert_eq!(
-                calls.load(Ordering::SeqCst),
-                if fixed { 2 } else { 1 },
-                "{mode}"
-            );
+            assert!(result.is_ok(), "{mode}: {result:?}");
+            assert_eq!(calls.load(Ordering::SeqCst), 2, "{mode}");
         }
     }
 
@@ -3651,6 +3680,7 @@ mod tests {
                 size: 0,
                 modified: None,
                 hash: None,
+                read_at: Instant::now(),
             };
             p.remove_entry(&entry).await.unwrap();
             assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -3685,7 +3715,7 @@ mod tests {
                 (
                     axum::http::StatusCode::OK,
                     axum::Json(
-                        serde_json::json!({"status":200,"result":{"files":[],"folders":[]}}),
+                        serde_json::json!({"status":200,"result":{"files":[],"folders":[],"total_files":0}}),
                     ),
                 )
             }
@@ -3835,148 +3865,210 @@ mod tests {
         cap_reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         mutations: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-        fallbacks: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     }
 
     fn listing_rows(start: usize, count: usize) -> Vec<serde_json::Value> {
-        (start..start+count).map(|i| serde_json::json!({"name":format!("f{i}"),"file_code":format!("c{i}"),"fld_id":0})).collect()
+        (start..start + count)
+            .map(|i| serde_json::json!({"name": format!("f{i}"), "file_code": format!("c{i}")}))
+            .collect()
     }
 
+    /// Whole folders are listed once each, without a warning, and prove that
+    /// a name is absent.
     #[tokio::test]
-    async fn measured_filelu_unpaged_listing_matches_the_directory_once() {
-        use std::sync::{Arc, Mutex};
+    async fn a_listing_matches_the_folder_whatever_its_size() {
         for (files, folders) in [
-            (100, 0),
             (0, 0),
-            (99, 0),
+            (100, 0),
             (101, 0),
             (250, 0),
-            (0, 120),
-            (250, 120),
+            (0, 121),
+            (250, 121),
+            (1_000, 0),
         ] {
-            let requests = Arc::new(Mutex::new(Vec::new()));
-            let seen = requests.clone();
-            let (mut p, _) = provider_against(move |_, path, q| {
-                seen.lock().unwrap().push((
-                    path.to_owned(),
-                    q.contains_key("page") || q.contains_key("per_page"),
-                ));
-                let dirs: Vec<_> = (1..=folders)
-                    .map(|i| serde_json::json!({"fld_id":i,"name":format!("d{i}")}))
-                    .collect();
-                let mut result = serde_json::json!({"folders":dirs,"files":listing_rows(0,files)});
-                if path == "/api/folder/list" {
-                    result["files"] = serde_json::json!(listing_rows(0, files.min(100)));
-                    result["total_files"] = serde_json::json!(files);
-                }
-                serde_json::json!({"status":200,"result":result}).to_string()
-            })
-            .await;
-            let warnings = super::super::CallWarnings::default();
-            let entries = warnings.scope(p.list_for_display("/")).await.unwrap();
-            assert_eq!(entries.len(), files + folders);
-            assert_eq!(
-                entries
-                    .iter()
-                    .map(|e| &e.name)
-                    .collect::<std::collections::HashSet<_>>()
-                    .len(),
-                entries.len()
-            );
-            assert!(warnings.take().is_empty());
-            let calls = requests.lock().unwrap();
-            assert_eq!(calls[0], ("/apiv2/folder/list".into(), false));
-            assert_eq!(calls.len(), 1 + usize::from(files >= 100 || folders >= 100));
-            if calls.len() == 2 {
-                assert_eq!(calls[1].0, "/api/folder/list");
+            for root in [true, false] {
+                let (mut p, _) = provider_against(move |_, _, q| {
+                    let result = if !root && q["folder_path"] == "/" {
+                        serde_json::json!({"files": [], "folders": [{"name": "d", "fld_id": 7777}]})
+                    } else {
+                        let dirs: Vec<_> = (1..=folders)
+                            .map(|i| serde_json::json!({"fld_id": i, "name": format!("d{i}")}))
+                            .collect();
+                        serde_json::json!({"folders": dirs, "files": listing_rows(0, files)})
+                    };
+                    serde_json::json!({"status": 200, "result": result}).to_string()
+                })
+                .await;
+                let warnings = super::super::CallWarnings::default();
+                let folder = if root { "/" } else { "/d" };
+                let entries = warnings.scope(p.list_for_display(folder)).await.unwrap();
+                let names: std::collections::HashSet<_> = entries.iter().map(|e| &e.name).collect();
+                assert_eq!(names.len(), files + folders);
+                assert_eq!(entries.len(), files + folders);
+                assert!(warnings.take().is_empty());
+                assert_eq!(p.list(folder).await.unwrap().len(), files + folders);
+                assert!(!p.exists(&format!("{folder}/absent")).await.unwrap());
             }
         }
     }
 
+    /// 250 files take two requests, also where FileLu counts another total in
+    /// `file/list`. A server that caps its pages is read to the end, and a
+    /// page that does not add up leaves the listing unproven.
     #[tokio::test]
-    async fn measured_filelu_uncertain_listing_warns_and_blocks_decisions() {
-        for case in ["short", "missing", "folders", "duplicate", "unavailable"] {
-            let (mut p, writes) = provider_against(move |_, path, _| {
-                let v2 = path == "/apiv2/folder/list";
-                if !v2 && case == "unavailable" {
-                    return r#"!400 {"status":400}"#.into();
-                }
-                let mut rows = listing_rows(0, 100);
-                if v2 && case == "duplicate" {
-                    rows[99] = rows[0].clone();
-                }
-                let mut result = serde_json::json!({"files":rows,"folders":[]});
-                if !v2 {
-                    if case != "missing" {
-                        result["total_files"] =
-                            serde_json::json!(if case == "short" { 250 } else { 100 });
+    async fn pages_are_joined_and_a_page_that_does_not_add_up_is_refused() {
+        use std::sync::{Arc, Mutex};
+        for (case, cap, requests) in [
+            ("complete", 10_000, 2),
+            ("complete", 100, 6),
+            ("repeat", 100, 0),
+            ("overlap", 100, 0),
+            ("short", 100, 0),
+            ("changed", 100, 0),
+            ("foreign", 100, 0),
+            ("no folder id", 100, 0),
+            ("no total", 10_000, 0),
+        ] {
+            let asked = Arc::new(Mutex::new(0));
+            let seen = asked.clone();
+            let (p, _) = raw_provider_against(move |_, path, q| {
+                *seen.lock().unwrap() += 1;
+                let page: usize = q["page"].parse().unwrap();
+                let per_page = q["per_page"].parse::<usize>().unwrap().min(cap);
+                let start = (page - 1) * per_page;
+                let mut rows = listing_rows(start, 250_usize.saturating_sub(start).min(per_page));
+                if page == 2 {
+                    match case {
+                        "repeat" => rows = listing_rows(0, 100),
+                        "overlap" => rows[0] = listing_rows(99, 1).remove(0),
+                        "short" => rows.clear(),
+                        _ => (),
                     }
-                    if case == "folders" {
-                        result["folders"] = serde_json::json!([{"fld_id":1,"name":"lost"}]);
+                }
+                for row in &mut rows {
+                    row["fld_id"] = serde_json::json!("5");
+                    if path == "/api/file/list" {
+                        row["size"] = serde_json::json!("3");
                     }
                 }
-                serde_json::json!({"status":200,"result":result}).to_string()
+                if page == 2 && case == "foreign" {
+                    rows[0]["fld_id"] = serde_json::json!("9");
+                }
+                if case == "no folder id" {
+                    rows[0].as_object_mut().unwrap().remove("fld_id");
+                }
+                let mut result = serde_json::json!({"files": rows, "folders": []});
+                if path == "/api/file/list" {
+                    // As FileLu: a total that is not the folder's.
+                    result["results_total"] = serde_json::json!(723);
+                } else if case != "no total" {
+                    let changed = page == 2 && case == "changed";
+                    result["total_files"] = serde_json::json!(if changed { 200 } else { 250 });
+                }
+                serde_json::json!({"status": 200, "result": result}).to_string()
             })
             .await;
-            let warnings = super::super::CallWarnings::default();
-            let entries = warnings.scope(p.list_for_display("/")).await.unwrap();
-            assert_eq!(
-                entries.len(),
-                if case == "duplicate" { 99 } else { 100 },
-                "{case}"
-            );
-            assert!(warnings.take().iter().any(|w| w.contains("truncat")));
-            assert!(matches!(
-                p.list("/").await,
-                Err(ProviderError::ParseError(_))
-            ));
-            assert!(p.exists("/absent").await.is_err());
-            assert!(p.delete("/absent").await.is_err());
-            assert!(writes.lock().unwrap().is_empty());
-        }
-    }
-
-    #[tokio::test]
-    async fn measured_filelu_v1_pages_only_files_and_rejects_overlap_or_wrong_totals() {
-        for case in [
-            "complete", "repeat", "overlap", "short", "changed", "foreign",
-        ] {
-            let (p, _) = provider_against(move |_, path, q| {
-                let page: usize = q.get("page").map_or(1, |s| s.parse().unwrap());
-                let result = if path == "/api/file/list" {
-                    let start = (page - 1) * PAGE_SIZE;
-                    let count = 250_usize.saturating_sub(start).min(PAGE_SIZE);
-                    let mut rows = listing_rows(start, count);
-                    if page == 2 {
-                        match case {
-                            "repeat" => rows = listing_rows(0, 100),
-                            "overlap" => rows[0] = listing_rows(99, 1).remove(0),
-                            "short" => rows.clear(),
-                            "foreign" => rows[0]["fld_id"] = serde_json::json!(9),
-                            _ => (),
-                        }
-                    }
-                    let total = if page == 2 && case == "changed" { 200 } else { 250 };
-                    serde_json::json!({"files":rows,"results":rows.len(),"results_total":total})
-                } else {
-                    let dirs: Vec<_> = (1..=99)
-                        .map(|i| serde_json::json!({"fld_id":i,"name":format!("d{i}")}))
-                        .collect();
-                    serde_json::json!({"folders":dirs,"total_files":250,"files":listing_rows(0,100)})
-                };
-                serde_json::json!({"status":200,"result":result}).to_string()
-            }).await;
             let result = p
-                .list_folder_by_id(0)
+                .list_folder_sized(5)
                 .await
                 .and_then(FolderListResult::require_complete);
             if case == "complete" {
                 let listing = result.unwrap();
-                assert_eq!((listing.files.len(), listing.folders.len()), (250, 99));
+                assert_eq!(listing.files.len(), 250);
+                assert!(listing.files.iter().all(|f| f.size == Some(3)));
+                assert_eq!(*asked.lock().unwrap(), requests, "pages of {cap}");
             } else {
                 assert!(result.is_err(), "{case}");
             }
         }
+    }
+
+    /// The two listings are two answers. A file in only one of them is read
+    /// again once, both lists; then the listing is incomplete, and the file
+    /// is neither left out in silence nor shown as empty.
+    #[tokio::test]
+    async fn a_file_in_only_one_listing_is_read_again_once() {
+        use std::sync::{Arc, Mutex};
+        for (missing_from, settles) in [
+            ("/api/file/list", true),
+            ("/api/folder/list", true),
+            ("/api/file/list", false),
+            ("/api/folder/list", false),
+        ] {
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let seen = calls.clone();
+            let (p, _) = raw_provider_against(move |_, path, query| {
+                // Past the end: no rows, and not one of the reads compared.
+                if query.get("page").is_some_and(|page| page != "1") {
+                    return r#"{"status":200,"result":{"files":[],"folders":[]}}"#.into();
+                }
+                let mut calls = seen.lock().unwrap();
+                let first = !calls.iter().any(|c| c == path);
+                calls.push(path.to_string());
+                let short = path == missing_from && (first || !settles);
+                let mut rows = listing_rows(0, if short { 2 } else { 3 });
+                for row in &mut rows {
+                    row["fld_id"] = serde_json::json!("5");
+                    if path == "/api/file/list" {
+                        row["size"] = serde_json::json!("3");
+                    }
+                }
+                serde_json::json!({"status": 200, "result":
+                    {"files": rows, "folders": [], "total_files": rows.len()}})
+                .to_string()
+            })
+            .await;
+            let listing = p.list_folder_sized(5).await.unwrap();
+            assert_eq!(
+                *calls.lock().unwrap(),
+                ["/api/folder/list", "/api/file/list"].repeat(2),
+                "{missing_from}"
+            );
+            assert_eq!(listing.truncated, !settles, "{missing_from}");
+            assert!(listing.files.iter().all(|f| f.size != Some(0)));
+            if settles {
+                assert_eq!(listing.files.len(), 3);
+            }
+        }
+    }
+
+    /// In the root `file/info` gives the sizes, and a file it does not know
+    /// leaves the listing incomplete: shown with a warning, never as empty.
+    #[tokio::test]
+    async fn a_root_file_without_a_size_warns_and_blocks_decisions() {
+        let (mut p, writes) = raw_provider_against(|_, path, q| {
+            if path == "/api/file/info" {
+                let codes = q["file_code"].split(',');
+                assert!(codes.clone().count() <= 50);
+                let rows: Vec<_> = codes
+                    .map(|c| match c {
+                        "c60" => serde_json::json!({"filecode": c, "status": 404}),
+                        _ => serde_json::json!({"filecode": c, "size": "4", "status": 200}),
+                    })
+                    .collect();
+                return serde_json::json!({"status": 200, "result": rows}).to_string();
+            }
+            let mut rows = listing_rows(0, 70);
+            for row in &mut rows {
+                row["fld_id"] = serde_json::json!("0");
+            }
+            serde_json::json!({"status": 200, "result":
+                {"files": rows, "folders": [], "total_files": 70}})
+            .to_string()
+        })
+        .await;
+        let warnings = super::super::CallWarnings::default();
+        let entries = warnings.scope(p.list_for_display("/")).await.unwrap();
+        assert_eq!(entries.len(), 69);
+        assert!(entries.iter().all(|e| e.size == 4));
+        assert!(warnings.take().iter().any(|w| w.contains("truncat")));
+        assert!(matches!(
+            p.list("/").await,
+            Err(ProviderError::ParseError(_))
+        ));
+        assert!(p.stat("/f60").await.is_err());
+        assert_eq!(p.stat("/f61").await.unwrap().size, 4);
+        assert!(writes.lock().unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -4037,15 +4129,20 @@ mod tests {
                     files[1] = serde_json::json!({"name":stored,"file_code":"NEW"});
                 }
                 let mut result = serde_json::json!({"files":files,"folders":[]});
-                if path == "/api/folder/list" {
-                    result["total_files"] = serde_json::json!(101);
-                }
+                result["total_files"] = serde_json::json!(101);
                 serde_json::json!({"status":200,"result":result}).to_string()
             })
             .await;
+            // No file had the name FileLu stored it under.
+            let nothing = FolderListResult {
+                files: Vec::new(),
+                folders: Vec::new(),
+                total_files: Some(0),
+                truncated: false,
+            };
             let warnings = crate::providers::CallWarnings::default();
             let result = warnings
-                .scope(p.settle_upload("/", 0, "a.dat", "NEW", Some("OLD".into())))
+                .scope(p.settle_upload("/", 0, "a.dat", "NEW", Some("OLD".into()), &nothing))
                 .await;
             let calls = writes.lock().unwrap();
             if new && old && previous == "a.dat" {
@@ -4065,183 +4162,40 @@ mod tests {
         }
     }
 
+    /// A folder replaced since it was read: its old id is refused, and the
+    /// path is looked up again from the root. An id that did not change keeps
+    /// its refusal.
     #[tokio::test]
-    async fn concurrent_filelu_rechecks_only_a_disagreement_once() {
-        use std::sync::{Arc, Mutex};
-        for scenario in ["converges", "disagrees", "failed", "rate", "matches"] {
-            let calls = Arc::new(Mutex::new(Vec::new()));
-            let seen = calls.clone();
-            let (mut p, _) = provider_against(move |_, path, _| {
-                let mut log = seen.lock().unwrap();
-                log.push(path.to_owned());
-                let mut files = listing_rows(0, 100);
-                if log.len() > 2 && scenario == "converges" {
-                    files[0] = serde_json::json!({"name":"fresh","file_code":"fresh"});
-                }
-                let mut result = serde_json::json!({"files":files,"folders":[]});
-                if path == "/api/folder/list" {
-                    if scenario == "rate" {
-                        return r#"!429 {"status":429}"#.into();
-                    }
-                    if scenario == "failed" {
-                        return r#"!403 {"status":403}"#.into();
-                    }
-                    let matches =
-                        scenario == "matches" || (scenario == "converges" && log.len() == 4);
-                    result["total_files"] = serde_json::json!(if matches { 100 } else { 101 });
-                }
-                serde_json::json!({"status":200,"result":result}).to_string()
-            })
-            .await;
-            let result = p.list("/").await;
-            let pair = ["/apiv2/folder/list", "/api/folder/list"];
-            let count = if matches!(scenario, "failed" | "rate" | "matches") {
-                1
-            } else {
-                2
-            };
-            assert_eq!(*calls.lock().unwrap(), pair.repeat(count), "{scenario}");
-            match scenario {
-                "converges" => assert_eq!(result.unwrap()[0].name, "fresh"),
-                "matches" => assert_eq!(result.unwrap().len(), 100),
-                _ => assert!(matches!(result, Err(ProviderError::ParseError(_)))),
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn review_filelu_replaced_folder_rechecks_only_a_changed_id() {
-        use std::sync::{Arc, Mutex};
+    async fn a_refused_folder_id_is_looked_up_again_from_the_root() {
         for display in [false, true] {
-            for (current, count) in [(8, 100), (8, 1), (7, 100)] {
-                let paths = Arc::new(Mutex::new(Vec::new()));
-                let seen = paths.clone();
-                let (mut p, writes) = provider_against(move |_, path, q| {
-                    let mut files = listing_rows(0, count);
-                    for file in &mut files {
-                        if count == 1 {
-                            file["fld_id"] = serde_json::json!(current);
-                        } else {
-                            file.as_object_mut().unwrap().remove("fld_id");
-                        }
+            for current in [8, 7] {
+                let (mut p, writes) = provider_against(move |_, _, q| {
+                    if q["folder_path"] != "/" && q["fld_id"] == "7" {
+                        return r#"{"status":403,"msg":"Folder not exist or not yours"}"#.into();
                     }
-                    let result = if path == "/apiv2/folder/list" {
-                        seen.lock().unwrap().push(q["folder_path"].clone());
-                        if q["folder_path"] == "/" {
-                            serde_json::json!({"folders":[{"name":"work","fld_id":current}],"files":[]})
-                        } else {
-                            serde_json::json!({"folders":[],"files":files})
-                        }
-                    } else if q["fld_id"] == "8" {
-                        serde_json::json!({"folders":[],"files":files,"total_files":count})
+                    let result = if q["folder_path"] == "/" {
+                        serde_json::json!({"folders": [{"name": "work", "fld_id": current}], "files": []})
                     } else {
-                        serde_json::json!({"folders":[],"files":[],"total_files":0})
+                        serde_json::json!({"folders": [], "files": listing_rows(0, 3)})
                     };
-                    serde_json::json!({"status":200,"result":result}).to_string()
-                }).await;
+                    serde_json::json!({"status": 200, "result": result}).to_string()
+                })
+                .await;
                 let mut old = p.resolve_path_entry("/").await.unwrap();
                 old.fld_id = 7;
                 p.path_cache.insert("/work".into(), old.clone());
                 p.path_cache.insert("/work/stale".into(), old);
-                let warnings = crate::providers::CallWarnings::default();
-                let result = if display {
-                    warnings.scope(p.list_for_display("/work")).await
-                } else {
-                    p.list("/work").await
-                };
-                if current == 8 {
-                    assert_eq!(result.unwrap().len(), count);
-                    assert!(warnings.take().is_empty());
-                    assert_eq!(p.path_cache["/work"].fld_id, 8);
-                    assert_eq!(p.path_cache["/work/f0"].fld_id, 8);
-                    assert!(!p.path_cache.contains_key("/work/stale"));
-                    let paths = paths.lock().unwrap();
-                    assert_eq!(paths.last().unwrap(), "/work");
-                    assert_eq!(paths.iter().filter(|path| *path == "/").count(), 1);
-                } else {
-                    if display {
-                        assert_eq!(result.unwrap().len(), count);
-                        assert!(!warnings.take().is_empty());
-                    } else {
-                        assert!(matches!(result, Err(ProviderError::ParseError(_))));
-                    }
-                    assert_eq!(paths.lock().unwrap().last().unwrap(), "/");
-                }
-                assert!(writes.lock().unwrap().is_empty());
-            }
-        }
-    }
-
-    /// A v1 ID can survive a remote rename. It cannot prove the path.
-    #[tokio::test]
-    async fn review_filelu_failed_path_never_lists_a_stale_folder_id() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::{Arc, Mutex};
-        for display in [false, true] {
-            for (replacement, fail_on) in [(None, 1), (Some(8), 1), (Some(8), 2)] {
-                let reads = Arc::new(AtomicUsize::new(0));
-                let calls = reads.clone();
-                let ids = Arc::new(Mutex::new(Vec::new()));
-                let seen = ids.clone();
-                let (mut p, writes) = provider_against(move |_, path, q| {
-                    let result = if path == "/apiv2/folder/list" {
-                        if q["folder_path"] == "/work" {
-                            if calls.fetch_add(1, Ordering::Relaxed) + 1 == fail_on {
-                                return r#"{"status":400,"msg":"unavailable"}"#.into();
-                            }
-                            // The first reply belongs to the replacement, forcing
-                            // a fresh lookup before the second v2 read fails.
-                            return serde_json::json!({"status":200,"result":{
-                                "files":[{"name":"report","file_code":"NEW","fld_id":8}],
-                                "folders":[]
-                            }})
-                            .to_string();
-                        }
-                        let mut folders = vec![serde_json::json!({"name":"moved","fld_id":7})];
-                        if let Some(id) = replacement {
-                            folders.push(serde_json::json!({"name":"work","fld_id":id}));
-                        }
-                        serde_json::json!({"files":[],"folders":folders})
-                    } else if path.ends_with("/list") {
-                        let id = q["fld_id"].parse::<u64>().unwrap();
-                        seen.lock().unwrap().push(id);
-                        let code = if id == 7 { "OLD" } else { "NEW" };
-                        let files =
-                            serde_json::json!([{"name":"report","file_code":code,"fld_id":id}]);
-                        if path == "/api/file/list" {
-                            serde_json::json!({"files":files,"results":1,"results_total":1})
-                        } else {
-                            serde_json::json!({"files":files,"folders":[],"total_files":1})
-                        }
-                    } else {
-                        return r#"{"status":200}"#.into();
-                    };
-                    serde_json::json!({"status":200,"result":result}).to_string()
-                })
-                .await;
-                let mut cached = p.resolve_path_entry("/").await.unwrap();
-                cached.fld_id = 7;
-                p.path_cache.insert("/work".into(), cached.clone());
-                cached.is_dir = false;
-                cached.file_code = "OLD".into();
-                p.path_cache.insert("/work/stale".into(), cached);
                 let result = if display {
                     p.list_for_display("/work").await
                 } else {
                     p.list("/work").await
                 };
-                assert_eq!(reads.load(Ordering::Relaxed), fail_on);
-                if let Some(id) = replacement {
-                    assert_eq!(result.unwrap().len(), 1);
-                    let entry = &p.path_cache["/work/report"];
-                    assert_eq!(entry.file_code, "NEW");
-                    assert_eq!(entry.fld_id, id);
-                    assert_eq!(*ids.lock().unwrap(), [id, id]);
+                if current == 8 {
+                    assert_eq!(result.unwrap().len(), 3);
+                    assert_eq!(p.path_cache["/work"].fld_id, 8);
+                    assert_eq!(p.path_cache["/work/f0"].fld_id, 8);
                 } else {
-                    assert!(matches!(result, Err(ProviderError::NotFound(_))));
-                    assert!(!p.path_cache.contains_key("/work/report"));
-                    assert!(p.delete("/work/report").await.is_err());
-                    assert!(ids.lock().unwrap().is_empty());
+                    assert!(matches!(result, Err(ProviderError::ServerError(_))));
                 }
                 assert!(!p.path_cache.contains_key("/work/stale"));
                 assert!(writes.lock().unwrap().is_empty());
@@ -4249,102 +4203,51 @@ mod tests {
         }
     }
 
-    /// The v1 count covers files only. A full subfolder array on its own
-    /// cannot authorize absence, even if all file pages were verified.
+    /// An id outlives a move, so after a minute it no longer vouches for the
+    /// path it was read under.
     #[tokio::test]
-    async fn review_filelu_v1_folder_boundary_blocks_orphan_deletion() {
-        use crate::sync::{sync_tree_core, NoopProgressSink, SyncDirection, SyncOptions};
-        for count in [99, 100, 120] {
-            let (mut p, writes) = provider_against(move |_, path, q| {
-                let result = match path {
-                    "/apiv2/folder/list" if q["folder_path"] == "/" => {
-                        return r#"!400 {"status":400}"#.into()
+    async fn an_old_folder_id_is_not_trusted_for_its_path() {
+        for replacement in [None, Some(8)] {
+            let (mut p, _) = provider_against(move |_, _, q| {
+                let result = match q["folder_path"].as_str() {
+                    "/" => {
+                        let mut folders = vec![serde_json::json!({"name": "moved", "fld_id": 7})];
+                        if let Some(id) = replacement {
+                            folders.push(serde_json::json!({"name": "work", "fld_id": id}));
+                        }
+                        serde_json::json!({"files": [], "folders": folders})
                     }
-                    "/api/folder/list" => {
-                        let folders: Vec<_> = (1..=count)
-                            .map(|i| serde_json::json!({"fld_id":i,"name":format!("d{i}")}))
-                            .collect();
-                        serde_json::json!({"files":[],"folders":folders,"total_files":0})
-                    }
-                    "/api/file/list" => {
-                        serde_json::json!({"files":[],"results":0,"results_total":0})
-                    }
-                    _ => serde_json::json!({"files":[],"folders":[]}),
+                    "/moved" => serde_json::json!({"folders": [],
+                        "files": [{"name": "report", "file_code": "OLD"}]}),
+                    _ => serde_json::json!({"folders": [],
+                        "files": [{"name": "report", "file_code": "NEW"}]}),
                 };
-                serde_json::json!({"status":200,"result":result}).to_string()
+                serde_json::json!({"status": 200, "result": result}).to_string()
             })
             .await;
-            let warnings = crate::providers::CallWarnings::default();
-            let entries = warnings.scope(p.list_for_display("/")).await.unwrap();
-            assert_eq!(entries.len(), count);
-            if count < PAGE_SIZE {
-                assert!(warnings.take().is_empty());
-                assert_eq!(p.list("/").await.unwrap().len(), count);
-                continue;
+            let mut cached = p.resolve_path_entry("/").await.unwrap();
+            cached.fld_id = 7;
+            cached.read_at = Instant::now().checked_sub(CACHE_TRUST).unwrap();
+            p.path_cache.insert("/work".into(), cached.clone());
+            cached.is_dir = false;
+            cached.file_code = "OLD".into();
+            p.path_cache.insert("/work/report".into(), cached);
+            let found = p.resolve_file_code("/work/report").await;
+            if replacement.is_some() {
+                assert_eq!(found.unwrap(), "NEW");
+            } else {
+                assert!(
+                    matches!(found, Err(ProviderError::NotFound(_))),
+                    "{found:?}"
+                );
+                assert!(p.list("/work").await.is_err());
             }
-            assert!(warnings.take().iter().any(|w| w.contains("truncat")));
-            assert!(matches!(
-                p.list("/").await,
-                Err(ProviderError::ParseError(_))
-            ));
-            assert!(p.exists("/absent").await.is_err());
-            assert!(p.path_is_taken("/absent").await.is_err());
-            assert!(p.delete("/absent").await.is_err());
-            let mut provider: Box<dyn StorageProvider> = Box::new(p);
-            let local = tempfile::tempdir().unwrap();
-            let hidden = local.path().join("unseen");
-            std::fs::write(&hidden, b"keep").unwrap();
-            let options = SyncOptions {
-                direction: SyncDirection::Download,
-                delete_orphans: true,
-                dry_run: false,
-                ..Default::default()
-            };
-            let report = sync_tree_core(
-                &mut provider,
-                local.path().to_str().unwrap(),
-                "/",
-                &options,
-                &mut NoopProgressSink,
-            )
-            .await;
-            assert!(hidden.exists());
-            assert_eq!(report.deleted, 0);
-            assert!(!report.errors.is_empty());
-            assert!(writes.lock().unwrap().is_empty());
         }
     }
 
-    /// Equal counts do not establish that the same entries were read.
-    #[tokio::test]
-    async fn review_filelu_equal_totals_require_same_members_and_names() {
-        for case in ["code", "file name", "id", "folder name"] {
-            let (mut p, _) = provider_against(move |_, path, _| {
-                let mut files = listing_rows(0, 100);
-                let mut folders = serde_json::json!([{"name":"d","fld_id":7}]);
-                let mut result = serde_json::json!({});
-                if path == "/api/folder/list" {
-                    result["total_files"] = serde_json::json!(100);
-                    match case {
-                        "code" => files[0]["file_code"] = serde_json::json!("different"),
-                        "file name" => files[0]["name"] = serde_json::json!("different"),
-                        "id" => folders[0]["fld_id"] = serde_json::json!(8),
-                        _ => folders[0]["name"] = serde_json::json!("different"),
-                    }
-                }
-                result["files"] = serde_json::json!(files);
-                result["folders"] = folders;
-                serde_json::json!({"status":200,"result":result}).to_string()
-            })
-            .await;
-            assert!(
-                matches!(p.list("/").await, Err(ProviderError::ParseError(_))),
-                "{case}"
-            );
-        }
-    }
-
-    async fn cap_fixture(force_v1: bool) -> CapFixture {
+    /// `/big` (folder id 1) holds the folder `child` and one file more than a
+    /// listing reads.
+    async fn cap_fixture() -> CapFixture {
         use std::sync::{
             atomic::{AtomicUsize, Ordering},
             Arc,
@@ -4355,29 +4258,13 @@ mod tests {
         let changed = writes.clone();
         let mutations = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let mutation_seen = mutations.clone();
-        let first_big = Arc::new(AtomicUsize::new(0));
-        let fallbacks = Arc::new(AtomicUsize::new(0));
-        let fallback_seen = fallbacks.clone();
         let app = axum::Router::new().fallback(axum::routing::get(move |uri: axum::http::Uri| {
             let seen = seen.clone();
             let changed = changed.clone();
-            let first_big = first_big.clone();
-            let fallback_seen = fallback_seen.clone();
             let mutation_seen = mutation_seen.clone();
             async move {
-                let url = reqwest::Url::parse(&format!("http://fixture{uri}")).unwrap();
-                let q: HashMap<String, String> = url.query_pairs().into_owned().collect();
-                let page: u32 = q
-                    .get("page")
-                    .map(String::as_str)
-                    .unwrap_or("1")
-                    .parse()
-                    .unwrap();
-                let path = q.get("folder_path").map(String::as_str).unwrap_or("/");
-                let is_files = uri.path() == "/api/file/list";
-                let is_folder = uri.path() == "/apiv2/folder/list";
-                let summary = uri.path() == "/api/folder/list";
-                if !is_files && !is_folder && !summary {
+                let is_folder = uri.path() == "/api/folder/list";
+                if !is_folder && uri.path() != "/api/file/list" {
                     changed.fetch_add(1, Ordering::SeqCst);
                     mutation_seen.lock().unwrap().push(uri.path().to_string());
                     return (
@@ -4385,49 +4272,24 @@ mod tests {
                         axum::Json(serde_json::json!({"status":400,"msg":"unexpected mutation"})),
                     );
                 }
-                let big =
-                    path == "/big" || (!is_folder && q.get("fld_id").is_some_and(|id| id == "1"));
-                if big && (is_folder || (is_files && page == MAX_LIST_PAGES)) {
-                    seen.fetch_add(1, Ordering::SeqCst);
-                }
-                if force_v1
-                    && is_folder
-                    && path == "/big"
-                    && first_big.fetch_add(1, Ordering::SeqCst) == 0
-                {
-                    fallback_seen.fetch_add(1, Ordering::SeqCst);
-                    return (
-                        axum::http::StatusCode::BAD_REQUEST,
-                        axum::Json(serde_json::json!({"status":400,"msg":"use legacy listing"})),
-                    );
-                }
-                let files = if big {
-                    cap_rows(
-                        page,
-                        if is_folder {
-                            MAX_LIST_ENTRIES + 1
-                        } else {
-                            PAGE_SIZE
-                        },
-                        1,
-                    )
-                } else {
-                    vec![]
+                let url = reqwest::Url::parse(&format!("http://fixture{uri}")).unwrap();
+                let q: HashMap<String, String> = url.query_pairs().into_owned().collect();
+                let (files, folders, total) = match q["fld_id"].as_str() {
+                    "0" => (vec![], serde_json::json!([{"fld_id":1,"name":"big"}]), 0),
+                    "1" => {
+                        seen.fetch_add(usize::from(is_folder), Ordering::SeqCst);
+                        (
+                            cap_rows(&q, MAX_LIST_ENTRIES + 1),
+                            serde_json::json!([{"fld_id":2,"name":"child"}]),
+                            MAX_LIST_ENTRIES + 1,
+                        )
+                    }
+                    _ => (vec![], serde_json::json!([]), 0),
                 };
-                let folders = if is_folder && path == "/" {
-                    serde_json::json!([{"fld_id":1,"name":"big"}])
-                } else if big && !is_files {
-                    serde_json::json!([{"fld_id":2,"name":"child"}])
-                } else {
-                    serde_json::json!([])
-                };
-                let mut result = serde_json::json!({"files":files,"folders":folders});
-                if big && !is_folder {
-                    result[if summary {
-                        "total_files"
-                    } else {
-                        "results_total"
-                    }] = serde_json::json!(MAX_LIST_ENTRIES + 1);
+                let mut result = serde_json::json!({"files":files});
+                if is_folder {
+                    result["folders"] = folders;
+                    result["total_files"] = serde_json::json!(total);
                 }
                 (
                     axum::http::StatusCode::OK,
@@ -4450,7 +4312,6 @@ mod tests {
             cap_reads,
             writes,
             mutations,
-            fallbacks,
         }
     }
 
@@ -4475,7 +4336,7 @@ mod tests {
     async fn r47_strict_cache_does_not_authorize_a_destination() {
         use std::sync::atomic::Ordering;
         for display in [true, false] {
-            let mut f = cap_fixture(false).await;
+            let mut f = cap_fixture().await;
             let target = cache_a_capped_child(&mut f, display).await;
             let before = f.cap_reads.load(Ordering::SeqCst);
             let outcome = f.provider.path_is_taken(&target).await;
@@ -4496,7 +4357,7 @@ mod tests {
     #[tokio::test]
     async fn r47_strict_cache_upload_never_removes_a_cached_prefix_entry() {
         for display in [true, false] {
-            let mut f = cap_fixture(false).await;
+            let mut f = cap_fixture().await;
             let target = cache_a_capped_child(&mut f, display).await;
             let local = tempfile::NamedTempFile::new().unwrap();
             let outcome = f
@@ -4521,7 +4382,7 @@ mod tests {
 
     #[tokio::test]
     async fn r47_strict_cache_replace_never_sets_aside_a_cached_prefix_entry() {
-        let mut f = cap_fixture(false).await;
+        let mut f = cap_fixture().await;
         let target = cache_a_capped_child(&mut f, true).await;
         let outcome = f.provider.replace("/big/file-1-0", &target).await;
         {
@@ -4568,20 +4429,15 @@ mod tests {
         server.abort();
     }
 
-    async fn positive_cap_navigation(force_v1: bool) {
+    #[tokio::test]
+    async fn r47_cap_positive_navigation_uses_the_capped_prefix() {
         use std::sync::atomic::Ordering;
-        let mut f = cap_fixture(force_v1).await;
+        let mut f = cap_fixture().await;
         let outcome = f.provider.cd("/big/child").await;
         assert!(
             f.cap_reads.load(Ordering::SeqCst) > 0,
             "must reach the oversized listing"
         );
-        if force_v1 {
-            assert!(
-                f.fallbacks.load(Ordering::SeqCst) > 0,
-                "must exercise legacy fallback"
-            );
-        }
         outcome.unwrap();
         assert_eq!(f.provider.pwd().await.unwrap(), "/big/child");
         assert!(f
@@ -4596,62 +4452,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn r47_cap_v2_positive_navigation_uses_the_capped_prefix() {
-        positive_cap_navigation(false).await;
-    }
-
-    #[tokio::test]
-    async fn r47_cap_v1_positive_navigation_uses_the_capped_prefix() {
-        positive_cap_navigation(true).await;
-    }
-
-    #[tokio::test]
     async fn r47_cap_missing_names_and_occupant_guards_stay_uncertain() {
         use std::sync::atomic::Ordering;
-        for force_v1 in [false, true] {
-            let mut f = cap_fixture(force_v1).await;
+        let mut f = cap_fixture().await;
+        assert!(matches!(
+            f.provider.exists("/big/not-in-prefix").await,
+            Err(ProviderError::ParseError(_))
+        ));
+        for taken in ["/big/not-in-prefix", "/big/child"] {
             assert!(matches!(
-                f.provider.exists("/big/not-in-prefix").await,
+                f.provider.path_is_taken(taken).await,
                 Err(ProviderError::ParseError(_))
             ));
-            assert!(matches!(
-                f.provider.path_is_taken("/big/not-in-prefix").await,
-                Err(ProviderError::ParseError(_))
-            ));
-            assert!(matches!(
-                f.provider.path_is_taken("/big/child").await,
-                Err(ProviderError::ParseError(_))
-            ));
-            assert!(matches!(
-                f.provider.rename("/big/child", "/big/new-child").await,
-                Err(ProviderError::ParseError(_))
-            ));
-            assert!(matches!(
-                f.provider.list("/big").await,
-                Err(ProviderError::ParseError(_))
-            ));
-            let local = tempfile::NamedTempFile::new().unwrap();
-            assert!(matches!(
-                f.provider
-                    .upload(local.path().to_str().unwrap(), "/big/new-file", None)
-                    .await,
-                Err(ProviderError::ParseError(_))
-            ));
-            assert!(matches!(
-                f.provider.replace("/big/file-1-1", "/big/file-1-0").await,
-                Err(ProviderError::ParseError(_))
-            ));
-            assert_eq!(f.writes.load(Ordering::SeqCst), 0);
-            f.server.abort();
         }
+        assert!(matches!(
+            f.provider.rename("/big/child", "/big/new-child").await,
+            Err(ProviderError::ParseError(_))
+        ));
+        assert!(matches!(
+            f.provider.list("/big").await,
+            Err(ProviderError::ParseError(_))
+        ));
+        let local = tempfile::NamedTempFile::new().unwrap();
+        assert!(matches!(
+            f.provider
+                .upload(local.path().to_str().unwrap(), "/big/new-file", None)
+                .await,
+            Err(ProviderError::ParseError(_))
+        ));
+        assert!(matches!(
+            f.provider.replace("/big/file-1-1", "/big/file-1-0").await,
+            Err(ProviderError::ParseError(_))
+        ));
+        assert_eq!(f.writes.load(Ordering::SeqCst), 0);
+        f.server.abort();
     }
 
-    fn cap_rows(page: u32, count: usize, fld_id: u64) -> Vec<serde_json::Value> {
-        (0..count).map(|offset|{
-            let p=page as usize+offset/PAGE_SIZE;
-            let i=offset%PAGE_SIZE;
-            serde_json::json!({"name":format!("file-{p}-{i}"),"file_code":format!("code-{p}-{i}"),"fld_id":fld_id})
-        }).collect()
+    /// The page of a folder of `total` files that the listing call `q` asks.
+    fn cap_rows(q: &HashMap<String, String>, total: usize) -> Vec<serde_json::Value> {
+        let (page, per_page): (usize, usize) =
+            (q["page"].parse().unwrap(), q["per_page"].parse().unwrap());
+        ((page - 1) * per_page..(page * per_page).min(total))
+            .map(|n| {
+                let (p, i) = (n / 100 + 1, n % 100);
+                serde_json::json!({"name": format!("file-{p}-{i}"),
+                    "file_code": format!("code-{p}-{i}"), "fld_id": q["fld_id"], "size": 1})
+            })
+            .collect()
     }
 
     async fn r47_review_filelu_paged(
@@ -4659,25 +4506,18 @@ mod tests {
     ) -> (FileLuProvider, tokio::task::JoinHandle<()>) {
         let app = axum::Router::new().fallback(axum::routing::get(
             move |uri: axum::http::Uri| async move {
-                let page: u32 = uri
-                    .query()
-                    .unwrap_or("")
-                    .split('&')
-                    .find_map(|q| q.strip_prefix("page="))
-                    .unwrap_or("1")
-                    .parse()
-                    .unwrap();
-                let total = MAX_LIST_ENTRIES + usize::from(!exact_cap);
-                let v2 = uri.path() == "/apiv2/folder/list";
-                let files = cap_rows(page, if v2 { total } else { PAGE_SIZE }, 0);
-                let mut result = serde_json::json!({"files":files,"folders":[]});
-                if !v2 {
-                    result[if uri.path() == "/api/file/list" {
-                        "results_total"
-                    } else {
-                        "total_files"
-                    }] = serde_json::json!(total);
-                }
+                let url = reqwest::Url::parse(&format!("http://fixture{uri}")).unwrap();
+                let q: HashMap<String, String> = url.query_pairs().into_owned().collect();
+                let result = if let Some(codes) = q.get("file_code") {
+                    let codes = codes.split(',');
+                    codes
+                        .map(|code| serde_json::json!({"filecode": code, "size": 1}))
+                        .collect()
+                } else {
+                    let total = MAX_LIST_ENTRIES + usize::from(!exact_cap);
+                    serde_json::json!({"files": cap_rows(&q, total), "folders": [],
+                        "total_files": total})
+                };
                 axum::Json(serde_json::json!({"status":200,"msg":"OK","result":result}))
             },
         ));
@@ -4708,6 +4548,7 @@ mod tests {
                 size: 0,
                 modified: None,
                 hash: None,
+                read_at: Instant::now(),
             },
         );
         let result = p.exists("/file-1-0").await;
@@ -4719,26 +4560,8 @@ mod tests {
     #[tokio::test]
     async fn r47_review_filelu_exact_cap_completes_with_confirmed_total() {
         let (p, server) = r47_review_filelu_paged(true).await;
-        assert_eq!(
-            p.list_folder_v2_with_status("/", 0)
-                .await
-                .unwrap()
-                .require_complete()
-                .unwrap()
-                .files
-                .len(),
-            10_000
-        );
-        assert_eq!(
-            p.list_folder_by_id(0)
-                .await
-                .unwrap()
-                .require_complete()
-                .unwrap()
-                .files
-                .len(),
-            10_000
-        );
+        let listing = p.list_folder(0).await.unwrap().require_complete();
+        assert_eq!(listing.unwrap().files.len(), MAX_LIST_ENTRIES);
         server.abort();
     }
 
@@ -4767,7 +4590,7 @@ mod tests {
     #[tokio::test]
     async fn probe_contract_filelu_capped_listing_cannot_prove_absence() {
         let app = axum::Router::new().fallback(axum::routing::get(|| async {
-            let files: Vec<_> = (0..100).map(|i| serde_json::json!({"name":format!("file-{i}"), "file_code":format!("code-{i}")})).collect();
+            let files: Vec<_> = (0..100).map(|i| serde_json::json!({"name":format!("file-{i}"), "file_code":format!("code-{i}"), "fld_id":"0"})).collect();
             axum::Json(serde_json::json!({"status":200,"msg":"OK","result":{"files":files,"folders":[]}}))
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4781,12 +4604,11 @@ mod tests {
         provider.api_origin_override = Some(format!("http://{addr}"));
         assert!(matches!(
             provider
-                .list_folder_v2_with_status("/", 0)
+                .list_folder(0)
                 .await
                 .and_then(FolderListResult::require_complete),
             Err(ProviderError::ParseError(_))
         ));
-        // The fallback must not turn the same capped listing into absence.
         let outcome = provider.exists("/beyond-cap").await;
         server.abort();
         assert!(
@@ -4818,10 +4640,18 @@ mod tests {
         ] {
             let calls = Arc::new(AtomicUsize::new(0));
             let seen = calls.clone();
-            let app = axum::Router::new().fallback(axum::routing::get(move || {
-                seen.fetch_add(1, Ordering::SeqCst);
-                async move { (axum::http::StatusCode::from_u16(status).unwrap(), body) }
-            }));
+            let app = axum::Router::new().fallback(axum::routing::get(
+                move |uri: axum::http::Uri| {
+                    // A folder is looked up again before its settings change.
+                    let answer = if uri.path() == "/api/folder/list" {
+                        (200, r#"{"status":200,"result":{"files":[],"total_files":0,"folders":[{"name":"dir","fld_id":1,"fld_token":"folder-token"}]}}"#)
+                    } else {
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        (status, body)
+                    };
+                    async move { (axum::http::StatusCode::from_u16(answer.0).unwrap(), answer.1) }
+                },
+            ));
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -4842,6 +4672,7 @@ mod tests {
                         size: 4,
                         modified: None,
                         hash: None,
+                        read_at: Instant::now(),
                     },
                 );
             }
@@ -4870,27 +4701,52 @@ mod tests {
             assert_eq!(
                 calls.load(Ordering::SeqCst),
                 6,
-                "no hidden lookup or replay of a refused/uncertain mutation"
+                "no replay of a refused/uncertain mutation"
             );
             server.abort();
         }
     }
 
-    fn tree_fixture_listing(tree: &[(String, String)], parent: &str) -> serde_json::Value {
+    /// FileLu's answer to a lookup at `uri` (either listing by folder id, or
+    /// `file/info`) in an account that holds `tree`: each path with the
+    /// folder id or the file code it has.
+    fn tree_fixture_listing(tree: &[(String, String)], uri: &axum::http::Uri) -> serde_json::Value {
+        use serde_json::json;
+        let url = reqwest::Url::parse(&format!("http://fixture{uri}")).unwrap();
+        let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
+        if let Some(codes) = query.get("file_code") {
+            let rows: Vec<_> = codes
+                .split(',')
+                .map(|code| json!({"filecode": code, "size": 1}))
+                .collect();
+            return json!({"status": 200, "msg": "OK", "result": rows});
+        }
+        let id = &query["fld_id"];
+        let parent = match tree.iter().find(|(_, known)| known == id) {
+            _ if id == "0" => "",
+            Some((path, _)) => path.as_str(),
+            None => return json!({"status": 403, "msg": "Folder not exist or not yours"}),
+        };
         let mut files = Vec::new();
         let mut folders = Vec::new();
         for (path, id) in tree {
             let (dir, name) = path.rsplit_once('/').unwrap();
-            if (if dir.is_empty() { "/" } else { dir }) != parent {
+            if dir != parent {
                 continue;
             }
             if let Ok(fld_id) = id.parse::<u64>() {
-                folders.push(serde_json::json!({"name":name,"fld_id":fld_id}));
+                folders.push(json!({"name": name, "fld_id": fld_id}));
+            } else if uri.path() == "/api/file/list" {
+                files.push(
+                    json!({"name": name, "file_code": id, "fld_id": query["fld_id"], "size": 1}),
+                );
             } else {
-                files.push(serde_json::json!({"name":name,"file_code":id}));
+                files.push(json!({"name": name, "file_code": id, "fld_id": query["fld_id"]}));
             }
         }
-        serde_json::json!({"status":200,"msg":"OK","result":{"files":files,"folders":folders}})
+        let total = files.len();
+        json!({"status": 200, "msg": "OK",
+            "result": {"files": files, "folders": folders, "total_files": total}})
     }
 
     /// A connected provider whose cache knows the folders `/src` (fld 11)
@@ -4917,17 +4773,11 @@ mod tests {
                 }),
             )
             .route(
-                "/apiv2/folder/list",
+                "/api/folder/list",
                 axum::routing::get(|uri: axum::http::Uri| async move {
-                    let url = reqwest::Url::parse(&format!("http://fixture{uri}")).unwrap();
-                    let parent = url
-                        .query_pairs()
-                        .find(|(key, _)| key == "folder_path")
-                        .map(|(_, value)| value.into_owned())
-                        .unwrap_or_else(|| "/".into());
                     axum::Json(tree_fixture_listing(
                         &[("/src".into(), "11".into()), ("/dst".into(), "22".into())],
-                        &parent,
+                        &uri,
                     ))
                 }),
             );
@@ -4951,6 +4801,7 @@ mod tests {
                     size: 0,
                     modified: None,
                     hash: None,
+                    read_at: Instant::now(),
                 },
             );
         }
@@ -5024,18 +4875,13 @@ mod tests {
                 .collect::<Vec<_>>(),
         ));
         let app = axum::Router::new().fallback(axum::routing::get(move |uri: axum::http::Uri| {
-            let listing = uri.path().ends_with("/list");
+            let listing = uri.path().ends_with("/list") || uri.path() == "/api/file/info";
             if !listing {
                 let query = uri.query().unwrap_or("").replace("key=k&", "");
                 seen.lock().unwrap().push(format!("{}?{query}", uri.path()));
             }
             let refuse = !refused.is_empty() && uri.path() == refused;
             let url = reqwest::Url::parse(&format!("http://fixture{uri}")).unwrap();
-            let parent = url
-                .query_pairs()
-                .find(|(key, _)| key == "folder_path")
-                .map(|(_, value)| value.into_owned())
-                .unwrap_or_else(|| "/".into());
             let query: HashMap<String, String> = url.query_pairs().into_owned().collect();
             let mut live_tree = live_tree.lock().unwrap();
             if !refuse && uri.path() == "/api/file/rename" {
@@ -5049,7 +4895,7 @@ mod tests {
             let response = if listing && listings_fail || refuse {
                 serde_json::json!({"status":403,"msg":"denied"})
             } else if listing {
-                tree_fixture_listing(&live_tree, &parent)
+                tree_fixture_listing(&live_tree, &uri)
             } else {
                 serde_json::json!({"status":200,"msg":"OK"})
             };
@@ -5080,6 +4926,7 @@ mod tests {
                     size: 0,
                     modified: None,
                     hash: None,
+                    read_at: Instant::now(),
                 },
             );
         }
@@ -5148,7 +4995,7 @@ mod tests {
         assert_eq!(
             *calls.lock().unwrap(),
             [
-                "/apiv2/file/set_folder?file_path=/src/a.txt&destination_folder_path=/dst/",
+                "/api/file/set_folder?file_code=AAA&fld_id=22",
                 "/api/file/rename?file_code=AAA&name=b.txt",
             ]
         );
@@ -5174,7 +5021,7 @@ mod tests {
             *calls.lock().unwrap(),
             [
                 "/api/file/rename?file_code=AAA&name=b.txt",
-                "/apiv2/file/set_folder?file_path=/src/b.txt&destination_folder_path=/dst/",
+                "/api/file/set_folder?file_code=AAA&fld_id=22",
             ]
         );
     }
@@ -5382,9 +5229,9 @@ mod tests {
         };
         let (origin, server, received) = serve_logged(vec![
             Route::get(
-                "/apiv2/folder/list",
+                "/api/folder/list",
                 200,
-                r#"{"status":200,"result":{"files":[],"folders":[]}}"#,
+                r#"{"status":200,"result":{"files":[],"folders":[],"total_files":0}}"#,
             ),
             Route::get(
                 "/api/upload/server",
@@ -5620,25 +5467,25 @@ mod tests {
     fn test_deserialize_size_from_number() {
         let json = r#"{"size":1024}"#;
         let e: FileEntry = serde_json::from_str(json).unwrap();
-        assert_eq!(e.size, 1024);
+        assert_eq!(e.size, Some(1024));
     }
 
     #[test]
     fn test_deserialize_size_from_string() {
         let json = r#"{"size":"2048"}"#;
         let e: FileEntry = serde_json::from_str(json).unwrap();
-        assert_eq!(e.size, 2048);
+        assert_eq!(e.size, Some(2048));
     }
 
     #[test]
     fn test_deserialize_size_null() {
         let json = r#"{"size":null}"#;
         let e: FileEntry = serde_json::from_str(json).unwrap();
-        assert_eq!(e.size, 0);
+        assert_eq!(e.size, None, "a size that is not stated is never 0");
     }
 
     #[test]
-    fn test_deserialize_v2_filelu_fields() {
+    fn test_deserialize_filelu_fields() {
         let json = r#"{
             "file_code": "218qmsppykci",
             "name": "kodi.exe",
@@ -5654,10 +5501,6 @@ mod tests {
         assert_eq!(
             entry.hash.as_deref(),
             Some("73b6231c2379602a2266fbb0b94e9f302629426")
-        );
-        assert_eq!(
-            entry.direct_link.as_deref(),
-            Some("https://d1028.cdnguest.space/example/kodi.exe")
         );
         assert_eq!(
             entry.link.as_deref(),
@@ -5827,9 +5670,9 @@ mod tests {
                 "/api/account/info" => {
                     r#"{"status":200,"result":{"email":"a@example.test"}}"#.to_string()
                 }
-                "/apiv2/folder/list" if root && page_one => r#"{"status":200,"result":{"files":[{"name":"notes.txt","file_code":"N","size":3}],"folders":[{"name":"target","fld_id":7}]}}"#
+                LISTING if root && page_one => r#"{"status":200,"result":{"files":[{"name":"notes.txt","file_code":"N","size":3}],"folders":[{"name":"target","fld_id":7}]}}"#
                     .to_string(),
-                "/apiv2/folder/list" => {
+                LISTING => {
                     r#"{"status":200,"result":{"files":[],"folders":[]}}"#.to_string()
                 }
                 _ => r#"{"status":200,"msg":"OK"}"#.to_string(),
@@ -5856,14 +5699,14 @@ mod tests {
             let root = query.get("folder_path").map(String::as_str) == Some("/");
             let page_one = query.get("page").is_none_or(|p| p == "1");
             match path {
-                "/apiv2/folder/list" if !page_one => {
+                LISTING if !page_one => {
                     r#"{"status":200,"result":{"files":[],"folders":[]}}"#.to_string()
                 }
-                "/apiv2/folder/list" if root => {
+                LISTING if root => {
                     r#"{"status":200,"result":{"files":[],"folders":[{"name":"d","fld_id":7}]}}"#
                         .to_string()
                 }
-                "/apiv2/folder/list" => r#"{"status":200,"result":{"files":[{"name":"f.txt","file_code":"CUR","size":9,"uploaded":"2026-04-17 16:29:19"}],"folders":[]}}"#
+                LISTING => r#"{"status":200,"result":{"files":[{"name":"f.txt","file_code":"CUR","size":9,"uploaded":"2026-04-17 16:29:19"}],"folders":[]}}"#
                     .to_string(),
                 _ => r#"{"status":200,"msg":"OK"}"#.to_string(),
             }
@@ -6042,11 +5885,86 @@ mod tests {
         assert_eq!(mime_from_ext("unknown_ext"), "application/octet-stream");
     }
 
+    /// What a double of [`provider_against`] is asked for a folder: the rows
+    /// of `folder_path`.
+    const LISTING: &str = "the rows of a folder";
+
+    /// [`raw_provider_against`] whose `respond` says only what each folder
+    /// holds, for [`LISTING`]. Here those rows are what FileLu's two listings
+    /// by folder id and `file/info` answer: the sizes only in the last two,
+    /// the total and the folder id of each file added when left out.
+    async fn provider_against(
+        respond: impl Fn(&str, &str, &HashMap<String, String>) -> String + Send + Sync + 'static,
+    ) -> (
+        FileLuProvider,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        use serde_json::{json, Value};
+        let paths = std::sync::Mutex::new(HashMap::from([("0".to_string(), "/".to_string())]));
+        let sizes = std::sync::Mutex::new(HashMap::<String, Value>::new());
+        raw_provider_against(move |origin, path, query| {
+            if path == "/api/file/info" {
+                let sizes = sizes.lock().unwrap();
+                let rows: Vec<_> = query["file_code"]
+                    .split(',')
+                    .map(|code| json!({"filecode": code, "size": sizes.get(code)}))
+                    .collect();
+                return json!({"status": 200, "result": rows}).to_string();
+            }
+            if path != "/api/folder/list" && path != "/api/file/list" {
+                return respond(origin, path, query);
+            }
+            let id = query["fld_id"].clone();
+            let Some(folder) = paths.lock().unwrap().get(&id).cloned() else {
+                return r#"{"status":403,"msg":"Folder not exist or not yours"}"#.to_string();
+            };
+            let mut query = query.clone();
+            query.insert("folder_path".into(), folder.clone());
+            let text = respond(origin, LISTING, &query);
+            let Ok(mut answer) = serde_json::from_str::<Value>(&text) else {
+                return text;
+            };
+            let Some(result) = answer.get_mut("result").and_then(Value::as_object_mut) else {
+                return text;
+            };
+            for row in result
+                .get("folders")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if let (Some(name), Some(id)) = (row["name"].as_str(), row["fld_id"].as_u64()) {
+                    let path = format!("{}/{name}", folder.trim_end_matches('/'));
+                    paths.lock().unwrap().insert(id.to_string(), path);
+                }
+            }
+            let mut count = 0;
+            let files = result.get_mut("files").and_then(Value::as_array_mut);
+            for row in files.into_iter().flatten() {
+                count += 1;
+                let Some(row) = row.as_object_mut() else {
+                    continue;
+                };
+                row.entry("fld_id").or_insert(json!(id));
+                let size = row.remove("size").unwrap_or(json!(1));
+                if let Some(code) = row.get("file_code").and_then(Value::as_str) {
+                    sizes.lock().unwrap().insert(code.to_string(), size.clone());
+                }
+                if path == "/api/file/list" {
+                    row.insert("size".into(), size);
+                }
+            }
+            result.entry("total_files").or_insert(json!(count));
+            answer.to_string()
+        })
+        .await
+    }
+
     /// A connected provider against a double where `respond(origin, path,
     /// query)` answers every call. Returns it and, in arrival order, every
-    /// call that is not a listing as `path?query` (the key left out), with a
+    /// call that is not a lookup as `path?query` (the key left out), with a
     /// POST body after a space.
-    async fn provider_against(
+    async fn raw_provider_against(
         respond: impl Fn(&str, &str, &HashMap<String, String>) -> String + Send + Sync + 'static,
     ) -> (
         FileLuProvider,
@@ -6067,7 +5985,7 @@ mod tests {
                     .into_owned()
                     .filter(|(key, _)| key != "key")
                     .collect();
-                if !uri.path().ends_with("/list") {
+                if !uri.path().ends_with("/list") && uri.path() != "/api/file/info" {
                     let shown: Vec<String> = url
                         .query_pairs()
                         .filter(|(key, _)| key != "key")
@@ -6128,16 +6046,14 @@ mod tests {
             };
             let page_one = query.get("page").is_none_or(|p| p == "1");
             match path {
-                "/apiv2/folder/list" if !page_one => {
+                LISTING if !page_one => {
                     r#"{"status":200,"result":{"files":[],"folders":[]}}"#.to_string()
                 }
-                "/apiv2/folder/list"
-                    if query.get("folder_path").map(String::as_str) == Some("/") =>
-                {
+                LISTING if query.get("folder_path").map(String::as_str) == Some("/") => {
                     r#"{"status":200,"result":{"files":[],"folders":[{"name":"d","fld_id":7}]}}"#
                         .to_string()
                 }
-                "/apiv2/folder/list" => {
+                LISTING => {
                     let listed = if arrived.load(Ordering::SeqCst) {
                         after
                     } else {
@@ -6401,6 +6317,7 @@ mod tests {
                 size: 0,
                 modified: None,
                 hash: None,
+                read_at: Instant::now(),
             },
         );
         (provider, calls)
@@ -6463,6 +6380,7 @@ mod tests {
                 size: 1,
                 modified: None,
                 hash: None,
+                read_at: Instant::now(),
             },
         );
         let identities = provider
@@ -6553,6 +6471,7 @@ mod tests {
                     size: 3,
                     modified: None,
                     hash: Some(hash.to_string()),
+                    read_at: Instant::now(),
                 },
             );
             let sums = provider.checksum("/d/f.bin").await.unwrap();
@@ -6561,27 +6480,17 @@ mod tests {
         assert!(provider.supports_checksum());
     }
 
-    /// FileLu answers a path-based call on a missing file with "No file found
-    /// in specified folder", which names nothing. The error now carries the
-    /// path and says NotFound.
+    /// A download of a file that is not there names its path and says
+    /// NotFound.
     #[tokio::test]
     async fn a_missing_file_is_not_found_with_its_path() {
-        let (provider, _) = provider_against(|_, path, _| match path {
-            "/apiv2/file/direct_link" => {
-                r#"{"status":404,"msg":"No file found in specified folder"}"#.to_string()
-            }
-            _ => r#"{"status":200,"msg":"OK"}"#.to_string(),
-        })
-        .await;
-        let outcome = provider.get_direct_url_v2("/d/missing.bin").await;
+        let (mut provider, calls) = provider_with_cached_tree(&[("/d", "7")]).await;
+        let outcome = provider.download_to_bytes("/d/missing.bin").await;
         assert!(
             matches!(outcome, Err(ProviderError::NotFound(ref p)) if p == "/d/missing.bin"),
             "{outcome:?}"
         );
-        assert!(matches!(
-            name_missing_path(ProviderError::ServerError("denied".into()), "/x"),
-            ProviderError::ServerError(_)
-        ));
+        assert!(calls.lock().unwrap().is_empty());
     }
 
     /// A remote upload succeeds only after an HTTP success with a real code.
@@ -6615,6 +6524,9 @@ mod tests {
             ),
         ] {
             let (mut provider, calls) = provider_against(move |_, path, query| {
+                if path == LISTING {
+                    return r#"{"status":200,"result":{"files":[],"folders":[{"name":"d","fld_id":7}]}}"#.into();
+                }
                 assert_eq!(path, "/api/upload/url");
                 assert_eq!(query.get("url").map(String::as_str), Some(PRIVATE_URL));
                 assert_eq!(query.get("fld_id").map(String::as_str), Some("7"));
@@ -6631,6 +6543,7 @@ mod tests {
                     size: 0,
                     modified: None,
                     hash: None,
+                    read_at: Instant::now(),
                 },
             );
             let outcome = provider.remote_url_upload(PRIVATE_URL, "/d").await;
@@ -6677,71 +6590,37 @@ mod tests {
         }
     }
 
-    /// A source may vanish after lookup but before the path mutation. Only
-    /// the known 404 message maps to NotFound; arbitrary server text stays hidden.
+    /// A source may vanish between the lookup and the change: the refusal is
+    /// an error, sent once, without the server's text.
     #[tokio::test]
-    async fn vanished_path_mutations_are_not_found_without_echoing_server_text() {
-        for (response, missing) in [
-            (
-                r#"{"status":404,"msg":"  No file found in specified folder  "}"#,
-                true,
-            ),
-            (r#"{"status":404,"msg":"private-response-secret"}"#, false),
-        ] {
-            let (mut provider, calls) = provider_against(move |_, _, _| response.to_string()).await;
-            let entry = CacheEntry {
-                is_dir: false,
-                fld_id: 7,
-                fld_token: None,
-                file_code: String::new(),
-                size: 1,
-                modified: None,
-                hash: None,
-            };
-            for outcome in [
-                provider.move_entry(&entry, "/d/missing.bin", "/dst").await,
-                provider
-                    .rename_entry(&entry, "/d/missing.bin", "new.bin")
-                    .await,
-            ] {
-                let error = outcome.expect_err("the mutation was refused");
-                if missing {
-                    assert!(
-                        matches!(&error, ProviderError::NotFound(path) if path == "/d/missing.bin"),
-                        "{error:?}"
-                    );
-                } else {
-                    assert!(
-                        matches!(&error, ProviderError::ServerError(message) if message == "FileLu mutation returned API error 404"),
-                        "{error:?}"
-                    );
-                }
-                assert!(!error.to_string().contains("private-response-secret"));
-            }
-            assert_eq!(
-                calls.lock().unwrap().len(),
-                2,
-                "path mutations must not retry the API 404"
-            );
-        }
-        // Adding message inspection must not reject a successful status
-        // merely because an unrelated message has a non-string shape.
-        let (mut provider, _) =
-            provider_against(|_, _, _| r#"{"status":200,"msg":{"unrelated":"value"}}"#.into())
-                .await;
+    async fn a_refused_change_is_sent_once_and_shows_no_server_text() {
+        let (mut provider, calls) = raw_provider_against(|_, _, _| {
+            r#"{"status":404,"msg":"private-response-secret"}"#.to_string()
+        })
+        .await;
         let entry = CacheEntry {
             is_dir: false,
             fld_id: 7,
             fld_token: None,
-            file_code: String::new(),
+            file_code: "GONE".to_string(),
             size: 1,
             modified: None,
             hash: None,
+            read_at: Instant::now(),
         };
-        provider
-            .rename_entry(&entry, "/d/file.bin", "new.bin")
-            .await
-            .unwrap();
+        for outcome in [
+            provider.move_entry(&entry, "/d/missing.bin", "/").await,
+            provider
+                .rename_entry(&entry, "/d/missing.bin", "new.bin")
+                .await,
+        ] {
+            let error = outcome.expect_err("the change was refused");
+            assert!(
+                matches!(&error, ProviderError::ServerError(m) if m == "FileLu mutation returned API error 404"),
+                "{error:?}"
+            );
+        }
+        assert_eq!(calls.lock().unwrap().len(), 2);
     }
 
     /// A replace renames the file at the destination aside, under a name that
@@ -6796,7 +6675,7 @@ mod tests {
             if path.ends_with("/file/clone") {
                 return r#"{"status":200,"result":{"filecode":"NEW"}}"#.into();
             }
-            if !path.ends_with("/list") {
+            if path != LISTING {
                 return r#"{"status":200,"msg":"OK"}"#.into();
             }
             let (files, folders) = match query.get("folder_path").map(String::as_str) {
@@ -6884,7 +6763,7 @@ mod tests {
                     if path.ends_with(refused) {
                         return r#"{"status":403,"msg":"denied"}"#.into();
                     }
-                    if !path.ends_with("/list") {
+                    if path != LISTING {
                         return r#"{"status":200,"msg":"OK"}"#.into();
                     }
                     let (files, folders) = match query.get("folder_path").map(String::as_str) {
@@ -6989,6 +6868,7 @@ mod tests {
                     size: 1,
                     modified: None,
                     hash: None,
+                    read_at: Instant::now(),
                 },
             );
             let result = provider
@@ -7024,8 +6904,8 @@ mod tests {
     #[tokio::test]
     async fn copy_preflight_rejects_capped_destination_without_mutation() {
         use std::sync::atomic::Ordering;
-        for force_v1 in [false, true] {
-            let mut f = cap_fixture(force_v1).await;
+        {
+            let mut f = cap_fixture().await;
             f.provider.path_cache.insert(
                 "/source.txt".into(),
                 CacheEntry {
@@ -7036,6 +6916,7 @@ mod tests {
                     size: 1,
                     modified: None,
                     hash: None,
+                    read_at: Instant::now(),
                 },
             );
             let result = f
@@ -7073,6 +6954,9 @@ mod tests {
             let (mut provider, calls) = provider_against(move |_, path, _| {
                 if path.ends_with("/file/clone") {
                     body.to_string()
+                } else if path == LISTING {
+                    r#"{"status":200,"result":{"files":[],"folders":[{"name":"d","fld_id":7}]}}"#
+                        .to_string()
                 } else {
                     r#"{"status":200,"msg":"OK"}"#.to_string()
                 }
@@ -7088,6 +6972,7 @@ mod tests {
                     size: 0,
                     modified: None,
                     hash: None,
+                    read_at: Instant::now(),
                 },
             );
             provider.path_cache.insert(
@@ -7100,6 +6985,7 @@ mod tests {
                     size: 0,
                     modified: None,
                     hash: None,
+                    read_at: Instant::now(),
                 },
             );
             let outcome = provider.server_side_copy("/d/a.txt", "/d/b.txt").await;
@@ -7229,14 +7115,14 @@ mod tests {
         let (mut provider, _) = provider_against(move |origin, path, query| {
             let root = query.get("folder_path").map(String::as_str) == Some("/");
             match path {
-                "/apiv2/folder/list" if root => {
+                LISTING if root => {
                     r#"{"status":200,"result":{"files":[],"folders":[{"name":"d","fld_id":7}]}}"#
                         .to_string()
                 }
-                "/apiv2/folder/list" if arrived.load(Ordering::SeqCst) => {
+                LISTING if arrived.load(Ordering::SeqCst) => {
                     r#"{"status":500,"msg":"denied"}"#.to_string()
                 }
-                "/apiv2/folder/list" => {
+                LISTING => {
                     r#"{"status":200,"result":{"files":[{"name":"f.txt","file_code":"OLD"}],"folders":[]}}"#
                         .to_string()
                 }
@@ -7278,13 +7164,11 @@ mod tests {
         let (mut provider, _) = provider_against(move |_origin, path, query| {
             let root = query.get("folder_path").map(String::as_str) == Some("/");
             match path {
-                "/apiv2/folder/list" if root => {
+                LISTING if root => {
                     r#"{"status":200,"result":{"files":[],"folders":[{"name":"d","fld_id":7}]}}"#
                         .to_string()
                 }
-                "/apiv2/folder/list" => {
-                    r#"{"status":200,"result":{"files":[],"folders":[]}}"#.to_string()
-                }
+                LISTING => r#"{"status":200,"result":{"files":[],"folders":[]}}"#.to_string(),
                 "/api/upload/server" => {
                     r#"{"status":403,"msg":"bad request key=x BAREKEY0SECRET9 refused"}"#
                         .to_string()
@@ -7358,18 +7242,18 @@ mod tests {
             let root = query.get("folder_path").map(String::as_str) == Some("/");
             let page_one = query.get("page").is_none_or(|p| p == "1");
             match path {
-                "/apiv2/folder/list" if !page_one => {
+                LISTING if !page_one => {
                     r#"{"status":200,"result":{"files":[],"folders":[]}}"#.to_string()
                 }
-                "/apiv2/folder/list" if root => {
+                LISTING if root => {
                     r#"{"status":200,"result":{"files":[],"folders":[{"name":"d","fld_id":7}]}}"#
                         .to_string()
                 }
-                "/apiv2/folder/list" if restored_now => {
+                LISTING if restored_now => {
                     r#"{"status":200,"result":{"files":[{"name":"f.txt","file_code":"V1","size":9,"uploaded":"2026-11-01 11:31:51"}],"folders":[]}}"#
                         .to_string()
                 }
-                "/apiv2/folder/list" => {
+                LISTING => {
                     r#"{"status":200,"result":{"files":[{"name":"f.txt","file_code":"CUR","size":9,"uploaded":"2026-11-01 11:32:01"}],"folders":[]}}"#
                         .to_string()
                 }
@@ -7409,9 +7293,6 @@ mod tests {
                     query.get("file_code").cloned().unwrap_or_default()
                 ),
                 "/blob/V1" => "VERSION-1".to_string(),
-                "/apiv2/file/direct_link" => {
-                    format!(r#"{{"status":200,"result":{{"url":"{origin}/blob/CUR"}}}}"#)
-                }
                 "/blob/CUR" => "!404 gone".to_string(),
                 "/blob/V2" => "!403 denied".to_string(),
                 "/api/file/version_restore" => {
@@ -7456,7 +7337,7 @@ mod tests {
             ),
         ] {
             let (mut provider, _) = provider_against(move |_, path, query| match path {
-                "/apiv2/folder/list" if query.get("folder_path").map(String::as_str) == Some("/") => {
+                LISTING if query.get("folder_path").map(String::as_str) == Some("/") => {
                     r#"{"status":200,"result":{"files":[{"name":"f.txt","file_code":"CUR","size":9}],"folders":[]}}"#.to_string()
                 }
                 "/api/file/versions" => answer.clone(),
@@ -7470,11 +7351,10 @@ mod tests {
         }
     }
 
-    /// A folder listing that fails twice, the v2 call and then the legacy
-    /// one, logs the first failure and returns the second with the status
-    /// or the parse category and position only: each answer echoes the
-    /// request with its API key, in the body or in a wrongly typed value
-    /// serde would quote, which reached both the log and the error before.
+    /// A folder listing that fails returns the status or the parse category
+    /// and position only, and logs no more: the answer echoes the request
+    /// with its API key, in the body or in a wrongly typed value serde would
+    /// quote.
     #[test]
     fn a_failed_folder_listing_logs_and_returns_no_body() {
         // Alone in a child process: no other test's subscriber can
@@ -7506,22 +7386,17 @@ mod tests {
                     self.clone()
                 }
             }
-            // The v2 failure as a refusal, as an API refusal whose `msg` holds
-            // the bare key, as JSON whose string `status` echoes the request,
-            // and as JSON whose `size` does: none reaches the log or the
-            // error. The legacy answer is JSON whose `size` is a string
-            // holding an echoed request URL: serde's own text would quote it.
-            for v2 in [
-                "!500 GET /apiv2/folder/list?key=ECHO-SECRET-1",
-                r#"{"status":403,"msg":"Wrong key ECHO-SECRET-1 for GET /apiv2/folder/list"}"#,
-                r#"{"status":"GET /apiv2/folder/list?key=ECHO-SECRET-1","result":{}}"#,
-                r#"{"status":200,"result":{"files":[{"name":"a","size":"GET /apiv2/x?key=ECHO-SECRET-1"}],"folders":[]}}"#,
+            // A refusal, an API refusal whose `msg` holds the bare key, JSON
+            // whose string `status` echoes the request, and JSON whose `size`
+            // or `fld_id` does.
+            for answer in [
+                "!400 GET /api/folder/list?key=ECHO-SECRET-1",
+                r#"{"status":403,"msg":"Wrong key ECHO-SECRET-1 for GET /api/folder/list"}"#,
+                r#"{"status":"GET /api/folder/list?key=ECHO-SECRET-1","result":{}}"#,
+                r#"{"status":200,"result":{"files":[{"name":"a","size":"GET /api/x?key=ECHO-SECRET-1"}],"folders":[]}}"#,
+                r#"{"status":200,"result":{"files":[],"folders":[{"name":"b","fld_id":"GET /api/x?key=ECHO-SECRET-1"}]}}"#,
             ] {
-                let (mut provider, _) = provider_against(move |_, path, _| match path {
-                    "/apiv2/folder/list" => v2.to_string(),
-                    _ => r#"{"status":200,"result":{"files":[{"name":"a","size":"GET /api/file/list?key=ECHO-SECRET-2"}],"folders":[{"name":"b","fld_id":"GET /api/folder/list?key=ECHO-SECRET-2"}]}}"#.to_string(),
-                })
-                .await;
+                let (mut provider, _) = raw_provider_against(move |_, _, _| answer.to_string()).await;
                 let capture = Capture::default();
                 let subscriber = tracing_subscriber::fmt()
                     .with_max_level(tracing::Level::INFO)
@@ -7531,15 +7406,12 @@ mod tests {
                 let outcome = provider.list("/").await;
                 let logged = String::from_utf8_lossy(&capture.0.lock().unwrap()).to_string();
                 let shown = format!("{outcome:?}");
-                assert!(logged.contains("falling back"), "{logged}");
                 assert!(
-                    matches!(&outcome, Err(ProviderError::ParseError(m)) if m.contains("not shown")),
+                    matches!(&outcome, Err(e) if e.to_string().contains("not shown")),
                     "{shown}"
                 );
-                for secret in ["ECHO-SECRET-1", "ECHO-SECRET-2"] {
-                    assert!(!logged.contains(secret), "{logged}");
-                    assert!(!shown.contains(secret), "{shown}");
-                }
+                assert!(!logged.contains("ECHO-SECRET"), "{logged}");
+                assert!(!shown.contains("ECHO-SECRET"), "{shown}");
             }
             });
     }
@@ -7549,10 +7421,8 @@ mod tests {
     /// reach the error.
     #[tokio::test]
     async fn an_api_error_message_is_not_shown() {
-        let (mut provider, _) = provider_against(|_, path, _| match path {
-            "/apiv2/folder/list" => "!500 down".to_string(),
-            _ => r#"{"status":403,"msg":"Wrong key ECHO-SECRET-3 for GET /api/folder/list"}"#
-                .to_string(),
+        let (mut provider, _) = provider_against(|_, _, _| {
+            r#"{"status":403,"msg":"Wrong key ECHO-SECRET-3 for GET /api/folder/list"}"#.to_string()
         })
         .await;
         let outcome = provider.list("/").await;
@@ -7573,13 +7443,13 @@ mod tests {
         let (mut provider, calls) = provider_against(move |_, path, query| {
             let done = restored.load(std::sync::atomic::Ordering::SeqCst);
             match path {
-                "/apiv2/folder/list" if query.get("page").is_some_and(|p| p != "1") => {
+                LISTING if query.get("page").is_some_and(|p| p != "1") => {
                     r#"{"status":200,"result":{"files":[],"folders":[]}}"#.to_string()
                 }
-                "/apiv2/folder/list" if done => {
+                LISTING if done => {
                     r#"{"status":200,"result":{"files":[{"name":"f.txt","file_code":"OTHER","size":9,"uploaded":"2026-11-01 11:40:00"}],"folders":[]}}"#.to_string()
                 }
-                "/apiv2/folder/list" => {
+                LISTING => {
                     r#"{"status":200,"result":{"files":[{"name":"f.txt","file_code":"CUR","size":9,"uploaded":"2026-11-01 11:32:01"}],"folders":[]}}"#.to_string()
                 }
                 "/api/file/versions" if query.get("file_code").map(String::as_str) == Some("CUR") => {
@@ -7729,7 +7599,11 @@ mod tests {
         for (status, body) in [("204", ""), ("206", "PIECE")] {
             let reply = format!("!{status} {body}");
             let (mut provider, _) = provider_against(move |origin, path, _| match path {
-                "/apiv2/file/direct_link" => {
+                LISTING => {
+                    r#"{"status":200,"result":{"files":[{"name":"f.txt","file_code":"CUR"}],"folders":[]}}"#
+                        .to_string()
+                }
+                "/api/file/direct_link" => {
                     format!(r#"{{"status":200,"result":{{"url":"{origin}/blob"}}}}"#)
                 }
                 "/blob" => reply.clone(),
@@ -7754,9 +7628,7 @@ mod tests {
     #[tokio::test]
     async fn a_lookup_that_finds_the_folder_gone_drops_its_cached_files() {
         let (mut provider, _) = provider_against(move |_, path, _| match path {
-            "/apiv2/folder/list" => {
-                r#"{"status":200,"result":{"files":[],"folders":[]}}"#.to_string()
-            }
+            LISTING => r#"{"status":200,"result":{"files":[],"folders":[]}}"#.to_string(),
             _ => r#"{"status":200,"msg":"OK"}"#.to_string(),
         })
         .await;
@@ -7768,6 +7640,7 @@ mod tests {
             size: 9,
             modified: None,
             hash: None,
+            read_at: Instant::now(),
         };
         provider
             .path_cache
@@ -7789,11 +7662,11 @@ mod tests {
         let (mut provider, _) = provider_against(move |_, path, query| {
             let root = query.get("folder_path").map(String::as_str) == Some("/");
             match path {
-                "/apiv2/folder/list" if root => {
+                LISTING if root => {
                     r#"{"status":200,"result":{"files":[],"folders":[{"name":"d","fld_id":7}]}}"#
                         .to_string()
                 }
-                "/apiv2/folder/list" => "!403 denied".to_string(),
+                LISTING => "!403 denied".to_string(),
                 _ => r#"{"status":200,"msg":"OK"}"#.to_string(),
             }
         })
@@ -7806,6 +7679,7 @@ mod tests {
             size: 9,
             modified: None,
             hash: None,
+            read_at: Instant::now(),
         };
         provider
             .path_cache
@@ -8028,6 +7902,7 @@ mod tests {
                 size: 9,
                 modified: None,
                 hash: None,
+                read_at: Instant::now(),
             },
         );
         let versions = provider.list_versions("/d/f.txt").await.unwrap();
@@ -8043,15 +7918,15 @@ mod tests {
             let root = query.get("folder_path").map(String::as_str) == Some("/");
             let page_one = query.get("page").is_none_or(|p| p == "1");
             match path {
-                "/apiv2/folder/list" if root && page_one => {
+                LISTING if root && page_one => {
                     r#"{"status":200,"result":{"files":[],"folders":[{"name":"d","fld_id":7}]}}"#
                         .to_string()
                 }
-                "/apiv2/folder/list" if root => {
+                LISTING if root => {
                     r#"{"status":200,"result":{"files":[],"folders":[]}}"#.to_string()
                 }
-                "/apiv2/folder/list" => {
-                    // A full prefix without a matching v1 summary.
+                LISTING => {
+                    // A prefix: the total says there are more.
                     let page = query.get("page").cloned().unwrap_or_default();
                     let mut files: Vec<_> = (0..100)
                         .map(|i| serde_json::json!({"name": format!("p{page}-{i}"), "file_code": format!("C{page}-{i}")}))
@@ -8059,7 +7934,7 @@ mod tests {
                     if page_one {
                         files[0] = serde_json::json!({"name": "f.txt", "file_code": "CUR"});
                     }
-                    serde_json::json!({"status":200,"result":{"files":files,"folders":[]}}).to_string()
+                    serde_json::json!({"status":200,"result":{"files":files,"folders":[],"total_files":20_000}}).to_string()
                 }
                 "/api/file/versions" => {
                     r#"{"status":200,"result":{"versions":[{"code":"V1","size":1,"uploaded":"2026-11-01 11:31:51"}]}}"#
@@ -8092,8 +7967,10 @@ mod tests {
         let (base, seen) = fixture::serve(|request, _| {
             if request.contains("/file/clone") {
                 fixture::reply(200, r#"{"status":200,"msg":"OK","result":{"filecode":"NEW"}}"#)
+            } else if request.contains("/file/info") {
+                fixture::reply(200, r#"{"status":200,"msg":"OK","result":[{"filecode":"SRC","size":"1"}]}"#)
             } else {
-                fixture::reply(200, r#"{"status":200,"msg":"OK","result":{"files":[{"name":"a.txt","file_code":"SRC","fld_id":0}],"folders":[]}}"#)
+                fixture::reply(200, r#"{"status":200,"msg":"OK","result":{"files":[{"name":"a.txt","file_code":"SRC","fld_id":0}],"folders":[],"total_files":1}}"#)
             }
         })
         .await;
@@ -8128,8 +8005,10 @@ mod tests {
                 fixture::reply(200, r#"{"status":200,"msg":"OK","result":{"filecode":"NEW"}}"#)
             } else if request.contains("/file/set_folder") && nth == 1 {
                 fixture::reply(429, "")
+            } else if request.contains("/file/info") {
+                fixture::reply(200, r#"{"status":200,"msg":"OK","result":[{"filecode":"SRC","size":"1"}]}"#)
             } else {
-                fixture::reply(200, r#"{"status":200,"msg":"OK","result":{"files":[{"name":"a.txt","file_code":"SRC","fld_id":0}],"folders":[]}}"#)
+                fixture::reply(200, r#"{"status":200,"msg":"OK","result":{"files":[{"name":"a.txt","file_code":"SRC","fld_id":0}],"folders":[],"total_files":1}}"#)
             }
         })
         .await;
@@ -8171,9 +8050,9 @@ mod tests {
                 return fixture::reply(status, r#"{"status":200,"msg":"OK"}"#);
             }
             let files = if arrived.load(Ordering::SeqCst) {
-                r#"{"status":200,"result":{"files":[{"name":"g.txt","file_code":"NEW","size":1}],"folders":[]}}"#
+                r#"{"status":200,"result":{"files":[{"name":"g.txt","file_code":"NEW","fld_id":0}],"folders":[],"total_files":1}}"#
             } else {
-                r#"{"status":200,"result":{"files":[],"folders":[]}}"#
+                r#"{"status":200,"result":{"files":[],"folders":[],"total_files":0}}"#
             };
             fixture::reply(200, files)
         })

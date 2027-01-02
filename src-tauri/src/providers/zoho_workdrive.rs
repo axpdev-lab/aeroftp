@@ -2837,6 +2837,119 @@ impl ZohoWorkdriveProvider {
         }
     }
 
+    /// Move the item `id` to the trash: a PATCH of its status to "51" (Zoho
+    /// JSON:API convention). An item that is gone already is no error.
+    async fn trash_by_id(&self, id: &str) -> Result<(), ProviderError> {
+        let url = format!("{}/files/{}", self.api_base(), id);
+        let body = serde_json::json!({
+            "data": {
+                "attributes": {
+                    "status": "51"
+                },
+                "type": "files"
+            }
+        });
+
+        info!("Zoho WorkDrive move to trash: PATCH {} id={}", url, id);
+        let payload = body.to_string();
+        let resp = self
+            .send_api(None, Resend::RefusedOrFailed, |auth| {
+                self.client
+                    .patch(&url)
+                    .header(AUTHORIZATION, auth)
+                    .header(
+                        CONTENT_TYPE,
+                        HeaderValue::from_static("application/vnd.api+json"),
+                    )
+                    .body(payload.clone())
+            })
+            .await?;
+
+        if !resp.status().is_success() && resp.status().as_u16() != 404 {
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(ProviderError::Other(format!(
+                "Delete failed ({}): {}",
+                status,
+                sanitize_api_error(&text)
+            )));
+        }
+        Ok(())
+    }
+
+    /// Check that the folder just created in `parent_id` has the name asked
+    /// for. Beside `Docs`, Zoho answers a create of `docs` with a folder named
+    /// `docs <date and time>`: under that name nothing finds it again, so it
+    /// is moved to the trash, by its id and only while it is empty, and the
+    /// create fails. An answer without the name is settled by the parent's
+    /// listing.
+    async fn confirm_created_name(
+        &self,
+        path: &str,
+        wanted: &str,
+        parent_id: &str,
+        answer: &str,
+    ) -> Result<(), ProviderError> {
+        let answer: serde_json::Value = serde_json::from_str(answer).unwrap_or_default();
+        let id = answer["data"]["id"].as_str().filter(|id| !id.is_empty());
+        let mut stored = answer["data"]["attributes"]["name"]
+            .as_str()
+            .map(str::to_string);
+        if stored.as_deref() == Some(wanted) {
+            return Ok(());
+        }
+        let siblings = self.list_folder(parent_id).await;
+        if stored.is_none() {
+            let siblings = siblings.as_ref().map_err(|e| {
+                ProviderError::ServerError(format!(
+                    "Zoho WorkDrive made the folder {path} without stating its name, and the \
+                     check of it failed: {e}"
+                ))
+            })?;
+            stored = siblings
+                .iter()
+                .find(|entry| match id {
+                    Some(id) => entry.id == id,
+                    None => entry.is_folder() && entry.attributes.name == wanted,
+                })
+                .map(|entry| entry.attributes.name.clone());
+            if stored.as_deref() == Some(wanted) {
+                return Ok(());
+            }
+        }
+        let (Some(id), Some(stored)) = (id, stored) else {
+            return Err(ProviderError::ServerError(format!(
+                "Zoho WorkDrive accepted the create of the folder {path}, but does not list it"
+            )));
+        };
+        let removed = match self.list_folder(id).await {
+            Ok(content) if content.is_empty() => self.trash_by_id(id).await.is_ok(),
+            _ => false,
+        };
+        let twin = siblings.ok().and_then(|siblings| {
+            siblings
+                .into_iter()
+                .filter(|entry| entry.id != id)
+                .map(|entry| entry.attributes.name)
+                .find(|name| name.to_lowercase() == wanted.to_lowercase())
+        });
+        Err(ProviderError::InvalidPath(format!(
+            "{} {}",
+            match twin {
+                Some(twin) => format!(
+                    "Zoho WorkDrive takes '{wanted}' and '{twin}', which is there already, as the \
+                     same name: it made the folder {path} as '{stored}'."
+                ),
+                None => format!("Zoho WorkDrive made the folder {path} as '{stored}'."),
+            },
+            if removed {
+                "That folder was moved to the trash."
+            } else {
+                "That folder is still there."
+            }
+        )))
+    }
+
     /// List files in a folder by ID.
     /// - Privatespace root: GET /privatespace/{id}/files
     /// - All other folders:  GET /files/{id}/files (universal endpoint)
@@ -4622,6 +4735,9 @@ impl StorageProvider for ZohoWorkdriveProvider {
             )));
         }
 
+        let answer = resp.text().await.unwrap_or_default();
+        self.confirm_created_name(path, folder_name, &parent_id, &answer)
+            .await?;
         info!("Created folder: {}", path);
         Ok(())
     }
@@ -4642,41 +4758,7 @@ impl StorageProvider for ZohoWorkdriveProvider {
 
         let file = found.ok_or_else(|| ProviderError::NotFound(path.to_string()))?;
 
-        // Move to trash via PATCH with status "51" (Zoho JSON:API convention)
-        let url = format!("{}/files/{}", self.api_base(), file.id);
-        let body = serde_json::json!({
-            "data": {
-                "attributes": {
-                    "status": "51"
-                },
-                "type": "files"
-            }
-        });
-
-        info!("Zoho WorkDrive move to trash: PATCH {} id={}", url, file.id);
-        let payload = body.to_string();
-        let resp = self
-            .send_api(None, Resend::RefusedOrFailed, |auth| {
-                self.client
-                    .patch(&url)
-                    .header(AUTHORIZATION, auth)
-                    .header(
-                        CONTENT_TYPE,
-                        HeaderValue::from_static("application/vnd.api+json"),
-                    )
-                    .body(payload.clone())
-            })
-            .await?;
-
-        if !resp.status().is_success() && resp.status().as_u16() != 404 {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(ProviderError::Other(format!(
-                "Delete failed ({}): {}",
-                status,
-                sanitize_api_error(&text)
-            )));
-        }
+        self.trash_by_id(&file.id).await?;
 
         info!("Moved to trash: {}", path);
         self.forget_folder(original_path);
@@ -7955,7 +8037,10 @@ mod tests {
                     let seen = Arc::clone(&seen);
                     async move {
                         *seen.lock().unwrap() += 1;
-                        (axum::http::StatusCode::CREATED, r#"{"data":{"id":"N"}}"#)
+                        (
+                            axum::http::StatusCode::CREATED,
+                            r#"{"data":{"id":"N","attributes":{"name":"fresh"}}}"#,
+                        )
                     }
                 }),
             );
@@ -8012,7 +8097,10 @@ mod tests {
                     let nth = created.fetch_add(1, Ordering::SeqCst);
                     async move {
                         let status = axum::http::StatusCode::from_u16(create(nth)).unwrap();
-                        (status, r#"{"data":{"id":"N"}}"#)
+                        (
+                            status,
+                            r#"{"data":{"id":"N","attributes":{"name":"fresh"}}}"#,
+                        )
                     }
                 }),
             );
@@ -8098,6 +8186,93 @@ mod tests {
         server.abort();
         assert!(error.to_string().contains("mkdir failed"), "{error}");
         assert_eq!((listings.load(SeqCst), creates.load(SeqCst)), (5, 4));
+    }
+
+    /// Beside `Docs`, Zoho makes `docs <date and time>` for a create of `docs`
+    /// and answers a success. That folder goes to the trash by its id, only
+    /// while it is empty, and the create fails; nothing else is touched. An
+    /// answer without the name is settled by the parent's listing.
+    #[tokio::test]
+    async fn a_folder_made_under_another_name_is_removed_and_refused() {
+        const OTHER: &str = "docs 02-01-2027 05:43:05:238";
+        for (answered, listed, content, created, trashed) in [
+            (Some("docs"), "docs", false, true, false),
+            (Some(OTHER), OTHER, false, false, true),
+            (Some(OTHER), OTHER, true, false, false),
+            (None, OTHER, false, false, true),
+            (None, "docs", false, true, false),
+        ] {
+            let case = format!("{answered:?} {listed} {content}");
+            let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let seen = calls.clone();
+            let app = axum::Router::new().fallback(axum::routing::any(
+                move |method: axum::http::Method, uri: axum::http::Uri| {
+                    let seen = seen.clone();
+                    async move {
+                        let call = format!("{method} {}", uri.path());
+                        let made = seen.lock().unwrap().iter().any(|c| c.starts_with("POST"));
+                        seen.lock().unwrap().push(call.clone());
+                        match call.trim_start_matches(|c| c != '/') {
+                            "/workdrive/api/v1/privatespace/ROOT/files" if made => {
+                                listing_json(&[("D", "Docs", true), ("N", listed, true)], None)
+                            }
+                            "/workdrive/api/v1/privatespace/ROOT/files" => {
+                                listing_json(&[("D", "Docs", true)], None)
+                            }
+                            "/workdrive/api/v1/files/N/files" if content => {
+                                listing_json(&[("F", "a.txt", false)], None)
+                            }
+                            "/workdrive/api/v1/files/N/files" => listing_json(&[], None),
+                            _ => match answered {
+                                Some(name) => serde_json::json!({
+                                    "data": { "id": "N", "attributes": { "name": name } }
+                                }),
+                                None => serde_json::json!({ "data": { "id": "N" } }),
+                            }
+                            .to_string(),
+                        }
+                    }
+                },
+            ));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let mut provider = ZohoWorkdriveProvider::new(config("com"));
+            provider.endpoint_override = Some(format!("http://{addr}"));
+            provider.test_access_token = Some("test-token".into());
+            provider.connected = true;
+            provider.privatespace_id = Some("ROOT".into());
+            provider.folder_cache.insert("/".into(), "ROOT".into());
+            provider.current_folder_id = "ROOT".into();
+
+            let outcome = provider.mkdir("/docs").await;
+            server.abort();
+            let removals: Vec<String> = calls
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|call| !call.starts_with("GET") && !call.starts_with("POST"))
+                .cloned()
+                .collect();
+            let expected: &[&str] = if trashed {
+                &["PATCH /workdrive/api/v1/files/N"]
+            } else {
+                &[]
+            };
+            assert_eq!(removals, expected, "{case}");
+            assert_eq!(outcome.is_ok(), created, "{case}: {outcome:?}");
+            if let Err(error) = outcome {
+                assert!(matches!(error, ProviderError::InvalidPath(_)), "{error:?}");
+                let text = error.to_string();
+                assert!(text.contains("'docs' and 'Docs'"), "{case}: {text}");
+                assert!(text.contains(OTHER), "{case}: {text}");
+                assert_eq!(
+                    text.contains("moved to the trash"),
+                    trashed,
+                    "{case}: {text}"
+                );
+            }
+        }
     }
 
     /// After `/a` moved to `/b`, the cache still mapped `/a` (and `/a/sub`)
