@@ -4,6 +4,7 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { parse } from 'yaml';
 
 const SOURCES = 'src-tauri/src';
 
@@ -24,15 +25,42 @@ const macosOnlyTests = (path: string, source: string): string[] => {
     });
 };
 
-/** What the build runs: a command that is commented out runs nothing. */
+/** The leg of the build that runs tests on a Mac, as the `if:` of a step says it. */
+const ON_MACOS = "matrix.target == 'macos' && matrix.arch == 'aarch64'";
+
+interface Workflow {
+    jobs: Record<string, { steps?: { if?: string; run?: string }[] }>;
+}
+
+/**
+ * The tests a build runs on a Mac. Only the steps of that leg count, and a step
+ * with one more condition does not: it can be left out of a build. A command
+ * that is commented out runs nothing.
+ */
 const macosFilters = (workflow: string): string[] =>
-    [...workflow.matchAll(/^[^#\n]*cargo test --locked --lib (\S+)/gm)].map((match) => match[1]);
+    Object.values((parse(workflow) as Workflow).jobs)
+        .flatMap((job) => job.steps ?? [])
+        .filter((step) => step.if === ON_MACOS)
+        .flatMap((step) => [...(step.run ?? '').matchAll(/^[^#\n]*cargo test --locked --lib (\S+)/gm)])
+        .map((match) => match[1]);
 
 describe('tests that only a Mac compiles', () => {
-    it('are found past a blank line, and a commented command does not count', () => {
+    it('are found past a blank line', () => {
         const source = '#[cfg(target_os = "macos")]\n\n#[test]\nfn blank_between() {}\n}\n\n#[test]\nfn everywhere() {}';
         expect(macosOnlyTests('a/mod.rs', source)).toEqual(['a::tests::blank_between']);
-        expect(macosFilters('  # cargo test --locked --lib off\n  cargo test --locked --lib on -- --nocapture\n')).toEqual(['on']);
+    });
+
+    it('count as run only by a command of a step that every build runs on a Mac', () => {
+        const step = (condition: string, command: string) =>
+            `      - if: ${condition}\n        run: |\n          ${command}\n`;
+        const workflow = `jobs:\n  build:\n    steps:\n${[
+            step(ON_MACOS, '# cargo test --locked --lib commented'),
+            step(ON_MACOS, 'cargo test --locked --lib on_a_mac -- --nocapture'),
+            step("matrix.target == 'linux'", 'cargo test --locked --lib on_linux'),
+            step(`${ON_MACOS} && inputs.extra`, 'cargo test --locked --lib on_demand'),
+            '      - run: cargo test --locked --lib everywhere\n',
+        ].join('')}`;
+        expect(macosFilters(workflow)).toEqual(['on_a_mac']);
     });
 
     // No job runs the whole Rust suite on macOS: a test the step does not name is
