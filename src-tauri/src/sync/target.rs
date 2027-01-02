@@ -22,8 +22,55 @@ pub(crate) enum OpenedFolder {
     Root,
 }
 
-pub(crate) fn opened_folder(_provider: ProviderType) -> OpenedFolder {
-    OpenedFolder::Root
+/// Read in each provider's path rule, and checked there by a test
+/// (`path_resolution_guard::assert_opened_folder`). No arm takes the types not
+/// named: a new one is to be read before it is listed, and `Root` is never
+/// wrong, it only keeps a history to the folder it was made in.
+pub(crate) fn opened_folder(provider: ProviderType) -> OpenedFolder {
+    match provider {
+        ProviderType::Ftp
+        | ProviderType::Ftps
+        | ProviderType::Sftp
+        | ProviderType::Scp
+        | ProviderType::Mega
+        | ProviderType::Proton
+        | ProviderType::Azure
+        | ProviderType::Filen
+        | ProviderType::Internxt
+        | ProviderType::KDrive
+        | ProviderType::Jottacloud
+        | ProviderType::DrimeCloud
+        | ProviderType::FileLu
+        | ProviderType::Koofr
+        | ProviderType::OpenDrive
+        | ProviderType::YandexDisk
+        | ProviderType::GitHub
+        | ProviderType::GitLab
+        | ProviderType::Swift
+        | ProviderType::Immich
+        | ProviderType::Twake
+        | ProviderType::ImageKit
+        | ProviderType::Uploadcare
+        | ProviderType::Backblaze
+        | ProviderType::Cloudinary
+        | ProviderType::Dosya
+        | ProviderType::Peer => OpenedFolder::Start,
+        ProviderType::S3 => OpenedFolder::StartAndTop,
+        ProviderType::WebDav => OpenedFolder::Root,
+        // Connected with no start folder, or never the target of a GUI sync.
+        ProviderType::GoogleDrive
+        | ProviderType::GooglePhotos
+        | ProviderType::Dropbox
+        | ProviderType::OneDrive
+        | ProviderType::Box
+        | ProviderType::PCloud
+        | ProviderType::FourShared
+        | ProviderType::ZohoWorkdrive
+        | ProviderType::AeroCloud
+        | ProviderType::AeroVaultMount
+        | ProviderType::Mtp
+        | ProviderType::Local => OpenedFolder::Root,
+    }
 }
 
 /// The target of a run, for the histories it may read and the one it writes.
@@ -31,6 +78,19 @@ pub(crate) fn opened_folder(_provider: ProviderType) -> OpenedFolder {
 pub struct SyncTarget {
     /// The identity with the folder the connection opened.
     connection: String,
+    /// `None` when that folder is part of the target.
+    any_folder: Option<AnyFolder>,
+}
+
+/// A target whose absolute paths do not depend on the folder opened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AnyFolder {
+    /// What identifies it, with no folder as `root`.
+    value: Value,
+    /// The profile's start folder, in each form 4.3.1 can have recorded.
+    starts: Vec<String>,
+    /// `/` is the folder that was opened.
+    top_is_opened: bool,
 }
 
 /// An identity that holds no opened folder, such as the one of two local folders.
@@ -38,6 +98,7 @@ impl From<&str> for SyncTarget {
     fn from(identity: &str) -> Self {
         Self {
             connection: identity.to_owned(),
+            any_folder: None,
         }
     }
 }
@@ -47,12 +108,36 @@ impl SyncTarget {
     /// folder it opened as `root`; `starts` are the forms of the profile's
     /// start folder, which its tab may not have opened.
     pub(crate) fn of_connection(
-        value: Value,
-        _provider: ProviderType,
-        _starts: Vec<String>,
+        mut value: Value,
+        provider: ProviderType,
+        starts: Vec<String>,
     ) -> Self {
+        let connection = target_id(value.clone());
+        let top_is_opened = match opened_folder(provider) {
+            OpenedFolder::Start => false,
+            OpenedFolder::StartAndTop => true,
+            OpenedFolder::Root => return connection.as_str().into(),
+        };
+        let Some(root) = value.get_mut("root") else {
+            return connection.as_str().into();
+        };
+        *root = Value::Null;
+        // An encrypted folder that no absolute path names is in the one opened.
+        let overlay = &value["overlay"];
+        let overlay_moves = !overlay.is_null()
+            && !overlay["scope"]
+                .as_str()
+                .is_some_and(|scope| names_one_folder(scope, top_is_opened));
+        if overlay_moves {
+            return connection.as_str().into();
+        }
         Self {
-            connection: target_id(value),
+            connection,
+            any_folder: Some(AnyFolder {
+                value,
+                starts,
+                top_is_opened,
+            }),
         }
     }
 
@@ -62,16 +147,54 @@ impl SyncTarget {
         &self.connection
     }
 
-    /// The identity a history of the pair with the remote folder `remote` records.
-    pub(crate) fn identity_for(&self, _remote: &str) -> String {
-        self.connection.clone()
+    /// The identity a history of the pair with the remote folder `remote`
+    /// records. Where the folder opened does not matter it holds none, as that
+    /// of a profile with no start folder always did.
+    pub(crate) fn identity_for(&self, remote: &str) -> String {
+        match self.any_folder_for(remote) {
+            Some(any) => target_id(any.value.clone()),
+            None => self.connection.clone(),
+        }
     }
 
     /// Whether the history of that pair, recorded with the identity `recorded`,
-    /// is of this target.
-    pub(crate) fn owns(&self, recorded: &str, _remote: &str) -> bool {
-        recorded == self.connection
+    /// is of this target: recorded as the next save will, or as 4.3.1 did from
+    /// a folder this profile's tab can have stood in. A tab stands in `remote`
+    /// or above it when it syncs, so those are tried too, each on its own.
+    pub(crate) fn owns(&self, recorded: &str, remote: &str) -> bool {
+        if recorded == self.connection {
+            return true;
+        }
+        let Some(any) = self.any_folder_for(remote) else {
+            return false;
+        };
+        let made_in = |folder: Value| {
+            let mut value = any.value.clone();
+            value["root"] = folder;
+            target_id(value) == recorded
+        };
+        // The first of them is the empty folder, which was recorded too.
+        let parents = remote.match_indices('/').map(|(at, _)| &remote[..at]);
+        made_in(Value::Null)
+            || any
+                .starts
+                .iter()
+                .map(String::as_str)
+                .chain(["/", remote])
+                .chain(parents)
+                .any(|folder| made_in(folder.into()))
     }
+
+    fn any_folder_for(&self, remote: &str) -> Option<&AnyFolder> {
+        self.any_folder
+            .as_ref()
+            .filter(|any| names_one_folder(remote, any.top_is_opened))
+    }
+}
+
+/// Whether `path` names the same folder whatever folder was opened.
+fn names_one_folder(path: &str, top_is_opened: bool) -> bool {
+    path.starts_with('/') && !(top_is_opened && path.trim_matches('/').is_empty())
 }
 
 fn target_id(value: Value) -> String {
