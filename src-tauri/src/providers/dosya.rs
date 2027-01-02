@@ -4527,6 +4527,23 @@ mod tests {
     use axum::Json;
     use std::sync::Mutex;
 
+    /// What each path names in a tab opened in a folder, which is what a sync
+    /// history of this provider relies on.
+    #[test]
+    fn an_absolute_path_is_read_from_the_same_place_in_every_opened_folder() {
+        let mut provider = DosyaProvider::new(DosyaConfig {
+            api_key: SecretString::from("dos_test".to_string()),
+            workspace_id: None,
+            initial_path: None,
+        });
+        provider.current_path = "/opened".to_string();
+        crate::providers::path_resolution_guard::assert_opened_folder(
+            crate::providers::ProviderType::Dosya,
+            "/opened",
+            |path| provider.resolve_path(path),
+        );
+    }
+
     // ─── The double: an in-memory Dosya on 127.0.0.1:0, and a second origin
     // standing for the presigned storage. ───
 

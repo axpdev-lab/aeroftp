@@ -7059,6 +7059,33 @@ pub(crate) fn reply_names_not_empty(reply: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// What each path names in a tab opened in a folder, which is what a sync
+    /// history of this provider relies on.
+    #[test]
+    fn an_absolute_path_is_read_from_the_same_place_in_every_opened_folder() {
+        let mut provider = FtpProvider::new(FtpConfig {
+            host: "example.invalid".to_string(),
+            port: 21,
+            username: "u".to_string(),
+            password: secrecy::SecretString::from("p".to_string()),
+            tls_mode: FtpTlsMode::None,
+            verify_cert: true,
+            initial_path: None,
+            trust_pasv_address: false,
+        });
+        provider.current_path = "/opened".to_string();
+        crate::providers::path_resolution_guard::assert_opened_folder(
+            crate::providers::ProviderType::Ftp,
+            "/opened",
+            |path| provider.absolute_remote_path(path),
+        );
+        crate::providers::path_resolution_guard::assert_opened_folder(
+            crate::providers::ProviderType::Ftps,
+            "/opened",
+            |path| provider.absolute_remote_path(path),
+        );
+    }
+
     /// T8: an FTP refusal crosses the provider boundary as its status,
     /// typed, never as the server's text. A 425 whose text holds `HTTP 403`
     /// (an upload's data connection) stays a 425 at the IPC boundary:

@@ -2372,6 +2372,23 @@ pub async fn koofr_empty_trash(
 mod tests {
     use super::*;
 
+    /// What each path names in a tab opened in a folder, which is what a sync
+    /// history of this provider relies on.
+    #[test]
+    fn an_absolute_path_is_read_from_the_same_place_in_every_opened_folder() {
+        let mut provider = KoofrProvider::new(KoofrConfig {
+            email: "u".to_string(),
+            password: secrecy::SecretString::from("p".to_string()),
+            initial_path: None,
+        });
+        provider.current_path = "/opened".to_string();
+        crate::providers::path_resolution_guard::assert_opened_folder(
+            crate::providers::ProviderType::Koofr,
+            "/opened",
+            |path| provider.resolve_path(path),
+        );
+    }
+
     fn identity_test_provider() -> KoofrProvider {
         KoofrProvider::new(KoofrConfig {
             email: "shared@example.test".to_string(),

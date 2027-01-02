@@ -219,7 +219,7 @@ pub(crate) fn current_endpoint_fingerprint(
 }
 
 /// Hash canonical structured identity without persisting credentials or depending on map order.
-fn identity_digest(value: serde_json::Value) -> String {
+pub(crate) fn identity_digest(value: serde_json::Value) -> String {
     use sha2::Digest;
     fn canonical(value: serde_json::Value) -> serde_json::Value {
         match value {
@@ -301,13 +301,16 @@ fn webdav_endpoint_binding(config: &ProviderConfig) -> Option<String> {
 /// nothing that tells one sign-in from another, and `None` is returned: the
 /// caller gives such a connection an identity of its own, never reused. Never
 /// secret: no password or token is part of it.
-pub(crate) fn gui_target_identity(
+///
+/// The folder the connection opened is part of it only where it decides what a
+/// path names ([`SyncTarget`](crate::sync::SyncTarget)).
+pub(crate) fn gui_sync_target(
     config: Option<&ProviderConfig>,
     provider_type: ProviderType,
     account: Option<&str>,
     oauth_client: Option<&str>,
     overlay: &serde_json::Value,
-) -> Option<String> {
+) -> Option<crate::sync::SyncTarget> {
     let account = account.filter(|value| !value.trim().is_empty());
     let oauth_client = oauth_client.filter(|value| !value.trim().is_empty());
     let value = match config {
@@ -335,7 +338,36 @@ pub(crate) fn gui_target_identity(
             "account": account?, "client": oauth_client, "overlay": overlay,
         }),
     };
-    Some(format!("target-v1:{}", identity_digest(value)))
+    let starts = config.map(profile_start_forms).unwrap_or_default();
+    Some(crate::sync::SyncTarget::of_connection(
+        value,
+        config.map_or(provider_type, |config| config.provider_type),
+        starts,
+    ))
+}
+
+/// The start folder of the profile a GUI connection was made from, as saved
+/// and as a connect opens it, with its `{username}` filled.
+fn profile_start_forms(config: &ProviderConfig) -> Vec<String> {
+    let Some(start) = config.extra.get("profile_start") else {
+        return Vec::new();
+    };
+    let username = config.username.as_deref().unwrap_or("");
+    let filled = crate::connection_manifest::expand_username_in_path(start, username).ok();
+    std::iter::once(start.clone()).chain(filled).collect()
+}
+
+/// [`gui_sync_target`] as the identity of the connection itself.
+#[cfg(test)]
+pub(crate) fn gui_target_identity(
+    config: Option<&ProviderConfig>,
+    provider_type: ProviderType,
+    account: Option<&str>,
+    oauth_client: Option<&str>,
+    overlay: &serde_json::Value,
+) -> Option<String> {
+    gui_sync_target(config, provider_type, account, oauth_client, overlay)
+        .map(|target| target.connection().to_string())
 }
 
 /// The target of a legacy FTP connection (`connect_ftp`), which has no
@@ -2810,6 +2842,188 @@ mod tests {
         );
         assert_ne!(identity(&moved), identity(&pre_pr_moved));
         CredentialStore::clear_cache();
+    }
+
+    /// A history recorded by 4.3.1 from a profile opened in its start folder is
+    /// the one of its tab reopened elsewhere, the `{username}` filled as the
+    /// connect fills it; no other login's.
+    #[test]
+    fn a_tab_reopened_elsewhere_knows_the_start_folder_of_its_profile() {
+        let target = |folder: &str, username: &str| {
+            let config = ProviderConfig {
+                name: "server".into(),
+                provider_type: ProviderType::Sftp,
+                host: "files.example".into(),
+                port: None,
+                username: Some(username.into()),
+                password: None,
+                initial_path: Some(folder.into()),
+                extra: HashMap::from([("profile_start".into(), "/home/{username}".into())]),
+            };
+            let none = serde_json::Value::Null;
+            gui_sync_target(Some(&config), config.provider_type, None, None, &none).unwrap()
+        };
+        let reopened = target("/tab", "alice");
+        assert!(reopened.owns(target("/home/alice", "alice").connection(), "/data"));
+        assert!(!reopened.owns(target("/home/bob", "alice").connection(), "/data"));
+        assert!(!reopened.owns(target("/home/bob", "bob").connection(), "/data"));
+    }
+
+    /// The folder opened can leave the identity of a history only where
+    /// something else says whose files they are: otherwise two accounts used in
+    /// one profile share a history, and a compare plans deletions from it.
+    #[test]
+    fn a_type_read_from_any_folder_names_its_account() {
+        // Every type, from the message of a name that is none of them.
+        let all = serde_json::from_str::<ProviderType>("\"none\"")
+            .unwrap_err()
+            .to_string();
+        let all: Vec<ProviderType> = all
+            .split('`')
+            .skip(3)
+            .step_by(2)
+            .map(|name| serde_json::from_value(name.into()).unwrap())
+            .collect();
+        assert!(all.contains(&ProviderType::Ftp) && all.contains(&ProviderType::Local));
+        // The types whose connection reports the account; the others name it in
+        // the settings the identity reads.
+        let reporting = [
+            (ProviderType::Proton, include_str!("providers/proton.rs")),
+            (
+                ProviderType::Proton,
+                include_str!("providers/proton_native/provider.rs"),
+            ),
+            (
+                ProviderType::Internxt,
+                include_str!("providers/internxt.rs"),
+            ),
+            (
+                ProviderType::Jottacloud,
+                include_str!("providers/jottacloud.rs"),
+            ),
+            (ProviderType::FileLu, include_str!("providers/filelu.rs")),
+            (ProviderType::Koofr, include_str!("providers/koofr.rs")),
+            (
+                ProviderType::OpenDrive,
+                include_str!("providers/opendrive.rs"),
+            ),
+            (
+                ProviderType::YandexDisk,
+                include_str!("providers/yandex_disk.rs"),
+            ),
+            (
+                ProviderType::GitHub,
+                include_str!("providers/github/mod.rs"),
+            ),
+            (
+                ProviderType::GitLab,
+                include_str!("providers/gitlab/mod.rs"),
+            ),
+            (ProviderType::Swift, include_str!("providers/swift.rs")),
+            (ProviderType::Immich, include_str!("providers/immich.rs")),
+            (ProviderType::Twake, include_str!("providers/twake.rs")),
+            (
+                ProviderType::ImageKit,
+                include_str!("providers/imagekit.rs"),
+            ),
+            (
+                ProviderType::Cloudinary,
+                include_str!("providers/cloudinary.rs"),
+            ),
+            (ProviderType::Dosya, include_str!("providers/dosya.rs")),
+            (
+                ProviderType::DrimeCloud,
+                include_str!("providers/drime_cloud.rs"),
+            ),
+        ];
+        let one_history = |provider_type, named: bool, account: Option<&str>| {
+            let target = |folder: &str| {
+                let mut extra = HashMap::new();
+                if named {
+                    extra.insert("public_key".to_string(), "key".to_string());
+                    extra.insert("drive_id".to_string(), "7".to_string());
+                }
+                if named && provider_type == ProviderType::Peer {
+                    extra.insert("peer_namespace".to_string(), "drive".to_string());
+                }
+                let config = ProviderConfig {
+                    name: "server".into(),
+                    provider_type,
+                    host: "files.example".into(),
+                    port: None,
+                    username: named.then(|| "alice".into()),
+                    password: None,
+                    initial_path: Some(folder.into()),
+                    extra,
+                };
+                let none = serde_json::Value::Null;
+                gui_sync_target(Some(&config), provider_type, account, None, &none).unwrap()
+            };
+            target("/one").identity_for("/docs") == target("/two").identity_for("/docs")
+        };
+        for provider in all {
+            assert!(!one_history(provider, false, None), "{provider}");
+            if crate::sync::opened_folder(provider) == crate::sync::OpenedFolder::Root {
+                assert!(!one_history(provider, true, Some("acct")), "{provider}");
+                continue;
+            }
+            assert!(one_history(provider, true, Some("acct")), "{provider}");
+            let sources: Vec<&str> = reporting
+                .iter()
+                .filter(|(kind, _)| *kind == provider)
+                .map(|(_, source)| *source)
+                .collect();
+            let reports = !sources.is_empty()
+                && sources.iter().all(|source| {
+                    source.contains("fn sync_namespace_identity(&self)")
+                        || source.contains("fn account_email(&self)")
+                });
+            assert!(
+                one_history(provider, true, None) || reports,
+                "{provider}: nothing names its account, so its `OpenedFolder` is `Root`"
+            );
+        }
+    }
+
+    /// Another bucket, endpoint or region is never the same target, whatever
+    /// folder either connection opened.
+    #[test]
+    fn an_s3_history_never_serves_another_bucket_endpoint_or_region() {
+        let target = |folder: Option<&str>, changed: Option<&str>| {
+            let mut extra = HashMap::from([
+                ("bucket".to_string(), "b".to_string()),
+                ("endpoint".to_string(), "https://s3.example".to_string()),
+                ("region".to_string(), "r1".to_string()),
+            ]);
+            if let Some(option) = changed {
+                extra.insert(option.to_string(), "other".to_string());
+            }
+            let config = ProviderConfig {
+                name: "s3".into(),
+                provider_type: ProviderType::S3,
+                host: "s3.example".into(),
+                port: None,
+                username: Some("key".into()),
+                password: None,
+                initial_path: folder.map(str::to_string),
+                extra,
+            };
+            let none = serde_json::Value::Null;
+            gui_sync_target(Some(&config), ProviderType::S3, None, None, &none).unwrap()
+        };
+        let here = target(None, None);
+        assert!(here.owns(target(Some("/docs"), None).connection(), "/docs"));
+        for option in ["bucket", "endpoint", "region"] {
+            for folder in [None, Some("/"), Some("/docs")] {
+                let other = target(folder, Some(option));
+                assert_ne!(other.identity_for("/docs"), here.identity_for("/docs"));
+                assert!(
+                    !here.owns(&other.identity_for("/docs"), "/docs"),
+                    "{option}"
+                );
+                assert!(!here.owns(other.connection(), "/docs"), "{option}");
+            }
+        }
     }
 
     /// The target a GUI sync index records changes with every selector of the

@@ -2935,6 +2935,23 @@ impl StorageProvider for GitHubProvider {
 
 #[cfg(test)]
 mod tests {
+    /// What each path names in a tab opened in a folder, which is what a sync
+    /// history of this provider relies on.
+    #[test]
+    fn an_absolute_path_is_read_from_the_same_place_in_every_opened_folder() {
+        let mut provider = GitHubProvider::new(
+            GitHubConfig::from_provider_config(&provider_config("o/r", Some("main"), None))
+                .unwrap(),
+        )
+        .unwrap();
+        provider.current_path = "opened".to_string();
+        crate::providers::path_resolution_guard::assert_opened_folder(
+            crate::providers::ProviderType::GitHub,
+            "opened",
+            |path| provider.resolve_path(path),
+        );
+    }
+
     /// A1, point 1, as one group: what `connect` decides for a protected
     /// branch, from the API's comparison of this account's working branch
     /// with it; and the fallback's handling of a working branch left behind.

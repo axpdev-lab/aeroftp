@@ -3529,6 +3529,22 @@ fn mime_from_ext(ext: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    /// What each path names in a tab opened in a folder, which is what a sync
+    /// history of this provider relies on.
+    #[test]
+    fn an_absolute_path_is_read_from_the_same_place_in_every_opened_folder() {
+        let mut provider = FileLuProvider::new(FileLuConfig {
+            api_key: secrecy::SecretString::from("p".to_string()),
+            initial_path: None,
+        });
+        provider.current_path = "/opened".to_string();
+        crate::providers::path_resolution_guard::assert_opened_folder(
+            crate::providers::ProviderType::FileLu,
+            "/opened",
+            |path| provider.resolve_path(path),
+        );
+    }
+
     /// FileLu lists only past versions; the versions dialog reads row 0 as
     /// the current one, so the file comes first, then newest first.
     #[test]

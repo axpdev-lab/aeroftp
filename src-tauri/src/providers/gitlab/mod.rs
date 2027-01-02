@@ -1270,6 +1270,27 @@ impl StorageProvider for GitLabProvider {
 mod tests {
     use super::*;
 
+    /// What each path names in a tab opened in a folder, which is what a sync
+    /// history of this provider relies on.
+    #[test]
+    fn an_absolute_path_is_read_from_the_same_place_in_every_opened_folder() {
+        let mut provider = GitLabProvider::new(GitLabConfig {
+            token: "t".to_string(),
+            api_base: "https://gitlab.com/api/v4".to_string(),
+            project_path: "group/project".to_string(),
+            branch: "main".to_string(),
+            initial_path: None,
+            accept_invalid_certs: false,
+        })
+        .unwrap();
+        provider.current_path = "opened".to_string();
+        crate::providers::path_resolution_guard::assert_opened_folder(
+            crate::providers::ProviderType::GitLab,
+            "opened",
+            |path| provider.resolve_path(path),
+        );
+    }
+
     /// The branch the listing reads is part of the sync namespace: a profile
     /// switched to another branch, or a project whose default branch moved,
     /// is another tree of the same project and account. No identity before

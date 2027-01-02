@@ -2787,6 +2787,25 @@ impl StorageProvider for OpenDriveProvider {
 mod tests {
     use super::*;
 
+    /// What each path names in a tab opened in a folder, which is what a sync
+    /// history of this provider relies on.
+    #[test]
+    fn an_absolute_path_is_read_from_the_same_place_in_every_opened_folder() {
+        let mut provider = OpenDriveProvider::new(OpenDriveConfig {
+            host: "https://dev.opendrive.com".into(),
+            username: "u".into(),
+            password: secrecy::SecretString::from("p".to_string()),
+            initial_path: None,
+            default_privacy: None,
+        });
+        provider.current_path = "/opened".to_string();
+        crate::providers::path_resolution_guard::assert_opened_folder(
+            crate::providers::ProviderType::OpenDrive,
+            "/opened",
+            |path| provider.resolve_path(path).unwrap(),
+        );
+    }
+
     #[tokio::test]
     async fn opendrive_identity_uses_numeric_user_id_not_username() {
         let mut provider = OpenDriveProvider::new(OpenDriveConfig {
