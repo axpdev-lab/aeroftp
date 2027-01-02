@@ -55,7 +55,7 @@ const ID_WAIT: Duration = Duration::from_secs(5);
 
 /// What a download may replace: the file at its destination, or none.
 #[derive(Debug)]
-pub(super) enum Destination {
+pub(crate) enum Destination {
     Absent,
     Held(Box<LocalFileState>),
 }
@@ -63,7 +63,7 @@ pub(super) enum Destination {
 impl Destination {
     /// A name this disk does not accept holds nothing: the download fails on
     /// it and says why.
-    pub(super) fn read(path: &Path) -> std::io::Result<Self> {
+    pub(crate) fn read(path: &Path) -> std::io::Result<Self> {
         match std::fs::symlink_metadata(path) {
             Ok(meta) => Ok(Self::Held(Box::new(LocalFileState::of(path, &meta)))),
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidFilename) => {
@@ -74,7 +74,7 @@ impl Destination {
     }
 
     /// Whether `path` still holds this. One that cannot be looked at does not.
-    pub(super) fn is_still_at(&self, path: &Path) -> bool {
+    pub(crate) fn is_still_at(&self, path: &Path) -> bool {
         Self::read(path).is_ok_and(|now| self.is_kept_by(&now))
     }
 
@@ -557,7 +557,7 @@ fn remove_leftovers(dir: &Path, old_parts: bool) {
 /// Where there was no file the move itself refuses to replace one. Where there
 /// was one, no system call replaces a file only if it is unchanged: the check
 /// is the last step before the move, and an instant stays between the two.
-pub(super) fn publish(
+pub(crate) fn publish(
     staged: &Path,
     destination: &Path,
     before: &Destination,

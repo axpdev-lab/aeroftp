@@ -55,7 +55,8 @@ fn record_of_part(temp: &Path) -> Option<PathBuf> {
 /// scans and watchers must never take it for content. Destination filename
 /// probes use the same protection for their owned private folder, and so
 /// does a move across devices for the copy it prepares and the source
-/// entries it takes before removing them.
+/// entries it takes before removing them, and a file version while it is
+/// saved or restored (`sync_versioning`).
 pub fn is_download_staging_dir_name(name: &str) -> bool {
     name.starts_with(".aeroftp-proton-bulk-")
         || name.starts_with(".aeroftp-mega-bulk-")
@@ -63,6 +64,7 @@ pub fn is_download_staging_dir_name(name: &str) -> bool {
         || name.starts_with(".aeroftp-name-probe-")
         || name.starts_with(".aeroftp-fallback-dl-")
         || name.starts_with(".aeroftp-move-")
+        || name.starts_with(".aeroftp-version-")
 }
 
 /// [`is_download_staging_dir_name`] for an entry name as a directory listing
@@ -3597,6 +3599,7 @@ mod tests {
             ".aeroftp-mega-bulk-Ab12",
             ".aeroftp-proton-dl-Ab12",
             ".aeroftp-name-probe-Ab12",
+            ".aeroftp-version-Ab12",
         ] {
             assert!(is_download_staging_name(OsStr::new(name)), "{name}");
         }
