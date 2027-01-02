@@ -950,6 +950,9 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
         );
     }
 
+    // Opened from the settings as well as from the dashboard.
+    const versionsWindow = showVersionBrowser && <VersionBrowser onClose={() => setShowVersionBrowser(false)} />;
+
     // Show settings panel
     if (showSettings) {
         const syncSecs = config?.sync_interval_secs || 300;
@@ -1277,14 +1280,15 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
                         </button>
                     </div>
                 </div>
+                {versionsWindow}
             </div>
         );
     }
 
     // Show dashboard
     return (
-        <div className="fixed inset-0 bg-black/60 z-[9999] flex items-center justify-center backdrop-blur-sm" onClick={onClose} role="dialog" aria-modal="true" aria-label={t('cloud.dialogDashboardLabel')}>
-            <div className="bg-white dark:bg-gray-800 rounded-lg shadow-2xl p-6 max-w-2xl w-full mx-4 max-h-[90vh] overflow-hidden" onClick={e => e.stopPropagation()}>
+        <div className="fixed inset-0 bg-black/60 z-[9999] flex items-center justify-center backdrop-blur-sm" onClick={e => { if (e.target === e.currentTarget) onClose(); }} role="dialog" aria-modal="true" aria-label={t('cloud.dialogDashboardLabel')}>
+            <div className="bg-white dark:bg-gray-800 rounded-lg shadow-2xl p-6 max-w-2xl w-full mx-4 max-h-[90vh] overflow-y-auto" onClick={e => e.stopPropagation()}>
                 <div className="flex items-center justify-between mb-4">
                     <h2 className="text-xl font-semibold flex items-center gap-2"><Cloud className="text-cyan-500" /> {t('cloud.title')}</h2>
                     <button onClick={onClose} className="p-2 hover:bg-gray-100 dark:hover:bg-gray-700 rounded-lg" title={t('common.close')}><X size={20} /></button>
@@ -1327,9 +1331,7 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
                     settingsDisabled={pendingLifecycle > 0}
                 />
             </div>
-            {showVersionBrowser && (
-                <VersionBrowser onClose={() => setShowVersionBrowser(false)} />
-            )}
+            {versionsWindow}
             <CloudPairsEditor
                 isOpen={showCloudPairs}
                 onClose={() => { setShowCloudPairs(false); void loadConfig(); }}

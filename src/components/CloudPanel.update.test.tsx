@@ -450,6 +450,32 @@ describe('AeroCloud Update settings and cycle reporting', () => {
         await React.act(async () => { await Promise.resolve(); });
     });
 
+    it.each(['dashboard', 'settings'])('opens the versions window from the %s, and a click in it closes nothing', async view => {
+        const onClose = vi.fn();
+        await mount([], onClose);
+        const others = mocks.invoke.getMockImplementation()!;
+        mocks.invoke.mockImplementation(async (command: string) => command === 'get_versions_cleanup'
+            ? [{ scope: 'one', folder: '/local', rule: { type: 'trash_can', max_age_days: 30 }, automatic: false, not_now: false, waiting: { count: 1, bytes: 3, as_of: '' } }]
+            : command === 'cleanup_versions' ? { deleted_count: 1, freed_bytes: 3, failed_count: 0, error: null } : others(command));
+        for (const isOpen of [false, true]) await React.act(async () => root!.render(<CloudPanel isOpen={isOpen} onClose={onClose} />));
+        const press = async (find: (button: HTMLButtonElement) => boolean) => React.act(async () => { [...host.querySelectorAll('button')].find(find)!.click(); });
+        const open = () => host.textContent!.includes('cloud.versionHistory');
+        if (view === 'settings') await press(button => button.title === 'common.settings');
+        await press(button => button.textContent!.includes('cloud.browseVersions'));
+        expect(open()).toBe(true);
+
+        await press(button => button.textContent!.includes('cloud.cleanupVersions'));
+        expect(host.textContent).toContain('cloud.cleanupDone');
+        expect(onClose).not.toHaveBeenCalled();
+
+        await React.act(async () => { host.querySelector<HTMLElement>('.absolute.inset-0')!.click(); });
+        expect(open()).toBe(false);
+        expect(onClose).not.toHaveBeenCalled();
+
+        await React.act(async () => { host.querySelector<HTMLElement>('[role="dialog"]')!.click(); });
+        expect(onClose).toHaveBeenCalledTimes(1);
+    });
+
     it('keeps an open settings draft when the post-sync refresh cannot read the configuration', async () => {
         let resolveSync!: (v: unknown) => void;
         const syncPromise = new Promise(res => { resolveSync = res; });
