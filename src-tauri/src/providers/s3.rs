@@ -14422,7 +14422,7 @@ fn dotted_bucket_message(bucket: &str, path_style_supported: bool) -> String {
         format!(
             "The bucket name '{bucket}' contains dots, and with virtual-host addressing \
              the server's certificate does not cover a host name with extra dots. Turn \
-             on Path-Style Access for this profile, or use a bucket name without dots."
+             on path-style URLs for this profile, or use a bucket name without dots."
         )
     } else {
         format!(
@@ -14440,7 +14440,7 @@ fn tigris_dotted_bucket_message(bucket: &str) -> String {
     format!(
         "Tigris cannot serve the bucket name '{bucket}' with virtual-host addressing: the \
          certificate of *.t3.storage.dev does not cover a name that contains dots. Use a \
-         bucket name without dots, or turn on Path-Style Access for this profile."
+         bucket name without dots, or turn on path-style URLs for this profile."
     )
 }
 
@@ -29498,7 +29498,7 @@ mod tests {
         }
         let message = tigris_dotted_bucket_message("my.photos");
         assert!(message.contains("'my.photos'"), "{message}");
-        assert!(message.contains("Path-Style"), "{message}");
+        assert!(message.contains("path-style URLs"), "{message}");
         assert!(!message.contains("2025"), "{message}");
         assert!(!message.contains('\u{2014}'), "{message}");
     }
@@ -29573,11 +29573,11 @@ mod tests {
 
         let aws = dotted_bucket_message("my.bucket", true);
         assert!(
-            aws.contains("'my.bucket'") && aws.contains("Path-Style Access"),
+            aws.contains("'my.bucket'") && aws.contains("path-style URLs"),
             "{aws}"
         );
         let oss = dotted_bucket_message("my.bucket", false);
-        assert!(!oss.contains("Path-Style"), "{oss}");
+        assert!(!oss.contains("path-style URLs"), "{oss}");
         assert!(oss.contains("without dots"), "{oss}");
 
         // A refused connection is not a name failure on any service.
@@ -29625,7 +29625,7 @@ mod tests {
         ] {
             let m = message(&provider(endpoint, "my.bucket", false), name).expect(endpoint);
             assert!(
-                m.contains("'my.bucket'") && m.contains("Path-Style Access"),
+                m.contains("'my.bucket'") && m.contains("path-style URLs"),
                 "{m}"
             );
             assert!(
@@ -29646,7 +29646,7 @@ mod tests {
             name,
         )
         .expect("oss");
-        assert!(!oss.contains("Path-Style"), "{oss}");
+        assert!(!oss.contains("path-style URLs"), "{oss}");
         // Tigris keeps its own message, and its broad match (C6).
         let tigris = message(
             &provider("https://t3.storage.dev", "my.bucket", false),

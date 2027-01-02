@@ -2488,7 +2488,7 @@ export const PROVIDERS: ProviderConfig[] = [
             {
                 ...COMMON_FIELDS.username,
                 placeholder: 'username',
-                helpText: 'Your Murena user name, the part before @murena.io',
+                helpText: 'Your Murena user name, the part of your address before the @',
             },
             {
                 ...COMMON_FIELDS.password,

@@ -900,5 +900,30 @@
     "input": "cannot open task-list-of-the-whole-project.md",
     "expected": "cannot open task-list-of-the-whole-project.md",
     "group": "api-key"
+  },
+  {
+    "name": "azure connection string",
+    "input": "bad string DefaultEndpointsProtocol=https;AccountName=lab;AccountKey=bGFiLWtleS1ub3QtcmVhbA==;EndpointSuffix=core.windows.net",
+    "expected": "bad string DefaultEndpointsProtocol=https;AccountName=lab;AccountKey=***REDACTED***;EndpointSuffix=core.windows.net"
+  },
+  {
+    "name": "azure connection string with a SAS",
+    "input": "BlobEndpoint=https://lab.blob.core.windows.net;SharedAccessSignature=sig=abc%2Fdef%3D&sv=2024-11-04&sp=rl;x=1",
+    "expected": "BlobEndpoint=https://lab.blob.core.windows.net;SharedAccessSignature=***REDACTED***;x=1"
+  },
+  {
+    "name": "azure service key",
+    "input": "SharedAccessKeyName=root;SharedAccessKey=bGFiLWtleS1ub3QtcmVhbA==",
+    "expected": "SharedAccessKeyName=root;SharedAccessKey=***REDACTED***"
+  },
+  {
+    "name": "azure account key in JSON",
+    "input": "{\"account_key\": \"bGFiLWtleS1ub3QtcmVhbA==\", \"n\": 1}",
+    "expected": "{\"account_key\": \"***REDACTED***\", \"n\": 1}"
+  },
+  {
+    "name": "azure account key in camel case JSON",
+    "input": "{\"accountKey\": \"bGFiLWtleS1ub3QtcmVhbA==\", \"n\": 1}",
+    "expected": "{\"accountKey\": \"***REDACTED***\", \"n\": 1}"
   }
 ]
