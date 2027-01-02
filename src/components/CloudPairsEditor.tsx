@@ -4,7 +4,7 @@
 /**
  * CloudPairsEditor: CRUD dialog for AeroCloud sync pairs (cloud_pairs.json store).
  * Adapted from MultiPathEditor pattern but for full per-pair AeroCloud fields.
- * Separate from AeroSync's MultiPathEditor / PathPair (do not touch AeroSync code).
+ * Separate from AeroSync, which keeps its own saved pairs in multi_path.json.
  */
 
 import React, { useState, useEffect, useRef } from 'react';

@@ -4,7 +4,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { KeyRound, Copy, Check } from 'lucide-react';
-import { copyText } from '../utils/clipboard';
+import { copySecret } from '../utils/clipboard';
 
 interface TotpLivePreviewProps {
   /** Raw base32 secret as typed in the "TOTP Secret (saved)" field. */
@@ -39,13 +39,14 @@ export const TotpLivePreview: React.FC<TotpLivePreviewProps> = ({ secret, t, inl
   const reqIdRef = useRef(0);
   const copyTimerRef = useRef<number | null>(null);
 
-  // Copy the derived code to the clipboard. The native right-click menu and
-  // Ctrl+C only work on an active selection, so a click-to-copy button is the
-  // reliable, fast path (issue #128). Falls back to the web clipboard API.
+  // Copy the derived code to the clipboard with the 30s secret auto-clear
+  // (the code itself is a one-time password valid for 30s). The native
+  // right-click menu and Ctrl+C only work on an active selection, so a
+  // click-to-copy button is the reliable, fast path (issue #128).
   const handleCopy = async () => {
     if (!code) return;
     try {
-      await copyText(code);
+      await copySecret(code);
     } catch {
       return;
     }

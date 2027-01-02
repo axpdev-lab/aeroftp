@@ -28,6 +28,11 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ("lib.rs", 6, "parse_remote_mtime itself: the single parser"),
     ("chat_history.rs", 1, "chat timestamps, not file times"),
     (
+        "sync_versioning.rs",
+        1,
+        "the stamp AeroCloud writes in the name of a version it keeps, read back to know its age: not a date of a server",
+    ),
+    (
         "rclone_import.rs",
         3,
         "OAuth token expiry of an imported rclone remote, the export header's timestamp and a constant cut-over time of old exports: none is a file time",

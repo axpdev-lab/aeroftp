@@ -2750,6 +2750,7 @@ fn finish_exit_on_main_thread(app: &tauri::AppHandle) {
             warn!("Cloud Filter cleanup on exit: {}", e);
         }
     }
+    system_clipboard::clear_pending_secret_on_exit();
     app.exit(0);
 }
 
@@ -4416,6 +4417,43 @@ async fn copy_to_clipboard(text: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn copy_secret_to_clipboard(
+    app: tauri::AppHandle,
+    text: String,
+    clear_after_secs: Option<u64>,
+) -> Result<u64, String> {
+    system_clipboard::note_app_handle(&app);
+    tokio::task::spawn_blocking(move || {
+        system_clipboard::write_secret_with_clear(text, clear_after_secs)
+    })
+    .await
+    .unwrap_or_else(|err| Err(format!("copy_secret_to_clipboard task failed: {err}")))
+}
+
+#[tauri::command]
+async fn cancel_secret_clipboard_clear(expected_generation: Option<u64>) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        system_clipboard::cancel_pending_secret_clear(expected_generation)
+    })
+    .await
+    .unwrap_or_else(|err| Err(format!("cancel_secret_clipboard_clear task failed: {err}")))
+}
+
+#[tauri::command]
+async fn track_secret_clipboard(
+    app: tauri::AppHandle,
+    text: String,
+    clear_after_secs: Option<u64>,
+) -> Result<u64, String> {
+    system_clipboard::note_app_handle(&app);
+    tokio::task::spawn_blocking(move || {
+        system_clipboard::track_secret_clipboard(text, clear_after_secs)
+    })
+    .await
+    .unwrap_or_else(|err| Err(format!("track_secret_clipboard task failed: {err}")))
+}
+
+#[tauri::command]
 async fn resolve_hostname(hostname: String, port: u16) -> Result<String, String> {
     let addr = format!("{}:{}", hostname, port);
     let mut addrs = tokio::net::lookup_host(&addr)
@@ -4997,6 +5035,7 @@ async fn install_appimage_update(
 #[tauri::command]
 fn restart_app(app: tauri::AppHandle) {
     tauri_plugin_single_instance::destroy(&app);
+    system_clipboard::clear_pending_secret_on_exit();
     app.restart();
 }
 
@@ -26814,63 +26853,6 @@ async fn sftp_probe_delta_eligibility(
     ))
 }
 
-// ======================// Multi-Path Sync Commands (#52)
-// ======================
-#[tauri::command]
-async fn get_multi_path_config() -> Result<sync::MultiPathConfig, String> {
-    tokio::task::spawn_blocking(get_multi_path_config_blocking)
-        .await
-        .unwrap_or_else(|err| Err(format!("get_multi_path_config task failed: {err}")))
-}
-
-/// The body of `get_multi_path_config`, kept synchronous and run on the blocking pool.
-/// Strict, as `get_cloud_config_blocking`.
-fn get_multi_path_config_blocking() -> Result<sync::MultiPathConfig, String> {
-    sync::load_multi_path_config_strict()
-}
-
-#[tauri::command]
-async fn save_multi_path_config_cmd(config: sync::MultiPathConfig) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || save_multi_path_config_cmd_blocking(config))
-        .await
-        .unwrap_or_else(|err| Err(format!("save_multi_path_config_cmd task failed: {err}")))
-}
-
-/// The body of `save_multi_path_config_cmd`, kept synchronous and run on the blocking pool.
-fn save_multi_path_config_cmd_blocking(config: sync::MultiPathConfig) -> Result<(), String> {
-    sync::save_multi_path_config(&config)
-}
-
-#[tauri::command]
-async fn add_path_pair(pair: sync::PathPair) -> Result<sync::MultiPathConfig, String> {
-    tokio::task::spawn_blocking(move || add_path_pair_blocking(pair))
-        .await
-        .unwrap_or_else(|err| Err(format!("add_path_pair task failed: {err}")))
-}
-
-/// The body of `add_path_pair`, kept synchronous and run on the blocking pool.
-fn add_path_pair_blocking(pair: sync::PathPair) -> Result<sync::MultiPathConfig, String> {
-    sync::with_multi_path_config_mut(|config| {
-        config.pairs.push(pair);
-        Ok(config.clone())
-    })
-}
-
-#[tauri::command]
-async fn remove_path_pair(pair_id: String) -> Result<sync::MultiPathConfig, String> {
-    tokio::task::spawn_blocking(move || remove_path_pair_blocking(pair_id))
-        .await
-        .unwrap_or_else(|err| Err(format!("remove_path_pair task failed: {err}")))
-}
-
-/// The body of `remove_path_pair`, kept synchronous and run on the blocking pool.
-fn remove_path_pair_blocking(pair_id: String) -> Result<sync::MultiPathConfig, String> {
-    sync::with_multi_path_config_mut(|config| {
-        config.pairs.retain(|p| p.id != pair_id);
-        Ok(config.clone())
-    })
-}
-
 // ======================// Sync Template Commands (#153)
 // ======================
 #[tauri::command]
@@ -28983,32 +28965,150 @@ fn restore_file_version_blocking(
     archive_path: String,
     original_relative: String,
 ) -> Result<(), String> {
-    let config = cloud_config::load_cloud_config();
-    // Security: validate archive_path is within .aeroversions/ (prevent path traversal)
+    restore_version_in(
+        cloud_config::load_cloud_config(),
+        archive_path,
+        original_relative,
+    )
+}
+
+/// Restore `archive_path` in the sync folder of `config`, as `original_relative`.
+fn restore_version_in(
+    config: cloud_config::CloudConfig,
+    archive_path: String,
+    original_relative: String,
+) -> Result<(), String> {
+    use std::path::Component;
+    // Security: validate archive_path is within .aeroversions/ (prevent path
+    // traversal). The parts of the path count, not its text: a file name can
+    // have two dots in it.
     let versions_dir = config.local_folder.join(".aeroversions");
-    let canonical_archive = std::path::PathBuf::from(&archive_path);
-    if !canonical_archive.starts_with(&versions_dir) || archive_path.contains("..") {
+    let archive = std::path::PathBuf::from(&archive_path);
+    let climbs = archive
+        .components()
+        .any(|part| part == Component::ParentDir);
+    if climbs || !archive.starts_with(&versions_dir) {
         return Err("Invalid archive path: must be within .aeroversions/".to_string());
     }
-    // Security: validate original_relative does not escape local_folder (path traversal)
-    if original_relative.contains("..")
-        || original_relative.starts_with('/')
-        || original_relative.starts_with('\\')
-    {
-        return Err("Invalid restore target: path traversal detected".to_string());
+    // No version is a link, or behind one. `.aeroversions` itself can be.
+    let linked = archive
+        .ancestors()
+        .take_while(|path| *path != versions_dir)
+        .any(|path| path.symlink_metadata().is_ok_and(|meta| meta.is_symlink()));
+    if linked {
+        return Err("Invalid archive path: it goes through a link".to_string());
     }
-    let target = config.local_folder.join(&original_relative);
-    if !target.starts_with(&config.local_folder) {
-        return Err("Invalid restore target: would write outside sync folder".to_string());
+    // Security: validate original_relative does not escape local_folder (path traversal)
+    let mut parts = std::path::Path::new(&original_relative)
+        .components()
+        .peekable();
+    if parts.peek().is_none() || parts.any(|part| !matches!(part, Component::Normal(_))) {
+        return Err("Invalid restore target: path traversal detected".to_string());
     }
     let v = sync_versioning::SyncVersioning::new(&config.local_folder, config.versioning_strategy);
     let entry = sync_versioning::VersionEntry {
-        archive_path: canonical_archive,
+        archive_path: archive,
         original_relative,
         archived_at: String::new(),
         size: 0,
     };
     v.restore(&entry)
+}
+
+#[cfg(test)]
+mod restore_version_tests {
+    use super::*;
+
+    /// A name with two dots in it is a name; a path that leaves the folder of
+    /// the sync, or the one of its versions, is refused.
+    #[test]
+    fn only_a_path_that_leaves_the_folder_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sync");
+        let versions = root.join(".aeroversions");
+        std::fs::create_dir_all(versions.join("docs..old")).unwrap();
+        let restore = |archive: &std::path::Path, original: &str| {
+            let config = cloud_config::CloudConfig {
+                local_folder: root.clone(),
+                ..Default::default()
+            };
+            restore_version_in(config, archive.display().to_string(), original.into())
+        };
+        let mut wrong = Vec::new();
+        for (name, archive) in [
+            ("a..b.txt", "a..b~20260101-120000.txt"),
+            ("report..txt", "report.~20260101-120000.txt"),
+            ("docs..old/..a", "docs..old/.~20260101-120000.a"),
+        ] {
+            let archive = versions.join(archive);
+            std::fs::write(&archive, name).unwrap();
+            let done = restore(&archive, name);
+            let now = std::fs::read_to_string(root.join(name)).ok();
+            if done.is_err() || now.as_deref() != Some(name) {
+                wrong.push(format!("{name}: {done:?}, holds {now:?}"));
+            }
+        }
+
+        let good = versions.join("a..b~20260101-120000.txt");
+        let outside = dir.path().join("x");
+        let absolute = outside.display().to_string();
+        for original in ["../x", "docs/../../x", "..", "", absolute.as_str()] {
+            if restore(&good, original).is_ok() || outside.exists() {
+                wrong.push(format!("restored to {original:?}"));
+            }
+        }
+        let secret = dir.path().join("secret.txt");
+        std::fs::write(&secret, "secret").unwrap();
+        for archive in [versions.join("../../secret.txt"), secret] {
+            if restore(&archive, "taken.txt").is_ok() || root.join("taken.txt").exists() {
+                wrong.push(format!("restored from {}", archive.display()));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// No version is behind a link in `.aeroversions`: it is refused. The folder
+    /// itself can be a link, to keep the versions on another disk, and so can a
+    /// folder of the sync.
+    #[cfg(unix)]
+    #[test]
+    fn a_version_behind_a_link_is_refused() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sync");
+        let versions = root.join(".aeroversions");
+        for folder in ["sync", "versions/docs", "outside", "photos"] {
+            std::fs::create_dir_all(dir.path().join(folder)).unwrap();
+        }
+        symlink(dir.path().join("versions"), &versions).unwrap();
+        symlink(dir.path().join("photos"), root.join("photos")).unwrap();
+        let name = "a~20260101-120000.txt";
+        std::fs::write(dir.path().join("outside").join(name), "secret").unwrap();
+        std::fs::write(versions.join("docs").join(name), "old").unwrap();
+        symlink(dir.path().join("outside"), versions.join("link")).unwrap();
+        symlink(dir.path().join("outside").join(name), versions.join(name)).unwrap();
+        let restore = |archive: &str, original: &str| {
+            let config = cloud_config::CloudConfig {
+                local_folder: root.clone(),
+                ..Default::default()
+            };
+            let archive = versions.join(archive).display().to_string();
+            restore_version_in(config, archive, original.into())
+        };
+        let mut wrong = Vec::new();
+        for archive in [format!("link/{name}"), name.to_string()] {
+            if restore(&archive, "taken.txt").is_ok() || root.join("taken.txt").exists() {
+                wrong.push(format!("restored from {archive}"));
+            }
+            let _ = std::fs::remove_file(root.join("taken.txt"));
+        }
+        let good = restore(&format!("docs/{name}"), "photos/a.txt");
+        let now = std::fs::read_to_string(dir.path().join("photos/a.txt")).ok();
+        if good.is_err() || now.as_deref() != Some("old") {
+            wrong.push(format!("through the user's own links: {good:?}, {now:?}"));
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
 }
 
 #[tauri::command]
@@ -44517,6 +44617,9 @@ pub fn run() {
             is_autostart_launch,
             portable_info,
             copy_to_clipboard,
+            copy_secret_to_clipboard,
+            cancel_secret_clipboard_clear,
+            track_secret_clipboard,
             local_panel_watcher::local_panel_watch,
             local_panel_watcher::local_panel_watch_stop,
             resolve_hostname,
@@ -44632,10 +44735,6 @@ pub fn run() {
             get_watcher_status_cmd,
             get_transfer_optimization_hints,
             sftp_probe_delta_eligibility,
-            get_multi_path_config,
-            save_multi_path_config_cmd,
-            add_path_pair,
-            remove_path_pair,
             export_sync_template_cmd,
             import_sync_template_cmd,
             export_sync_script_cmd,
@@ -45426,6 +45525,12 @@ pub fn run() {
         .build(tauri::tauri_build_context!())
         .expect("error while building tauri application")
         .run(|_app, _event| {
+            if let tauri::RunEvent::Exit = &_event {
+                // Safety net for any exit path (window close, app.exit, restart,
+                // OS quit) that did not already run finish_exit_on_main_thread.
+                // Idempotent with the exit-time clear in finish_exit_on_main_thread.
+                system_clipboard::clear_pending_secret_on_exit();
+            }
             // macOS hands files to a running app as an open event, not argv:
             // a Finder double-click, "Open With" or a registered URL scheme
             // lands here, cold or warm.

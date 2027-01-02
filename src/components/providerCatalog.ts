@@ -34,6 +34,7 @@
 
 import { ProviderType } from '../types';
 import { CatalogCategoryId } from '../types/catalog';
+import { getProviderGuideUrl } from '../providers/docsLinks';
 
 /** Protocol / connection-method label shown as a badge. */
 export type CatalogProtocol =
@@ -602,6 +603,7 @@ const GRID_COLUMNS = 6;
 /**
  * Render the README logo grid from [`PROVIDER_GRID`] + the catalog, so the
  * tiles carry the catalog's own names and no company can appear twice.
+ * A provider that publishes a page about AeroFTP gets it linked beside its name.
  * Injected between the `PROVIDERS-GRID` anchors by `npm run gen:providers-table`.
  */
 export function buildProviderGridHtml(): string {
@@ -620,9 +622,11 @@ export function buildProviderGridHtml(): string {
         const logo = tile.iconLight || tile.iconDark
             ? `<picture><source media="(prefers-color-scheme: dark)" srcset="${dir}${tile.iconDark ?? tile.icon}">${img}</picture>`
             : img;
+        const guideUrl = getProviderGuideUrl(tile.logoId);
+        const guide = guideUrl ? ` · <a href="${guideUrl}" title="AeroFTP on the ${company.company} website">guide</a>` : '';
         return `    <td align="center"><a href="https://docs.aeroftp.app/${tile.docsPath}"${title}>`
             + `${logo}</a>`
-            + `<br><sub>${label}</sub></td>`;
+            + `<br><sub>${label}${guide}</sub></td>`;
     });
 
     const rows: string[] = [];

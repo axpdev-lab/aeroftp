@@ -574,7 +574,7 @@
     "mcp_tools_aliases": 38,
     "mcp_tools_primary": 40,
     "mcp_tools_total": 78,
-    "tauri_commands": 843
+    "tauri_commands": 842
   },
   "mcp": {
     "count": 78,
@@ -972,7 +972,7 @@
     ]
   },
   "parity": {
-    "name_matched_count": 481,
+    "name_matched_count": 482,
     "name_unmatched": [
       "app_ready",
       "set_close_to_tray",
@@ -981,6 +981,8 @@
       "cancel_prepared_quit",
       "quit_app",
       "is_autostart_launch",
+      "cancel_secret_clipboard_clear",
+      "track_secret_clipboard",
       "local_panel_watch",
       "local_panel_watch_stop",
       "resolve_hostname",
@@ -1029,10 +1031,6 @@
       "clear_all_journals_cmd",
       "get_watcher_status_cmd",
       "sftp_probe_delta_eligibility",
-      "get_multi_path_config",
-      "save_multi_path_config_cmd",
-      "add_path_pair",
-      "remove_path_pair",
       "flatten_local_descendants",
       "get_journal_signing_key",
       "verify_journal_signature",
@@ -1337,7 +1335,7 @@
       "checkpoint_endpoints",
       "checkpoint_forget_endpoint"
     ],
-    "name_unmatched_count": 362,
+    "name_unmatched_count": 360,
     "note": "Name-based structural diff, not a semantic one. `name_matched` are Tauri commands whose token set matches a CLI/MCP/agent command (a LOWER bound on real coverage, since differently-named equivalents are missed). `name_unmatched` is the remainder: an UPPER bound for manual triage, dominated by GUI, OS-integration and internal commands with no command-line meaning, plus real capabilities named differently. Neither figure is a capability-gap count; curating genuine gaps stays manual (tracker #9)."
   },
   "schema_version": 1,
@@ -1358,6 +1356,9 @@
       "is_autostart_launch",
       "portable_info",
       "copy_to_clipboard",
+      "copy_secret_to_clipboard",
+      "cancel_secret_clipboard_clear",
+      "track_secret_clipboard",
       "local_panel_watch",
       "local_panel_watch_stop",
       "resolve_hostname",
@@ -1467,10 +1468,6 @@
       "get_watcher_status_cmd",
       "get_transfer_optimization_hints",
       "sftp_probe_delta_eligibility",
-      "get_multi_path_config",
-      "save_multi_path_config_cmd",
-      "add_path_pair",
-      "remove_path_pair",
       "export_sync_template_cmd",
       "import_sync_template_cmd",
       "export_sync_script_cmd",
@@ -2187,6 +2184,6 @@
       "checkpoint_endpoints",
       "checkpoint_forget_endpoint"
     ],
-    "count": 843
+    "count": 842
   }
 }

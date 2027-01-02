@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { AlertTriangle, Check, Copy, Eye, EyeOff, Loader2, Shuffle } from 'lucide-react';
 import { useTranslation } from '../i18n';
-import { copyText } from '../utils/clipboard';
+import { copySecret } from '../utils/clipboard';
 import { Checkbox } from './ui/Checkbox';
 import {
     PASSWORD_PRESETS,
@@ -38,7 +38,6 @@ export const PasswordForgeTab: React.FC = () => {
     const [revealed, setRevealed] = useState<Record<number, boolean>>({});
     const [generating, setGenerating] = useState(false);
     const [error, setError] = useState('');
-    const clearTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
     const updateSettings = useCallback((patch: Partial<PasswordForgeSettings>) => {
         setSettings(current => ({ ...current, ...patch }));
@@ -83,18 +82,11 @@ export const PasswordForgeTab: React.FC = () => {
 
     const copyPassword = useCallback(async (password: string, index: number) => {
         try {
-            await copyText(password);
+            // Rust owns the 30s clear, so closing this tab cannot cancel it.
+            await copySecret(password);
             setCopiedIdx(index);
             setTimeout(() => setCopiedIdx(null), 2000);
-            if (clearTimerRef.current) clearTimeout(clearTimerRef.current);
-            clearTimerRef.current = setTimeout(() => {
-                copyText('').catch(() => undefined);
-            }, 30000);
         } catch { /* clipboard access is best-effort */ }
-    }, []);
-
-    useEffect(() => () => {
-        if (clearTimerRef.current) clearTimeout(clearTimerRef.current);
     }, []);
 
     const entropyColor = entropy < 40 ? 'bg-red-500' : entropy < 60 ? 'bg-orange-500' : entropy < 80 ? 'bg-yellow-500' : entropy < 100 ? 'bg-green-500' : 'bg-cyan-500';

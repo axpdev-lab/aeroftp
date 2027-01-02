@@ -701,6 +701,8 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
         setRevealedCrypt({});
         setShowAeroCryptPassword(false);
         setShowAeroCryptSalt(false);
+        setShowPassword(false);
+        setShowFilenApiKey(false);
         setAeroCryptSalt('');
         setAeroCryptPasswordForm('clear');
         setAeroCryptSaltForm('clear');
@@ -2587,6 +2589,8 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
         setRevealedCrypt({});
         setShowAeroCryptPassword(false);
         setShowAeroCryptSalt(false);
+        setShowPassword(false);
+        setShowFilenApiKey(false);
         // rclone-crypt interop options (P3.3b). Salt is never prefilled (vault).
         setAeroCryptSalt('');
         {
@@ -2767,6 +2771,9 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
     };
 
     const handleProtocolChange = (newProtocol: ProviderType, providerId?: string) => {
+        // A reveal toggle must never carry over to another protocol's fields.
+        setShowPassword(false);
+        setShowFilenApiKey(false);
         // When editing a saved connection and switching between compatible protocols (FTP/FTPS/SFTP/SCP),
         // keep edit mode and only update protocol + port.
         if (editingProfileId
@@ -3526,6 +3533,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                             since a disabled field cannot be selected. */}
                                         <input
                                             type={showAeroCryptPassword ? 'text' : 'password'}
+                                            data-clipboard-secret="true"
                                             value={overlayFieldsLocked ? (showAeroCryptPassword ? (revealedCrypt.pw ?? '') : '') : aeroCryptPassword}
                                             disabled={overlayFieldsLocked && !(showAeroCryptPassword && revealedCrypt.pw)}
                                             readOnly={overlayFieldsLocked}
@@ -3594,6 +3602,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                         <div className="relative">
                                             <input
                                                 type={showAeroCryptPassword ? 'text' : 'password'}
+                                                data-clipboard-secret="true"
                                                 value={aeroCryptConfirm}
                                                 onChange={(e) => setAeroCryptConfirm(e.target.value)}
                                                 placeholder={t('password.confirmPlaceholder')}
@@ -3782,6 +3791,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                             <div className="relative">
                                                 <input
                                                     type={showAeroCryptSalt ? 'text' : 'password'}
+                                                    data-clipboard-secret="true"
                                                     value={overlayFieldsLocked ? (showAeroCryptSalt ? (revealedCrypt.salt ?? '') : '') : aeroCryptSalt}
                                                     disabled={overlayFieldsLocked && !(showAeroCryptSalt && revealedCrypt.salt)}
                                                     readOnly={overlayFieldsLocked}
@@ -4678,6 +4688,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                                 <div className="relative">
                                                     <input
                                                         type={showPassword ? 'text' : 'password'}
+                                                        data-clipboard-secret="true"
                                                         value={connectionParams.password}
                                                         onChange={(e) => onConnectionParamsChange({
                                                             ...connectionParams,
@@ -4740,6 +4751,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                                 <div className="relative">
                                                     <input
                                                         type={showPassword ? 'text' : 'password'}
+                                                        data-clipboard-secret="true"
                                                         value={connectionParams.password}
                                                         onChange={(e) => onConnectionParamsChange({
                                                             ...connectionParams,
@@ -4818,6 +4830,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                                 <div className="relative">
                                                     <input
                                                         type={showPassword ? 'text' : 'password'}
+                                                        data-clipboard-secret="true"
                                                         value={connectionParams.password}
                                                         onChange={(e) => onConnectionParamsChange({
                                                             ...connectionParams,
@@ -4854,6 +4867,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                                 <div className="relative">
                                                     <input
                                                         type={showPassword ? 'text' : 'password'}
+                                                        data-clipboard-secret="true"
                                                         value={connectionParams.password}
                                                         onChange={(e) => onConnectionParamsChange({
                                                             ...connectionParams,
@@ -4916,6 +4930,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                                 <div className="relative">
                                                     <input
                                                         type={showPassword ? 'text' : 'password'}
+                                                        data-clipboard-secret="true"
                                                         value={connectionParams.password}
                                                         onChange={(e) => onConnectionParamsChange({
                                                             ...connectionParams,
@@ -4952,6 +4967,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                                 <div className="relative">
                                                     <input
                                                         type={showPassword ? 'text' : 'password'}
+                                                        data-clipboard-secret="true"
                                                         value={connectionParams.password}
                                                         onChange={(e) => onConnectionParamsChange({
                                                             ...connectionParams,
@@ -5009,6 +5025,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                                 <div className="relative">
                                                     <input
                                                         type={showPassword ? 'text' : 'password'}
+                                                        data-clipboard-secret="true"
                                                         value={connectionParams.password}
                                                         onChange={(e) => onConnectionParamsChange({
                                                             ...connectionParams,
@@ -5066,6 +5083,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                             <div className="relative">
                                                 <input
                                                     type={showPassword ? 'text' : 'password'}
+                                                    data-clipboard-secret="true"
                                                     value={connectionParams.password}
                                                     onChange={(e) => onConnectionParamsChange({
                                                         ...connectionParams,
@@ -5114,6 +5132,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                             <div className="relative">
                                                 <input
                                                     type={showPassword ? 'text' : 'password'}
+                                                    data-clipboard-secret="true"
                                                     value={connectionParams.password}
                                                     onChange={(e) => onConnectionParamsChange({
                                                         ...connectionParams,
@@ -5241,6 +5260,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                                     <div className="relative">
                                                         <input
                                                             type={showPassword ? 'text' : 'password'}
+                                                            data-clipboard-secret="true"
                                                             value={connectionParams.password}
                                                             onChange={(e) => onConnectionParamsChange({
                                                                 ...connectionParams,
@@ -5512,6 +5532,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                             <div className="relative">
                                                 <input
                                                     type={showPassword ? 'text' : 'password'}
+                                                    data-clipboard-secret="true"
                                                     value={connectionParams.password}
                                                     onChange={(e) => onConnectionParamsChange({
                                                         ...connectionParams,
@@ -5678,6 +5699,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                             <div className="relative">
                                                 <input
                                                     type={showPassword ? 'text' : 'password'}
+                                                    data-clipboard-secret="true"
                                                     value={connectionParams.password}
                                                     onChange={(e) => onConnectionParamsChange({ ...connectionParams, password: e.target.value })}
                                                     className="w-full px-4 py-2.5 pr-12 bg-gray-50 dark:bg-gray-700 border border-gray-300 dark:border-gray-600 rounded-lg text-sm focus:ring-2 focus:ring-blue-500 focus:border-blue-500"
@@ -5734,6 +5756,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                             <div className="relative">
                                                 <input
                                                     type={showPassword ? 'text' : 'password'}
+                                                    data-clipboard-secret="true"
                                                     value={connectionParams.password}
                                                     onChange={(e) => onConnectionParamsChange({ ...connectionParams, password: e.target.value })}
                                                     className="w-full px-4 py-2.5 pr-12 bg-gray-50 dark:bg-gray-700 border border-gray-300 dark:border-gray-600 rounded-lg text-sm focus:ring-2 focus:ring-emerald-500 focus:border-emerald-500"
@@ -5768,6 +5791,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                             <div className="relative">
                                                 <input
                                                     type={showFilenApiKey ? 'text' : 'password'}
+                                                    data-clipboard-secret="true"
                                                     value={connectionParams.options?.filen_api_key || ''}
                                                     onChange={(e) => onConnectionParamsChange({
                                                         ...connectionParams,
@@ -5824,6 +5848,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                                 <div className="relative">
                                                     <input
                                                         type={showPassword ? 'text' : 'password'}
+                                                        data-clipboard-secret="true"
                                                         value={connectionParams.password}
                                                         onChange={(e) => onConnectionParamsChange({ ...connectionParams, password: e.target.value })}
                                                         className="w-full px-4 py-2.5 pr-12 bg-gray-50 dark:bg-gray-700 border border-gray-300 dark:border-gray-600 rounded-lg text-sm focus:ring-2 focus:ring-red-500 focus:border-red-500"
@@ -5982,6 +6007,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                             <div className="relative">
                                                 <input
                                                     type={showPassword ? 'text' : 'password'}
+                                                    data-clipboard-secret="true"
                                                     value={connectionParams.password}
                                                     onChange={(e) => onConnectionParamsChange({
                                                         ...connectionParams,
@@ -6043,6 +6069,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                             <div className="relative">
                                                 <input
                                                     type={showPassword ? 'text' : 'password'}
+                                                    data-clipboard-secret="true"
                                                     value={connectionParams.password}
                                                     onChange={(e) => onConnectionParamsChange({ ...connectionParams, password: e.target.value })}
                                                     className="w-full px-4 py-2.5 pr-12 bg-gray-50 dark:bg-gray-700 border border-gray-300 dark:border-gray-600 rounded-lg text-sm focus:ring-2 focus:ring-red-500 focus:border-red-500"
@@ -6228,6 +6255,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                             <div className="relative">
                                                 <input
                                                     type={showPassword ? 'text' : 'password'}
+                                                    data-clipboard-secret="true"
                                                     value={connectionParams.password}
                                                     onChange={(e) => onConnectionParamsChange({
                                                         ...connectionParams,
@@ -6367,6 +6395,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                             <div className="relative">
                                                 <input
                                                     type={showPassword ? 'text' : 'password'}
+                                                    data-clipboard-secret="true"
                                                     value={connectionParams.password}
                                                     onChange={(e) => onConnectionParamsChange({ ...connectionParams, password: e.target.value })}
                                                     className="w-full px-4 py-2.5 pr-12 bg-gray-50 dark:bg-gray-700 border border-gray-300 dark:border-gray-600 rounded-lg text-sm focus:ring-2 focus:ring-purple-500 focus:border-purple-500"
@@ -6757,6 +6786,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                             <div className="relative">
                                                 <input
                                                     type={showPassword ? 'text' : 'password'}
+                                                    data-clipboard-secret="true"
                                                     value={connectionParams.password}
                                                     onChange={(e) => onConnectionParamsChange({ ...connectionParams, password: e.target.value })}
                                                     className={`w-full px-4 py-2.5 ${isFilenDesktopBridge ? 'pr-20' : 'pr-12'} bg-gray-50 dark:bg-gray-700 border rounded-lg text-sm ${filenBridgeCredentialIssue ? 'border-amber-500' : passwordPatternIssue ? 'border-amber-500' : 'border-gray-300 dark:border-gray-600'}`}
@@ -6791,6 +6821,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
                                                     <label className="block text-sm font-medium mb-1.5">{t('ai.settings.apiKey')}</label>
                                                     <input
                                                         type="text"
+                                                        data-clipboard-secret="true"
                                                         value={connectionParams.options?.apiKey || ''}
                                                         onChange={(e) => onConnectionParamsChange({
                                                             ...connectionParams,

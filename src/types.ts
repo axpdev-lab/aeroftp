@@ -1493,22 +1493,7 @@ export interface DeltaEligibilityProbeResult {
   server_identity: DeltaServerIdentity | null;
 }
 
-// Multi-Path Sync (#52)
-export interface PathPair {
-  id: string;
-  name: string;
-  local_path: string;
-  remote_path: string;
-  enabled: boolean;
-  exclude_overrides: string[];
-}
-
-export interface MultiPathConfig {
-  pairs: PathPair[];
-  parallel_pairs: boolean;
-}
-
-// AeroCloud multiple pairs (separate store cloud_pairs.json; do not share with AeroSync PathPair)
+// AeroCloud multiple pairs (store cloud_pairs.json)
 export type CloudSyncDirection = 'bidirectional' | 'local_to_remote' | 'remote_to_local';
 
 export interface CloudVersioningStrategy {
