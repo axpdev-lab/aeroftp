@@ -1180,7 +1180,7 @@
             "imagePreviewBgCustom": "Прилагођено",
             "showTransferProgress": "Прикажи траку напретка преноса",
             "aerocloudCompress": "Омогући компресију (AeroCompress zstd)",
-            "aerocloudCompressLevel": "Ниво компресије (1-22, 3 избалансирано)",
+            "aerocloudCompressLevel": "Ниво компресије (1-22, 3 = избалансирано)",
             "fileAssociations": "Асоцијације датотека",
             "fileAssociationsDesc": "Одаберите које типове датотека отвара AeroFTP подразумевано. OS је извор истине.",
             "fileAssociationsAeroFormats": "AeroFTP формати",

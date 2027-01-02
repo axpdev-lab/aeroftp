@@ -1180,7 +1180,7 @@
             "imagePreviewBgCustom": "მორგებული",
             "showTransferProgress": "ტრანსფერის მიმდინარეობის ზოლის ჩვენება",
             "aerocloudCompress": "შეკუმშვის ჩართვა (AeroCompress zstd)",
-            "aerocloudCompressLevel": "შეკუმშვის დონე (1-22, 3 დაბალანსებული)",
+            "aerocloudCompressLevel": "შეკუმშვის დონე (1-22, 3 = დაბალანსებული)",
             "fileAssociations": "ფაილების ასოციაციები",
             "fileAssociationsDesc": "აირჩიეთ რომელი ფაილის ტიპები გაიხსნას AeroFTP-ით ნაგულისხმევად. OS არის ჭეშმარიტების წყარო.",
             "fileAssociationsAeroFormats": "AeroFTP ფორმატები",

@@ -5509,7 +5509,7 @@ const App: React.FC = () => {
                       status: 'error',
                       message: String(result.warning),
                     });
-                    notify.warning(t('aerocryptNative.legacyMarkerConnectBanner'), String(result.warning));
+                    notify.warning(t('aerocryptNative.legacyMarkerMigrated'), String(result.warning));
                   } else if (result.changed || result.legacyDeleted) {
                     try {
                       const configJson = await invoke<string | null>('aerocrypt_provider_read_config', {
@@ -5523,7 +5523,7 @@ const App: React.FC = () => {
                         if (accountRead) {
                           await invoke('store_overlay_metadata', { profileId, configJson, salt: saltB64 || null, expectedUserId: accountRead.userId ?? null });
                         } else {
-                          notify.warning(t('aerocryptNative.legacyMarkerConnectBanner'), t('aerocryptNative.overlayMetadataNotSaved'));
+                          notify.warning(t('aerocryptNative.legacyMarkerMigrated'), t('aerocryptNative.overlayMetadataNotSaved'));
                         }
                       }
                     } catch (err) {
@@ -5534,10 +5534,7 @@ const App: React.FC = () => {
                       status: 'success',
                       message: t('aerocryptNative.legacyMarkerMigrated'),
                     });
-                    notify.success(
-                      t('aerocryptNative.legacyMarkerConnectBanner'),
-                      t('aerocryptNative.legacyMarkerMigrated'),
-                    );
+                    notify.success(t('aerocryptNative.legacyMarkerMigrated'));
                     await loadRemoteFiles(undefined, true).catch(() => undefined);
                   } else {
                     humanLog.updateEntry(logId, {
