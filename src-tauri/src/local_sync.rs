@@ -135,6 +135,16 @@ fn push_entry(report: &mut LocalSyncReport, entry: LocalSyncEntry) {
     report.entries.push(entry);
 }
 
+/// The folders of saved versions come first in the table and inside its bound:
+/// nobody asked to leave them out, so on a long run an ordinary row gives way.
+fn put_saved_versions_first(report: &mut LocalSyncReport, mut folders: Vec<LocalSyncEntry>) {
+    report.entries_truncated |= folders.len() + report.entries.len() > MAX_ENTRY_ROWS;
+    folders.truncate(MAX_ENTRY_ROWS);
+    report.entries.truncate(MAX_ENTRY_ROWS - folders.len());
+    folders.append(&mut report.entries);
+    report.entries = folders;
+}
+
 /// Copy to the caller-selected temporary path while taking process-global
 /// bandwidth credits before each write. The rename remains the caller's final,
 /// atomic commit step, preserving the interrupted-copy safety contract.
@@ -301,6 +311,7 @@ pub async fn local_sync_run<R: tauri::Runtime>(
 
     let mut processed: u32 = 0;
     let mut cancelled = false;
+    let mut saved_versions = Vec::new();
     let mut walk = walkdir::WalkDir::new(&source)
         .follow_links(false)
         .into_iter();
@@ -325,8 +336,7 @@ pub async fn local_sync_run<R: tauri::Runtime>(
             if let Some(folder) = saved_versions_row(&source, &entry, &excludes) {
                 report.skipped += 1;
                 processed += 1;
-                // Past the row cap too: nobody asked for this one.
-                report.entries.push(LocalSyncEntry {
+                saved_versions.push(LocalSyncEntry {
                     name: folder,
                     action: "skip".to_string(),
                     bytes: 0,
@@ -532,6 +542,7 @@ pub async fn local_sync_run<R: tauri::Runtime>(
         );
     }
 
+    put_saved_versions_first(&mut report, saved_versions);
     report.elapsed_ms = start.elapsed().as_millis();
     report.savings_ratio = if report.total_payload_bytes > 0 {
         report.bytes_on_wire as f64 / report.total_payload_bytes as f64
@@ -658,6 +669,49 @@ mod tests {
             assert_eq!(there.unwrap(), "already here", "{name}");
         }
         assert!(!destination.path().join("cloud/.aeroversions").exists());
+    }
+
+    /// The table of a run stays within its bound, a cut one says so, and the
+    /// folders of saved versions are not what the cut drops.
+    #[tokio::test]
+    async fn saved_versions_rows_stay_within_the_table() {
+        let over = MAX_ENTRY_ROWS + 1;
+        for (files, folders) in [(over, 1), (1, over)] {
+            let source = tempfile::tempdir().unwrap();
+            for n in 0..files {
+                std::fs::write(source.path().join(format!("{n}.txt")), b"x").unwrap();
+            }
+            for n in 0..folders {
+                let folder = source.path().join(format!("{n}/.aeroversions"));
+                std::fs::create_dir_all(folder).unwrap();
+            }
+            let app = tauri::test::mock_app();
+
+            let report = local_sync_run(
+                app.handle().clone(),
+                LocalSyncRequest {
+                    source: source.path().to_string_lossy().into_owned(),
+                    destination: source.path().join("unused").to_string_lossy().into_owned(),
+                    exclude: Vec::new(),
+                    no_delta: true,
+                    dry_run: true,
+                    speed_mode: None,
+                    verify_policy: None,
+                    upload_limit_kbps: None,
+                    download_limit_kbps: None,
+                },
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(report.entries.len(), MAX_ENTRY_ROWS);
+            assert!(report.entries_truncated);
+            assert_eq!(report.skipped as usize, folders, "every folder is counted");
+            let named = folders.min(MAX_ENTRY_ROWS);
+            let (first, rest) = report.entries.split_at(named);
+            assert!(first.iter().all(|row| row.name.ends_with(".aeroversions")));
+            assert!(rest.iter().all(|row| row.name.ends_with(".txt")));
+        }
     }
 
     /// The mirror's temporary was `<dst>.aerotmp`: a file of the user with that
