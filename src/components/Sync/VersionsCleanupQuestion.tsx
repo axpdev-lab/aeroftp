@@ -13,6 +13,7 @@ import { formatSize } from '../../utils/formatters';
 interface Waiting {
     count: number;
     bytes: number;
+    code: string;
     as_of: string;
 }
 

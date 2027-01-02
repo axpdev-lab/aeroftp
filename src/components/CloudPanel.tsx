@@ -231,8 +231,8 @@ const CloudDashboard: React.FC<{
     onOpenFolder: () => void;
     onSettings: () => void;
     onManagePairs: () => void;
-    settingsDisabled?: boolean;
-}> = ({ config, status, leftOut, stopping, onSyncNow, onPause, onResume, onDisable, onOpenFolder, onSettings, onManagePairs, settingsDisabled, lifecycleBusy }) => {
+    leaveDisabled?: boolean;
+}> = ({ config, status, leftOut, stopping, onSyncNow, onPause, onResume, onDisable, onOpenFolder, onSettings, onManagePairs, leaveDisabled, lifecycleBusy }) => {
     const t = useTranslation();
     const caveatFor = useAeroCloudCaveat();
     const [countdown, setCountdown] = useState<string>('');
@@ -320,10 +320,10 @@ const CloudDashboard: React.FC<{
                         {countdown && <span className="countdown"> • {t('common.next')}: {countdown}</span>}
                     </p>
                 </div>
-                <button onClick={onSettings} disabled={settingsDisabled} className="btn-icon disabled:opacity-50 disabled:cursor-not-allowed" title={t('common.settings')}>
+                <button onClick={onSettings} disabled={leaveDisabled} className="btn-icon disabled:opacity-50 disabled:cursor-not-allowed" title={t('common.settings')}>
                     <Settings size={20} />
                 </button>
-                <button onClick={onManagePairs} disabled={lifecycleBusy} className="btn-icon disabled:opacity-50 disabled:cursor-not-allowed" title={t('cloud.managePairs') || 'Manage pairs'} style={{ marginLeft: 4 }}>
+                <button onClick={onManagePairs} disabled={leaveDisabled} className="btn-icon disabled:opacity-50 disabled:cursor-not-allowed" title={t('cloud.managePairs') || 'Manage pairs'} style={{ marginLeft: 4 }}>
                     <Server size={20} />
                 </button>
             </div>
@@ -413,7 +413,7 @@ const CloudDashboard: React.FC<{
                     </button>
                 )}
 
-                <button onClick={onDisable} disabled={lifecycleBusy} className="px-4 py-2 text-sm rounded-lg text-red-500 hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors flex items-center gap-1.5 border border-red-200 dark:border-red-500/30 disabled:opacity-50 disabled:cursor-not-allowed">
+                <button onClick={onDisable} disabled={leaveDisabled} className="px-4 py-2 text-sm rounded-lg text-red-500 hover:bg-red-50 dark:hover:bg-red-500/10 transition-colors flex items-center gap-1.5 border border-red-200 dark:border-red-500/30 disabled:opacity-50 disabled:cursor-not-allowed">
                     <CloudOff size={16} /> {t('cloud.disable')}
                 </button>
             </div>
@@ -1334,7 +1334,7 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
                     onOpenFolder={handleOpenFolder}
                     onSettings={openSettings}
                     onManagePairs={() => { if (!lifecycleRunning.current) setShowCloudPairs(true); }}
-                    settingsDisabled={pendingLifecycle > 0 || pendingCleanup > 0}
+                    leaveDisabled={pendingLifecycle > 0 || pendingCleanup > 0}
                 />
             </div>
             {versionsWindow}

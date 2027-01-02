@@ -20,6 +20,7 @@ use crate::sync::{index_filename, sync_index_dir};
 use crate::sync_versioning::{CleanupStats, SavedCopy, SyncVersioning, VersioningStrategy};
 use chrono::{DateTime, SubsecRound, Utc};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -35,7 +36,33 @@ const FORMAT: u32 = 1;
 pub struct Waiting {
     pub count: u64,
     pub bytes: u64,
+    /// Another one for other versions, as many and as large as they may be. The
+    /// user of the CLI confirms with it.
+    pub code: String,
     pub as_of: DateTime<Utc>,
+}
+
+impl Waiting {
+    /// `None` where there is nothing to ask about.
+    fn of(copies: &[SavedCopy], as_of: DateTime<Utc>) -> Option<Self> {
+        let mut named: Vec<_> = copies
+            .iter()
+            .map(|copy| (copy.path().as_os_str().as_encoded_bytes(), copy.size))
+            .collect();
+        named.sort_unstable();
+        let mut code = Sha256::new();
+        for (path, size) in named {
+            code.update((path.len() as u64).to_le_bytes());
+            code.update(path);
+            code.update(size.to_le_bytes());
+        }
+        (!copies.is_empty()).then(|| Self {
+            count: copies.len() as u64,
+            bytes: copies.iter().map(|copy| copy.size).sum(),
+            code: hex::encode(&code.finalize()[..6]),
+            as_of,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -254,19 +281,13 @@ fn look(config: &CloudConfig, path: &Path, now: DateTime<Utc>) -> Result<Option<
         Stored::Unreadable => Record::new(config),
     };
     let found = match record.confirmed {
-        true => (0, 0),
-        false => (expired.len() as u64, expired.iter().map(|c| c.size).sum()),
+        true => None,
+        false => Waiting::of(&expired, now),
     };
-    let same = record
-        .waiting
-        .as_ref()
-        .is_some_and(|waiting| (waiting.count, waiting.bytes) == found);
-    if !same {
-        record.waiting = (found.0 > 0).then_some(Waiting {
-            count: found.0,
-            bytes: found.1,
-            as_of: now,
-        });
+    // The same versions are the same question, with the time it was asked.
+    let code = |waiting: &Option<Waiting>| waiting.as_ref().map(|w| w.code.clone());
+    if code(&record.waiting) != code(&found) {
+        record.waiting = found;
     }
     match &before {
         Stored::Record(before) if *before == record => {}
@@ -325,14 +346,7 @@ pub fn confirm(config: &CloudConfig, shown: &Waiting) -> Result<Confirmed, Strin
     };
     let versioning = versioning_of(config);
     let (expired, _) = versioning.expired(shown.as_of)?;
-    let found = (expired.len() as u64, expired.iter().map(|c| c.size).sum());
-    if found != (shown.count, shown.bytes) {
-        // Asked anew, also where as many of the same size have expired since.
-        Record {
-            waiting: None,
-            ..record
-        }
-        .save(&path)?;
+    if Waiting::of(&expired, shown.as_of).as_ref() != Some(shown) {
         return changed();
     }
     #[cfg(test)]
@@ -670,6 +684,7 @@ mod tests {
             let made_up = Waiting {
                 count: 2,
                 bytes: 6,
+                code: shown.code,
                 as_of: shown.as_of + TimeDelta::days(60),
             };
             assert!(confirm(&config, &made_up).unwrap().deleted.is_none());
@@ -793,7 +808,7 @@ mod tests {
     #[test]
     fn a_cleanup_ends_where_the_yes_does() {
         with_isolated_index(async {
-            for (stopped, at) in [(true, 1), (true, 2), (false, 1), (false, 2)] {
+            for (stopped, at) in [(true, 1), (true, 2), (true, 3), (false, 1), (false, 3)] {
                 let (_local, config) = setup();
                 let shown = {
                     version(&config, 40);
@@ -812,9 +827,11 @@ mod tests {
                 let stats = clean(&config, Utc::now(), go_on).unwrap().unwrap();
                 let left = old.iter().filter(|old| old.exists()).count();
                 let case = format!("stopped: {stopped}, at {at}");
+                // Asked once before anything, then before each version.
+                let deleted = at.max(2) - 2;
                 assert_eq!(
                     (stats.deleted_count, left),
-                    (at - 1, 4 - at as usize),
+                    (deleted, 3 - deleted as usize),
                     "{case}"
                 );
             }
@@ -866,26 +883,29 @@ mod tests {
         });
     }
 
-    /// The versions that were counted are gone, and as many of the same size have
-    /// expired since: the question is about these, and can be answered.
+    /// The versions that were counted are gone, and there are as many others of
+    /// the same size: the question is about these, whether they have expired
+    /// since or are older.
     #[test]
     fn a_question_about_versions_that_are_gone_is_asked_anew() {
         with_isolated_index(async {
-            let (_local, config) = setup();
-            let (gone, old) = (version(&config, 50), version(&config, 32));
-            let counted = state_at(&config, in_days(-3)).unwrap().waiting.unwrap();
-            assert_eq!(counted.count, 1);
-            std::fs::remove_file(gone).unwrap();
-            let shown = state(&config).unwrap().waiting.unwrap();
+            for age in [32, 400] {
+                let (_local, config) = setup();
+                let gone = version(&config, 50);
+                let shown = state_at(&config, in_days(-3)).unwrap().waiting.unwrap();
+                std::fs::remove_file(gone).unwrap();
+                let other = version(&config, age);
 
-            let asked = match confirm(&config, &shown).unwrap() {
-                done if done.deleted.is_some() => panic!("{done:?}"),
-                done => done.state.waiting.unwrap(),
-            };
-            assert!(old.exists());
-            let done = confirm(&config, &asked).unwrap();
-            assert_eq!(done.deleted.unwrap().deleted_count, 1);
-            assert!(!old.exists());
+                let done = confirm(&config, &shown).unwrap();
+                assert!(done.deleted.is_none() && other.exists(), "{age}");
+                let asked = done.state.waiting.unwrap();
+                assert_eq!((asked.count, asked.bytes), (shown.count, shown.bytes));
+                // Counted again, it is the same question.
+                assert_eq!(state(&config).unwrap().waiting.as_ref(), Some(&asked));
+                let done = confirm(&config, &asked).unwrap();
+                assert_eq!(done.deleted.unwrap().deleted_count, 1, "{age}");
+                assert!(!other.exists(), "{age}");
+            }
         });
     }
 

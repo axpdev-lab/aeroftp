@@ -492,6 +492,8 @@ describe('AeroCloud Update settings and cycle reporting', () => {
         await React.act(async () => host.querySelector<HTMLElement>('[role="dialog"]')!.click());
         await React.act(async () => button('common.settings').click());
         expect(settings()).toBeNull();
+        // These take the question away too.
+        for (const name of ['common.settings', 'cloud.managePairs', 'cloud.disable']) expect(button(name).disabled, name).toBe(true);
         await React.act(async () => button('common.close').click());
         expect(onClose).not.toHaveBeenCalled();
         expect(host.querySelector('[role="alertdialog"]')).not.toBeNull();

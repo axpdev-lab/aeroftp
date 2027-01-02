@@ -4446,12 +4446,10 @@ enum VersionsCommands {
     /// automatically from now on. Nothing is deleted if they changed meanwhile.
     /// Exits with 4 if some could not be deleted.
     Confirm {
-        /// How many versions `status` said, so that no others are deleted
-        #[arg(value_name = "COUNT")]
-        count: u64,
-        /// Their size in bytes, as `status` said
-        #[arg(value_name = "BYTES")]
-        bytes: u64,
+        /// The code that `status` gave for these versions, so that no others are
+        /// deleted
+        #[arg(value_name = "CODE")]
+        code: String,
         /// The pair (from `pair list`). Needed when there is more than one.
         #[arg(long, value_name = "ID")]
         pair: Option<String>,
@@ -17680,8 +17678,8 @@ fn aerocloud_versions(
         let folder = state.folder.display();
         match &state.waiting {
             Some(waiting) => format!(
-                "{folder}: old versions waiting for a confirmation: {} ({} bytes)",
-                waiting.count, waiting.bytes
+                "{folder}: old versions waiting for a confirmation: {} ({} bytes), code {}",
+                waiting.count, waiting.bytes, waiting.code
             ),
             None if state.automatic => {
                 format!("{folder}: old versions are cleaned up automatically")
@@ -17716,14 +17714,10 @@ fn aerocloud_versions(
             let values = serde_json::json!({ "folders": values });
             Ok((print(values, lines.join("\n")), code))
         }
-        VersionsCommands::Confirm { count, bytes, .. } => {
+        VersionsCommands::Confirm { code, .. } => {
             let config = only_one()?;
             let state = cleanup::state(config).map_err(failed)?;
-            let Some(shown) = state
-                .waiting
-                .as_ref()
-                .filter(|w| (w.count, w.bytes) == (*count, *bytes))
-            else {
+            let Some(shown) = state.waiting.as_ref().filter(|w| w.code == *code) else {
                 return Err(usage(format!("nothing was deleted. {}", line(&state))));
             };
             let done = cleanup::confirm(config, shown).map_err(failed)?;

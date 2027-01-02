@@ -293,6 +293,10 @@ impl SavedCopy {
     pub(crate) fn made_at(&self) -> DateTime<Utc> {
         self.made.0
     }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
 }
 
 /// The stretch of time of which [`VersioningStrategy::Staggered`] keeps the
@@ -649,13 +653,13 @@ impl SyncVersioning {
             failed_count: 0,
             error: None,
         };
-        if !self.is_enabled() {
+        if !self.is_enabled() || !go_on() {
             return Ok(stats);
         }
         self.remove_stopped_restores();
         for copy in copies {
             if !go_on() {
-                break;
+                return Ok(stats);
             }
             match std::fs::remove_file(&copy.path) {
                 Ok(()) => {

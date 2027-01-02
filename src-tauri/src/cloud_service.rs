@@ -5357,6 +5357,7 @@ impl CloudService {
         let _ = tokio::task::spawn_blocking(move || {
             crate::cloud_versions_cleanup::after_cycle(&config, || {
                 !stop.as_ref().is_some_and(|stopped| stopped())
+                    && root.is_some()
                     && LocalRootIdentity::read(&config.local_folder) == root
             })
         })
