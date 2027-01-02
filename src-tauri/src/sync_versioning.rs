@@ -11,8 +11,9 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 use crate::cloud_service::download_stage::{publish, Destination};
-use chrono::{DateTime, NaiveDateTime, Utc};
+use chrono::{DateTime, NaiveDateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use tracing::info;
@@ -64,8 +65,9 @@ fn stamp_len(text: &str) -> Option<usize> {
 /// When a copy was made, and its number among those of the same second.
 type Made = (DateTime<Utc>, u32);
 
-/// [`Made`] from the time in the name of a copy. `None` for a time that does not
-/// exist.
+/// [`Made`] from the time in the name of a copy, not from the date of the file: on
+/// some platforms that is the one of the original. `None` for a time that does
+/// not exist.
 fn made_at(stamp: &str) -> Option<Made> {
     let (time, number) = stamp.split_at_checked(15)?;
     let time = NaiveDateTime::parse_from_str(time, "%Y%m%d-%H%M%S").ok()?;
@@ -275,6 +277,28 @@ pub struct VersionEntry {
 pub struct CleanupStats {
     pub deleted_count: u32,
     pub freed_bytes: u64,
+}
+
+/// A copy in `.aeroversions`, as a cleanup sees it.
+pub(crate) struct SavedCopy {
+    made: Made,
+    path: PathBuf,
+    pub(crate) size: u64,
+}
+
+/// The stretch of time of which [`VersioningStrategy::Staggered`] keeps the
+/// newest copy: an hour in the last day, a day in the last 30, a week before.
+/// They are those of the calendar. Counted back from `now` they would move with
+/// it, and each cleanup would take one more of the copies the last one kept.
+fn staggered_slot(now: DateTime<Utc>, made: DateTime<Utc>) -> (i64, i64) {
+    const HOUR: i64 = 3600;
+    const DAY: i64 = 24 * HOUR;
+    let length = match (now - made).num_seconds() {
+        age if age < DAY => HOUR,
+        age if age < 30 * DAY => DAY,
+        _ => 7 * DAY,
+    };
+    (length, made.timestamp().div_euclid(length))
 }
 
 /// File versioning engine for AeroCloud sync.
@@ -547,33 +571,87 @@ impl SyncVersioning {
 
     /// Run cleanup based on the configured strategy.
     pub fn cleanup(&self) -> Result<CleanupStats, String> {
-        if !self.versions_dir.exists() {
-            return Ok(CleanupStats {
-                deleted_count: 0,
-                freed_bytes: 0,
-            });
-        }
+        self.cleanup_at(Utc::now())
+    }
 
-        if self.is_enabled() {
-            self.remove_stopped_restores();
-        }
-        match &self.strategy {
-            VersioningStrategy::Disabled => Ok(CleanupStats {
-                deleted_count: 0,
-                freed_bytes: 0,
-            }),
-            VersioningStrategy::TrashCan { max_age_days } => self.cleanup_by_age(*max_age_days),
-            VersioningStrategy::Simple { max_copies } => {
-                self.cleanup_by_count(*max_copies, Utc::now())
+    fn cleanup_at(&self, now: DateTime<Utc>) -> Result<CleanupStats, String> {
+        self.delete(self.expired(now)?.0)
+    }
+
+    /// The copies that the strategy no longer keeps as of `now`, and whether
+    /// there is any copy at all. Copies made later do not count, so that asking
+    /// again for the same time gives the same ones. A file whose name is not the
+    /// one of a copy is none.
+    ///
+    /// One of the second of `now`, or of the one before, always stays: another can
+    /// still come in that second, and would take the number this one frees. It
+    /// would then sort before an older copy. The next cleanup deletes it.
+    pub(crate) fn expired(&self, now: DateTime<Utc>) -> Result<(Vec<SavedCopy>, bool), String> {
+        // By the file they are copies of, each with its own to keep.
+        // CLAUDE-AV-B3-07.
+        let mut files: HashMap<String, Vec<SavedCopy>> = HashMap::new();
+        self.walk_versions(|path, meta| {
+            let copy = self.read_archive_path(path);
+            if let Some((original, made)) = copy.and_then(|(o, stamp)| Some((o, made_at(&stamp)?)))
+            {
+                files.entry(original).or_default().push(SavedCopy {
+                    made,
+                    path: path.to_path_buf(),
+                    size: meta.len(),
+                });
             }
-            VersioningStrategy::Staggered => self.cleanup_staggered(),
+        })?;
+
+        let any = !files.is_empty();
+        let mut expired = Vec::new();
+        for mut copies in files.into_values() {
+            copies.retain(|copy| copy.made.0 <= now);
+            copies.sort_by_key(|copy| std::cmp::Reverse(copy.made));
+            let mut kept = HashSet::new();
+            for (newer, copy) in copies.into_iter().enumerate() {
+                let (made, _) = copy.made;
+                let keep = match &self.strategy {
+                    VersioningStrategy::Disabled => true,
+                    VersioningStrategy::TrashCan { max_age_days } => {
+                        now - made <= TimeDelta::days(i64::from(*max_age_days))
+                    }
+                    VersioningStrategy::Simple { max_copies } => newer < *max_copies as usize,
+                    VersioningStrategy::Staggered => kept.insert(staggered_slot(now, made)),
+                };
+                let second_over = made.timestamp().abs_diff(now.timestamp()) > 1;
+                if !keep && second_over {
+                    expired.push(copy);
+                }
+            }
         }
+        Ok((expired, any))
+    }
+
+    /// Delete `copies`, what a stopped copy left and the folders that are left
+    /// empty.
+    pub(crate) fn delete(&self, copies: Vec<SavedCopy>) -> Result<CleanupStats, String> {
+        let mut stats = CleanupStats {
+            deleted_count: 0,
+            freed_bytes: 0,
+        };
+        if !self.is_enabled() {
+            return Ok(stats);
+        }
+        self.remove_stopped_restores();
+        for copy in copies {
+            if std::fs::remove_file(&copy.path).is_ok() {
+                stats.deleted_count += 1;
+                stats.freed_bytes += copy.size;
+            }
+        }
+        self.cleanup_empty_dirs()?;
+        Ok(stats)
     }
 
     /// Remove what a killed restore left: its copy is made next to the file, so
     /// in a folder with a file that has versions.
     fn remove_stopped_restores(&self) {
-        let mut folders = std::collections::HashSet::new();
+        let mut folders = HashSet::new();
         let _ = self.walk_versions(|path, _| {
             if let Some((original, _)) = self.read_archive_path(path) {
                 let file = self.sync_root.join(original);
@@ -591,158 +669,19 @@ impl SyncVersioning {
         }
     }
 
-    /// The key that puts the copies of one file together, and no others.
-    /// CLAUDE-AV-B3-07.
-    fn retention_group(&self, path: &Path) -> Option<String> {
-        self.read_archive_path(path).map(|(original, _)| original)
-    }
-
-    /// Delete versions older than max_age_days.
-    fn cleanup_by_age(&self, max_age_days: u32) -> Result<CleanupStats, String> {
-        let cutoff = std::time::SystemTime::now()
-            - std::time::Duration::from_secs(u64::from(max_age_days) * 86400);
-        let mut stats = CleanupStats {
-            deleted_count: 0,
-            freed_bytes: 0,
-        };
-
-        self.walk_versions(|path, meta| {
-            if let Ok(modified) = meta.modified() {
-                if modified < cutoff {
-                    stats.freed_bytes += meta.len();
-                    if std::fs::remove_file(path).is_ok() {
-                        stats.deleted_count += 1;
-                    }
-                }
-            }
-        })?;
-
-        self.cleanup_empty_dirs()?;
-        Ok(stats)
-    }
-
-    /// Keep only the newest max_copies versions per original file, and those
-    /// made right `now`.
-    fn cleanup_by_count(
-        &self,
-        max_copies: u32,
-        now: DateTime<Utc>,
-    ) -> Result<CleanupStats, String> {
-        let mut stats = CleanupStats {
-            deleted_count: 0,
-            freed_bytes: 0,
-        };
-
-        // Group by original file
-        let mut groups: std::collections::HashMap<String, Vec<(Made, PathBuf, u64)>> =
-            std::collections::HashMap::new();
-
-        self.walk_versions(|path, meta| {
-            let copy = self.read_archive_path(path);
-            if let Some((original, made)) = copy.and_then(|(o, stamp)| Some((o, made_at(&stamp)?)))
-            {
-                groups
-                    .entry(original)
-                    .or_default()
-                    .push((made, path.to_path_buf(), meta.len()));
-            }
-        })?;
-
-        for (_key, mut versions) in groups {
-            // Newest first, by the time in the name: the copies of one file can
-            // be in two folders.
-            versions.sort_by_key(|(made, _, _)| std::cmp::Reverse(*made));
-            for ((made, _), path, size) in versions.into_iter().skip(max_copies as usize) {
-                // While its second lasts, and one more, another copy can come,
-                // and would take the number this one frees: it would then sort
-                // before an older copy. The next cleanup deletes it.
-                if made.timestamp().abs_diff(now.timestamp()) <= 1 {
-                    continue;
-                }
-                if std::fs::remove_file(&path).is_ok() {
-                    stats.deleted_count += 1;
-                    stats.freed_bytes += size;
-                }
-            }
-        }
-
-        self.cleanup_empty_dirs()?;
-        Ok(stats)
-    }
-
-    /// Staggered cleanup: 1/hour for 24h, 1/day for 30d, 1/week for older.
-    fn cleanup_staggered(&self) -> Result<CleanupStats, String> {
-        let now = std::time::SystemTime::now();
-        let mut stats = CleanupStats {
-            deleted_count: 0,
-            freed_bytes: 0,
-        };
-
-        let mut groups: std::collections::HashMap<
-            String,
-            Vec<(PathBuf, std::time::SystemTime, u64)>,
-        > = std::collections::HashMap::new();
-
-        self.walk_versions(|path, meta| {
-            if let (Some(key), Ok(modified)) = (self.retention_group(path), meta.modified()) {
-                groups
-                    .entry(key)
-                    .or_default()
-                    .push((path.to_path_buf(), modified, meta.len()));
-            }
-        })?;
-
-        for (_key, mut versions) in groups {
-            versions.sort_by_key(|b| std::cmp::Reverse(b.1)); // Newest first
-
-            let mut kept_in_hour: std::collections::HashMap<u64, bool> =
-                std::collections::HashMap::new();
-            let mut kept_in_day: std::collections::HashMap<u64, bool> =
-                std::collections::HashMap::new();
-            let mut kept_in_week: std::collections::HashMap<u64, bool> =
-                std::collections::HashMap::new();
-
-            for (path, modified, size) in &versions {
-                let age_secs = now
-                    .duration_since(*modified)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let keep = if age_secs < 86400 {
-                    // < 24h: keep 1 per hour
-                    let hour_bucket = age_secs / 3600;
-                    kept_in_hour.insert(hour_bucket, true).is_none()
-                } else if age_secs < 86400 * 30 {
-                    // < 30d: keep 1 per day
-                    let day_bucket = age_secs / 86400;
-                    kept_in_day.insert(day_bucket, true).is_none()
-                } else {
-                    // > 30d: keep 1 per week
-                    let week_bucket = age_secs / (86400 * 7);
-                    kept_in_week.insert(week_bucket, true).is_none()
-                };
-
-                if !keep && std::fs::remove_file(path).is_ok() {
-                    stats.deleted_count += 1;
-                    stats.freed_bytes += size;
-                }
-            }
-        }
-
-        self.cleanup_empty_dirs()?;
-        Ok(stats)
-    }
-
     /// Walk all files in .aeroversions/ recursively.
     fn walk_versions(
         &self,
         mut callback: impl FnMut(&Path, std::fs::Metadata),
     ) -> Result<(), String> {
         fn walk(dir: &Path, cb: &mut dyn FnMut(&Path, std::fs::Metadata)) -> Result<(), String> {
-            if !dir.exists() {
-                return Ok(());
-            }
-            let entries = std::fs::read_dir(dir).map_err(|e| e.to_string())?;
-            for entry in entries.flatten() {
+            let entries = match std::fs::read_dir(dir) {
+                // Gone meanwhile.
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+                entries => entries.map_err(|e| e.to_string())?,
+            };
+            for entry in entries {
+                let entry = entry.map_err(|e| e.to_string())?;
                 let path = entry.path();
                 // CLAUDE-AV-B3-06: stat with symlink_metadata (does NOT follow
                 // the link) and skip symlinks outright. `path.metadata()` follows
@@ -752,7 +691,8 @@ impl SyncVersioning {
                 // files written by `archive()`, so skipping symlinks loses nothing.
                 let meta = match path.symlink_metadata() {
                     Ok(m) => m,
-                    Err(_) => continue,
+                    Err(e) if e.kind() == ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e.to_string()),
                 };
                 if meta.file_type().is_symlink() {
                     continue;
@@ -768,6 +708,12 @@ impl SyncVersioning {
             }
             Ok(())
         }
+        // No versions yet, which is not the same as a disk that is not there.
+        match std::fs::symlink_metadata(&self.versions_dir) {
+            Err(e) if e.kind() == ErrorKind::NotFound && self.sync_root.is_dir() => return Ok(()),
+            there => there.map_err(|e| e.to_string())?,
+        };
+        std::fs::metadata(&self.versions_dir).map_err(|e| e.to_string())?;
         walk(&self.versions_dir, &mut callback)
     }
 
@@ -904,7 +850,7 @@ mod tests {
         }
 
         let versioning = SyncVersioning::new(root, VersioningStrategy::Simple { max_copies: 3 });
-        versioning.cleanup_by_count(3, Utc::now()).unwrap();
+        versioning.cleanup().unwrap();
 
         // report.txt keeps exactly 3; report.log's independent budget keeps its 2.
         assert_eq!(versioning.list_versions("report.txt").unwrap().len(), 3);
@@ -1033,7 +979,7 @@ mod tests {
         }
         // Once their second is over.
         let later = Utc::now() + chrono::Duration::hours(1);
-        versioning.cleanup_by_count(1, later).unwrap();
+        versioning.cleanup_at(later).unwrap();
         let wrong: Vec<_> = names
             .iter()
             .filter_map(|name| {
@@ -1424,30 +1370,35 @@ mod tests {
     fn a_cleanup_within_the_second_keeps_the_next_copy_the_newest() {
         let second = "20260101-120000";
         let now = made_at(second).unwrap().0;
-        for length in [20, 239, 255] {
+        let by_count = VersioningStrategy::Simple { max_copies: 1 };
+        for (length, strategy) in [
+            (20, by_count.clone()),
+            (239, by_count.clone()),
+            (255, by_count),
+            (20, VersioningStrategy::Staggered),
+        ] {
             let tmp = tempdir().unwrap();
             let root = tmp.path();
             let name = "n".repeat(length);
-            let versioning =
-                SyncVersioning::new(root, VersioningStrategy::Simple { max_copies: 1 });
+            let versioning = SyncVersioning::new(root, strategy.clone());
             let archive = |text: &str| {
                 write_file(&root.join(&name), text);
                 versioning.archive_at(&root.join(&name), second).unwrap();
             };
             archive("first");
             archive("second");
-            versioning.cleanup_by_count(1, now).unwrap();
+            versioning.cleanup_at(now).unwrap();
             archive("third");
             // The same second is long gone.
             let later = now + chrono::Duration::hours(1);
-            versioning.cleanup_by_count(1, later).unwrap();
+            versioning.cleanup_at(later).unwrap();
             let left: Vec<_> = versioning
                 .list_versions(&name)
                 .unwrap()
                 .iter()
                 .map(|v| std::fs::read_to_string(&v.archive_path).unwrap())
                 .collect();
-            assert_eq!(left, ["third"], "{length} letters");
+            assert_eq!(left, ["third"], "{length} letters, {strategy:?}");
         }
     }
 
@@ -1503,6 +1454,153 @@ mod tests {
             assert_eq!(listed(name), Ok(vec![name.clone()]), "{name}");
         }
         assert_eq!(listed(&none), Ok(Vec::new()), "{none}");
+    }
+
+    /// A copy of `a.txt` made `age` ago by its name, whose file has the date
+    /// `file_age` ago: a copy keeps the date of the original on some platforms.
+    fn copy_made(root: &Path, age: chrono::Duration, file_age: chrono::Duration) -> PathBuf {
+        let now = Utc::now();
+        let stamp = (now - age).format("%Y%m%d-%H%M%S");
+        let path = root.join(format!(".aeroversions/a~{stamp}.txt"));
+        write_file(&path, "copy");
+        let date = std::time::SystemTime::from(now - file_age);
+        filetime::set_file_mtime(&path, date.into()).unwrap();
+        path
+    }
+
+    /// The age of a copy is the one its name tells, not the date of the file:
+    /// that can be the date of the original.
+    #[test]
+    fn the_cleanups_by_age_read_the_time_in_the_name() {
+        use chrono::Duration;
+        for strategy in [
+            VersioningStrategy::TrashCan { max_age_days: 30 },
+            VersioningStrategy::Staggered,
+        ] {
+            let tmp = tempdir().unwrap();
+            let root = tmp.path();
+            // Copies of an old file, and one whose file has the date of today.
+            let today = copy_made(root, Duration::hours(1), Duration::days(400));
+            let last_week = copy_made(root, Duration::days(7), Duration::days(400));
+            let long_ago = copy_made(root, Duration::days(60), Duration::zero());
+            SyncVersioning::new(root, strategy.clone())
+                .cleanup()
+                .unwrap();
+            let left = [&today, &last_week, &long_ago].map(|path| path.exists());
+            let expected = [true, true, strategy == VersioningStrategy::Staggered];
+            assert_eq!(left, expected, "{strategy:?}");
+        }
+    }
+
+    /// Copies of the same second are told apart by their number.
+    #[test]
+    fn the_cleanup_by_count_keeps_the_last_copy_of_a_second() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let versions = root.join(".aeroversions");
+        for number in ["", "-1", "-2", "-10"] {
+            write_file(&versions.join(format!("a~20260101-120000{number}.txt")), "");
+        }
+        SyncVersioning::new(root, VersioningStrategy::Simple { max_copies: 1 })
+            .cleanup()
+            .unwrap();
+        let left: Vec<_> = std::fs::read_dir(&versions)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(left, ["a~20260101-120000-10.txt"]);
+    }
+
+    /// However often it runs, a staggered cleanup leaves a copy for each of the
+    /// hours, days and weeks that had one.
+    #[test]
+    fn a_staggered_cleanup_can_run_as_often_as_it_likes() {
+        use chrono::TimeZone;
+        for hours_between in [1, 3, 24, 25] {
+            let tmp = tempdir().unwrap();
+            let root = tmp.path();
+            let versioning = SyncVersioning::new(root, VersioningStrategy::Staggered);
+            let start = Utc.with_ymd_and_hms(2026, 3, 2, 0, 30, 0).unwrap();
+            let mut now = start;
+            for hour in 0..24 * 40 {
+                now = start + TimeDelta::hours(hour);
+                let stamp = now.format("%Y%m%d-%H%M%S");
+                write_file(&root.join(format!(".aeroversions/a~{stamp}.txt")), "");
+                if hour % hours_between == 0 {
+                    versioning.cleanup_at(now).unwrap();
+                }
+            }
+            versioning.cleanup_at(now).unwrap();
+            let again = versioning.cleanup_at(now).unwrap();
+            assert_eq!(again.deleted_count, 0, "every {hours_between} h");
+            let days: HashSet<_> = versioning
+                .list_versions("a.txt")
+                .unwrap()
+                .iter()
+                .map(|copy| (now - made_at(&copy.archived_at).unwrap().0).num_days())
+                .collect();
+            let missing: Vec<_> = (0..30).filter(|day| !days.contains(day)).collect();
+            assert!(
+                missing.is_empty(),
+                "every {hours_between} h: no copy of {missing:?} days ago"
+            );
+            assert!(
+                days.iter().any(|day| *day > 30),
+                "every {hours_between} h: {days:?}"
+            );
+        }
+    }
+
+    /// What is past the rule as of a time does not change with what is saved
+    /// later: the user may take a while to answer about it.
+    #[test]
+    fn a_later_copy_does_not_change_what_was_past_the_rule() {
+        let asked = made_at("20260301-120000").unwrap().0;
+        for strategy in [
+            VersioningStrategy::Simple { max_copies: 1 },
+            VersioningStrategy::Staggered,
+        ] {
+            let tmp = tempdir().unwrap();
+            let root = tmp.path();
+            let save = |stamp: &str| {
+                write_file(&root.join(format!(".aeroversions/a~{stamp}.txt")), "");
+            };
+            let versioning = SyncVersioning::new(root, strategy.clone());
+            let past = || -> Vec<_> {
+                let (copies, _) = versioning.expired(asked).unwrap();
+                copies.into_iter().map(|copy| copy.path).collect()
+            };
+            save("20260301-113000");
+            save("20260301-114500");
+            let before = past();
+            assert_eq!(before.len(), 1, "{strategy:?}");
+            save("20260301-120500");
+            save("20260301-121000");
+            assert_eq!(past(), before, "{strategy:?}");
+        }
+    }
+
+    /// A file that is no copy is never cleaned up.
+    #[test]
+    fn a_cleanup_leaves_what_is_no_copy() {
+        for strategy in [
+            VersioningStrategy::TrashCan { max_age_days: 30 },
+            VersioningStrategy::Simple { max_copies: 0 },
+            VersioningStrategy::Staggered,
+        ] {
+            let tmp = tempdir().unwrap();
+            let root = tmp.path();
+            let mine = ["mine.txt", "a~20269999-120000.txt"]
+                .map(|name| root.join(".aeroversions").join(name));
+            for path in &mine {
+                write_file(path, "mine");
+                filetime::set_file_mtime(path, filetime::FileTime::from_unix_time(0, 0)).unwrap();
+            }
+            SyncVersioning::new(root, strategy.clone())
+                .cleanup()
+                .unwrap();
+            assert!(mine.iter().all(|path| path.exists()), "{strategy:?}");
+        }
     }
 
     fn is_stamp(text: &str) -> bool {
