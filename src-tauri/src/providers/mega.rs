@@ -1658,9 +1658,10 @@ impl StorageProvider for MegaCmdProvider {
             }
         }
 
+        // The output can hold the link in a form not known here.
         Err(ProviderError::ParseError(format!(
-            "Could not parse export link from MEGAcmd output: {}",
-            output.trim()
+            "Could not find the export link in MEGAcmd's output ({} bytes, not shown)",
+            output.len()
         )))
     }
 
@@ -2761,6 +2762,27 @@ mod tests {
         assert_eq!(link.url, "https://mega.nz/file/AbC#key");
         let calls = std::fs::read_to_string(dir.path().join("calls.log")).unwrap();
         assert_eq!(calls.lines().collect::<Vec<_>>(), ["-a", "-d", "-a"]);
+    }
+
+    /// An export whose output is not understood can still hold the link (a
+    /// host the parser does not know): the error gives its size only.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_export_output_not_understood_is_not_shown() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        crate::util::script_stub::install(
+            dir.path().join("mega-export"),
+            "#!/bin/sh\necho \"Exported $2: https://mega.app/file/AbC#SecretKey\"\n",
+        );
+        let mut provider = test_provider();
+        provider.cmd_dir = Some(dir.path().to_path_buf());
+        let error = provider
+            .create_share_link("/doc.pdf", ShareLinkOptions::default())
+            .await
+            .expect_err("no known link")
+            .to_string();
+        assert!(!error.contains("SecretKey"), "{error}");
+        assert!(error.contains("bytes"), "{error}");
     }
 
     /// #1506 row 164: MEGAcmd's exit status classifies before its text. A

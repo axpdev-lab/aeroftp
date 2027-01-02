@@ -847,14 +847,46 @@ pub struct ZohoShareLinkAttributes {
     pub allow_download: Option<bool>,
     #[serde(default)]
     pub request_user_data: Option<bool>,
+    /// An instant; `expiration_date` beside it is text in the account's
+    /// language.
     #[serde(default)]
-    pub expiry_date: Option<String>,
+    pub expiration_date_in_millis: Option<i64>,
+    /// A number in every answer measured, a string in a request.
+    #[serde(default)]
+    pub role_id: Option<serde_json::Value>,
     #[serde(default)]
     pub is_password_protected: Option<bool>,
     #[serde(default)]
     pub created_time: Option<String>,
     #[serde(default)]
+    pub created_time_in_millis: Option<i64>,
+    #[serde(default)]
     pub resource_id: Option<String>,
+}
+
+/// A wall clock as Zoho reads one (live, 2027-01-01; its refusals name a
+/// form without seconds that it does not accept).
+fn zoho_clock(at: chrono::NaiveDateTime) -> String {
+    at.format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+/// The role of a link that edits. Live, 2027-01-01: 6 and 34 view, and a
+/// link of type `download` has 35 whatever role was sent.
+const ZOHO_LINK_EDIT_ROLE: i64 = 5;
+
+impl ZohoShareLinkAttributes {
+    fn stated(&self) -> super::StatedShareLink {
+        super::StatedShareLink {
+            edit: self.role_id.as_ref().map(|role| {
+                role.as_i64() == Some(ZOHO_LINK_EDIT_ROLE)
+                    || role.as_str() == Some(&ZOHO_LINK_EDIT_ROLE.to_string())
+            }),
+            password: self.is_password_protected == Some(true),
+            expires_at: self
+                .expiration_date_in_millis
+                .and_then(chrono::DateTime::from_timestamp_millis),
+        }
+    }
 }
 
 // ── Version response structures ───────────────────────────────────────────
@@ -1760,10 +1792,7 @@ impl ZohoWorkdriveProvider {
         let file_id = self.resolve_file_id(path).await?;
 
         let url = format!("{}/files/{}/links", self.api_base(), file_id);
-        info!(
-            "Zoho WorkDrive get share links: GET {} for file {}",
-            url, file_id
-        );
+        info!("Zoho WorkDrive get share links of file {}", file_id);
 
         let resp = self
             .client
@@ -1800,7 +1829,7 @@ impl ZohoWorkdriveProvider {
     /// Delete an external share link by ID (MCP parity: deleteExternalShareLink)
     pub async fn delete_share_link(&self, link_id: &str) -> Result<(), ProviderError> {
         let url = format!("{}/links/{}", self.api_base(), link_id);
-        info!("Zoho WorkDrive delete share link: DELETE {}", url);
+        info!("Zoho WorkDrive delete share link");
 
         let resp = self
             .client
@@ -1824,8 +1853,42 @@ impl ZohoWorkdriveProvider {
             )));
         }
 
-        info!("Deleted share link {}", link_id);
+        info!("Zoho WorkDrive share link deleted");
         Ok(())
+    }
+
+    /// Create or change a share link: the status and the answer, which
+    /// carries the link and is never logged.
+    async fn send_share_link(
+        &self,
+        method: reqwest::Method,
+        url: &str,
+        attributes: &serde_json::Value,
+    ) -> Result<(reqwest::StatusCode, String), ProviderError> {
+        let body = serde_json::json!({
+            "data": { "attributes": attributes, "type": "links" }
+        });
+        let resp = self
+            .client
+            .request(method, url)
+            .header(AUTHORIZATION, self.auth_header().await?)
+            .header(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/vnd.api+json"),
+            )
+            .body(body.to_string())
+            .send()
+            .await
+            .map_http_err(|e| ProviderError::ConnectionFailed(e.without_url().to_string()))?;
+        let status = resp.status();
+        // Also for a timeout: Zoho may have made the link by now.
+        let answer = resp.text().await.map_err(|e| {
+            ProviderError::Other(format!(
+                "Zoho WorkDrive may have made a share link and its answer cannot be read, so check the file's links there: {}",
+                e.without_url()
+            ))
+        })?;
+        Ok((status, answer))
     }
 
     /// Create a native Zoho document (MCP parity: createNativeDocument)
@@ -5041,13 +5104,22 @@ impl StorageProvider for ZohoWorkdriveProvider {
         let zoho_links = self.get_file_share_links(path).await?;
         let links = zoho_links
             .into_iter()
-            .map(|zl| ShareLinkInfo {
-                id: zl.id,
-                url: zl.attributes.link.unwrap_or_default(),
-                created_at: zl.attributes.created_time,
-                expires_at: zl.attributes.expiry_date,
-                password_protected: zl.attributes.is_password_protected.unwrap_or(false),
-                permissions: zl.attributes.link_type,
+            .map(|zl| {
+                let stated = zl.attributes.stated();
+                ShareLinkInfo {
+                    id: zl.id,
+                    url: zl.attributes.link.unwrap_or_default(),
+                    created_at: zl
+                        .attributes
+                        .created_time_in_millis
+                        .and_then(chrono::DateTime::from_timestamp_millis)
+                        .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+                    expires_at: stated.expiry(),
+                    password_protected: stated.password,
+                    permissions: stated
+                        .edit
+                        .map(|edit| if edit { "edit" } else { "view" }.to_string()),
+                }
             })
             .collect();
         Ok(links)
@@ -5087,59 +5159,51 @@ impl StorageProvider for ZohoWorkdriveProvider {
 
         let file = found.ok_or_else(|| ProviderError::NotFound(path.to_string()))?;
 
-        // Create a download link via Zoho WorkDrive Links API
-        // POST /api/v1/links
-        // role_id: "34" = download, "33" = view only, "32" = edit
-        let role_id = match options.permissions.as_deref() {
-            Some("edit") => "32",
-            Some("view") => "33",
-            _ => "34", // download (default)
-        };
+        // POST /api/v1/links: a download link, which only reads, or a link
+        // without a type and with the role that edits.
+        let asked = super::AskedShareLink::of(&options)?;
         let mut attrs = serde_json::json!({
             "resource_id": file.id,
             "link_name": file_name,
             "request_user_data": false,
             "allow_download": true,
-            "role_id": role_id,
-            "link_type": "download"
         });
-        if let Some(ref pw) = options.password {
-            attrs["password_text"] = serde_json::json!(pw);
+        if asked.edit {
+            attrs["role_id"] = ZOHO_LINK_EDIT_ROLE.to_string().into();
+        } else {
+            attrs["role_id"] = "34".into();
+            attrs["link_type"] = "download".into();
         }
-        if let Some(secs) = options.expires_in_secs {
-            let expires_at = chrono::Utc::now() + chrono::Duration::seconds(secs as i64);
-            attrs["expiration_date"] = serde_json::json!(expires_at.format("%Y-%m-%d").to_string());
+        if let Some(pw) = options.sent_password() {
+            attrs["password_text"] = pw.into();
         }
-        let body = serde_json::json!({
-            "data": {
-                "attributes": attrs,
-                "type": "links"
-            }
-        });
-
+        // An expiry is a wall clock in the account's time zone, which Zoho
+        // states nowhere. This computer's is the first guess, and the answer
+        // gives the instant it became. A clock behind the account's can read
+        // as past and is refused: then the one furthest ahead on Earth.
+        let clocks = match asked.deadline {
+            Some(at) => vec![
+                Some(at.with_timezone(&chrono::Local).naive_local()),
+                Some(at.naive_utc() + chrono::Duration::hours(14)),
+            ],
+            None => vec![None],
+        };
         let url = format!("{}/links", self.api_base());
-        info!(
-            "Zoho WorkDrive create share link: POST {} for resource {}",
-            url, file.id
-        );
-
-        let resp = self
-            .client
-            .post(&url)
-            .header(AUTHORIZATION, self.auth_header().await?)
-            .header(
-                CONTENT_TYPE,
-                HeaderValue::from_static("application/vnd.api+json"),
-            )
-            .body(body.to_string())
-            .send()
-            .await
-            .map_http_err(|e| ProviderError::ConnectionFailed(e.without_url().to_string()))?;
-
-        let status = resp.status();
-        let resp_text = resp.text().await.map_http_err(|e| {
-            ProviderError::Other(format!("Read response: {}", e.without_url()))
-        })?;
+        info!("Zoho WorkDrive create share link for resource {}", file.id);
+        let mut clock = None;
+        let (mut status, mut answer) = (reqwest::StatusCode::BAD_REQUEST, String::new());
+        for guess in clocks {
+            clock = guess;
+            if let Some(clock) = clock {
+                attrs["expiration_date"] = zoho_clock(clock).into();
+            }
+            (status, answer) = self
+                .send_share_link(reqwest::Method::POST, &url, &attrs)
+                .await?;
+            if status != reqwest::StatusCode::BAD_REQUEST {
+                break;
+            }
+        }
 
         // The answer carries the link, and can echo the password sent:
         // the log records its status and size, never its text.
@@ -5147,46 +5211,80 @@ impl StorageProvider for ZohoWorkdriveProvider {
             info!(
                 "Zoho WorkDrive create share link failed: {} ({} bytes)",
                 status,
-                resp_text.len()
+                answer.len()
             );
             return Err(ProviderError::Other(format!(
                 "Create share link failed: {} (an answer of {} bytes, not shown)",
                 status,
-                resp_text.len()
+                answer.len()
             )));
         }
-
         debug!(
             "Zoho WorkDrive create share link answered {} ({} bytes)",
             status,
-            resp_text.len()
+            answer.len()
         );
-
-        // Parse response to extract the link URL
-        // Response shape: { "data": { "attributes": { "link": "https://..." } } }
-        let parsed: serde_json::Value = serde_json::from_str(&resp_text).map_err(|e| {
+        let read = |answer: &str| {
+            serde_json::from_str::<JsonApiResponse<ZohoShareLink>>(answer).map(|answer| answer.data)
+        };
+        let mut link = read(&answer).map_err(|e| {
             ProviderError::Other(format!(
-                "Parse share link response: {}",
+                "Zoho WorkDrive made a share link and its answer cannot be read, so check the file's links there: {}",
                 super::json_parse_error(&e)
             ))
         })?;
 
-        let link = parsed["data"]["attributes"]["link"]
-            .as_str()
-            .or_else(|| parsed["data"]["attributes"]["permalink"].as_str())
-            .ok_or_else(|| {
-                ProviderError::Other(format!(
-                    "No link URL in the share link answer (an answer of {} bytes, not shown)",
-                    resp_text.len()
-                ))
-            })?;
+        // Move the expiry by what the time zone made of it. Twice: the two
+        // instants can lie on either side of a change to summer time.
+        for _ in 0..2 {
+            let (Some(deadline), Some(sent), Some(at)) =
+                (asked.deadline, clock, link.attributes.stated().expires_at)
+            else {
+                break;
+            };
+            let off = deadline - at;
+            if off.num_seconds().abs() <= 60 || !super::is_link_id(&link.id) {
+                break;
+            }
+            let moved = sent + off;
+            clock = Some(moved);
+            let attrs = serde_json::json!({ "expiration_date": zoho_clock(moved) });
+            let url = format!("{url}/{}", link.id);
+            let sent = self
+                .send_share_link(reqwest::Method::PATCH, &url, &attrs)
+                .await;
+            match sent.map(|(status, answer)| (status.is_success(), read(&answer))) {
+                Ok((true, Ok(changed))) => link = changed,
+                _ => break,
+            }
+        }
 
-        info!("Zoho WorkDrive share link created for resource {}", file.id);
-        Ok(ShareLinkResult {
-            url: link.to_string(),
-            password: None,
-            expires_at: None,
-        })
+        // The link exists: it is handed out only as Zoho states it, with all
+        // that was asked.
+        let stated = link.attributes.stated();
+        match (link.attributes.link, stated.lacks(&asked)) {
+            (Some(url), None) => {
+                info!("Zoho WorkDrive share link created for resource {}", file.id);
+                Ok(ShareLinkResult {
+                    url,
+                    password: None,
+                    expires_at: stated.expiry(),
+                })
+            }
+            (url, lacking) => {
+                let lacking = lacking.filter(|_| url.is_some()).unwrap_or("an address");
+                let removed = if super::is_link_id(&link.id) {
+                    self.delete_share_link(&link.id).await
+                } else {
+                    Err(ProviderError::NotFound("no link id".to_string()))
+                };
+                Err(super::share_link_refused(
+                    "Zoho WorkDrive",
+                    lacking,
+                    removed,
+                ))
+            }
+        }
     }
 
     async fn storage_info(&mut self) -> Result<StorageInfo, ProviderError> {
@@ -6645,6 +6743,211 @@ mod tests {
         assert_eq!(p.resolve_path("/PS").await.unwrap(), "NAMED_FOLDER");
         assert_eq!(p.resolve_path("/PS").await.unwrap(), "NAMED_FOLDER");
         server.abort();
+    }
+
+    mod share_link_tests {
+        use super::super::super::share_link_double::{
+            count, refused_for, restricted, serve, Calls, CUT,
+        };
+        use super::*;
+        use serde_json::{json, Value};
+
+        const LINKS: &str = "/workdrive/api/v1/links";
+
+        /// WorkDrive with the file `f.txt` (F1), in the shape of the live
+        /// answers of 2027-01-01: an expiry is a wall clock in the account's
+        /// time zone (`zone` minutes from UTC), stated back as an instant, and
+        /// refused when past; a download link has role 35 whatever role was
+        /// sent. `strays` changes the link after every request.
+        async fn workdrive(
+            zone: i64,
+            strays: fn(&mut Value),
+            delete_fails: bool,
+        ) -> (ZohoWorkdriveProvider, Calls) {
+            let mut link = Value::Null;
+            let (base, calls) = serve(move |method, asked, sent| {
+                let attributes = &sent["data"]["attributes"];
+                match method {
+                    "GET" if asked.contains("/files/F1/links") => {
+                        return (200, json!({ "data": [link] }).to_string());
+                    }
+                    "GET" => {
+                        let listed = listing_json(&[("F1", "f.txt", false)], Some((false, None)));
+                        return (200, listed);
+                    }
+                    "DELETE" if delete_fails => return (500, "{}".into()),
+                    "DELETE" => return (204, String::new()),
+                    "POST" => {
+                        let download = attributes["link_type"] == "download";
+                        let role = match attributes["role_id"].as_str() {
+                            _ if download => 35,
+                            Some("5") => 5,
+                            _ => 34,
+                        };
+                        link = json!({ "id": "L1", "type": "links", "attributes": {
+                            "link": "https://workdrive.zohopublic.test/external/SecretKey",
+                            "is_password_protected": attributes["password_text"].is_string(),
+                            "role_id": role, "created_time": "gen 1, 11:14 PM",
+                            "created_time_in_millis": 1_798_841_653_170_i64,
+                        }});
+                    }
+                    _ => {}
+                }
+                if let Some(clock) = attributes["expiration_date"].as_str() {
+                    let clock = chrono::NaiveDateTime::parse_from_str(clock, "%Y-%m-%d %H:%M:%S")
+                        .or_else(|_| {
+                            let day = chrono::NaiveDate::parse_from_str(clock, "%Y-%m-%d")?;
+                            Ok::<_, chrono::ParseError>(day.and_hms_opt(23, 59, 59).unwrap())
+                        })
+                        .expect("a form Zoho reads");
+                    let at = clock.and_utc() - chrono::Duration::minutes(zone);
+                    if at <= chrono::Utc::now() {
+                        let refusal =
+                            json!({ "errors": [{ "id": "R213", "title": "Invalid operation" }] });
+                        return (400, refusal.to_string());
+                    }
+                    link["attributes"]["expiration_date"] = "gen 8, 11:59 PM".into();
+                    link["attributes"]["expiration_date_in_millis"] = at.timestamp_millis().into();
+                }
+                strays(&mut link["attributes"]);
+                if link["attributes"]["cut"] == true {
+                    return (200, CUT.into());
+                }
+                (200, json!({ "data": link }).to_string())
+            })
+            .await;
+            let mut provider = ZohoWorkdriveProvider::new(config("com"));
+            provider.endpoint_override = Some(base);
+            provider.test_access_token = Some("test-token".into());
+            provider.connected = true;
+            provider.current_folder_id = "ROOT".into();
+            provider.privatespace_id = Some("ROOT".into());
+            provider.folder_cache.insert("/".into(), "ROOT".into());
+            (provider, calls)
+        }
+
+        /// Only the day was sent: a link asked to live an hour lived to the
+        /// end of it, in a time zone nobody asked about, and the answer's
+        /// expiry was not read. The account's zone is this computer's for one
+        /// of these at most, and the last two expiries fall on either side of
+        /// its midnight.
+        #[tokio::test]
+        async fn an_hour_is_an_hour_in_every_time_zone() {
+            for zone in [-12 * 60, -8 * 60, -210, 0, 60, 330, 14 * 60] {
+                let there = chrono::Utc::now().timestamp() + zone * 60;
+                let midnight = 2 * 86_400 - there.rem_euclid(86_400);
+                for secs in [3_600, 7 * 86_400, midnight - 30, midnight + 30] {
+                    let (mut zoho, _) = workdrive(zone, |_| {}, false).await;
+                    let asked = ShareLinkOptions {
+                        expires_in_secs: Some(secs as u64),
+                        ..Default::default()
+                    };
+                    let end = chrono::Utc::now() + chrono::Duration::seconds(secs);
+                    let made = zoho.create_share_link("/f.txt", asked).await;
+                    let made = made.unwrap_or_else(|e| panic!("{zone} {secs}: {e}"));
+                    let ends = made.expires_at.expect("the expiry Zoho states");
+                    let ends = chrono::DateTime::parse_from_rfc3339(&ends).expect(&ends);
+                    let off = (ends.to_utc() - end).num_seconds().abs();
+                    assert!(off <= 5, "zone {zone}, {secs} s: off by {off} s");
+                }
+            }
+        }
+
+        /// A link asked for edit access was a read-only download link.
+        #[tokio::test]
+        async fn edit_access_is_edit_access() {
+            let (mut zoho, _) = workdrive(60, |_| {}, false).await;
+            zoho.create_share_link("/f.txt", restricted(Some("edit")))
+                .await
+                .expect("a link that edits");
+            let listed = zoho.list_share_links("/f.txt").await.expect("listed");
+            assert_eq!(listed[0].permissions.as_deref(), Some("edit"));
+            // Only when it was chosen.
+            for access in [None, Some("view")] {
+                let (mut zoho, _) = workdrive(60, |_| {}, false).await;
+                let asked = ShareLinkOptions {
+                    permissions: access.map(str::to_string),
+                    ..Default::default()
+                };
+                let made = zoho.create_share_link("/f.txt", asked).await;
+                made.expect("a link that reads");
+                let listed = zoho.list_share_links("/f.txt").await.expect("listed");
+                assert_eq!(listed[0].permissions.as_deref(), Some("view"), "{access:?}");
+            }
+        }
+
+        /// It was handed out as the restricted link asked for, unread.
+        #[tokio::test]
+        async fn a_link_without_what_was_asked_is_removed_and_refused() {
+            type Case = (Option<&'static str>, fn(&mut Value), &'static str);
+            let cases: [Case; 7] = [
+                (
+                    None,
+                    |link| link["is_password_protected"] = false.into(),
+                    "the password",
+                ),
+                (
+                    None,
+                    |link| link["expiration_date_in_millis"] = Value::Null,
+                    "the expiry",
+                ),
+                (
+                    None,
+                    |link| link["expiration_date_in_millis"] = 4_070_908_800_000_i64.into(),
+                    "the expiry",
+                ),
+                (
+                    Some("edit"),
+                    |link| link["role_id"] = 34.into(),
+                    "edit access",
+                ),
+                (None, |link| link["role_id"] = 5.into(), "view-only access"),
+                (
+                    None,
+                    |link| link["role_id"] = Value::Null,
+                    "view-only access",
+                ),
+                (None, |link| link["link"] = Value::Null, "an address"),
+            ];
+            for (access, strays, lacking) in cases {
+                for delete_fails in [false, true] {
+                    let (mut zoho, calls) = workdrive(60, strays, delete_fails).await;
+                    let outcome = zoho.create_share_link("/f.txt", restricted(access)).await;
+                    let refused = refused_for(outcome, lacking);
+                    assert_eq!(
+                        refused.contains("remove it in Zoho WorkDrive"),
+                        delete_fails,
+                        "{refused}"
+                    );
+                    assert_eq!(count(&calls, &format!("DELETE {LINKS}/L1")), 1, "{lacking}");
+                }
+            }
+        }
+
+        /// The link can be there and open, and the error did not say so.
+        #[tokio::test]
+        async fn an_answer_that_breaks_off_says_that_a_link_may_be_there() {
+            let (mut zoho, _) = workdrive(60, |link| link["cut"] = true.into(), false).await;
+            let outcome = zoho.create_share_link("/f.txt", restricted(None)).await;
+            refused_for(outcome, "check the file's links there");
+        }
+
+        #[tokio::test]
+        async fn the_list_shows_password_expiry_and_access() {
+            let (mut zoho, _) = workdrive(60, |_| {}, false).await;
+            zoho.create_share_link("/f.txt", restricted(None))
+                .await
+                .expect("a link with all that was asked");
+            let listed = zoho.list_share_links("/f.txt").await.expect("listed");
+            assert!(listed[0].password_protected);
+            assert_eq!(listed[0].permissions.as_deref(), Some("view"));
+            assert_eq!(
+                listed[0].created_at.as_deref(),
+                Some("2027-01-01T22:14:13Z")
+            );
+            let ends = listed[0].expires_at.as_deref().expect("an expiry");
+            chrono::DateTime::parse_from_rfc3339(ends).expect(ends);
+        }
     }
 
     /// A listing body: `(id, name, is_folder)` entries, and the cursor's
@@ -12074,7 +12377,7 @@ mod tests {
                     _ if linked => (
                         status,
                         vec![],
-                        r#"{"data":{"attributes":{"link":"https://workdrive.zoho.com/LINK-SECRET","password_text":"ECHO-PW"}}}"#
+                        r#"{"data":{"id":"L1","attributes":{"link":"https://workdrive.zoho.com/LINK-SECRET","role_id":34,"is_password_protected":true,"password_text":"ECHO-PW"}}}"#
                             .to_string(),
                     ),
                     _ => (

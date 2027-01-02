@@ -90,6 +90,8 @@ pub mod server_copy_progress;
 pub mod sftp;
 #[cfg(test)]
 mod share_link_capability_guard;
+#[cfg(test)]
+mod share_link_double;
 pub mod shell_quote;
 pub mod sts;
 pub mod swift;
@@ -3243,6 +3245,13 @@ pub struct ShareLinkOptions {
 }
 
 impl ShareLinkOptions {
+    /// The password to send: an empty one is none.
+    pub(crate) fn sent_password(&self) -> Option<&str> {
+        self.password
+            .as_deref()
+            .filter(|password| !password.is_empty())
+    }
+
     /// The options as asked for, or an error when the provider cannot honour
     /// one: an expiry, a password or an access level `capabilities` does not
     /// declare (Google Drive and MEGA made a permanent, open link of one asked
@@ -3299,6 +3308,144 @@ pub(crate) fn share_link_deadline(
                 "A share link cannot expire {secs} seconds from now: no date holds that"
             ))
         })
+}
+
+/// What a share link was asked to carry, as [`StatedShareLink::lacks`] reads it.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct AskedShareLink {
+    pub edit: bool,
+    pub password: bool,
+    pub deadline: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl AskedShareLink {
+    pub(crate) fn of(options: &ShareLinkOptions) -> Result<Self, ProviderError> {
+        Ok(Self {
+            edit: options.permissions.as_deref() == Some("edit"),
+            password: options.sent_password().is_some(),
+            deadline: options
+                .expires_in_secs
+                .map(|secs| share_link_deadline(chrono::Utc::now(), secs))
+                .transpose()?,
+        })
+    }
+
+    /// Nothing asked for that a link already there could be missing, but
+    /// for its access.
+    pub(crate) fn is_plain(&self) -> bool {
+        !self.password && self.deadline.is_none()
+    }
+}
+
+/// A share link as its service states it. A service can take a request and
+/// leave out, without an error, the restriction it was sent for (Drime did),
+/// so a link is handed out only when this says it carries what was asked.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct StatedShareLink {
+    /// Whether it lets whoever opens it change something; `None` when the
+    /// service does not say, which confirms neither.
+    pub edit: Option<bool>,
+    pub password: bool,
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl StatedShareLink {
+    /// What was asked for and this link does not carry.
+    pub(crate) fn lacks(&self, asked: &AskedShareLink) -> Option<&'static str> {
+        if asked.password && !self.password {
+            Some("the password")
+        } else if asked.deadline.is_some_and(|deadline| {
+            !self.expires_at.is_some_and(|at| {
+                at <= deadline + chrono::Duration::seconds(60) && at > chrono::Utc::now()
+            })
+        }) {
+            Some("the expiry")
+        } else if asked.edit && self.edit != Some(true) {
+            Some("edit access")
+        } else if !asked.edit && self.edit != Some(false) {
+            Some("view-only access")
+        } else {
+            None
+        }
+    }
+
+    /// Why a link already there is not the answer to `asked`, on a service
+    /// that keeps one link per file. It is somebody's already: it is not
+    /// changed, and an expired one is not opened again.
+    pub(crate) fn in_the_way(
+        &self,
+        asked: &AskedShareLink,
+        service: &str,
+    ) -> Option<ProviderError> {
+        let access = AskedShareLink {
+            edit: asked.edit,
+            ..Default::default()
+        };
+        let why = if self.expires_at.is_some_and(|at| at <= chrono::Utc::now()) {
+            "a share link that has expired".to_string()
+        } else {
+            format!("a share link, without {}", self.lacks(&access)?)
+        };
+        Some(share_link_in_the_way(service, &why))
+    }
+
+    /// Like [`Self::in_the_way`], where the link there is never changed: it
+    /// is the answer only when it already carries what was asked. Whether its
+    /// password is the one asked for is not something a service tells.
+    pub(crate) fn cannot_serve(
+        &self,
+        asked: &AskedShareLink,
+        service: &str,
+    ) -> Option<ProviderError> {
+        self.in_the_way(asked, service).or_else(|| {
+            let why = if asked.password && self.password {
+                "a share link with a password, which may not be the one asked for".to_string()
+            } else {
+                format!("a share link, without {}", self.lacks(asked)?)
+            };
+            Some(share_link_in_the_way(service, &why))
+        })
+    }
+
+    /// The expiry for a [`ShareLinkResult`] or a [`ShareLinkInfo`].
+    pub(crate) fn expiry(&self) -> Option<String> {
+        self.expires_at
+            .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    }
+}
+
+/// The file already has `why` ("a share link ...") and keeps it.
+pub(crate) fn share_link_in_the_way(service: &str, why: &str) -> ProviderError {
+    ProviderError::Other(format!(
+        "The file already has {why}, and {service} keeps one link per file; it was left as it is. Remove it first to make a new one"
+    ))
+}
+
+/// A link made without `lacking`, after `removed` tried to take it back.
+pub(crate) fn share_link_refused(
+    service: &str,
+    lacking: &str,
+    removed: Result<(), ProviderError>,
+) -> ProviderError {
+    let removed = match removed {
+        Ok(()) => "it was removed again".to_string(),
+        Err(_) => format!("removing it failed too, so remove it in {service}"),
+    };
+    ProviderError::ServerError(format!(
+        "{service} made the share link without {lacking}; {removed}"
+    ))
+}
+
+/// A refusal of a share link request as an error may show it: a service can
+/// quote the password it refused.
+pub(crate) fn share_link_refusal_text(body: &str, options: &ShareLinkOptions) -> String {
+    let sent: Vec<String> = options
+        .sent_password()
+        .map(str::to_string)
+        .into_iter()
+        .collect();
+    json_reply_without_sent_values(body, &sent)
+        .unwrap_or_else(|| reply_with_a_sent_value(body.len()))
 }
 
 /// Result of creating a share link - contains the URL and optional metadata

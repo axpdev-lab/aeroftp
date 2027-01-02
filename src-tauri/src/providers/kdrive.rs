@@ -176,14 +176,29 @@ struct UploadResponse {
 #[derive(Debug, Deserialize)]
 struct ShareLinkData {
     url: Option<String>,
-    #[allow(dead_code)]
-    uuid: Option<String>,
-    #[serde(default)]
-    valid_until: Option<serde_json::Value>,
-    #[serde(default)]
+    /// Unix seconds.
+    valid_until: Option<i64>,
+    /// `public`, `password` or `inherit`.
     right: Option<String>,
-    #[serde(default)]
-    has_password: Option<bool>,
+    capabilities: Option<ShareLinkRights>,
+    created_at: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ShareLinkRights {
+    can_edit: Option<bool>,
+}
+
+impl ShareLinkData {
+    fn stated(&self) -> super::StatedShareLink {
+        super::StatedShareLink {
+            edit: self.capabilities.as_ref().and_then(|can| can.can_edit),
+            password: self.right.as_deref() == Some("password"),
+            expires_at: self
+                .valid_until
+                .and_then(|at| chrono::DateTime::from_timestamp(at, 0)),
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -921,6 +936,45 @@ impl KDriveProvider {
                 // Without the URL: an upload session's token is in its path.
                 ProviderError::ConnectionFailed(format!("Request failed: {}", e.without_url()))
             })
+    }
+
+    /// The share link of the file `file_id`, if it has one.
+    async fn current_share_link(
+        &self,
+        file_id: i64,
+    ) -> Result<Option<ShareLinkData>, ProviderError> {
+        let url = self.api_url_v2(&format!("/files/{}/link", file_id));
+        let resp = self.get_with_retry(&url).await?;
+        let status = resp.status();
+        if status.as_u16() == 404 {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(api_failure("Read share link failed", Some(status), &body));
+        }
+        let answer: ApiResponse<ShareLinkData> = resp.json().await.map_http_err(|e| {
+            ProviderError::ServerError(format!(
+                "Parse share link response failed: {}",
+                e.without_url()
+            ))
+        })?;
+        Ok(answer.data)
+    }
+
+    /// Remove the share link of the file `file_id`.
+    async fn delete_share_link(&self, file_id: i64) -> Result<(), ProviderError> {
+        let url = self.api_url_v2(&format!("/files/{}/link", file_id));
+        let resp = self.delete_with_retry(&url).await?;
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        // A 2xx can still say `result: error`, with the link where it was.
+        let removed = serde_json::from_str::<ApiResponse<serde_json::Value>>(&body)
+            .is_ok_and(|a| a.result.as_deref() == Some("success") && a.error.is_none());
+        if !status.is_success() || !removed {
+            return Err(api_failure("Remove share link failed", Some(status), &body));
+        }
+        Ok(())
     }
 
     /// KD-004: Send a DELETE request with automatic retry on 429/5xx
@@ -2245,27 +2299,31 @@ impl StorageProvider for KDriveProvider {
             .await?
             .ok_or_else(|| ProviderError::NotFound(format!("'{}' not found", filename)))?;
 
-        // Build share link request body with optional expiry and password
-        let right = if options.password.is_some() {
-            "password"
-        } else {
-            "public"
-        };
-        let can_edit = options.permissions.as_deref() == Some("edit");
-        let mut body_obj = serde_json::json!({
-            "right": right,
-            "can_download": true,
-            "can_edit": can_edit
-        });
-        if let Some(secs) = options.expires_in_secs {
-            let expires_at = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs()
-                + secs;
-            body_obj["valid_until"] = serde_json::json!(expires_at);
+        let asked = super::AskedShareLink::of(&options)?;
+        // kDrive keeps one link per file and refuses a second.
+        if let Some(link) = self.current_share_link(file_id).await? {
+            let stated = link.stated();
+            if let Some(refusal) = stated.cannot_serve(&asked, "kDrive") {
+                return Err(refusal);
+            }
+            return Ok(ShareLinkResult {
+                url: link.url.ok_or_else(|| {
+                    ProviderError::ServerError("No URL in share link response".to_string())
+                })?,
+                password: None,
+                expires_at: stated.expiry(),
+            });
         }
-        if let Some(ref pw) = options.password {
+
+        let mut body_obj = serde_json::json!({
+            "right": if asked.password { "password" } else { "public" },
+            "can_download": true,
+            "can_edit": asked.edit
+        });
+        if let Some(deadline) = asked.deadline {
+            body_obj["valid_until"] = serde_json::json!(deadline.timestamp());
+        }
+        if let Some(pw) = options.sent_password() {
             body_obj["password"] = serde_json::json!(pw);
         }
 
@@ -2278,26 +2336,33 @@ impl StorageProvider for KDriveProvider {
         if !resp.status().is_success() {
             let status = resp.status();
             let body = resp.text().await.unwrap_or_default();
-            return Err(api_failure("Create share link failed", Some(status), &body));
+            return Err(api_failure(
+                "Create share link failed",
+                Some(status),
+                &super::share_link_refusal_text(&body, &options),
+            ));
         }
 
-        let api_resp: ApiResponse<ShareLinkData> = resp.json().await.map_http_err(|e| {
-            ProviderError::ServerError(format!("Parse share link response failed: {}", e))
-        })?;
-
-        let link_data = api_resp.data.ok_or_else(|| {
-            ProviderError::ServerError("No share link data in response".to_string())
-        })?;
-
-        let link_url = link_data.url.ok_or_else(|| {
-            ProviderError::ServerError("No URL in share link response".to_string())
-        })?;
-
-        Ok(ShareLinkResult {
-            url: link_url,
-            password: None,
-            expires_at: None,
-        })
+        // kDrive said yes: from here the link exists, and it is handed out
+        // only as kDrive states it, with all that was asked.
+        let link = resp
+            .json::<ApiResponse<ShareLinkData>>()
+            .await
+            .ok()
+            .and_then(|answer| answer.data);
+        let stated = link.as_ref().map(ShareLinkData::stated).unwrap_or_default();
+        match (link.and_then(|link| link.url), stated.lacks(&asked)) {
+            (Some(url), None) => Ok(ShareLinkResult {
+                url,
+                password: None,
+                expires_at: stated.expiry(),
+            }),
+            (url, lacking) => {
+                let lacking = lacking.filter(|_| url.is_some()).unwrap_or("an address");
+                let removed = self.delete_share_link(file_id).await;
+                Err(super::share_link_refused("kDrive", lacking, removed))
+            }
+        }
     }
 
     async fn list_share_links(&mut self, path: &str) -> Result<Vec<ShareLinkInfo>, ProviderError> {
@@ -2310,44 +2375,28 @@ impl StorageProvider for KDriveProvider {
             .await?
             .ok_or_else(|| ProviderError::NotFound(format!("'{}' not found", filename)))?;
 
-        let url = self.api_url_v2(&format!("/files/{}/link", file_id));
-        let resp = self.get_with_retry(&url).await?;
-
-        if resp.status().as_u16() == 404 {
-            // No share link exists for this file
+        let Some(link) = self.current_share_link(file_id).await? else {
             return Ok(vec![]);
-        }
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(api_failure("List share links failed", Some(status), &body));
-        }
-
-        let api_resp: ApiResponse<ShareLinkData> = resp.json().await.map_http_err(|e| {
-            ProviderError::ServerError(format!("Parse share link response failed: {}", e))
-        })?;
-
-        if let Some(link_data) = api_resp.data {
-            if let Some(ref link_url) = link_data.url {
-                let expires_at = link_data.valid_until.as_ref().and_then(|v| {
-                    v.as_str()
-                        .map(|s| s.to_string())
-                        .or_else(|| v.as_i64().map(|ts| ts.to_string()))
-                });
-
-                return Ok(vec![ShareLinkInfo {
-                    id: link_data.uuid.unwrap_or_else(|| file_id.to_string()),
-                    url: link_url.clone(),
-                    created_at: None,
-                    expires_at,
-                    password_protected: link_data.has_password.unwrap_or(false),
-                    permissions: link_data.right,
-                }]);
-            }
-        }
-
-        Ok(vec![])
+        };
+        let stated = link.stated();
+        let created_at = link
+            .created_at
+            .and_then(|at| chrono::DateTime::from_timestamp(at, 0))
+            .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
+        Ok(link
+            .url
+            .map(|url| ShareLinkInfo {
+                id: file_id.to_string(),
+                url,
+                created_at,
+                expires_at: stated.expiry(),
+                password_protected: stated.password,
+                permissions: stated
+                    .edit
+                    .map(|edit| if edit { "edit" } else { "view" }.to_string()),
+            })
+            .into_iter()
+            .collect())
     }
 
     async fn remove_share_link(&mut self, path: &str) -> Result<(), ProviderError> {
@@ -2360,16 +2409,7 @@ impl StorageProvider for KDriveProvider {
             .await?
             .ok_or_else(|| ProviderError::NotFound(format!("'{}' not found", filename)))?;
 
-        let url = self.api_url_v2(&format!("/files/{}/link", file_id));
-        let resp = self.delete_with_retry(&url).await?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(api_failure("Remove share link failed", Some(status), &body));
-        }
-
-        Ok(())
+        self.delete_share_link(file_id).await
     }
 
     // ─── KD-009: File versioning via kDrive versions API ──────────────
@@ -4093,6 +4133,243 @@ mod tests {
         // A leading backslash is the root, as normalize_path reads it.
         assert_eq!(p.resolve_path("\\docs\\a "), "/docs/a ");
         assert_eq!(p.resolve_path("sub\\a"), "/Cloud/sub/a");
+    }
+
+    mod share_link_tests {
+        use super::super::super::share_link_double::{
+            count, refused_for, restricted, serve, Calls, PASSWORD,
+        };
+        use super::*;
+        use serde_json::{json, Value};
+
+        const LINK: &str = "/2/drive/987654/files/11/link";
+
+        fn link(right: &str, valid_until: Value, edit: bool) -> Value {
+            json!({
+                "url": "https://kdrive.test/app/share/1/SecretKey", "file_id": 11,
+                "right": right, "valid_until": valid_until, "created_at": 1798841689,
+                "capabilities": { "can_edit": edit, "can_download": true },
+            })
+        }
+
+        /// kDrive with the file `a.txt` (11) and at most one link on it, in
+        /// the shape of the live answers of 2027-01-01. `strays` changes the
+        /// link it makes.
+        async fn kdrive(
+            mut held: Option<Value>,
+            strays: fn(&mut Value),
+            delete_fails: bool,
+        ) -> (KDriveProvider, Calls) {
+            let (base, calls) = serve(move |method, asked, sent| {
+                let ok = |data: &Value| {
+                    (
+                        200,
+                        json!({ "result": "success", "data": data }).to_string(),
+                    )
+                };
+                let error = |status: u16, code: &str, text: &str| {
+                    let error = json!({ "code": code, "description": text });
+                    (
+                        status,
+                        json!({ "result": "error", "error": error }).to_string(),
+                    )
+                };
+                if asked != LINK {
+                    return ok(&json!([{ "id": 11, "name": "a.txt", "type": "file", "size": 3 }]));
+                }
+                match (method, &held) {
+                    ("GET", None) => error(404, "object_not_found", "Object not found"),
+                    ("GET", Some(link)) => ok(link),
+                    ("POST", Some(_)) => error(400, "file_share_link_already_exists", "exists"),
+                    ("POST", None) => {
+                        let mut made = link(
+                            sent["right"].as_str().unwrap(),
+                            sent["valid_until"].clone(),
+                            sent["can_edit"].as_bool().unwrap(),
+                        );
+                        strays(&mut made);
+                        if made["refused"] == true {
+                            let text = format!("no plan for {}", sent["password"]);
+                            return error(403, "forbidden", &text);
+                        }
+                        held = Some(made.clone());
+                        ok(&made)
+                    }
+                    ("DELETE", _) if !delete_fails => {
+                        held = None;
+                        ok(&json!(true))
+                    }
+                    // A failure can also come as a 200, with the link there.
+                    ("DELETE", Some(link)) if link["right"] == "password" => {
+                        error(200, "broken", "broken")
+                    }
+                    _ => error(422, "broken", "broken"),
+                }
+            })
+            .await;
+            let mut provider = test_provider();
+            provider.connected = true;
+            provider.api_base_override = Some(base);
+            (provider, calls)
+        }
+
+        #[tokio::test]
+        async fn a_link_carries_what_was_asked_and_says_when_it_ends() {
+            // Two minutes earlier than asked, as kDrive states it.
+            let sooner = |link: &mut Value| {
+                link["valid_until"] = (link["valid_until"].as_i64().unwrap() - 120).into();
+            };
+            let (mut kdrive, calls) = kdrive(None, sooner, false).await;
+            let end = chrono::Utc::now() + chrono::Duration::days(7);
+            let made = kdrive
+                .create_share_link("/a.txt", restricted(Some("edit")))
+                .await
+                .expect("a link with all that was asked");
+            assert!(made.url.ends_with("SecretKey"));
+            let ends = made.expires_at.expect("the expiry kDrive states");
+            let ends = chrono::DateTime::parse_from_rfc3339(&ends).expect(&ends);
+            assert!(ends < end - chrono::Duration::seconds(90), "{ends}");
+            assert_eq!(count(&calls, &format!("DELETE {LINK}")), 0);
+        }
+
+        /// It was handed out as the restricted link asked for, unread.
+        #[tokio::test]
+        async fn a_link_without_what_was_asked_is_removed_and_refused() {
+            type Case = (Option<&'static str>, fn(&mut Value), &'static str);
+            let cases: [Case; 7] = [
+                (None, |link| link["right"] = "public".into(), "the password"),
+                (None, |link| link["valid_until"] = Value::Null, "the expiry"),
+                (
+                    None,
+                    |link| link["valid_until"] = 4_070_908_800_i64.into(),
+                    "the expiry",
+                ),
+                (
+                    Some("edit"),
+                    |link| link["capabilities"]["can_edit"] = false.into(),
+                    "edit access",
+                ),
+                (
+                    None,
+                    |link| link["capabilities"]["can_edit"] = true.into(),
+                    "view-only access",
+                ),
+                (
+                    None,
+                    |link| link["capabilities"] = Value::Null,
+                    "view-only access",
+                ),
+                (None, |link| link["url"] = Value::Null, "an address"),
+            ];
+            for (access, strays, lacking) in cases {
+                for delete_fails in [false, true] {
+                    let (mut kdrive, calls) = kdrive(None, strays, delete_fails).await;
+                    let outcome = kdrive.create_share_link("/a.txt", restricted(access)).await;
+                    let refused = refused_for(outcome, lacking);
+                    assert_eq!(
+                        refused.contains("remove it in kDrive"),
+                        delete_fails,
+                        "{refused}"
+                    );
+                    assert!(count(&calls, &format!("DELETE {LINK}")) >= 1, "{lacking}");
+                }
+            }
+        }
+
+        /// kDrive keeps one link per file: the one there is somebody's
+        /// already, and is the answer only when it has what was asked.
+        #[tokio::test]
+        async fn an_existing_link_is_left_alone() {
+            let soon = (chrono::Utc::now() + chrono::Duration::days(2)).timestamp();
+            let plain = ShareLinkOptions::default;
+            let edit = || ShareLinkOptions {
+                permissions: Some("edit".into()),
+                ..plain()
+            };
+            let week = || ShareLinkOptions {
+                password: None,
+                ..restricted(None)
+            };
+            let refusals = [
+                (
+                    link("public", Value::Null, false),
+                    restricted(None),
+                    "the password",
+                ),
+                (
+                    link("password", soon.into(), false),
+                    restricted(None),
+                    "may not be the one",
+                ),
+                (link("public", Value::Null, false), week(), "the expiry"),
+                (
+                    link("public", 4_070_908_800_i64.into(), false),
+                    week(),
+                    "the expiry",
+                ),
+                (link("public", Value::Null, false), edit(), "edit access"),
+                (
+                    link("public", Value::Null, true),
+                    plain(),
+                    "view-only access",
+                ),
+                (
+                    link("public", 1_600_000_000_i64.into(), false),
+                    plain(),
+                    "has expired",
+                ),
+            ];
+            let answers = [
+                (link("public", Value::Null, false), plain()),
+                (link("public", soon.into(), false), week()),
+                (link("password", soon.into(), false), week()),
+                (link("public", Value::Null, true), edit()),
+            ];
+            let untouched = |calls: &Calls| {
+                for call in ["DELETE", "POST", "PUT"] {
+                    assert_eq!(count(calls, &format!("{call} {LINK}")), 0, "{call}");
+                }
+            };
+            for (held, asked, why) in refusals {
+                let (mut kdrive, calls) = kdrive(Some(held), |_| {}, false).await;
+                refused_for(kdrive.create_share_link("/a.txt", asked).await, why);
+                untouched(&calls);
+            }
+            for (held, asked) in answers {
+                let ends = held["valid_until"].as_i64();
+                let (mut kdrive, calls) = kdrive(Some(held), |_| {}, false).await;
+                let same = kdrive.create_share_link("/a.txt", asked).await;
+                let same = same.expect("the link there is");
+                let stated = same.expires_at.map(|at| {
+                    chrono::DateTime::parse_from_rfc3339(&at)
+                        .expect(&at)
+                        .timestamp()
+                });
+                assert_eq!(stated, ends);
+                untouched(&calls);
+            }
+        }
+
+        #[tokio::test]
+        async fn the_list_shows_password_expiry_and_access() {
+            let held = link("password", 4_070_908_800_i64.into(), true);
+            let (mut kdrive, _) = kdrive(Some(held), |_| {}, false).await;
+            let listed = kdrive.list_share_links("/a.txt").await.expect("listed");
+            assert!(listed[0].password_protected);
+            assert_eq!(
+                listed[0].expires_at.as_deref(),
+                Some("2099-01-01T00:00:00Z")
+            );
+            assert_eq!(listed[0].permissions.as_deref(), Some("edit"));
+        }
+
+        #[tokio::test]
+        async fn a_refusal_that_quotes_the_password_is_not_shown() {
+            let (mut kdrive, _) = kdrive(None, |link| link["refused"] = true.into(), false).await;
+            let refused = kdrive.create_share_link("/a.txt", restricted(None)).await;
+            assert!(!format!("{refused:?}").contains(PASSWORD), "{refused:?}");
+            refused_for(refused, "no plan for");
+        }
     }
 
     fn test_provider() -> KDriveProvider {

@@ -113,13 +113,15 @@ struct ImmichServerVersion {
     patch: u32,
 }
 
-#[derive(Debug, Deserialize)]
+/// No `Debug`: it holds the key that opens the link, and its password.
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ImmichSharedLink {
     id: Option<String>,
     key: Option<String>,
-    #[allow(dead_code)]
-    description: Option<String>,
+    password: Option<String>,
+    expires_at: Option<String>,
+    allow_upload: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -289,6 +291,26 @@ impl ImmichProvider {
     // -----------------------------------------------------------------------
     // API helpers
     // -----------------------------------------------------------------------
+
+    /// Remove a shared link (DELETE /api/shared-links/{id}).
+    async fn delete_shared_link(&self, id: Option<&str>) -> Result<(), ProviderError> {
+        // The id becomes a URL path segment.
+        let id = id
+            .filter(|id| super::is_link_id(id))
+            .ok_or_else(|| ProviderError::NotFound("no shared link id".to_string()))?;
+        let response = self
+            .client
+            .delete(self.api_url(&format!("/shared-links/{id}")))
+            .send()
+            .await
+            .map_http_err(|e| ProviderError::ConnectionFailed(e.without_url().to_string()))?;
+        if response.status().is_success() {
+            return Ok(());
+        }
+        let status = response.status();
+        let text = response.text().await.unwrap_or_default();
+        Err(Self::map_api_error(status, &text, "Remove share link"))
+    }
 
     /// List all albums (GET /api/albums).
     async fn list_albums(&self) -> Result<Vec<ImmichAlbum>, ProviderError> {
@@ -1569,8 +1591,13 @@ impl StorageProvider for ImmichProvider {
     ) -> Result<ShareLinkResult, ProviderError> {
         let (folder, filename) = Self::parse_path(path);
 
-        // Build share link body depending on whether it's an album or an asset
-        let body = match (folder, filename) {
+        // Immich lets visitors upload through a link unless told otherwise.
+        let mut body = serde_json::json!({
+            "allowDownload": true,
+            "allowUpload": false,
+            "showMetadata": true
+        });
+        match (folder, filename) {
             // Sharing an album
             (Some(folder_name), None) => {
                 if folder_name == VIRTUAL_ALL_ASSETS || folder_name == VIRTUAL_FAVORITES {
@@ -1578,46 +1605,28 @@ impl StorageProvider for ImmichProvider {
                         "Cannot share virtual folders".to_string(),
                     ));
                 }
-                let album_id = self.resolve_album_id(folder_name).await?;
-                let mut obj = serde_json::json!({
-                    "type": "ALBUM",
-                    "albumId": album_id,
-                    "allowDownload": true,
-                    "showMetadata": true
-                });
-                if let Some(ref pw) = options.password {
-                    obj["password"] = serde_json::Value::String(pw.clone());
-                }
-                if let Some(secs) = options.expires_in_secs {
-                    let expires_at = chrono::Utc::now() + chrono::Duration::seconds(secs as i64);
-                    obj["expiresAt"] = serde_json::Value::String(expires_at.to_rfc3339());
-                }
-                obj
+                body["type"] = "ALBUM".into();
+                body["albumId"] = self.resolve_album_id(folder_name).await?.into();
             }
             // Sharing an individual asset
             (Some(_folder_name), Some(_fname)) => {
                 let (_album_id, asset) = self.resolve_asset(path).await?;
-                let mut obj = serde_json::json!({
-                    "type": "INDIVIDUAL",
-                    "assetIds": [asset.id],
-                    "allowDownload": true,
-                    "showMetadata": true
-                });
-                if let Some(ref pw) = options.password {
-                    obj["password"] = serde_json::Value::String(pw.clone());
-                }
-                if let Some(secs) = options.expires_in_secs {
-                    let expires_at = chrono::Utc::now() + chrono::Duration::seconds(secs as i64);
-                    obj["expiresAt"] = serde_json::Value::String(expires_at.to_rfc3339());
-                }
-                obj
+                body["type"] = "INDIVIDUAL".into();
+                body["assetIds"] = serde_json::json!([asset.id]);
             }
             (None, _) => {
                 return Err(ProviderError::InvalidPath(
                     "Cannot share root directory".to_string(),
                 ));
             }
-        };
+        }
+        let asked = super::AskedShareLink::of(&options)?;
+        if let Some(pw) = options.sent_password() {
+            body["password"] = pw.into();
+        }
+        if let Some(deadline) = asked.deadline {
+            body["expiresAt"] = deadline.to_rfc3339().into();
+        }
 
         let url = self.api_url("/shared-links");
         let response = self
@@ -1632,28 +1641,44 @@ impl StorageProvider for ImmichProvider {
         if !response.status().is_success() {
             let status = response.status();
             let text = response.text().await.unwrap_or_default();
+            let text = super::share_link_refusal_text(&text, &options);
             return Err(Self::map_api_error(status, &text, "Create share link"));
         }
 
-        let shared: ImmichSharedLink = response
-            .json()
+        let unread = |why: String| {
+            ProviderError::Other(format!(
+                "Immich made a share link and its answer cannot be read, so check the shared links there: {why}"
+            ))
+        };
+        let answer = response
+            .text()
             .await
-            .map_http_err(|e| ProviderError::ParseError(format!("Parse share link: {}", e)))?;
+            .map_err(|e| unread(e.without_url().to_string()))?;
+        let shared: ImmichSharedLink =
+            serde_json::from_str(&answer).map_err(|e| unread(super::json_parse_error(&e)))?;
 
-        let key = shared
-            .key
-            .unwrap_or_else(|| shared.id.unwrap_or_else(|| "unknown".to_string()));
-
-        let share_url = format!("{}/share/{}", self.config.base_url, key);
-
-        Ok(ShareLinkResult {
-            url: share_url,
-            password: options.password,
-            expires_at: options.expires_in_secs.map(|secs| {
-                let expires_at = chrono::Utc::now() + chrono::Duration::seconds(secs as i64);
-                expires_at.to_rfc3339()
+        // The link exists: it is handed out only as Immich states it, with
+        // all that was asked.
+        let stated = super::StatedShareLink {
+            edit: shared.allow_upload,
+            password: shared.password.is_some_and(|password| !password.is_empty()),
+            expires_at: shared
+                .expires_at
+                .and_then(|at| chrono::DateTime::parse_from_rfc3339(&at).ok())
+                .map(|at| at.to_utc()),
+        };
+        match (shared.key, stated.lacks(&asked)) {
+            (Some(key), None) => Ok(ShareLinkResult {
+                url: format!("{}/share/{}", self.config.base_url, key),
+                password: options.password,
+                expires_at: stated.expiry(),
             }),
-        })
+            (key, lacking) => {
+                let lacking = lacking.filter(|_| key.is_some()).unwrap_or("an address");
+                let removed = self.delete_shared_link(shared.id.as_deref()).await;
+                Err(super::share_link_refused("Immich", lacking, removed))
+            }
+        }
     }
 
     fn supports_find(&self) -> bool {
@@ -2479,5 +2504,141 @@ mod secval_b_tests {
                 "{host} must be refused"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod share_link_tests {
+    use super::super::share_link_double::{count, refused_for, restricted, serve, Calls};
+    use super::*;
+    use serde_json::{json, Value};
+
+    const LINKS: &str = "/api/shared-links";
+
+    /// Immich with the album `Trip`, in the shape of the live answers of
+    /// 2027-01-01 (3.4.2): it states password, expiry and whether the link
+    /// takes uploads, which it does unless told otherwise. `strays` changes
+    /// the link it makes.
+    async fn immich(strays: fn(&mut Value), delete_fails: bool) -> (ImmichProvider, Calls) {
+        let (base, calls) = serve(move |method, asked, sent| match (method, asked) {
+            ("GET", "/api/albums") => (
+                200,
+                r#"[{"id":"al1","albumName":"Trip","assetCount":1}]"#.into(),
+            ),
+            ("POST", LINKS) => {
+                let mut link = json!({
+                    "id": "link-1", "key": "SecretKey", "type": "ALBUM",
+                    "password": sent["password"], "expiresAt": sent["expiresAt"],
+                    "allowUpload": sent["allowUpload"].as_bool().unwrap_or(true),
+                    "allowDownload": true, "slug": null,
+                });
+                strays(&mut link);
+                if link["cut"] == true {
+                    return (201, r#"{"id":"link-1","key":"SecretKey""#.into());
+                }
+                if link["refused"] == true {
+                    let refusal = json!({ "message": format!("no to {}", sent["password"]) });
+                    return (400, refusal.to_string());
+                }
+                (201, link.to_string())
+            }
+            ("DELETE", "/api/shared-links/link-1") if !delete_fails => (204, String::new()),
+            _ => (500, "{}".into()),
+        })
+        .await;
+        (ImmichProvider::new(ImmichConfig::new(&base, "key")), calls)
+    }
+
+    /// The expiry asked for was reported as the one the link has.
+    #[tokio::test]
+    async fn the_expiry_reported_is_the_one_immich_states() {
+        // Ten minutes before the one asked for.
+        let sooner = |link: &mut Value| {
+            let asked = link["expiresAt"].as_str().expect("an expiry was sent");
+            let asked = chrono::DateTime::parse_from_rfc3339(asked).expect("RFC 3339");
+            let sooner = asked - chrono::Duration::minutes(10);
+            link["expiresAt"] = sooner.to_rfc3339().into();
+        };
+        let (mut immich, calls) = immich(sooner, false).await;
+        let end = chrono::Utc::now() + chrono::Duration::days(7);
+        let made = immich
+            .create_share_link("/Trip", restricted(None))
+            .await
+            .expect("a link with all that was asked");
+        assert!(made.url.ends_with("/share/SecretKey"), "{}", made.url);
+        let ends = made.expires_at.expect("the expiry");
+        let ends = chrono::DateTime::parse_from_rfc3339(&ends).expect(&ends);
+        assert!(ends < end - chrono::Duration::minutes(5), "{ends}");
+        assert_eq!(count(&calls, "DELETE /api/shared-links/link-1"), 0);
+    }
+
+    /// The link is there and open, and the error did not say so.
+    #[tokio::test]
+    async fn an_answer_that_cannot_be_read_says_that_a_link_was_made() {
+        let (mut immich, _) = immich(|link| link["cut"] = true.into(), false).await;
+        let outcome = immich.create_share_link("/Trip", restricted(None)).await;
+        let error = refused_for(outcome, "Immich made a share link");
+        assert!(error.contains("check the shared links there"), "{error}");
+        assert!(!error.contains("SecretKey"), "{error}");
+    }
+
+    /// It was handed out as the restricted link asked for, unread, and a
+    /// link made to look at photos took uploads from whoever opened it.
+    #[tokio::test]
+    async fn a_link_without_what_was_asked_is_removed_and_refused() {
+        type Case = (fn(&mut Value), &'static str);
+        let cases: [Case; 7] = [
+            (|link| link["password"] = Value::Null, "the password"),
+            (|link| link["password"] = "".into(), "the password"),
+            (|link| link["expiresAt"] = Value::Null, "the expiry"),
+            (
+                |link| link["expiresAt"] = "2099-01-01T00:00:00.000Z".into(),
+                "the expiry",
+            ),
+            (|link| link["allowUpload"] = true.into(), "view-only access"),
+            (|link| link["allowUpload"] = Value::Null, "view-only access"),
+            (|link| link["key"] = Value::Null, "an address"),
+        ];
+        for (strays, lacking) in cases {
+            for delete_fails in [false, true] {
+                let (mut immich, calls) = immich(strays, delete_fails).await;
+                let outcome = immich.create_share_link("/Trip", restricted(None)).await;
+                let refused = refused_for(outcome, lacking);
+                assert_eq!(
+                    refused.contains("remove it in Immich"),
+                    delete_fails,
+                    "{refused}"
+                );
+                assert_eq!(
+                    count(&calls, "DELETE /api/shared-links/link-1"),
+                    1,
+                    "{lacking}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plain_link_has_no_expiry_and_takes_no_uploads() {
+        let (mut immich, calls) = immich(
+            |link| assert_eq!(link["allowUpload"], false, "visitors could upload"),
+            false,
+        )
+        .await;
+        let made = immich
+            .create_share_link("/Trip", ShareLinkOptions::default())
+            .await
+            .expect("a plain link");
+        assert_eq!((made.password, made.expires_at), (None, None));
+        assert_eq!(count(&calls, &format!("POST {LINKS}")), 1);
+    }
+
+    #[tokio::test]
+    async fn a_refusal_that_quotes_the_password_is_not_shown() {
+        let (mut immich, _) = immich(|link| link["refused"] = true.into(), false).await;
+        refused_for(
+            immich.create_share_link("/Trip", restricted(None)).await,
+            "no to",
+        );
     }
 }

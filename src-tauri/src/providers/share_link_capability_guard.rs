@@ -20,6 +20,10 @@
 //! A provider without its own `share_link_capabilities` advertises the
 //! default, which is all false. The walk reads the directory at test time, so
 //! a new provider file is covered without being listed here.
+//!
+//! A second test reads the log lines of every share-link method: a share link
+//! opens the file for whoever holds it, so none may name the link, its id or
+//! password, a request URL or a raw answer. Drime logged each new link whole.
 
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
@@ -130,4 +134,131 @@ fn share_link_flags_match_the_methods_each_provider_defines() {
         "only {with_capabilities} share_link_capabilities found"
     );
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+/// Names whose value is a share link or can hold one.
+const LINK_VALUES: [&str; 17] = [
+    "url",
+    "share_url",
+    "link_url",
+    "delete_url",
+    "link",
+    "link_id",
+    "hash",
+    "key",
+    "password",
+    "pw",
+    "output",
+    "text",
+    "body",
+    "resp_body",
+    "resp_text",
+    "parsed",
+    "result",
+];
+
+/// The share-link methods of `code`, from their signature to the closing
+/// brace at impl indentation.
+fn share_link_methods(code: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    for (at, _) in code.match_indices("fn ") {
+        let rest = &code[at..];
+        let name = rest[3..].split(['(', '<']).next().unwrap_or("");
+        if !["share_link", "shared_link", "sharelink"]
+            .iter()
+            .any(|part| name.contains(part))
+        {
+            continue;
+        }
+        let end = rest
+            .find("\n    }\n")
+            .or_else(|| rest.find("\r\n    }\r\n"));
+        found.push(&rest[..end.unwrap_or(rest.len())]);
+    }
+    found
+}
+
+/// The log statements of `body` (a tracing or log macro, or a provider's
+/// `*_log` helper), up to their `;`.
+fn log_statements(body: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    for call in [
+        "trace!(",
+        "debug!(",
+        "info!(",
+        "warn!(",
+        "error!(",
+        "_log(",
+        "log_debug(",
+    ] {
+        for (at, _) in body.match_indices(call) {
+            let rest = &body[at..];
+            found.push(&rest[..rest.find(");").unwrap_or(rest.len())]);
+        }
+    }
+    found
+}
+
+/// The [`LINK_VALUES`] a log statement names, as an argument or inside the
+/// braces of its format string. A value's `.len()` is its size, not the value.
+fn link_values_named(statement: &str) -> Vec<&str> {
+    let is_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut named = Vec::new();
+    for (i, part) in statement.split('"').enumerate() {
+        let spans: Vec<&str> = if i % 2 == 0 {
+            vec![part]
+        } else {
+            part.split('{')
+                .skip(1)
+                .filter_map(|hole| hole.split(['}', ':']).next())
+                .collect()
+        };
+        for span in spans {
+            for word in span.split(|c| !is_name(c)).filter(|w| !w.is_empty()) {
+                let after = &span[word.as_ptr() as usize - span.as_ptr() as usize + word.len()..];
+                let size = after.starts_with(".len()") || after.starts_with(".data.len()");
+                if LINK_VALUES.contains(&word) && !size {
+                    named.push(word);
+                }
+            }
+        }
+    }
+    named
+}
+
+#[test]
+fn no_share_link_method_logs_the_link() {
+    // The reader itself: the line Drime had, an inline hole, a size.
+    for (line, named) in [
+        (
+            r#"drime_log(&format!("Share link created: {}", share_url)"#,
+            vec!["share_url"],
+        ),
+        (r#"info!("made {url} for {path}""#, vec!["url"]),
+        (r#"info!("link of {} ({} bytes)", path, body.len()"#, vec![]),
+    ] {
+        assert_eq!(link_values_named(line), named, "{line}");
+    }
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut files = Vec::new();
+    rust_files(&root.join("providers"), &mut files);
+    files.retain(|path| !path.ends_with("share_link_capability_guard.rs"));
+    files.push(root.join("provider_commands.rs"));
+    files.sort();
+    let (mut statements, mut leaks) = (0, Vec::new());
+    for path in &files {
+        let source = std::fs::read_to_string(path).expect("source is readable");
+        for method in share_link_methods(production(&source)) {
+            for statement in log_statements(method) {
+                statements += 1;
+                let named = link_values_named(statement);
+                if !named.is_empty() {
+                    leaks.push(format!("{}: {named:?} in {statement}", path.display()));
+                }
+            }
+        }
+    }
+    assert!(statements >= 15, "only {statements} log lines found");
+    assert!(leaks.is_empty(), "{}", leaks.join("\n"));
 }
