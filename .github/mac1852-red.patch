@@ -1,0 +1,27 @@
+diff --git a/src-tauri/src/lib.rs b/src-tauri/src/lib.rs
+index 7054c5afb..0298a5ab7 100644
+--- a/src-tauri/src/lib.rs
++++ b/src-tauri/src/lib.rs
+@@ -12480,7 +12480,13 @@ mod macos_acl {
+             return Ok(file);
+         }
+         drop(file);
+-        let alone = entries.and_then(|_| create_inside(path, &options));
++        let alone = entries.and_then(|_| {
++            if std::env::var_os("MACRED").is_some_and(|on| on == "file") {
++                let again = std::fs::OpenOptions::new().write(true).open(path)?;
++                return clear(&again).map(|()| again);
++            }
++            create_inside(path, &options)
++        });
+         if alone.is_err() {
+             let _ = std::fs::remove_file(path);
+         }
+@@ -12529,6 +12535,7 @@ mod macos_acl {
+         clear(&std::fs::File::open(path)?)?;
+         match std::fs::read_dir(path)?.next() {
+             None => Ok(()),
++            Some(_) if std::env::var_os("MACRED").is_some_and(|on| on == "folder") => Ok(()),
+             Some(_) => Err(std::io::Error::other("the new folder is not empty")),
+         }
+     }

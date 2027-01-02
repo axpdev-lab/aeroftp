@@ -1,0 +1,41 @@
+name: macOS red check (temporary)
+on:
+  push:
+    branches: ['test/1852-macos-rosso']
+permissions:
+  contents: read
+concurrency:
+  group: macos-rosso-1852
+  cancel-in-progress: true
+jobs:
+  macos-only:
+    runs-on: macos-15
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          toolchain: 1.97.1
+      - name: Stand-in for the built frontend
+        run: mkdir -p dist && echo '<!doctype html>' > dist/index.html
+      - name: macOS-only tests
+        working-directory: src-tauri
+        env:
+          CARGO_BUILD_JOBS: "2"
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_DEV_DEBUG: "0"
+          CARGO_PROFILE_TEST_DEBUG: "0"
+        run: |
+          # The whole macOS list of build.yml, then the same test on two faults.
+          names=$(sed -n "s/^ *cargo test --locked --lib \([a-z0-9_:]*\)$/\1/p" ../.github/workflows/build.yml | sort -u)
+          echo "$names"
+          for name in $names; do cargo test --locked --lib "$name" 2>&1 | tee one.txt | grep -E "^test |panicked|^error" ; grep -qE "test result: ok. [1-9]" one.txt; done
+          (cd .. && git apply .github/mac1852-red.patch)
+          t=what_is_private_on_macos_is_so_from_its_creation
+          cargo test --locked --lib "$t"
+          for fault in file folder; do
+            if MACRED=$fault cargo test --locked --lib "$t" > red.txt 2>&1; then echo "green with $fault"; exit 1; fi
+            grep -A3 panicked red.txt
+          done
