@@ -29,6 +29,7 @@ import {
     totalFreeStorageGb,
     freeProtocols,
     paidProtocols,
+    catalogSearchText,
     companyRegions,
     companyLaunchProtocol,
     companyMatchesTier,
@@ -75,14 +76,6 @@ const CATALOG_COLUMNS: TableColumnDef<CatalogColId>[] = [
 ];
 
 const SORTABLE: CatalogColId[] = ['company', 'parent', 'region', 'freeGb'];
-
-/** Tokens a company is searchable by (name, parent, regions, note, protocol labels). */
-function searchText(c: CatalogCompany): string {
-    return [c.company, c.parentCompany, c.countryCode, c.freeNote, ...companyRegions(c), ...c.protocols.flatMap(p => [p.label, p.labelOverride]), ...(c.searchAliases ?? [])]
-        .filter(Boolean)
-        .join(' ')
-        .toLowerCase();
-}
 
 function HealthDot({ status, enabled }: { status: HealthStatus; enabled: boolean }) {
     const t = useTranslation();
@@ -187,7 +180,7 @@ export function CatalogTable({ companies, category, onSelectProvider, getHealth,
 
     const filtered = useMemo(() => {
         const q = query.trim().toLowerCase();
-        let rows = q ? companies.filter(c => searchText(c).includes(q)) : companies.slice();
+        let rows = q ? companies.filter(c => catalogSearchText(c).includes(q)) : companies.slice();
         if (tierFilter === 'free') rows = rows.filter(c => companyMatchesTier(c, category, 'free'));
         else if (tierFilter === 'freecard') rows = rows.filter(c => companyMatchesTier(c, category, 'free-card'));
         else if (tierFilter === 'paid') rows = rows.filter(c => companyMatchesTier(c, category, 'paid'));

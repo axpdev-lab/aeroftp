@@ -9,7 +9,7 @@ import { PROVIDER_LOGOS } from '../ProviderLogos';
 import { ProtocolIcon, isSecureBadge, isCipherStrengthBadge } from '../ProtocolSelector';
 import { useTranslation } from '../../i18n';
 import { SearchBox } from '../SearchBox';
-import { buildDiscoverCategories, DiscoverItem, DISCOVER_DESC_KEYS, PROVIDER_HEALTH_URLS, SYNTHETIC_TILE_COUNT } from './discoverData';
+import { buildDiscoverCategories, DiscoverItem, DISCOVER_DESC_KEYS, discoverSearchText, PROVIDER_HEALTH_URLS, SYNTHETIC_TILE_COUNT } from './discoverData';
 import { getProviderById } from '../../providers';
 import { CatalogCategoryId } from '../../types/catalog';
 import type { CatalogCompany } from '../providerCatalog';
@@ -307,9 +307,7 @@ export function DiscoverPanel({ onSelectProvider, query, onQueryChange }: Discov
         const q = query.trim().toLowerCase();
         let items = activeItems;
         if (q) {
-            items = items.filter(item =>
-                [item.name, item.description, item.badge, item.protocol, item.providerId, item.id, ...(item.searchAliases ?? [])]
-                    .filter(Boolean).join(' ').toLowerCase().includes(q));
+            items = items.filter(item => discoverSearchText(item).includes(q));
         }
         if (tierFilter !== 'all') {
             const wanted = tierFilter === 'freecard' ? 'free-card' : tierFilter;

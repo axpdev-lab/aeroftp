@@ -859,6 +859,14 @@ export function companyRegions(c: CatalogCompany): string[] {
     return c.countryCode ? [c.countryCode] : [];
 }
 
+/** Tokens a company is searchable by (name, parent, regions, note, protocol labels). */
+export function catalogSearchText(c: CatalogCompany): string {
+    return [c.company, c.parentCompany, c.countryCode, c.freeNote, ...companyRegions(c), ...c.protocols.flatMap(p => [p.label, p.labelOverride]), ...(c.searchAliases ?? [])]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
+}
+
 /** One connection method as projected into the CLI catalog JSON. */
 export interface CliCatalogProtocol {
     /** Display label: `labelOverride ?? label` (may be a branded string such as
