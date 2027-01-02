@@ -1650,10 +1650,11 @@ impl StorageProvider for ImmichProvider {
                 "Immich made a share link and its answer cannot be read, so check the shared links there: {why}"
             ))
         };
-        let answer = response
-            .text()
-            .await
-            .map_err(|e| unread(e.without_url().to_string()))?;
+        // Also for a timeout: the link is made, and asking again makes another.
+        let answer = match response.text().await {
+            Ok(answer) => answer,
+            Err(e) => return Err(unread(e.without_url().to_string())),
+        };
         let shared: ImmichSharedLink =
             serde_json::from_str(&answer).map_err(|e| unread(super::json_parse_error(&e)))?;
 

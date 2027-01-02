@@ -1882,13 +1882,13 @@ impl ZohoWorkdriveProvider {
             .map_http_err(|e| ProviderError::ConnectionFailed(e.without_url().to_string()))?;
         let status = resp.status();
         // Also for a timeout: Zoho may have made the link by now.
-        let answer = resp.text().await.map_err(|e| {
-            ProviderError::Other(format!(
+        match resp.text().await {
+            Ok(answer) => Ok((status, answer)),
+            Err(e) => Err(ProviderError::Other(format!(
                 "Zoho WorkDrive may have made a share link and its answer cannot be read, so check the file's links there: {}",
                 e.without_url()
-            ))
-        })?;
-        Ok((status, answer))
+            ))),
+        }
     }
 
     /// Create a native Zoho document (MCP parity: createNativeDocument)

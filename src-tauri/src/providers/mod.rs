@@ -10245,6 +10245,12 @@ mod http_timeout_class_tests {
         // would be sent again. Any other status is the error.
         ("s3.rs", "copy_object_single_detailed"),
         ("s3.rs", "complete_multipart_upload_answered"),
+        // The server answered the request for a share link: when the body
+        // cannot be read, a timeout included, the link may exist, and the
+        // error says so. A plain `Timeout` would be sent again and make
+        // another link.
+        ("immich.rs", "create_share_link"),
+        ("zoho_workdrive.rs", "send_share_link"),
     ];
 
     /// The body of the arm that starts at `start` (just past its `=>`): a
