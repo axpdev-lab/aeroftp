@@ -19,7 +19,7 @@ const SCRIPTS: Record<string, RegExp> = {
     bn: /\p{Script=Bengali}/u, th: /\p{Script=Thai}/u, km: /\p{Script=Khmer}/u,
     ja: /[\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Han}]/u, zh: /\p{Script=Han}/u, ko: /\p{Script=Hangul}/u,
 };
-const COMPRESSION_KEYS = ['lossless', 'lossy', 'losslessHint', 'lossyHint', 'formatLosslessNote', 'formatLossyNote', 'webpLimit'];
+const COMPRESSION_KEYS = ['lossless', 'lossy', 'losslessHint', 'lossyHint', 'formatLosslessNote', 'formatLossyNote', 'webpLimit', 'reencodeWarnNote', 'oneFrameNote', 'oneFrameAck', 'replaceFormatNote'];
 
 describe('image save dialog texts', () => {
     it.each(locales)('%s: the WebP limit names the lossless button as it is labelled', (locale) => {
@@ -30,5 +30,22 @@ describe('image save dialog texts', () => {
     it.each(Object.keys(SCRIPTS))('%s: the compression texts are written in their own script', (locale) => {
         const texts = editTexts(locale);
         expect(COMPRESSION_KEYS.filter((key) => !SCRIPTS[locale].test(texts[key]))).toEqual([]);
+    });
+
+    // Keeping a lossy format re-encodes too: only a lossless one avoids the loss.
+    it.each(locales)('%s: the conversion warning points to a lossless format', (locale) => {
+        expect(editTexts(locale).reencodeWarnNote).toContain('PNG');
+    });
+
+    // Values no gate notices when they lose their accents or their script again.
+    it.each([
+        ['uk', 'settings.importChooseFile', 'Виберіть файл .aeroftp...'],
+        ['de', 'preview.image.edit.formatLosslessNote', 'verändern'],
+        ['fr', 'preview.image.edit.losslessHint', 'Réversible'],
+        ['fr', 'preview.image.edit.losslessHint', 'préservés'],
+        ['cs', 'preview.image.edit.lossless', 'Bezztrátový'],
+    ])('%s: %s keeps "%s"', (locale, key, text) => {
+        const all = JSON.parse(readFileSync(resolve(LOCALES_DIR, `${locale}.json`), 'utf8')).translations;
+        expect(key.split('.').reduce((node, part) => node[part], all)).toContain(text);
     });
 });

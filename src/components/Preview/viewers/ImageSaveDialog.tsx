@@ -14,6 +14,7 @@ import { invoke } from '@tauri-apps/api/core';
 import {
     EditState,
     ImageResult,
+    ImageSource,
     OUTPUT_FORMATS,
     WEBP_LOSSY_MAX_SIDE,
     buildOperations,
@@ -87,11 +88,12 @@ export const ImageSaveDialog: React.FC<ImageSaveDialogProps> = ({
     const [quality, setQuality] = useState(90);
     const [webpQuality, setWebpQuality] = useState(80);
     const [webpLossless, setWebpLossless] = useState(true);
-    const [sourceFormat, setSourceFormat] = useState<string | null>(null);
+    const [source, setSource] = useState<ImageSource | null>(null);
     const [probeError, setProbeError] = useState<string | null>(null);
     const [saving, setSaving] = useState<'copy' | 'replace' | null>(null);
     const [error, setError] = useState<string | null>(null);
     const [ackReencode, setAckReencode] = useState(false);
+    const [ackOneFrame, setAckOneFrame] = useState(false);
 
     // Reset state and probe the real source encoding on each open. A cleanup
     // flag drops late replies from a closed dialog or a superseded file.
@@ -103,19 +105,21 @@ export const ImageSaveDialog: React.FC<ImageSaveDialogProps> = ({
         setQuality(90);
         setWebpQuality(80);
         setWebpLossless(true);
-        setSourceFormat(null);
+        setSource(null);
         setProbeError(null);
         setSaving(null);
         setError(null);
         setAckReencode(false);
+        setAckOneFrame(false);
 
         Promise.resolve()
-            .then(() => invoke<string>('image_source_format', { inputPath: filePath }))
+            .then(() => invoke<ImageSource>('image_source_format', { inputPath: filePath }))
             .then(result => {
                 if (!active) return;
-                const probed = typeof result === 'string' && result ? result : 'other';
-                setSourceFormat(probed);
-                setWebpLossless(probed !== 'webp-lossy');
+                setSource(result);
+                // The still of a lossy animation stays lossless by default:
+                // no second generation of loss on top of the lost frames.
+                setWebpLossless(result.format !== 'webp-lossy' || result.multiFrame);
             })
             .catch(err => {
                 if (!active) return;
@@ -145,8 +149,8 @@ export const ImageSaveDialog: React.FC<ImageSaveDialogProps> = ({
     const isWebpOutput = format === 'webp';
     const lossyWebpOutput = isWebpOutput && !webpLossless;
     const losslessOutput = formatLossKind(format, webpLossless) === 'lossless';
-    const probeReady = sourceFormat !== null && probeError === null;
-    const lossyReencode = probeReady && isLossyReencode(sourceFormat, format, webpLossless);
+    const probeReady = source !== null && probeError === null;
+    const lossyReencode = probeReady && isLossyReencode(source.format, format, webpLossless);
     const webpLimitExceeded = lossyWebpOutput
         && (outputDims.width > WEBP_LOSSY_MAX_SIDE || outputDims.height > WEBP_LOSSY_MAX_SIDE);
     // Replace overwrites the original path and therefore its extension; only
@@ -155,7 +159,10 @@ export const ImageSaveDialog: React.FC<ImageSaveDialogProps> = ({
     const saveBlocked = saving !== null || !probeReady || webpLimitExceeded
         || (lossyReencode && !ackReencode);
     const copyBlocked = saveBlocked || !name.trim();
-    const replaceBlocked = saveBlocked || replaceFormatMismatch;
+    // A save writes one still picture. A copy leaves the animation, or the other
+    // pages, where they are; Replace loses them for good, so it asks first.
+    const oneFrameOnly = probeReady && source.multiFrame;
+    const replaceBlocked = saveBlocked || replaceFormatMismatch || (oneFrameOnly && !ackOneFrame);
 
     const sliderQuality = lossyWebpOutput ? webpQuality : quality;
     const save = useCallback(async (mode: 'copy' | 'replace') => {
@@ -275,7 +282,7 @@ export const ImageSaveDialog: React.FC<ImageSaveDialogProps> = ({
                         <p className="text-xs text-[var(--color-text-secondary)] leading-snug">
                             {label(
                                 'reencodeWarnNote',
-                                'Converting one lossy format to another re-encodes the image and adds a second, permanent generation of loss. Keeping the original format avoids it.',
+                                'Converting one lossy format to another re-encodes the image and adds a second, permanent generation of loss. Saving in a lossless format, such as PNG, avoids it.',
                             )}
                         </p>
                         <label className="flex items-start gap-2 cursor-pointer text-xs text-[var(--color-text-primary)]">
@@ -288,6 +295,33 @@ export const ImageSaveDialog: React.FC<ImageSaveDialogProps> = ({
                             />
                             <span>{label('reencodeAck', 'I understand and want to re-encode anyway')}</span>
                         </label>
+                    </div>
+                )}
+
+                {/* Other frames or pages are not in the saved file */}
+                {oneFrameOnly && (
+                    <div
+                        data-testid="one-frame-warning"
+                        className="flex flex-col gap-2 mb-3 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2"
+                    >
+                        <p className="text-xs text-[var(--color-text-secondary)] leading-snug">
+                            {label(
+                                'oneFrameNote',
+                                'This file has several frames or pages. Only the first one is saved.',
+                            )}
+                        </p>
+                        {!replaceFormatMismatch && (
+                            <label className="flex items-start gap-2 cursor-pointer text-xs text-[var(--color-text-primary)]">
+                                <input
+                                    type="checkbox"
+                                    data-testid="one-frame-ack"
+                                    checked={ackOneFrame}
+                                    onChange={e => setAckOneFrame(e.target.checked)}
+                                    className="mt-0.5 accent-red-500"
+                                />
+                                <span>{label('oneFrameAck', 'Replace the original anyway and lose the other frames or pages')}</span>
+                            </label>
+                        )}
                     </div>
                 )}
 
@@ -359,8 +393,10 @@ export const ImageSaveDialog: React.FC<ImageSaveDialogProps> = ({
                 </div>
 
                 {/* Replace warning */}
-                <p className="text-xs text-amber-400 mb-1">
-                    {label('saveReplaceConfirm', 'This will overwrite the original file')}
+                <p data-testid="replace-note" className="text-xs text-amber-400 mb-1">
+                    {replaceFormatMismatch
+                        ? label('replaceFormatNote', 'The original can only be replaced in its own format. Save a copy to use this one.')
+                        : label('saveReplaceConfirm', 'This will overwrite the original file')}
                 </p>
 
                 {/* Source probe or save error message */}

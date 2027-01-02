@@ -165,6 +165,14 @@ export interface ImageOperation {
     [key: string]: unknown;
 }
 
+// Result from image_source_format command
+export interface ImageSource {
+    /** From the file's own bytes, never its name: a WebP says its bitstream. */
+    format: string;
+    /** The file holds other frames or pages. A save keeps only the first. */
+    multiFrame: boolean;
+}
+
 // Result from process_image command
 export interface ImageResult {
     path: string;
@@ -236,7 +244,6 @@ const FORMAT_LOSS: Record<string, LossKind> = {
     webp: 'lossless',
     'webp-lossless': 'lossless',
     'webp-lossy': 'lossy',
-    'webp-animated-lossy': 'lossy',
     bmp: 'lossless',
     tiff: 'lossless',
     jpg: 'lossy',
@@ -246,7 +253,7 @@ const FORMAT_LOSS: Record<string, LossKind> = {
 
 export function canonicalImageFormat(format: string): string {
     const lower = format.toLowerCase().replace(/^\./, '');
-    if (lower === 'jpeg') return 'jpg';
+    if (lower === 'jpeg' || lower === 'jfif') return 'jpg';
     if (lower === 'tif') return 'tiff';
     return lower;
 }
@@ -266,7 +273,7 @@ export function formatLossKind(format: string, webpLossless = true): LossKind {
 export function isLossyReencode(sourceFormat: string, targetFormat: string, webpLossless = true): boolean {
     const src = canonicalImageFormat(sourceFormat);
     const tgt = canonicalImageFormat(targetFormat);
-    const container = src === 'webp-lossy' || src === 'webp-animated-lossy' || src === 'webp-lossless' ? 'webp' : src;
+    const container = src === 'webp-lossy' || src === 'webp-lossless' ? 'webp' : src;
     return container !== tgt
         && formatLossKind(src) === 'lossy'
         && formatLossKind(tgt, webpLossless) === 'lossy';

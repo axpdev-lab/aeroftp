@@ -6,7 +6,7 @@ import React, { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ImageSaveDialog } from './ImageSaveDialog';
-import { INITIAL_EDIT_STATE, type EditState } from '../types';
+import { INITIAL_EDIT_STATE, type EditState, type ImageSource } from '../types';
 
 const mocks = vi.hoisted(() => ({
     invoke: vi.fn(),
@@ -39,7 +39,7 @@ beforeEach(() => {
     document.body.appendChild(host);
     root = createRoot(host);
     mocks.invoke.mockReset().mockImplementation((cmd: string) => {
-        if (cmd === 'image_source_format') return Promise.resolve('png');
+        if (cmd === 'image_source_format') return Promise.resolve({ format: 'png', multiFrame: false });
         if (cmd === 'process_image') {
             return Promise.resolve({ path: '/out.png', width: 4, height: 2, size: 10, format: 'png' });
         }
@@ -107,7 +107,7 @@ const T = (k: string) => `preview.image.edit.${k}`;
 
 describe('ImageSaveDialog WebP source probe and encoding options', () => {
     it('probes image_source_format on open and blocks saves until the probe resolves', async () => {
-        const probe = deferred<string>();
+        const probe = deferred<ImageSource>();
         mocks.invoke.mockImplementation((cmd: string) => {
             if (cmd === 'image_source_format') return probe.promise;
             return Promise.resolve({ path: '/x', width: 1, height: 1, size: 1, format: 'png' });
@@ -119,14 +119,14 @@ describe('ImageSaveDialog WebP source probe and encoding options', () => {
         await clickEl(saveCopyBtn());
         expect(processCalls()).toHaveLength(0);
 
-        await act(async () => { probe.resolve('webp-lossless'); });
+        await act(async () => { probe.resolve({ format: 'webp-lossless', multiFrame: false }); });
         await flush();
         expect(saveCopyBtn()?.disabled).toBe(false);
     });
 
     it('defaults lossy WebP source to lossy output with quality 80 and saves WebP to WebP without acknowledgement', async () => {
         mocks.invoke.mockImplementation((cmd: string) => {
-            if (cmd === 'image_source_format') return Promise.resolve('webp-lossy');
+            if (cmd === 'image_source_format') return Promise.resolve({ format: 'webp-lossy', multiFrame: false });
             return Promise.resolve({ path: '/pics/pic_edited.webp', width: 4, height: 2, size: 10, format: 'webp' });
         });
         await renderDialog({ filePath: '/pics/pic.webp', fileName: 'pic.webp' });
@@ -154,7 +154,7 @@ describe('ImageSaveDialog WebP source probe and encoding options', () => {
 
     it('keeps animated VP8 still exports lossless by default and needs no ack for WebP to WebP', async () => {
         mocks.invoke.mockImplementation((cmd: string) => {
-            if (cmd === 'image_source_format') return Promise.resolve('webp-animated-lossy');
+            if (cmd === 'image_source_format') return Promise.resolve({ format: 'webp-lossy', multiFrame: true });
             return Promise.resolve({ path: '/pics/animated_edited.webp', width: 4, height: 2, size: 10, format: 'webp' });
         });
         await renderDialog({ filePath: '/pics/animated.webp', fileName: 'animated.webp' });
@@ -178,7 +178,7 @@ describe('ImageSaveDialog WebP source probe and encoding options', () => {
 
     it('defaults lossless WebP source to lossless WebP with lossless badge and null webpQuality', async () => {
         mocks.invoke.mockImplementation((cmd: string) => {
-            if (cmd === 'image_source_format') return Promise.resolve('webp-lossless');
+            if (cmd === 'image_source_format') return Promise.resolve({ format: 'webp-lossless', multiFrame: false });
             return Promise.resolve({ path: '/pics/pic_edited.webp', width: 4, height: 2, size: 10, format: 'webp' });
         });
         await renderDialog({ filePath: '/pics/pic.webp', fileName: 'pic.webp' });
@@ -193,7 +193,7 @@ describe('ImageSaveDialog WebP source probe and encoding options', () => {
 
     it('keeps WebP quality independent from JPEG quality which remains 90 by default', async () => {
         mocks.invoke.mockImplementation((cmd: string) => {
-            if (cmd === 'image_source_format') return Promise.resolve('webp-lossy');
+            if (cmd === 'image_source_format') return Promise.resolve({ format: 'webp-lossy', multiFrame: false });
             return Promise.resolve({ path: '/out', width: 4, height: 2, size: 10, format: 'webp' });
         });
         await renderDialog({ filePath: '/pics/pic.webp', fileName: 'pic.webp' });
@@ -219,7 +219,7 @@ describe('ImageSaveDialog WebP source probe and encoding options', () => {
 
     it('shows lossless badge and skips lossy reencode ack for lossless WebP target even from JPEG', async () => {
         mocks.invoke.mockImplementation((cmd: string) => {
-            if (cmd === 'image_source_format') return Promise.resolve('jpg');
+            if (cmd === 'image_source_format') return Promise.resolve({ format: 'jpg', multiFrame: false });
             return Promise.resolve({ path: '/out', width: 4, height: 2, size: 10, format: 'webp' });
         });
         await renderDialog({ filePath: '/pics/photo.jpg', fileName: 'photo.jpg' });
@@ -234,7 +234,7 @@ describe('ImageSaveDialog WebP source probe and encoding options', () => {
 
     it('guards JPEG to lossy WebP and clears the guard and switches badge back to lossless when toggled on', async () => {
         mocks.invoke.mockImplementation((cmd: string) => {
-            if (cmd === 'image_source_format') return Promise.resolve('jpg');
+            if (cmd === 'image_source_format') return Promise.resolve({ format: 'jpg', multiFrame: false });
             return Promise.resolve({ path: '/out', width: 4, height: 2, size: 10, format: 'webp' });
         });
         await renderDialog({ filePath: '/pics/photo.jpg', fileName: 'photo.jpg' });
@@ -253,7 +253,7 @@ describe('ImageSaveDialog WebP source probe and encoding options', () => {
 
     it('guards GIF to lossy WebP and lossy WebP to GIF with reencodeWarnNote', async () => {
         mocks.invoke.mockImplementation((cmd: string) => {
-            if (cmd === 'image_source_format') return Promise.resolve('gif');
+            if (cmd === 'image_source_format') return Promise.resolve({ format: 'gif', multiFrame: false });
             return Promise.resolve({ path: '/pics/anim_edited.webp', width: 4, height: 2, size: 10, format: 'webp' });
         });
         await renderDialog({ filePath: '/pics/anim.gif', fileName: 'anim.gif' });
@@ -269,7 +269,7 @@ describe('ImageSaveDialog WebP source probe and encoding options', () => {
         expect(processCalls()[0][1]).toMatchObject({ webpQuality: 80, jpegQuality: null });
 
         mocks.invoke.mockImplementation((cmd: string) => {
-            if (cmd === 'image_source_format') return Promise.resolve('webp-lossy');
+            if (cmd === 'image_source_format') return Promise.resolve({ format: 'webp-lossy', multiFrame: false });
             return Promise.resolve({ path: '/pics/pic_edited.gif', width: 4, height: 2, size: 10, format: 'gif' });
         });
         await renderDialog({ filePath: '/pics/pic.webp', fileName: 'pic.webp', isOpen: false });
@@ -286,7 +286,7 @@ describe('ImageSaveDialog WebP source probe and encoding options', () => {
 
     it('guards lossy WebP to JPEG reencode and keeps same JPEG save unguarded', async () => {
         mocks.invoke.mockImplementation((cmd: string) => {
-            if (cmd === 'image_source_format') return Promise.resolve('webp-lossy');
+            if (cmd === 'image_source_format') return Promise.resolve({ format: 'webp-lossy', multiFrame: false });
             return Promise.resolve({ path: '/pics/pic_edited.jpg', width: 4, height: 2, size: 10, format: 'jpg' });
         });
         await renderDialog({ filePath: '/pics/pic.webp', fileName: 'pic.webp' });
@@ -300,7 +300,7 @@ describe('ImageSaveDialog WebP source probe and encoding options', () => {
         expect(processCalls()[0][1]).toMatchObject({ webpQuality: null, jpegQuality: 90 });
 
         mocks.invoke.mockImplementation((cmd: string) => {
-            if (cmd === 'image_source_format') return Promise.resolve('jpg');
+            if (cmd === 'image_source_format') return Promise.resolve({ format: 'jpg', multiFrame: false });
             return Promise.resolve({ path: '/pics/photo_edited.jpg', width: 4, height: 2, size: 10, format: 'jpg' });
         });
         await renderDialog({ filePath: '/pics/photo.jpg', fileName: 'photo.jpg', isOpen: false });
@@ -314,7 +314,7 @@ describe('ImageSaveDialog WebP source probe and encoding options', () => {
 
     it('tracks real probed content rather than filename extension for source lossiness', async () => {
         mocks.invoke.mockImplementation((cmd: string) => {
-            if (cmd === 'image_source_format') return Promise.resolve('webp-lossy');
+            if (cmd === 'image_source_format') return Promise.resolve({ format: 'webp-lossy', multiFrame: false });
             return Promise.resolve({ path: '/out', width: 1, height: 1, size: 1, format: 'jpg' });
         });
         await renderDialog({ filePath: '/pics/misnamed.png', fileName: 'misnamed.png' });
@@ -327,7 +327,7 @@ describe('ImageSaveDialog WebP source probe and encoding options', () => {
 
     it('uses probed JPEG rather than a misleading .webp extension to guard lossy WebP output', async () => {
         mocks.invoke.mockImplementation((cmd: string) => {
-            if (cmd === 'image_source_format') return Promise.resolve('jpg');
+            if (cmd === 'image_source_format') return Promise.resolve({ format: 'jpg', multiFrame: false });
             return Promise.resolve({ path: '/pics/misnamed_edited.webp', width: 4, height: 2, size: 10, format: 'webp' });
         });
         await renderDialog({ filePath: '/pics/misnamed.webp', fileName: 'misnamed.webp' });
@@ -383,7 +383,7 @@ describe('ImageSaveDialog WebP source probe and encoding options', () => {
 
     it('disables Replace on mismatched format, allows canonical aliases, and writes the original extension path', async () => {
         mocks.invoke.mockImplementation((cmd: string) => {
-            if (cmd === 'image_source_format') return Promise.resolve('jpg');
+            if (cmd === 'image_source_format') return Promise.resolve({ format: 'jpg', multiFrame: false });
             return Promise.resolve({ path: '/pics/photo.jpeg', width: 4, height: 2, size: 10, format: 'jpeg' });
         });
         await renderDialog({ filePath: '/pics/photo.jpeg', fileName: 'photo.jpeg' });
@@ -398,6 +398,48 @@ describe('ImageSaveDialog WebP source probe and encoding options', () => {
         await clickEl(replaceBtn());
         expect(processCalls()).toHaveLength(1);
         expect(processCalls()[0][1]).toMatchObject({ outputPath: '/pics/photo.jpeg' });
+    });
+
+    it('says why Replace is off, and takes .jfif for the JPEG it is', async () => {
+        await renderDialog({ filePath: '/pics/photo.jpe', fileName: 'photo.jpe' });
+        expect(replaceBtn()?.disabled).toBe(true);
+        expect(byTestId('replace-note')?.textContent).toBe(T('replaceFormatNote'));
+        expect(saveCopyBtn()?.disabled).toBe(false);
+
+        await renderDialog({ filePath: '/pics/photo.jfif', fileName: 'photo.jfif' });
+        expect(replaceBtn()?.disabled).toBe(false);
+        expect(byTestId('replace-note')?.textContent).toBe(T('saveReplaceConfirm'));
+        await changeSelect('png');
+        expect(byTestId('replace-note')?.textContent).toBe(T('replaceFormatNote'));
+    });
+
+    it.each([
+        ['webp-lossy', 'webp'], ['webp-lossless', 'webp'], ['gif', 'gif'], ['png', 'png'], ['tiff', 'tiff'],
+    ])('asks before an animated or paged %s original is replaced by one frame', async (format, ext) => {
+        mocks.invoke.mockImplementation((cmd: string) => {
+            if (cmd === 'image_source_format') return Promise.resolve({ format, multiFrame: true });
+            return Promise.resolve({ path: '/out', width: 4, height: 2, size: 10, format: ext });
+        });
+        await renderDialog({ filePath: `/pics/many.${ext}`, fileName: `many.${ext}` });
+        expect(byTestId('one-frame-warning')?.textContent).toContain(T('oneFrameNote'));
+        // The copy leaves the original whole: it is announced, not held back.
+        expect(saveCopyBtn()?.disabled).toBe(false);
+        expect(replaceBtn()?.disabled).toBe(true);
+        await clickEl(replaceBtn());
+        expect(processCalls()).toHaveLength(0);
+
+        await clickEl(byTestId('one-frame-ack'));
+        expect(replaceBtn()?.disabled).toBe(false);
+        await clickEl(replaceBtn());
+        expect(processCalls()[0][1]).toMatchObject({ outputPath: `/pics/many.${ext}` });
+
+        // Another file asks again, and a still one does not ask.
+        await renderDialog({ filePath: `/pics/other.${ext}`, fileName: `other.${ext}` });
+        expect(replaceBtn()?.disabled).toBe(true);
+        mocks.invoke.mockImplementation(() => Promise.resolve({ format, multiFrame: false }));
+        await renderDialog({ filePath: `/pics/still.${ext}`, fileName: `still.${ext}` });
+        expect(byTestId('one-frame-warning')).toBeNull();
+        expect(replaceBtn()?.disabled).toBe(false);
     });
 
     it('allows tif extension with tiff format and case-insensitive JPG extension for Replace', async () => {
@@ -426,12 +468,12 @@ describe('ImageSaveDialog WebP source probe and encoding options', () => {
     });
 
     it('ignores a stale probe from a previous file or closed dialog', async () => {
-        const firstProbe = deferred<string>();
+        const firstProbe = deferred<ImageSource>();
         let call = 0;
         mocks.invoke.mockImplementation((cmd: string) => {
             if (cmd === 'image_source_format') {
                 call += 1;
-                return call === 1 ? firstProbe.promise : Promise.resolve('webp-lossless');
+                return call === 1 ? firstProbe.promise : Promise.resolve({ format: 'webp-lossless', multiFrame: false });
             }
             return Promise.resolve({ path: '/out', width: 1, height: 1, size: 1, format: 'webp' });
         });
@@ -442,7 +484,7 @@ describe('ImageSaveDialog WebP source probe and encoding options', () => {
         expect(probeCalls()).toHaveLength(2);
         expect(probeCalls()[1][1]).toEqual({ inputPath: '/pics/second.webp' });
 
-        await act(async () => { firstProbe.resolve('webp-lossy'); });
+        await act(async () => { firstProbe.resolve({ format: 'webp-lossy', multiFrame: false }); });
         await flush();
         expect(toggle()?.checked).toBe(true);
         expect(byTestId('webp-quality-slider')).toBeNull();
@@ -450,7 +492,7 @@ describe('ImageSaveDialog WebP source probe and encoding options', () => {
     });
 
     it('does not reuse the probe from a closed session when reopened', async () => {
-        const firstProbe = deferred<string>();
+        const firstProbe = deferred<ImageSource>();
         let call = 0;
         mocks.invoke.mockImplementation((cmd: string) => {
             if (cmd === 'image_source_format') {
@@ -464,7 +506,7 @@ describe('ImageSaveDialog WebP source probe and encoding options', () => {
         await renderDialog({ filePath: '/pics/a.png', fileName: 'a.png', isOpen: true });
         expect(probeCalls()).toHaveLength(2);
 
-        await act(async () => { firstProbe.resolve('png'); });
+        await act(async () => { firstProbe.resolve({ format: 'png', multiFrame: false }); });
         await flush();
         expect(saveCopyBtn()?.disabled).toBe(true);
         expect(replaceBtn()?.disabled).toBe(true);

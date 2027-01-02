@@ -58,7 +58,7 @@ afterEach(async () => {
 it('confirms only a completed native save, not a pending one, and dismisses after 1.5 seconds', async () => {
     let resolveSave!: (result: ImageResult) => void;
     spies.invoke.mockImplementation((cmd: string) => cmd === 'image_source_format'
-        ? Promise.resolve('png')
+        ? Promise.resolve({ format: 'png', multiFrame: false })
         : new Promise<ImageResult>(resolve => { resolveSave = resolve; }));
     await saveCopy();
     expect(notice()).toBeNull();
@@ -75,7 +75,7 @@ it('confirms only a completed native save, not a pending one, and dismisses afte
 
 it('keeps errors in the dialog without a success notice or panel refresh', async () => {
     spies.invoke.mockImplementation((cmd: string) => cmd === 'image_source_format'
-        ? Promise.resolve('png')
+        ? Promise.resolve({ format: 'png', multiFrame: false })
         : Promise.reject(new Error('disk full')));
     await saveCopy();
     expect(host.querySelector('[role="dialog"]')?.textContent).toContain('disk full');
@@ -85,7 +85,7 @@ it('keeps errors in the dialog without a success notice or panel refresh', async
 
 it('gives a repeated save a fresh 1.5-second confirmation', async () => {
     spies.invoke.mockImplementation((cmd: string) => cmd === 'image_source_format'
-        ? Promise.resolve('png')
+        ? Promise.resolve({ format: 'png', multiFrame: false })
         : Promise.resolve({ ...result }));
     await saveCopy();
     await act(async () => vi.advanceTimersByTime(1000));
@@ -99,7 +99,7 @@ it('gives a repeated save a fresh 1.5-second confirmation', async () => {
 
 it('does not carry the previous image confirmation into the next gallery image', async () => {
     spies.invoke.mockImplementation((cmd: string) => cmd === 'image_source_format'
-        ? Promise.resolve('png')
+        ? Promise.resolve({ format: 'png', multiFrame: false })
         : Promise.resolve({ ...result }));
     await saveCopy();
     expect(notice()).not.toBeNull();

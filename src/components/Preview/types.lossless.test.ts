@@ -19,7 +19,7 @@ describe('formatLossKind', () => {
   });
 
   it('marks re-encoding / palette containers as lossy', () => {
-    for (const f of ['jpg', 'jpeg', 'JPEG', 'gif']) {
+    for (const f of ['jpg', 'jpeg', 'JPEG', 'jfif', 'gif']) {
       expect(formatLossKind(f)).toBe('lossy');
     }
   });
@@ -75,13 +75,11 @@ describe('isLossyReencode', () => {
     expect(isLossyReencode('webp-lossy', 'jpg')).toBe(true);
     expect(isLossyReencode('webp-lossy', 'jpeg')).toBe(true);
     expect(isLossyReencode('webp-lossy', 'gif')).toBe(true);
-    expect(isLossyReencode('webp-animated-lossy', 'gif')).toBe(true);
   });
 
   it('never guards WebP to WebP even from lossy WebP to lossy WebP', () => {
     expect(isLossyReencode('webp-lossy', 'webp', false)).toBe(false);
     expect(isLossyReencode('webp-lossy', 'webp')).toBe(false);
-    expect(isLossyReencode('webp-animated-lossy', 'webp', false)).toBe(false);
     expect(isLossyReencode('webp-lossless', 'webp', false)).toBe(false);
     expect(isLossyReencode('webp', 'webp', false)).toBe(false);
     expect(isLossyReencode('WEBP', 'webp', false)).toBe(false);

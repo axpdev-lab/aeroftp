@@ -12,7 +12,8 @@ use image::codecs::png::{CompressionType, FilterType as PngFilter, PngEncoder};
 use image::imageops::FilterType;
 use image::{DynamicImage, GenericImageView};
 use serde::{Deserialize, Serialize};
-use std::io::{BufWriter, Write};
+use std::borrow::Cow;
+use std::io::{BufRead, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use crate::filesystem::validate_path;
@@ -65,19 +66,28 @@ pub struct ImageResult {
     pub format: String,
 }
 
+/// What the save dialog has to know about a file before it offers to write one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImageSource {
+    pub format: &'static str,
+    /// The file holds other frames or pages. A save keeps only the first one,
+    /// so the dialog says it, and asks before replacing the original.
+    pub multi_frame: bool,
+}
+
 /// Inspect the file, including the bitstream inside extended WebP containers.
-/// No pixels are decoded to choose the save dialog's defaults.
 #[tauri::command]
-pub async fn image_source_format(input_path: String) -> Result<&'static str, String> {
+pub async fn image_source_format(input_path: String) -> Result<ImageSource, String> {
     validate_path(&input_path)?;
     tokio::task::spawn_blocking(move || source_format(Path::new(&input_path)))
         .await
         .map_err(|e| format!("Image inspection failed: {e}"))?
 }
 
-fn source_format(path: &Path) -> Result<&'static str, String> {
+fn source_format(path: &Path) -> Result<ImageSource, String> {
     use image::ImageFormat;
-    use std::io::{BufRead, BufReader};
+    use std::io::BufReader;
     if !path.is_file() {
         return Err("Not a regular image file".into());
     }
@@ -90,25 +100,94 @@ fn source_format(path: &Path) -> Result<&'static str, String> {
     let header = reader
         .fill_buf()
         .map_err(|e| format!("Cannot read image: {e}"))?;
-    Ok(match image::guess_format(header) {
+    // A file whose other frames cannot be told apart counts as having some:
+    // a needless question costs less than an animation lost in silence.
+    let (format, multi_frame) = match image::guess_format(header) {
         Ok(ImageFormat::WebP) => {
             let mut webp = image_webp::WebPDecoder::new(reader)
                 .map_err(|e| format!("Cannot inspect WebP: {e}"))?;
-            // AeroImage exports a still of the first frame. Avoid introducing
-            // another lossy generation by default for a mixed animation.
-            match (webp.is_lossy(), webp.is_animated()) {
-                (true, true) => "webp-animated-lossy",
-                (true, false) => "webp-lossy",
-                _ => "webp-lossless",
-            }
+            let format = if webp.is_lossy() {
+                "webp-lossy"
+            } else {
+                "webp-lossless"
+            };
+            (format, webp.is_animated())
         }
-        Ok(ImageFormat::Jpeg) => "jpg",
-        Ok(ImageFormat::Png) => "png",
-        Ok(ImageFormat::Gif) => "gif",
-        Ok(ImageFormat::Bmp) => "bmp",
-        Ok(ImageFormat::Tiff) => "tiff",
-        _ => "other",
+        Ok(ImageFormat::Jpeg) => ("jpg", false),
+        Ok(ImageFormat::Png) => ("png", png_is_animated(reader).unwrap_or(true)),
+        Ok(ImageFormat::Gif) => ("gif", gif_is_animated(reader).unwrap_or(true)),
+        Ok(ImageFormat::Bmp) => ("bmp", false),
+        Ok(ImageFormat::Tiff) => ("tiff", tiff_has_more_pages(reader).unwrap_or(true)),
+        _ => ("other", false),
+    };
+    Ok(ImageSource {
+        format,
+        multi_frame,
     })
+}
+
+fn png_is_animated(reader: impl BufRead + Seek) -> Result<bool, png::DecodingError> {
+    let reader = png::Decoder::new(reader).read_info()?;
+    let animation = reader.info().animation_control;
+    Ok(animation.is_some_and(|animation| animation.num_frames > 1))
+}
+
+fn gif_is_animated(reader: impl BufRead + Seek) -> image::ImageResult<bool> {
+    use image::{AnimationDecoder, ImageDecoder};
+    let mut decoder = image::codecs::gif::GifDecoder::new(reader)?;
+    decoder.set_limits(decode_limits())?;
+    let mut frames = decoder.into_frames();
+    frames.next().transpose()?;
+    Ok(frames.next().is_some())
+}
+
+/// Whether the first page of a TIFF names a second one. A TIFF is a chain of
+/// directories, one for each page, and every directory ends with the offset of
+/// the next, zero on the last. BigTIFF (version 43) has wider fields.
+fn tiff_has_more_pages(mut file: impl Read + Seek) -> std::io::Result<bool> {
+    let mut start = [0u8; 16];
+    file.seek(SeekFrom::Start(0))?;
+    file.read_exact(&mut start[..8])?;
+    let little = start.starts_with(b"II");
+    let number = |bytes: &[u8]| {
+        let add = |value: u64, byte: &u8| (value << 8) | u64::from(*byte);
+        if little {
+            bytes.iter().rev().fold(0, add)
+        } else {
+            bytes.iter().fold(0, add)
+        }
+    };
+    let big = number(&start[2..4]) == 43;
+    let (first, count_size, entry_size, offset_size) = if big {
+        file.read_exact(&mut start[8..])?;
+        (number(&start[8..]), 8, 20, 8)
+    } else {
+        (number(&start[4..8]), 2, 12, 4)
+    };
+    let mut field = [0u8; 8];
+    file.seek(SeekFrom::Start(first))?;
+    file.read_exact(&mut field[..count_size])?;
+    let entries = number(&field[..count_size]);
+    let skip = entries
+        .checked_mul(entry_size)
+        .and_then(|bytes| i64::try_from(bytes).ok())
+        .ok_or(std::io::ErrorKind::InvalidData)?;
+    file.seek(SeekFrom::Current(skip))?;
+    file.read_exact(&mut field[..offset_size])?;
+    Ok(number(&field[..offset_size]) != 0)
+}
+
+/// Cap the decode dimensions up front: a tiny file can declare enormous
+/// dimensions (e.g. a 4 KB PNG claiming 60000x60000), and `image::open` leans
+/// solely on the crate's default 512 MiB alloc ceiling. Bound width and height
+/// to the same 16384 the resize path enforces so an oversized image is rejected
+/// before allocation rather than spiking memory. (CLAUDE-AV-B1-08)
+fn decode_limits() -> image::Limits {
+    const MAX_DECODE_DIMENSION: u32 = 16384;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_DIMENSION);
+    limits.max_image_height = Some(MAX_DECODE_DIMENSION);
+    limits
 }
 
 fn check_image_size(bytes: u64) -> Result<(), String> {
@@ -174,21 +253,11 @@ where
     let quality = jpeg_quality.unwrap_or(90).clamp(1, 100);
 
     let result = tokio::task::spawn_blocking(move || -> Result<ImageResult, String> {
-        // Cap the decode dimensions up front: a tiny file can declare enormous
-        // dimensions (e.g. a 4 KB PNG claiming 60000x60000), and `image::open`
-        // leans solely on the crate's default 512 MiB alloc ceiling. Bound width
-        // and height to the same 16384 the resize path enforces so an oversized
-        // image is rejected before allocation rather than spiking memory.
-        // (CLAUDE-AV-B1-08)
-        const MAX_DECODE_DIMENSION: u32 = 16384;
         let reader = image::ImageReader::open(&input)
             .map_err(|e| format!("Failed to open image: {e}"))?
             .with_guessed_format()
             .map_err(|e| format!("Failed to read image format: {e}"))?;
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(MAX_DECODE_DIMENSION);
-        limits.max_image_height = Some(MAX_DECODE_DIMENSION);
-        let mut img = decode_upright(reader, limits)?;
+        let mut img = decode_upright(reader, decode_limits())?;
 
         // Apply operations in order
         for op in &operations {
@@ -281,6 +350,10 @@ fn stage_image(
     Ok(staged)
 }
 
+/// `WebPEncodeRGB` and `WebPEncodeRGBA`: pixels, width, height, stride, quality
+/// and where to put the output, whose length they return.
+type WebpEncode = unsafe extern "C" fn(*const u8, i32, i32, i32, f32, *mut *mut u8) -> usize;
+
 /// Only the lossy encoder crosses the FFI boundary. Decoding and lossless
 /// output continue to use the Rust image codecs.
 fn write_lossy_webp(
@@ -292,29 +365,43 @@ fn write_lossy_webp(
     if !(1..=16_383).contains(&width) || !(1..=16_383).contains(&height) {
         return Err("Lossy WebP supports up to 16,383 pixels per side. Choose lossless WebP or resize the image.".into());
     }
-    let stride = (width as i32).checked_mul(4).ok_or("Invalid WebP stride")?;
+    // The pixels of an 8-bit picture are encoded where they are: a second copy
+    // of a large one takes as much memory again.
+    let (pixels, alpha): (Cow<[u8]>, bool) = match img {
+        DynamicImage::ImageRgb8(rgb) => (Cow::Borrowed(rgb.as_raw()), false),
+        DynamicImage::ImageRgba8(rgba) => (Cow::Borrowed(rgba.as_raw()), true),
+        _ if img.color().has_alpha() => (Cow::Owned(img.to_rgba8().into_raw()), true),
+        _ => (Cow::Owned(img.to_rgb8().into_raw()), false),
+    };
+    let (channels, encode) = if alpha {
+        (4, libwebp_sys::WebPEncodeRGBA as WebpEncode)
+    } else {
+        (3, libwebp_sys::WebPEncodeRGB as WebpEncode)
+    };
+    let stride = (width as i32)
+        .checked_mul(channels)
+        .ok_or("Invalid WebP stride")?;
     let size = (stride as usize)
         .checked_mul(height as usize)
         .ok_or("Invalid WebP size")?;
-    let rgba = img.to_rgba8();
-    if rgba.len() != size {
+    if pixels.len() != size {
         return Err("Invalid WebP pixel buffer".into());
     }
     struct WebpBuffer(*mut u8);
     impl Drop for WebpBuffer {
         fn drop(&mut self) {
             // SAFETY: this is the unique owner of the pointer returned by
-            // WebPEncodeRGBA. WebPFree also accepts null on encoder failure.
+            // the encoder. WebPFree also accepts null on encoder failure.
             unsafe { libwebp_sys::WebPFree(self.0.cast()) }
         }
     }
     let mut output = WebpBuffer(std::ptr::null_mut());
-    // SAFETY: the checked dimensions fit i32 and rgba owns height complete
+    // SAFETY: the checked dimensions fit i32 and pixels holds height complete
     // rows of stride bytes for the synchronous call. libwebp owns the output
     // allocation until WebPFree, including when writing the staged file fails.
     unsafe {
-        let len = libwebp_sys::WebPEncodeRGBA(
-            rgba.as_ptr(),
+        let len = encode(
+            pixels.as_ptr(),
             width as i32,
             height as i32,
             stride,
@@ -340,11 +427,16 @@ fn write_lossy_webp(
 /// default level gives up much, and an original that did not would be smaller
 /// than its crop. On a large photo that takes ten seconds and gains 3%.
 ///
-/// Above 50 MP only one full-size result is held. An optional palette
-/// attempt packs rows directly into a size-limited stream.
+/// Channels the picture does not use (an alpha that is always opaque, three
+/// equal colors) are left out. Above 50 MP only one full-size result is held:
+/// the one without the unused channels, when there are some. An optional
+/// palette attempt packs rows directly into a size-limited stream.
 fn encode_png(img: &DynamicImage) -> Result<Vec<u8>, String> {
+    encode_png_holding_one_above(img, 50_000_000)
+}
+
+fn encode_png_holding_one_above(img: &DynamicImage, huge: u64) -> Result<Vec<u8>, String> {
     const SMALL: u64 = 1_000_000;
-    const HUGE: u64 = 50_000_000;
     let (width, height) = img.dimensions();
     let pixels = u64::from(width) * u64::from(height);
     let thorough = if pixels <= SMALL {
@@ -358,8 +450,11 @@ fn encode_png(img: &DynamicImage) -> Result<Vec<u8>, String> {
             .map_err(|e| format!("Failed to encode PNG: {e}"))?;
         Ok::<_, String>(out)
     };
-    if pixels > HUGE {
-        let original = encode(img, thorough, PngFilter::Adaptive)?;
+    if pixels > huge {
+        let original = match reduced_color_layout(img) {
+            Some(color) => encode_reduced_png(img, color, png::Compression::Balanced)?,
+            None => encode(img, thorough, PngFilter::Adaptive)?,
+        };
         return Ok(
             encode_palette_png(img, Some(original.len().saturating_sub(1)))?.unwrap_or(original),
         );
@@ -380,8 +475,13 @@ fn encode_png(img: &DynamicImage) -> Result<Vec<u8>, String> {
         }
     }
     // Retain the original encoding if the smaller pixel layout compresses worse.
-    if let Some(reduced) = reduced_color_layout(img) {
-        let other = encode(&reduced, thorough, PngFilter::Adaptive)?;
+    if let Some(color) = reduced_color_layout(img) {
+        let level = if pixels <= SMALL {
+            png::Compression::High
+        } else {
+            png::Compression::Balanced
+        };
+        let other = encode_reduced_png(img, color, level)?;
         if other.len() < smallest.len() {
             smallest = other;
         }
@@ -389,18 +489,63 @@ fn encode_png(img: &DynamicImage) -> Result<Vec<u8>, String> {
     Ok(smallest)
 }
 
-fn reduced_color_layout(img: &DynamicImage) -> Option<DynamicImage> {
+/// The channels that hold every pixel exactly, when they are fewer than those
+/// of the picture.
+fn reduced_color_layout(img: &DynamicImage) -> Option<png::ColorType> {
     let gray = |p: &[u8]| p[0] == p[1] && p[1] == p[2];
     match img {
-        DynamicImage::ImageRgba8(rgba) if rgba.pixels().all(|p| p[3] == 255) => {
-            if !rgba.pixels().all(|p| gray(&p.0)) {
-                return Some(DynamicImage::ImageRgb8(img.to_rgb8()));
+        DynamicImage::ImageRgba8(rgba) => {
+            let opaque = rgba.pixels().all(|p| p[3] == u8::MAX);
+            match (rgba.pixels().all(|p| gray(&p.0)), opaque) {
+                (true, true) => Some(png::ColorType::Grayscale),
+                (true, false) => Some(png::ColorType::GrayscaleAlpha),
+                (false, true) => Some(png::ColorType::Rgb),
+                (false, false) => None,
             }
         }
-        DynamicImage::ImageRgb8(rgb) if rgb.pixels().all(|p| gray(&p.0)) => {}
-        _ => return None,
+        DynamicImage::ImageRgb8(rgb) if rgb.pixels().all(|p| gray(&p.0)) => {
+            Some(png::ColorType::Grayscale)
+        }
+        _ => None,
     }
-    Some(DynamicImage::ImageLuma8(img.to_luma8()))
+}
+
+/// Writes the channels `reduced_color_layout` chose, one row at a time: the
+/// reduced picture is never held whole.
+fn encode_reduced_png(
+    img: &DynamicImage,
+    color: png::ColorType,
+    level: png::Compression,
+) -> Result<Vec<u8>, String> {
+    let kept: &[usize] = match color {
+        png::ColorType::Grayscale => &[0],
+        png::ColorType::GrayscaleAlpha => &[0, 3],
+        _ => &[0, 1, 2],
+    };
+    let channels = usize::from(img.color().channel_count());
+    let (width, height) = img.dimensions();
+    let mut out = Vec::new();
+    (|| -> Result<(), png::EncodingError> {
+        let mut encoder = png::Encoder::new(&mut out, width, height);
+        encoder.set_color(color);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(level);
+        encoder.set_filter(png::Filter::Adaptive);
+        let mut writer = encoder.write_header()?;
+        let mut stream = writer.stream_writer()?;
+        let mut line = Vec::with_capacity(width as usize * kept.len());
+        for row in img.as_bytes().chunks_exact(width as usize * channels) {
+            line.clear();
+            for pixel in row.chunks_exact(channels) {
+                line.extend(kept.iter().map(|channel| pixel[*channel]));
+            }
+            stream.write_all(&line)?;
+        }
+        stream.finish()?;
+        writer.finish()
+    })()
+    .map_err(|e| format!("Failed to encode PNG: {e}"))?;
+    Ok(out)
 }
 
 /// The picture with a palette, when it has at most 256 colors: decoding turned
@@ -649,7 +794,7 @@ mod tests {
                 }
                 std::fs::write(&file, bytes).unwrap();
                 assert_eq!(
-                    source_format(&file).unwrap(),
+                    source_format(&file).unwrap().format,
                     if lossy { "webp-lossy" } else { "webp-lossless" }
                 );
             }
@@ -658,7 +803,130 @@ mod tests {
         DynamicImage::new_rgb8(3, 2)
             .save_with_format(&png, image::ImageFormat::Png)
             .unwrap();
-        assert_eq!(source_format(&png).unwrap(), "png");
+        assert_eq!(source_format(&png).unwrap().format, "png");
+    }
+
+    /// A save keeps one frame, or one page: the dialog has to know that the
+    /// file holds more, in every format that can.
+    #[test]
+    fn a_file_with_more_frames_or_pages_is_told_from_a_still() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("image");
+        let source = |bytes: &[u8]| {
+            std::fs::write(&file, bytes).unwrap();
+            source_format(&file).unwrap()
+        };
+        let still = image::RgbaImage::from_pixel(4, 3, image::Rgba([9, 8, 7, 255]));
+        for (frames, multi_frame) in [(1usize, false), (2, true)] {
+            let mut gif = Vec::new();
+            image::codecs::gif::GifEncoder::new(&mut gif)
+                .encode_frames((0..frames).map(|_| image::Frame::new(still.clone())))
+                .unwrap();
+            assert_eq!(
+                source(&gif),
+                ImageSource {
+                    format: "gif",
+                    multi_frame
+                }
+            );
+
+            let mut animated_png = Vec::new();
+            let mut encoder = png::Encoder::new(&mut animated_png, 4, 3);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_animated(frames as u32, 0).unwrap();
+            let mut writer = encoder.write_header().unwrap();
+            for _ in 0..frames {
+                writer.write_image_data(still.as_raw()).unwrap();
+            }
+            writer.finish().unwrap();
+            assert_eq!(
+                source(&animated_png),
+                ImageSource {
+                    format: "png",
+                    multi_frame
+                }
+            );
+
+            for (little, big) in [(true, false), (false, false), (true, true), (false, true)] {
+                let bytes = tiff_pages(frames, little, big);
+                assert_eq!(
+                    source(&bytes),
+                    ImageSource {
+                        format: "tiff",
+                        multi_frame
+                    },
+                    "little {little}, big {big}"
+                );
+            }
+        }
+
+        // One WebP of each bitstream, as the only frame of an animation.
+        for (lossy, format) in [(true, "webp-lossy"), (false, "webp-lossless")] {
+            let single = webp_fixture(lossy, false, false);
+            assert!(!source(&single).multi_frame);
+            assert_eq!(
+                source(&animated_webp(&single, 160, 96)),
+                ImageSource {
+                    format,
+                    multi_frame: true
+                }
+            );
+        }
+
+        // What cannot be read to its second page is not declared a still.
+        let cut = &tiff_pages(1, true, false)[..12];
+        assert!(source(cut).multi_frame);
+    }
+
+    /// A chain of directories with one entry each. Their content is never read.
+    fn tiff_pages(pages: usize, little: bool, big: bool) -> Vec<u8> {
+        let number = |value: usize, size: usize| -> Vec<u8> {
+            let bytes = (value as u64).to_le_bytes()[..size].to_vec();
+            if little {
+                bytes
+            } else {
+                bytes.into_iter().rev().collect()
+            }
+        };
+        let (count, entry, offset) = if big { (8, 20, 8) } else { (2, 12, 4) };
+        let mut out = if little {
+            b"II".to_vec()
+        } else {
+            b"MM".to_vec()
+        };
+        out.extend(number(if big { 43 } else { 42 }, 2));
+        if big {
+            out.extend(number(8, 2));
+            out.extend(number(0, 2));
+        }
+        out.extend(number(out.len() + offset, offset));
+        for page in 1..=pages {
+            out.extend(number(1, count));
+            out.extend(vec![0; entry]);
+            let next = out.len() + offset;
+            out.extend(number(if page == pages { 0 } else { next }, offset));
+        }
+        out
+    }
+
+    /// Two frames, both the picture of `single`, in an animated WebP.
+    fn animated_webp(single: &[u8], width: u32, height: u32) -> Vec<u8> {
+        let chunk = |name: &[u8], data: &[u8]| {
+            let mut out = name.to_vec();
+            out.extend((data.len() as u32).to_le_bytes());
+            out.extend(data);
+            out.resize(out.len().next_multiple_of(2), 0);
+            out
+        };
+        let three = |value: u32| value.to_le_bytes()[..3].to_vec();
+        let size = [three(width - 1), three(height - 1)].concat();
+        let mut body = b"WEBP".to_vec();
+        body.extend(chunk(b"VP8X", &[&[2, 0, 0, 0][..], &size].concat()));
+        body.extend(chunk(b"ANIM", &[0; 6]));
+        let frame = [&[0; 6][..], &size, &three(100), &[0], &single[12..]].concat();
+        body.extend(chunk(b"ANMF", &frame));
+        body.extend(chunk(b"ANMF", &frame));
+        chunk(b"RIFF", &body)
     }
 
     #[test]
@@ -692,13 +960,16 @@ mod tests {
                     bytes.len(),
                     original.len()
                 );
-                assert_eq!(source_format(staged.path()).unwrap(), "webp-lossy");
+                assert_eq!(source_format(staged.path()).unwrap().format, "webp-lossy");
                 let low =
                     stage_image(&crop, &path, image::ImageFormat::WebP, 90, Some(15)).unwrap();
                 assert_ne!(std::fs::read(low.path()).unwrap(), bytes);
             } else {
                 assert_eq!(decoded, crop.to_rgba8());
-                assert_eq!(source_format(staged.path()).unwrap(), "webp-lossless");
+                assert_eq!(
+                    source_format(staged.path()).unwrap().format,
+                    "webp-lossless"
+                );
             }
         }
     }
@@ -822,6 +1093,44 @@ mod tests {
         assert_reduced_png(img);
     }
 
+    /// A gray picture with a transparency of its own keeps two channels, not
+    /// four, and both come back exact.
+    #[test]
+    fn encode_png_reduces_transparent_gray_rgba8_to_two_channels() {
+        let img = DynamicImage::ImageRgba8(image::RgbaImage::from_fn(200, 150, |x, y| {
+            let v = (x * 7 + y * 13 + x * y) as u8;
+            image::Rgba([v, v, v, (x * 3 + y * 5) as u8])
+        }));
+        let encoded = encode_png(&img).unwrap();
+        // Byte 25 of a PNG holds the color type: 4 is gray with alpha.
+        assert_eq!(encoded[25], 4);
+        assert_eq!(
+            image::load_from_memory(&encoded).unwrap().to_rgba8(),
+            img.to_rgba8()
+        );
+    }
+
+    /// Above the limit a single encoding is made, and it leaves the unused
+    /// channels out as the smaller pictures do.
+    #[test]
+    fn encode_png_leaves_unused_channels_out_of_a_huge_picture() {
+        // Byte 25 of a PNG holds the color type: gray, color, gray with alpha.
+        for (gray, opaque, color_type) in [(true, true, 0), (false, true, 2), (true, false, 4)] {
+            let img = DynamicImage::ImageRgba8(image::RgbaImage::from_fn(200, 150, |x, y| {
+                let (a, b) = ((x * 7 + y * 13 + x * y) as u8, (x * 5 + y) as u8);
+                let (g, b) = if gray { (a, a) } else { (b, a ^ b) };
+                let alpha = if opaque { 255 } else { (x * 3 + y * 5) as u8 };
+                image::Rgba([a, g, b, alpha])
+            }));
+            let encoded = encode_png_holding_one_above(&img, 1).unwrap();
+            assert_eq!(encoded[25], color_type, "gray {gray}, opaque {opaque}");
+            assert_eq!(
+                image::load_from_memory(&encoded).unwrap().to_rgba8(),
+                img.to_rgba8()
+            );
+        }
+    }
+
     #[test]
     fn encode_png_preserves_transparency_on_many_color_rgba8() {
         let mut state = 7_777_777_u32;
@@ -886,7 +1195,7 @@ mod tests {
         let original = webp_fixture(true, true, false);
         std::fs::write(&file, &original).unwrap();
         assert_eq!(
-            image_source_format(path.clone()).await.unwrap(),
+            image_source_format(path.clone()).await.unwrap().format,
             "webp-lossy"
         );
         process_image(
@@ -905,7 +1214,7 @@ mod tests {
         .unwrap();
         let saved = std::fs::read(&file).unwrap();
         assert!(saved.len() < original.len());
-        assert_eq!(source_format(&file).unwrap(), "webp-lossy");
+        assert_eq!(source_format(&file).unwrap().format, "webp-lossy");
         let expected = image::load_from_memory(&original)
             .unwrap()
             .crop_imm(2, 3, 80, 90);
