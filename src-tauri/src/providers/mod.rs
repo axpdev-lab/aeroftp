@@ -90,6 +90,8 @@ pub mod server_copy_progress;
 pub mod sftp;
 #[cfg(test)]
 mod share_link_capability_guard;
+#[cfg(test)]
+mod share_link_double;
 pub mod shell_quote;
 pub mod sts;
 pub mod swift;
@@ -3243,6 +3245,13 @@ pub struct ShareLinkOptions {
 }
 
 impl ShareLinkOptions {
+    /// The password to send: an empty one is none.
+    pub(crate) fn sent_password(&self) -> Option<&str> {
+        self.password
+            .as_deref()
+            .filter(|password| !password.is_empty())
+    }
+
     /// The options as asked for, or an error when the provider cannot honour
     /// one: an expiry, a password or an access level `capabilities` does not
     /// declare (Google Drive and MEGA made a permanent, open link of one asked
@@ -3259,7 +3268,7 @@ impl ShareLinkOptions {
         if self.expires_in_secs.is_some() && !capabilities.supports_expiration {
             return refused("an expiry");
         }
-        if self.password.is_some() && !capabilities.supports_password {
+        if self.sent_password().is_some() && !capabilities.supports_password {
             return refused("a password");
         }
         if let Some(access) = self
@@ -3285,7 +3294,8 @@ impl ShareLinkOptions {
 
 /// The instant, in whole seconds, a link asked to live `secs` seconds from
 /// `now` ends; an error when no date holds it (`secs` past `i64`, or a
-/// timestamp past chrono's range), never "no expiry".
+/// timestamp past chrono's range), never "no expiry". Two days are kept free
+/// before the last date: a time zone or a tolerance added to it would panic.
 pub(crate) fn share_link_deadline(
     now: chrono::DateTime<chrono::Utc>,
     secs: u64,
@@ -3294,11 +3304,169 @@ pub(crate) fn share_link_deadline(
         .ok()
         .and_then(|secs| now.timestamp().checked_add(secs))
         .and_then(|at| chrono::DateTime::from_timestamp(at, 0))
+        .filter(|at| chrono::DateTime::<chrono::Utc>::MAX_UTC - at >= chrono::Duration::days(2))
         .ok_or_else(|| {
             ProviderError::InvalidConfig(format!(
                 "A share link cannot expire {secs} seconds from now: no date holds that"
             ))
         })
+}
+
+/// What a share link was asked to carry, as [`StatedShareLink::lacks`] reads it.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct AskedShareLink {
+    pub edit: bool,
+    pub password: bool,
+    pub deadline: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl AskedShareLink {
+    pub(crate) fn of(options: &ShareLinkOptions) -> Result<Self, ProviderError> {
+        Ok(Self {
+            edit: options.permissions.as_deref() == Some("edit"),
+            password: options.sent_password().is_some(),
+            deadline: options
+                .expires_in_secs
+                .map(|secs| share_link_deadline(chrono::Utc::now(), secs))
+                .transpose()?,
+        })
+    }
+
+    /// Nothing asked for that a link already there could be missing, but
+    /// for its access.
+    pub(crate) fn is_plain(&self) -> bool {
+        !self.password && self.deadline.is_none()
+    }
+}
+
+/// A share link as its service states it. A service can take a request and
+/// leave out, without an error, the restriction it was sent for (Drime did),
+/// so a link is handed out only when this says it carries what was asked.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct StatedShareLink {
+    /// Whether it lets whoever opens it change something; `None` when the
+    /// service does not say, which confirms neither.
+    pub edit: Option<bool>,
+    pub password: bool,
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl StatedShareLink {
+    /// What was asked for and this link does not carry.
+    pub(crate) fn lacks(&self, asked: &AskedShareLink) -> Option<&'static str> {
+        if asked.password && !self.password {
+            Some("the password")
+        } else if asked.deadline.is_some_and(|deadline| {
+            !self.expires_at.is_some_and(|at| {
+                at <= deadline + chrono::Duration::seconds(60) && at > chrono::Utc::now()
+            })
+        }) {
+            Some("the expiry")
+        } else if asked.edit && self.edit != Some(true) {
+            Some("edit access")
+        } else if !asked.edit && self.edit != Some(false) {
+            Some("view-only access")
+        } else {
+            None
+        }
+    }
+
+    /// Why a link already there is not the answer to `asked`, on a service
+    /// that keeps one link per file. It is somebody's already: it is not
+    /// changed, and an expired one is not opened again.
+    pub(crate) fn in_the_way(
+        &self,
+        asked: &AskedShareLink,
+        service: &str,
+    ) -> Option<ProviderError> {
+        let access = AskedShareLink {
+            edit: asked.edit,
+            ..Default::default()
+        };
+        let why = if self.expires_at.is_some_and(|at| at <= chrono::Utc::now()) {
+            "a share link that has expired".to_string()
+        } else {
+            format!("a share link, without {}", self.lacks(&access)?)
+        };
+        Some(share_link_in_the_way(service, &why))
+    }
+
+    /// Like [`Self::in_the_way`], where the link there is never changed: it
+    /// is the answer only when it already carries what was asked. Whether its
+    /// password is the one asked for is not something a service tells.
+    pub(crate) fn cannot_serve(
+        &self,
+        asked: &AskedShareLink,
+        service: &str,
+    ) -> Option<ProviderError> {
+        self.in_the_way(asked, service).or_else(|| {
+            let why = if asked.password && self.password {
+                "a share link with a password, which may not be the one asked for".to_string()
+            } else {
+                format!("a share link, without {}", self.lacks(asked)?)
+            };
+            Some(share_link_in_the_way(service, &why))
+        })
+    }
+
+    /// The expiry for a [`ShareLinkResult`] or a [`ShareLinkInfo`].
+    pub(crate) fn expiry(&self) -> Option<String> {
+        self.expires_at
+            .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+    }
+}
+
+/// The file already has `why` ("a share link ...") and keeps it.
+pub(crate) fn share_link_in_the_way(service: &str, why: &str) -> ProviderError {
+    ProviderError::Other(format!(
+        "The file already has {why}, and {service} keeps one link per file; it was left as it is. Remove it first to make a new one"
+    ))
+}
+
+/// A link made without `lacking`, after `removed` tried to take it back.
+pub(crate) fn share_link_refused(
+    service: &str,
+    lacking: &str,
+    removed: Result<(), ProviderError>,
+) -> ProviderError {
+    let removed = match removed {
+        Ok(()) => "it was removed again".to_string(),
+        Err(_) => format!("removing it failed too, so remove it in {service}"),
+    };
+    ProviderError::ServerError(format!(
+        "{service} made the share link without {lacking}; {removed}"
+    ))
+}
+
+/// [`share_link_refused`], on a service that keeps one link per file and
+/// answers a request with the one there. A link somebody else made since our
+/// look at the file cannot be told from ours, so the error says that it may
+/// be the one removed.
+pub(crate) fn shared_file_link_refused(
+    service: &str,
+    lacking: &str,
+    removed: Result<(), ProviderError>,
+) -> ProviderError {
+    let was_removed = removed.is_ok();
+    match share_link_refused(service, lacking, removed) {
+        ProviderError::ServerError(refused) if was_removed => ProviderError::ServerError(format!(
+            "{refused}. If someone else made a link to this file at the same moment, theirs was \
+             removed and has to be made again"
+        )),
+        refused => refused,
+    }
+}
+
+/// A refusal of a share link request as an error may show it: a service can
+/// quote the password it refused.
+pub(crate) fn share_link_refusal_text(body: &str, options: &ShareLinkOptions) -> String {
+    let sent: Vec<String> = options
+        .sent_password()
+        .map(str::to_string)
+        .into_iter()
+        .collect();
+    json_reply_without_sent_values(body, &sent)
+        .unwrap_or_else(|| reply_with_a_sent_value(body.len()))
 }
 
 /// Result of creating a share link - contains the URL and optional metadata
@@ -7893,8 +8061,12 @@ mod tests {
     /// second it ends on.
     #[test]
     fn a_share_expiry_no_date_holds_is_refused() {
-        let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
-        for secs in [u64::MAX, i64::MAX as u64, 300_000_000_000_000] {
+        // `checked` counts from the clock.
+        let now = chrono::Utc::now();
+        // The last one has a date, and none an hour later.
+        let last = chrono::DateTime::<chrono::Utc>::MAX_UTC - now;
+        let last = last.num_seconds() as u64 - 3_600;
+        for secs in [u64::MAX, i64::MAX as u64, 300_000_000_000_000, last] {
             assert!(
                 matches!(
                     share_link_deadline(now, secs),
@@ -7909,11 +8081,18 @@ mod tests {
             .checked(&all_options())
             .is_err());
         }
+        let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
         assert_eq!(
             share_link_deadline(now, 3600).unwrap().timestamp(),
             1_800_003_600
         );
         assert!(ShareLinkOptions::default().checked(&all_options()).is_ok());
+        // An empty password is none, also where there are no passwords.
+        let empty = ShareLinkOptions {
+            password: Some(String::new()),
+            ..Default::default()
+        };
+        assert!(empty.checked(&ShareLinkCapabilities::default()).is_ok());
     }
 
     fn all_options() -> ShareLinkCapabilities {
@@ -10098,6 +10277,12 @@ mod http_timeout_class_tests {
         // would be sent again. Any other status is the error.
         ("s3.rs", "copy_object_single_detailed"),
         ("s3.rs", "complete_multipart_upload_answered"),
+        // The server answered the request for a share link: when the body
+        // cannot be read, a timeout included, the link may exist, and the
+        // error says so. A plain `Timeout` would be sent again and make
+        // another link.
+        ("immich.rs", "create_share_link"),
+        ("zoho_workdrive.rs", "send_share_link"),
     ];
 
     /// The body of the arm that starts at `start` (just past its `=>`): a

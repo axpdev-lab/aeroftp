@@ -183,14 +183,63 @@ fn drime_status_is_retryable(status: u16) -> bool {
 
 // ─── Share Link Response ─────────────────────────────────────────────────
 
-#[derive(Debug, Deserialize)]
+//
+// The share link of a file. `password` is a hash, set when the link asks for
+// one. No `Debug`: the hash in `hash` opens the file.
+#[derive(Deserialize)]
 struct DrimeShareLink {
     hash: Option<String>,
+    password: Option<String>,
+    expires_at: Option<String>,
+    allow_edit: Option<bool>,
+    allow_download: Option<bool>,
+    created_at: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 struct DrimeShareLinkResponse {
     link: Option<DrimeShareLink>,
+}
+
+impl DrimeShareLink {
+    fn url(&self) -> Option<String> {
+        self.hash
+            .as_deref()
+            .filter(|hash| !hash.is_empty())
+            .map(|hash| format!("https://dri.me/{hash}"))
+    }
+
+    fn password_hash(&self) -> Option<&str> {
+        self.password.as_deref().filter(|hash| !hash.is_empty())
+    }
+
+    /// The link as Drime states it. `before` is the password hash the link
+    /// had before the request: Drime salts each one, so the same hash is the
+    /// old password.
+    fn stated(&self, before: Option<&str>) -> super::StatedShareLink {
+        super::StatedShareLink {
+            edit: self.allow_edit,
+            password: self.password_hash().is_some() && self.password_hash() != before,
+            expires_at: self
+                .expires_at
+                .as_deref()
+                .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+                .map(|at| at.to_utc()),
+        }
+    }
+
+    /// Whether this link still has the expiry of `old`, as an instant: the
+    /// same one can come back spelled another way.
+    fn keeps_expiry_of(&self, old: &DrimeShareLink) -> bool {
+        match (self.stated(None).expires_at, old.stated(None).expires_at) {
+            (Some(at), Some(before)) => at == before,
+            _ => self.expires_at == old.expires_at,
+        }
+    }
+}
+
+fn no_share_hash() -> ProviderError {
+    ProviderError::ServerError("Missing hash in share link response".to_string())
 }
 
 // ─── File Versions Response ─────────────────────────────────────────────
@@ -1341,6 +1390,53 @@ impl DrimeCloudProvider {
             })
     }
 
+    /// The share link of the file `file_id`, or `None` when it has none.
+    async fn current_share_link(
+        &self,
+        file_id: &str,
+    ) -> Result<Option<DrimeShareLink>, ProviderError> {
+        let url = Self::api_url(&format!("/file-entries/{}/shareable-link", file_id));
+        let auth = self.auth_header()?;
+        let resp = self
+            .request_with_retry(|| self.client.get(&url).header(AUTHORIZATION, auth.clone()))
+            .await?;
+        let status = resp.status();
+        if status.as_u16() == 404 {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ProviderError::ServerError(format!(
+                "Read share link failed ({}): {}",
+                status,
+                sanitize_api_error(&body)
+            )));
+        }
+        let answer: DrimeShareLinkResponse = resp.json().await.map_http_err(|e| {
+            ProviderError::ServerError(format!("Parse share link response: {}", e))
+        })?;
+        Ok(answer.link)
+    }
+
+    /// Remove the share link of the file `file_id`.
+    async fn delete_share_link(&self, file_id: &str) -> Result<(), ProviderError> {
+        let url = Self::api_url(&format!("/file-entries/{}/shareable-link", file_id));
+        let auth = self.auth_header()?;
+        let resp = self
+            .request_with_retry(|| self.client.delete(&url).header(AUTHORIZATION, auth.clone()))
+            .await?;
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            return Err(ProviderError::ServerError(format!(
+                "Remove share link failed ({}): {}",
+                status,
+                sanitize_api_error(&body)
+            )));
+        }
+        Ok(())
+    }
+
     /// Execute a request with exponential backoff on 429 (rate limit)
     async fn request_with_retry(
         &self,
@@ -2467,45 +2563,23 @@ impl StorageProvider for DrimeCloudProvider {
             .await?
             .ok_or_else(|| ProviderError::NotFound(format!("'{}' not found", filename)))?;
 
-        let url = Self::api_url(&format!("/file-entries/{}/shareable-link", file_id));
-        let auth = self.auth_header()?;
-        let resp = self
-            .request_with_retry(|| self.client.get(&url).header(AUTHORIZATION, auth.clone()))
-            .await?;
-
-        if resp.status().as_u16() == 404 {
+        let Some(link) = self.current_share_link(&file_id).await? else {
             return Ok(vec![]);
-        }
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(ProviderError::ServerError(format!(
-                "List share links failed ({}): {}",
-                status,
-                sanitize_api_error(&body)
-            )));
-        }
-
-        let link_resp: DrimeShareLinkResponse = resp.json().await.map_http_err(|e| {
-            ProviderError::ServerError(format!("Parse share link response: {}", e))
-        })?;
-
-        if let Some(link) = link_resp.link {
-            if let Some(hash) = link.hash {
-                let share_url = format!("https://app.drime.cloud/drive/shares/{}", hash);
-                return Ok(vec![ShareLinkInfo {
-                    id: hash,
-                    url: share_url,
-                    created_at: None,
-                    expires_at: None,
-                    password_protected: false,
-                    permissions: None,
-                }]);
-            }
-        }
-
-        Ok(vec![])
+        };
+        let Some(url) = link.url() else {
+            return Ok(vec![]);
+        };
+        let password_protected = link.password_hash().is_some();
+        Ok(vec![ShareLinkInfo {
+            id: link.hash.unwrap_or_default(),
+            url,
+            created_at: link.created_at,
+            expires_at: link.expires_at,
+            password_protected,
+            permissions: link
+                .allow_edit
+                .map(|edit| if edit { "edit" } else { "view" }.to_string()),
+        }])
     }
 
     async fn create_share_link(
@@ -2522,31 +2596,64 @@ impl StorageProvider for DrimeCloudProvider {
             .await?
             .ok_or_else(|| ProviderError::NotFound(format!("'{}' not found", filename)))?;
 
-        drime_log(&format!(
-            "Creating share link for {} (id={})",
-            filename, file_id
-        ));
+        let asked = super::AskedShareLink::of(&options)?;
 
-        let allow_edit = options.permissions.as_deref() == Some("edit");
-        let mut body = serde_json::json!({
-            "allow_download": true,
-            "allow_edit": allow_edit
-        });
-
-        if let Some(secs) = options.expires_in_secs {
-            let expires_at = chrono::Utc::now() + chrono::Duration::seconds(secs as i64);
-            body["expires_at"] = serde_json::json!(expires_at.to_rfc3339());
+        // Drime keeps one link per file, and answers a POST on a file that
+        // has one with that link unchanged, whatever was asked.
+        let existing = self.current_share_link(&file_id).await?;
+        let old_password = existing
+            .as_ref()
+            .and_then(|link| link.password_hash())
+            .map(str::to_string);
+        if let Some(link) = &existing {
+            if let Some(refusal) = link.stated(None).in_the_way(&asked, "Drime") {
+                return Err(refusal);
+            }
+            if asked.is_plain() {
+                return Ok(ShareLinkResult {
+                    url: link.url().ok_or_else(no_share_hash)?,
+                    password: None,
+                    expires_at: link.expires_at.clone(),
+                });
+            }
+            // A change sends the setting again: unknown, it could open a link
+            // that only shows the file.
+            if link.allow_download.is_none() {
+                return Err(super::share_link_in_the_way(
+                    "Drime",
+                    "a share link, without saying whether it lets the file be downloaded",
+                ));
+            }
         }
-        if let Some(ref pw) = options.password {
-            body["password"] = serde_json::json!(pw);
+
+        // The names are camelCase: Drime ignores the snake_case ones its
+        // documentation gives for the POST, without an error (live,
+        // 2027-01-01). A PUT clears an expiry it is not sent, so the one the
+        // link has is sent again, and so is a link that only shows the file.
+        let only_shows = |link: &DrimeShareLink| link.allow_download == Some(false);
+        let view_only = existing.as_ref().is_some_and(only_shows);
+        let mut body = serde_json::json!({ "allowDownload": !view_only, "allowEdit": asked.edit });
+        if let Some(deadline) = asked.deadline {
+            body["expiresAt"] =
+                serde_json::json!(deadline.format("%Y-%m-%dT%H:%M:%S%.6fZ").to_string());
+        } else if let Some(at) = existing.as_ref().and_then(|link| link.expires_at.as_ref()) {
+            body["expiresAt"] = serde_json::json!(at);
+        }
+        if let Some(password) = options.sent_password() {
+            body["password"] = serde_json::json!(password);
         }
 
+        let method = if existing.is_some() {
+            reqwest::Method::PUT
+        } else {
+            reqwest::Method::POST
+        };
         let url = Self::api_url(&format!("/file-entries/{}/shareable-link", file_id));
         let auth = self.auth_header()?;
         let resp = self
             .request_with_retry(|| {
                 self.client
-                    .post(&url)
+                    .request(method.clone(), &url)
                     .header(AUTHORIZATION, auth.clone())
                     .header(CONTENT_TYPE, "application/json")
                     .body(body.to_string())
@@ -2555,28 +2662,62 @@ impl StorageProvider for DrimeCloudProvider {
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let resp_body = resp.text().await.unwrap_or_default();
+            let text = resp.text().await.unwrap_or_default();
+            let shown = sanitize_api_error(&super::share_link_refusal_text(&text, &options));
             return Err(ProviderError::ServerError(format!(
-                "Create share link failed ({}): {}",
-                status,
-                sanitize_api_error(&resp_body)
+                "Create share link failed ({status}): {shown}"
             )));
         }
 
-        let link_resp: DrimeShareLinkResponse = resp.json().await.map_http_err(|e| {
-            ProviderError::ServerError(format!("Parse share link response: {}", e))
-        })?;
+        // Drime said yes: from here the link exists, and it is handed out
+        // only as Drime states it, with all that was asked.
+        let link = resp
+            .json::<DrimeShareLinkResponse>()
+            .await
+            .ok()
+            .and_then(|answer| answer.link);
+        let lacking = match &link {
+            Some(link) if link.url().is_some() => {
+                // What the link had and was not asked to change must still be
+                // there: a lost one opens the link wider than before.
+                link.stated(old_password.as_deref())
+                    .lacks(&asked)
+                    .or_else(|| {
+                        (old_password.is_some() && link.password_hash().is_none())
+                            .then_some("the password it had")
+                    })
+                    .or_else(|| {
+                        (view_only && !only_shows(link)).then_some("the block on downloads it had")
+                    })
+                    .or_else(|| {
+                        let old = existing.as_ref()?;
+                        (asked.deadline.is_none()
+                            && old.expires_at.is_some()
+                            && !link.keeps_expiry_of(old))
+                        .then_some("the expiry it had")
+                    })
+            }
+            _ => Some("an answer that can be read"),
+        };
+        let (url, expires_at) = match (link, lacking) {
+            (Some(link), None) => (link.url().ok_or_else(no_share_hash)?, link.expires_at),
+            (_, lacking) => {
+                let lacking = lacking.unwrap_or("an answer that can be read");
+                if existing.is_some() {
+                    return Err(ProviderError::ServerError(format!(
+                        "Drime changed the file's existing share link without {lacking}; check the link in Drime"
+                    )));
+                }
+                let removed = self.delete_share_link(&file_id).await;
+                return Err(super::shared_file_link_refused("Drime", lacking, removed));
+            }
+        };
 
-        let hash = link_resp.link.and_then(|l| l.hash).ok_or_else(|| {
-            ProviderError::ServerError("Missing hash in share link response".to_string())
-        })?;
-
-        let share_url = format!("https://app.drime.cloud/drive/shares/{}", hash);
-        drime_log(&format!("Share link created: {}", share_url));
+        drime_log(&format!("Share link ready for id={file_id}"));
         Ok(ShareLinkResult {
-            url: share_url,
+            url,
             password: None,
-            expires_at: None,
+            expires_at,
         })
     }
 
@@ -2590,27 +2731,8 @@ impl StorageProvider for DrimeCloudProvider {
             .await?
             .ok_or_else(|| ProviderError::NotFound(format!("'{}' not found", filename)))?;
 
-        drime_log(&format!(
-            "Removing share link for {} (id={})",
-            filename, file_id
-        ));
-
-        let url = Self::api_url(&format!("/file-entries/{}/shareable-link", file_id));
-        let auth = self.auth_header()?;
-        let resp = self
-            .request_with_retry(|| self.client.delete(&url).header(AUTHORIZATION, auth.clone()))
-            .await?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(ProviderError::ServerError(format!(
-                "Remove share link failed ({}): {}",
-                status,
-                sanitize_api_error(&body)
-            )));
-        }
-
+        self.delete_share_link(&file_id).await?;
+        drime_log(&format!("Share link removed for id={file_id}"));
         Ok(())
     }
 
@@ -5327,5 +5449,572 @@ mod tests {
             }
         }
         TEST_API_BASE.with(|cell| *cell.borrow_mut() = None);
+    }
+}
+
+#[cfg(test)]
+mod share_link_tests {
+    use super::*;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use std::sync::{Arc, Mutex};
+
+    const PASSWORD: &str = "share-pass-4711";
+
+    /// What the double keeps and how it strays from a server that applies
+    /// everything it is sent.
+    #[derive(Default)]
+    struct Drime {
+        link: Option<serde_json::Value>,
+        made: u32,
+        calls: Vec<String>,
+        /// Field of the answer left as if it had not been sent.
+        ignores: Option<&'static str>,
+        /// Field left empty by a request that sets the others.
+        forgets: Option<&'static str>,
+        /// A PUT answers the expiry as the same instant in another spelling.
+        respells_expiry: bool,
+        delete_fails: bool,
+        create_refused: bool,
+        create_unreadable: bool,
+        /// A change lets the file be downloaded, whatever it was sent.
+        opens_downloads: bool,
+        /// Somebody else's link, made just before the POST arrives.
+        rival: Option<serde_json::Value>,
+    }
+
+    /// A Drime double with the file `a.txt` (10) in its root, in the shape
+    /// of the live answers of 2027-01-01: one link per file, settings read
+    /// only from camelCase names (a snake_case one is ignored without an
+    /// error), a POST on a file with a link answering that link unchanged, a
+    /// PUT that clears an expiry it is not sent and keeps the password.
+    async fn provider_on(drime: Drime) -> (DrimeCloudProvider, Arc<Mutex<Drime>>) {
+        let state = Arc::new(Mutex::new(drime));
+        let shared = Arc::clone(&state);
+        let app =
+            axum::Router::new().fallback(axum::routing::any(move |req: axum::extract::Request| {
+                let shared = Arc::clone(&shared);
+                async move {
+                    let method = req.method().as_str().to_string();
+                    let path = req.uri().path().to_string();
+                    let body = axum::body::to_bytes(req.into_body(), 1 << 16)
+                        .await
+                        .unwrap();
+                    let sent: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                    if path != "/file-entries/10/shareable-link" {
+                        return axum::Json(serde_json::json!({
+                            "data": [{ "id": 10, "name": "a.txt", "type": "file" }],
+                            "last_page": 1,
+                        }))
+                        .into_response();
+                    }
+                    let mut drime = shared.lock().unwrap();
+                    drime.calls.push(method.clone());
+                    if method == "POST" && drime.rival.is_some() {
+                        drime.link = drime.rival.take();
+                    }
+                    match method.as_str() {
+                        "GET" if drime.link.is_none() => {
+                            return (StatusCode::NOT_FOUND, r#"{"message":"Not found"}"#)
+                                .into_response()
+                        }
+                        "DELETE" if drime.delete_fails => {
+                            return (StatusCode::INTERNAL_SERVER_ERROR, "{}").into_response()
+                        }
+                        "DELETE" => {
+                            drime.link = None;
+                            return axum::Json(serde_json::json!({ "status": "success" }))
+                                .into_response();
+                        }
+                        "POST" if drime.create_refused => {
+                            return (
+                                StatusCode::UNPROCESSABLE_ENTITY,
+                                serde_json::json!({ "message": format!("bad password {}", sent["password"]) })
+                                    .to_string(),
+                            )
+                                .into_response()
+                        }
+                        "POST" if drime.link.is_none() => {
+                            drime.made += 1;
+                            let hash = format!("SecretHash{}", drime.made);
+                            drime.link = Some(serde_json::json!({
+                                "id": drime.made, "hash": hash, "password": null,
+                                "expires_at": null, "allow_edit": false, "allow_download": true,
+                                "created_at": "2027-01-01T17:39:54.000000Z",
+                            }));
+                            drime.apply(&sent);
+                            if drime.create_unreadable {
+                                return "<html>".into_response();
+                            }
+                        }
+                        "PUT" => {
+                            drime.apply(&sent);
+                            if drime.respells_expiry {
+                                let link = drime.link.as_mut().unwrap();
+                                let at = link["expires_at"].as_str().unwrap();
+                                link["expires_at"] = at.replace(".000000Z", "+00:00").into();
+                            }
+                        }
+                        _ => {}
+                    }
+                    axum::Json(serde_json::json!({ "link": drime.link, "status": "success" }))
+                        .into_response()
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        TEST_API_BASE.with(|base| *base.borrow_mut() = Some(format!("http://{addr}")));
+        let mut provider = DrimeCloudProvider::new(DrimeCloudConfig {
+            api_token: secrecy::SecretString::from("test-token".to_string()),
+            initial_path: None,
+        });
+        provider.connected = true;
+        (provider, state)
+    }
+
+    impl Drime {
+        fn apply(&mut self, sent: &serde_json::Value) {
+            let ignores = self.ignores;
+            self.made += 1;
+            let salted = self.made;
+            let link = self.link.as_mut().unwrap();
+            if ignores != Some("password") && sent["password"].is_string() {
+                link["password"] = format!("$2y$10$salt{salted}").into();
+            }
+            if ignores != Some("expires_at") {
+                link["expires_at"] = sent["expiresAt"].clone();
+            }
+            let download = self.opens_downloads || sent["allowDownload"] == true;
+            link["allow_download"] = download.into();
+            if ignores != Some("allow_edit") {
+                link["allow_edit"] = sent["allowEdit"].as_bool().unwrap_or(false).into();
+            }
+            if let Some(field) = self.forgets {
+                link[field] = serde_json::Value::Null;
+            }
+        }
+
+        fn with_link(password: Option<&str>, expires_at: Option<&str>, edit: bool) -> Self {
+            Drime {
+                link: Some(serde_json::json!({
+                    "id": 1, "hash": "SecretHash0", "password": password,
+                    "expires_at": expires_at, "allow_edit": edit, "allow_download": true,
+                    "created_at": "2027-01-01T17:26:38.000000Z",
+                })),
+                ..Default::default()
+            }
+        }
+    }
+
+    fn restricted() -> ShareLinkOptions {
+        ShareLinkOptions {
+            expires_in_secs: Some(7 * 86_400),
+            password: Some(PASSWORD.to_string()),
+            permissions: Some("edit".to_string()),
+        }
+    }
+
+    /// A link that only shows the file let it be downloaded as soon as a
+    /// password or an expiry was added to it.
+    #[tokio::test]
+    async fn a_link_that_blocks_downloads_still_does_after_a_change() {
+        for opens in [false, true] {
+            for (secs, password) in [(Some(86_400), None), (None, Some(PASSWORD.to_string()))] {
+                let mut held = Drime::with_link(None, None, false);
+                held.link.as_mut().unwrap()["allow_download"] = false.into();
+                held.opens_downloads = opens;
+                let (mut provider, state) = provider_on(held).await;
+                let asked = ShareLinkOptions {
+                    expires_in_secs: secs,
+                    password,
+                    permissions: None,
+                };
+                let outcome = provider.create_share_link("/a.txt", asked).await;
+                let state = state.lock().unwrap();
+                let link = state.link.as_ref().expect("the link is never removed");
+                assert_eq!(link["allow_download"], opens);
+                if opens {
+                    let refused = outcome.expect_err("it can be downloaded now").to_string();
+                    assert!(refused.contains("the block on downloads"), "{refused}");
+                } else {
+                    outcome.expect("the link there, with what was asked");
+                }
+            }
+        }
+    }
+
+    /// Without the setting in Drime's answer, the change would have allowed
+    /// downloads on a link that may block them.
+    #[tokio::test]
+    async fn a_link_that_does_not_say_if_it_blocks_downloads_is_not_changed() {
+        let mut held = Drime::with_link(None, None, false);
+        held.link.as_mut().unwrap()["allow_download"] = serde_json::Value::Null;
+        let (mut provider, state) = provider_on(held).await;
+        let asked = ShareLinkOptions {
+            password: Some(PASSWORD.to_string()),
+            ..Default::default()
+        };
+        let outcome = provider.create_share_link("/a.txt", asked).await;
+        let refused = outcome.expect_err("not known").to_string();
+        assert!(refused.contains("left as it is"), "{refused}");
+        assert_eq!(state.lock().unwrap().calls, ["GET"]);
+        // The link as it is can still be had.
+        let plain = provider.create_share_link("/a.txt", ShareLinkOptions::default());
+        plain.await.expect("the link there is");
+    }
+
+    /// Drime answers with a link somebody else made since the look at the
+    /// file, and nothing tells it from ours: whoever reads the error learns
+    /// that theirs may be gone.
+    #[tokio::test]
+    async fn the_removal_of_a_link_made_at_the_same_moment_is_said() {
+        let rival = Drime::with_link(None, None, false).link;
+        let (mut provider, state) = provider_on(Drime {
+            rival,
+            ..Default::default()
+        })
+        .await;
+        let outcome = provider.create_share_link("/a.txt", restricted()).await;
+        let refused = outcome.expect_err("not the link asked for").to_string();
+        assert!(refused.contains("someone else made a link"), "{refused}");
+        assert!(state.lock().unwrap().link.is_none());
+    }
+
+    fn logs() -> (tracing::subscriber::DefaultGuard, Arc<Mutex<Vec<u8>>>) {
+        #[derive(Clone)]
+        struct Sink(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Sink {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let sink = Sink(Arc::clone(&buffer));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(move || sink.clone())
+            .finish();
+        (crate::log_capture::set_default(subscriber), buffer)
+    }
+
+    /// The link was written whole to the log at info level, where whoever
+    /// reads the log could open the file.
+    #[tokio::test]
+    async fn the_log_never_holds_the_link_or_its_password() {
+        let (mut provider, _) = provider_on(Drime::default()).await;
+        let (_guard, buffer) = logs();
+        provider
+            .create_share_link("/a.txt", ShareLinkOptions::default())
+            .await
+            .expect("a plain link");
+        provider.list_share_links("/a.txt").await.expect("listed");
+        provider.remove_share_link("/a.txt").await.expect("removed");
+        provider
+            .create_share_link("/a.txt", restricted())
+            .await
+            .ok();
+        let logged = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+        assert!(logged.contains("[DRIME]"), "nothing captured: {logged}");
+        for secret in ["SecretHash", PASSWORD, "$2y$", "dri.me/"] {
+            assert!(!logged.contains(secret), "{secret} in {logged}");
+        }
+    }
+
+    /// `expires_at` and `allow_edit`, as the POST is documented, are ignored
+    /// by Drime: a link asked to expire never did. The address handed out
+    /// answered "page not found" too.
+    #[tokio::test]
+    async fn a_new_link_carries_what_was_asked() {
+        let (mut provider, drime) = provider_on(Drime::default()).await;
+        let before = chrono::Utc::now();
+        let made = provider
+            .create_share_link("/a.txt", restricted())
+            .await
+            .expect("Drime applied it all");
+        assert_eq!(made.url, "https://dri.me/SecretHash1");
+        let at = chrono::DateTime::parse_from_rfc3339(made.expires_at.as_deref().unwrap()).unwrap();
+        let days = (at.with_timezone(&chrono::Utc) - before).num_hours();
+        assert!((167..=168).contains(&days), "{at}");
+        let drime = drime.lock().unwrap();
+        let link = drime.link.as_ref().unwrap();
+        assert!(link["password"].is_string(), "{link}");
+        assert_eq!(link["allow_edit"], true);
+    }
+
+    /// A restriction Drime does not confirm is no link: the one just made is
+    /// removed, and the error names what is missing and not the link.
+    #[tokio::test]
+    async fn a_new_link_without_what_was_asked_is_removed() {
+        for (ignored, named) in [
+            ("password", "the password"),
+            ("expires_at", "the expiry"),
+            ("allow_edit", "edit access"),
+        ] {
+            for delete_fails in [false, true] {
+                let (mut provider, drime) = provider_on(Drime {
+                    ignores: Some(ignored),
+                    delete_fails,
+                    ..Default::default()
+                })
+                .await;
+                let error = provider
+                    .create_share_link("/a.txt", restricted())
+                    .await
+                    .expect_err(ignored)
+                    .to_string();
+                assert!(error.contains(named), "{ignored}: {error}");
+                assert!(!error.contains("SecretHash"), "{error}");
+                assert!(!error.contains(PASSWORD), "{error}");
+                assert_eq!(
+                    error.contains("remove it in Drime"),
+                    delete_fails,
+                    "{error}"
+                );
+                let drime = drime.lock().unwrap();
+                assert_eq!(drime.calls.last().map(String::as_str), Some("DELETE"));
+                assert_eq!(drime.link.is_some(), delete_fails);
+            }
+        }
+    }
+
+    /// A link whose access Drime does not state is not a view-only one.
+    #[tokio::test]
+    async fn a_new_link_with_an_unstated_access_is_removed() {
+        let (mut provider, drime) = provider_on(Drime {
+            forgets: Some("allow_edit"),
+            ..Default::default()
+        })
+        .await;
+        let plain = ShareLinkOptions::default();
+        let outcome = provider.create_share_link("/a.txt", plain).await;
+        let error = outcome.expect_err("unstated").to_string();
+        assert!(error.contains("view-only access"), "{error}");
+        assert!(drime.lock().unwrap().link.is_none());
+    }
+
+    /// An accepted request whose answer cannot be read has made a link
+    /// nobody can check: it is removed by the file's id.
+    #[tokio::test]
+    async fn a_new_link_whose_answer_cannot_be_read_is_removed() {
+        let (mut provider, drime) = provider_on(Drime {
+            create_unreadable: true,
+            ..Default::default()
+        })
+        .await;
+        let outcome = provider.create_share_link("/a.txt", restricted()).await;
+        assert!(outcome.is_err(), "{outcome:?}");
+        assert!(drime.lock().unwrap().link.is_none());
+    }
+
+    /// A refusal can quote the password it refused.
+    #[tokio::test]
+    async fn a_refusal_does_not_repeat_the_password() {
+        let (mut provider, _) = provider_on(Drime {
+            create_refused: true,
+            ..Default::default()
+        })
+        .await;
+        let error = provider
+            .create_share_link("/a.txt", restricted())
+            .await
+            .expect_err("refused")
+            .to_string();
+        assert!(error.contains("422"), "{error}");
+        assert!(!error.contains(PASSWORD), "{error}");
+    }
+
+    /// Drime keeps one link per file and answers a second request with it
+    /// unchanged: a password asked for was dropped without a word. The
+    /// settings go onto that link, and an expiry it had is kept.
+    #[tokio::test]
+    async fn an_existing_link_takes_the_restrictions_asked_for() {
+        let expiry = "2099-01-08T12:00:00.000000Z";
+        for old in [None, Some("$2y$10$old")] {
+            let (mut provider, drime) =
+                provider_on(Drime::with_link(old, Some(expiry), false)).await;
+            let made = provider
+                .create_share_link(
+                    "/a.txt",
+                    ShareLinkOptions {
+                        password: Some(PASSWORD.to_string()),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("the link took the password");
+            assert_eq!(made.url, "https://dri.me/SecretHash0");
+            assert_eq!(made.expires_at.as_deref(), Some(expiry));
+            let drime = drime.lock().unwrap();
+            let link = drime.link.as_ref().unwrap();
+            assert!(link["password"].is_string(), "{link}");
+            assert_ne!(link["password"].as_str(), old);
+            assert_eq!(link["expires_at"], expiry);
+        }
+    }
+
+    /// An existing link that did not take them is not handed out, and not
+    /// removed either: others may hold it.
+    #[tokio::test]
+    async fn an_existing_link_that_does_not_take_them_is_refused_and_kept() {
+        for (ignored, old) in [
+            ("password", None),
+            ("password", Some("$2y$10$old")),
+            ("expires_at", None),
+        ] {
+            let (mut provider, drime) = provider_on(Drime {
+                ignores: Some(ignored),
+                ..Drime::with_link(old, None, false)
+            })
+            .await;
+            let outcome = provider
+                .create_share_link(
+                    "/a.txt",
+                    ShareLinkOptions {
+                        permissions: None,
+                        ..restricted()
+                    },
+                )
+                .await;
+            assert!(outcome.is_err(), "{ignored} {old:?}: {outcome:?}");
+            assert!(drime.lock().unwrap().link.is_some());
+        }
+    }
+
+    /// One restriction added to an existing link, and the other one it had is
+    /// gone: the link opens wider than before, and is not passed off as fine.
+    #[tokio::test]
+    async fn an_existing_link_that_loses_a_restriction_is_refused() {
+        let only_expiry = ShareLinkOptions {
+            expires_in_secs: Some(86_400),
+            ..Default::default()
+        };
+        let only_password = ShareLinkOptions {
+            password: Some(PASSWORD.to_string()),
+            ..Default::default()
+        };
+        for (forgets, asked, named) in [
+            ("password", only_expiry, "the password it had"),
+            ("expires_at", only_password, "the expiry it had"),
+        ] {
+            for forgotten in [Some(forgets), None] {
+                let (mut provider, _) = provider_on(Drime {
+                    forgets: forgotten,
+                    ..Drime::with_link(
+                        Some("$2y$10$old"),
+                        Some("2099-01-08T12:00:00.000000Z"),
+                        false,
+                    )
+                })
+                .await;
+                let outcome = provider.create_share_link("/a.txt", asked.clone()).await;
+                match forgotten {
+                    Some(_) => {
+                        let error = outcome.expect_err(forgets).to_string();
+                        assert!(error.contains(named), "{error}");
+                    }
+                    None => {
+                        outcome.expect("both restrictions hold");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The expiry a link keeps is compared as an instant: the same one
+    /// spelled another way is not a lost expiry.
+    #[tokio::test]
+    async fn a_kept_expiry_spelled_another_way_is_the_same_expiry() {
+        let (mut provider, _) = provider_on(Drime {
+            respells_expiry: true,
+            ..Drime::with_link(None, Some("2099-01-08T12:00:00.000000Z"), false)
+        })
+        .await;
+        let made = provider
+            .create_share_link(
+                "/a.txt",
+                ShareLinkOptions {
+                    password: Some(PASSWORD.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("the same expiry");
+        assert_eq!(
+            made.expires_at.as_deref(),
+            Some("2099-01-08T12:00:00+00:00")
+        );
+    }
+
+    /// An expired link opens nothing: it was handed out as the file's link,
+    /// and a password alone sent its past expiry again. Whatever is asked,
+    /// the error says so and the link stays as it is.
+    #[tokio::test]
+    async fn an_expired_link_is_reported_and_left_alone() {
+        for asked in [
+            ShareLinkOptions::default(),
+            ShareLinkOptions {
+                password: Some(PASSWORD.to_string()),
+                ..Default::default()
+            },
+            restricted(),
+        ] {
+            let (mut provider, drime) = provider_on(Drime::with_link(
+                None,
+                Some("2026-01-08T12:00:00.000000Z"),
+                false,
+            ))
+            .await;
+            let error = provider
+                .create_share_link("/a.txt", asked)
+                .await
+                .expect_err("an expired link")
+                .to_string();
+            assert!(error.contains("expired"), "{error}");
+            assert!(!error.contains("SecretHash"), "{error}");
+            assert_eq!(drime.lock().unwrap().calls, ["GET"]);
+        }
+    }
+
+    /// A plain request on a file with a link gets that link, untouched, with
+    /// the expiry it has; one of another access level is not passed off as
+    /// the one asked for.
+    #[tokio::test]
+    async fn a_plain_request_returns_the_existing_link_unchanged() {
+        let expiry = "2099-01-08T12:00:00.000000Z";
+        let (mut provider, drime) = provider_on(Drime::with_link(None, Some(expiry), false)).await;
+        let made = provider
+            .create_share_link("/a.txt", ShareLinkOptions::default())
+            .await
+            .expect("the existing link");
+        assert_eq!(made.url, "https://dri.me/SecretHash0");
+        assert_eq!(made.expires_at.as_deref(), Some(expiry));
+        assert_eq!(drime.lock().unwrap().calls, ["GET"]);
+
+        let (mut provider, drime) = provider_on(Drime::with_link(None, None, true)).await;
+        let outcome = provider
+            .create_share_link("/a.txt", ShareLinkOptions::default())
+            .await;
+        assert!(outcome.is_err(), "{outcome:?}");
+        assert_eq!(drime.lock().unwrap().calls, ["GET"]);
+    }
+
+    /// The Manage tab said every Drime link was open and permanent.
+    #[tokio::test]
+    async fn a_listed_link_shows_its_restrictions() {
+        let expiry = "2099-01-08T12:00:00.000000Z";
+        let (mut provider, _) =
+            provider_on(Drime::with_link(Some("$2y$10$old"), Some(expiry), true)).await;
+        let links = provider.list_share_links("/a.txt").await.unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].url, "https://dri.me/SecretHash0");
+        assert_eq!(links[0].expires_at.as_deref(), Some(expiry));
+        assert!(links[0].password_protected);
+        assert_eq!(links[0].permissions.as_deref(), Some("edit"));
     }
 }

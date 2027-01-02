@@ -64,8 +64,13 @@ const ALLOWED: &[(&str, usize, &str)] = &[
     ),
     (
         "providers/drime_cloud.rs",
-        2,
-        "producer: Drime `updated_at` to `modified`",
+        3,
+        "producer: Drime `updated_at` to `modified` (two), and the expiry Drime states for a share link, checked against the one asked for",
+    ),
+    (
+        "providers/immich.rs",
+        1,
+        "the `expiresAt` Immich states for a shared link, checked against the one asked for: not a file time",
     ),
     (
         "providers/jottacloud.rs",
