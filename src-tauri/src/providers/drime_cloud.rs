@@ -421,6 +421,17 @@ impl DrimeCloudProvider {
         p
     }
 
+    /// A session signed in as `user_id`, `None` when the server did not say.
+    #[cfg(test)]
+    pub(crate) fn signed_in_for_test(user_id: Option<u64>) -> Self {
+        let mut p = Self::connected_for_test(DrimeCloudConfig {
+            api_token: secrecy::SecretString::from("test-token".to_string()),
+            initial_path: None,
+        });
+        p.user_id = user_id;
+        p
+    }
+
     // ─── Helpers ─────────────────────────────────────────────────────────
 
     /// M3: Insert into dir_cache with eviction when cap is reached.
@@ -1394,8 +1405,32 @@ impl StorageProvider for DrimeCloudProvider {
         "Drime".to_string()
     }
 
+    fn sync_namespace_identity(&self) -> Option<String> {
+        self.user_id
+            .filter(|_| self.connected)
+            .map(|user_id| serde_json::json!(["drime", user_id]).to_string())
+    }
+
+    /// None: AeroCloud's receipts of this provider name no account, and one
+    /// named now would end what the existing pairs may clean up.
+    fn durable_account_identity(&self) -> Option<String> {
+        None
+    }
+
+    /// With no account, as the records of interrupted uploads name it: under
+    /// another they would be neither resumed nor aborted.
+    fn endpoint_identity(&self) -> crate::transfer_dag::EndpointIdentity {
+        crate::transfer_dag::EndpointIdentity::new(
+            self.provider_type().to_string(),
+            self.display_name(),
+            "",
+        )
+    }
+
     async fn connect(&mut self) -> Result<(), ProviderError> {
         drime_log("Connecting to Drime");
+        // The account of an earlier sign-in never names this one.
+        self.user_id = None;
 
         // Validate token via /cli/loggedUser (purpose-built for auth check + returns user info)
         let url = Self::api_url("/cli/loggedUser");
@@ -3172,6 +3207,39 @@ impl StorageProvider for DrimeCloudProvider {
 
 #[cfg(test)]
 mod tests {
+    /// What each path names in a tab opened in a folder, which is what a sync
+    /// history of this provider relies on.
+    #[test]
+    fn an_absolute_path_is_read_from_the_same_place_in_every_opened_folder() {
+        let mut provider = test_provider();
+        provider.current_path = "/opened".to_string();
+        crate::providers::path_resolution_guard::assert_opened_folder(
+            crate::providers::ProviderType::DrimeCloud,
+            "/opened",
+            |path| provider.resolve_path(path),
+        );
+    }
+
+    /// The user names the sync history only: what AeroCloud and the records of
+    /// interrupted uploads are kept under stays as it was.
+    #[tokio::test]
+    async fn the_signed_in_user_names_the_sync_history_and_nothing_else() {
+        let mut provider = DrimeCloudProvider::signed_in_for_test(Some(7));
+        let first = provider.sync_namespace_identity();
+        assert_eq!(first.as_deref(), Some(r#"["drime",7]"#));
+        let other = DrimeCloudProvider::signed_in_for_test(Some(8));
+        assert_ne!(other.sync_namespace_identity(), first);
+        let unnamed = DrimeCloudProvider::signed_in_for_test(None);
+        assert!(unnamed.sync_namespace_identity().is_none());
+        for provider in [&provider, &other, &unnamed] {
+            assert!(provider.durable_account_identity().is_none());
+            assert_eq!(provider.endpoint_identity().account, "");
+            assert_eq!(provider.endpoint_identity().host, "drime");
+        }
+        provider.disconnect().await.unwrap();
+        assert!(provider.sync_namespace_identity().is_none());
+    }
+
     std::thread_local! {
         /// GET requests the Drime double served on this test's thread.
         static DOUBLE_LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -3863,12 +3931,14 @@ mod tests {
             (
                 axum::http::StatusCode::OK,
                 r#"{"user":{"id":7,"display_name":"Unauthenticated Ursula"}}"#,
-                true,
+                Some(Some(7)),
             ),
+            // No user in the answer: not the one of an earlier sign-in either.
+            (axum::http::StatusCode::OK, "{}", Some(None)),
             (
                 axum::http::StatusCode::UNAUTHORIZED,
                 r#"{"message":"Unauthenticated."}"#,
-                false,
+                None,
             ),
         ] {
             let app = axum::Router::new().fallback(axum::routing::any(move || async move {
@@ -3879,11 +3949,12 @@ mod tests {
             let server = tokio::spawn(async move { axum::serve(listener, app).await.ok() });
             TEST_API_BASE.with(|base| *base.borrow_mut() = Some(format!("http://{addr}")));
             let mut provider = test_provider();
+            provider.user_id = Some(9);
             let outcome = provider.connect().await;
             server.abort();
-            if connects {
+            if let Some(user) = connects {
                 outcome.expect("a 2xx connects whatever its body says");
-                assert_eq!(provider.user_id, Some(7));
+                assert_eq!(provider.user_id, user);
             } else {
                 assert!(
                     matches!(outcome, Err(ProviderError::AuthenticationFailed(_))),

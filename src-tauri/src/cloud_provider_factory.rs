@@ -2890,6 +2890,10 @@ mod tests {
                 include_str!("providers/cloudinary.rs"),
             ),
             (ProviderType::Dosya, include_str!("providers/dosya.rs")),
+            (
+                ProviderType::DrimeCloud,
+                include_str!("providers/drime_cloud.rs"),
+            ),
         ];
         let one_history = |provider_type, named: bool, account: Option<&str>| {
             let target = |folder: &str| {

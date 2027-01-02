@@ -18101,15 +18101,46 @@ mod profile_history_tests {
         // Two accounts one after the other in a profile, when the provider
         // names none or the connection could not read its name.
         let nameless = |provider_type, folder| target(provider_type, "", "", Some(folder));
-        let drime = crate::providers::ProviderType::DrimeCloud;
         let filelu = crate::providers::ProviderType::FileLu;
+        // Two Drime accounts in a profile, told apart by the user signed in.
+        let drime = |user: Option<u64>, folder: &str| {
+            let provider =
+                crate::providers::drime_cloud::DrimeCloudProvider::signed_in_for_test(user);
+            let config = crate::providers::ProviderConfig {
+                name: "server".into(),
+                provider_type: provider.provider_type(),
+                host: String::new(),
+                port: None,
+                username: None,
+                password: None,
+                initial_path: Some(folder.to_string()),
+                extra: HashMap::new(),
+            };
+            let account = provider
+                .sync_namespace_identity()
+                .or_else(|| provider.account_email());
+            crate::cloud_provider_factory::gui_sync_target(
+                Some(&config),
+                config.provider_type,
+                account.as_deref(),
+                None,
+                &serde_json::Value::Null,
+            )
+            .unwrap()
+        };
+        save_sync_index_from_page(&page, &[], &[], drime(Some(7), "/one"), None).unwrap();
+        assert_eq!(plan(&drime(Some(7), "/two")), SyncAction::DeleteLocal);
         for (old, now) in [
             (alice(Some("/tab")), alice(None)),
             (alice(Some("/docs/2025")), alice(None)),
             (target(sftp, "other.example", "alice", None), alice(None)),
             (target(sftp, "files.example", "bob", Some("/")), alice(None)),
             (dav(Some("/")), dav(None)),
-            (nameless(drime, "/one"), nameless(drime, "/two")),
+            (drime(Some(7), "/one"), drime(Some(8), "/two")),
+            (drime(Some(7), "/"), drime(Some(8), "/")),
+            (drime(None, "/one"), drime(None, "/two")),
+            // What 4.3.1 wrote names no user: not used once the user is known.
+            (drime(None, "/"), drime(Some(7), "/")),
             (nameless(filelu, "/one"), nameless(filelu, "/two")),
         ] {
             saved_as(&old);

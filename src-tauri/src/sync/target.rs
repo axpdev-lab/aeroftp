@@ -40,6 +40,7 @@ pub(crate) fn opened_folder(provider: ProviderType) -> OpenedFolder {
         | ProviderType::Internxt
         | ProviderType::KDrive
         | ProviderType::Jottacloud
+        | ProviderType::DrimeCloud
         | ProviderType::FileLu
         | ProviderType::Koofr
         | ProviderType::OpenDrive
@@ -57,8 +58,6 @@ pub(crate) fn opened_folder(provider: ProviderType) -> OpenedFolder {
         | ProviderType::Peer => OpenedFolder::Start,
         ProviderType::S3 => OpenedFolder::StartAndTop,
         ProviderType::WebDav => OpenedFolder::Root,
-        // Nothing it reports or is configured with tells two accounts apart.
-        ProviderType::DrimeCloud => OpenedFolder::Root,
         // Connected with no start folder, or never the target of a GUI sync.
         ProviderType::GoogleDrive
         | ProviderType::GooglePhotos
