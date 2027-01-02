@@ -3541,13 +3541,15 @@ impl S3Provider {
             return None;
         }
         let label = self.fastly_mismatch_label()?;
-        let shown = match self.config.region.trim() {
-            "" => "empty".to_string(),
-            region => region.to_string(),
+        // The value typed is not shown: a key or a token pasted there by
+        // mistake would end up in the error.
+        let region = match self.config.region.trim() {
+            "" => "the Region is empty and",
+            _ => "the Region",
         };
         Some(format!(
-            "Fastly Object Storage refused the request: the Region ({shown}) does not match \
-             the endpoint ({label}.object.fastlystorage.app). Set Region to {label}."
+            "Fastly Object Storage refused the request: {region} does not match the endpoint \
+             ({label}.object.fastlystorage.app). Set Region to {label}."
         ))
     }
 
@@ -3594,14 +3596,13 @@ impl S3Provider {
         {
             return None;
         }
-        let shown = match self.config.region.trim() {
-            "" => "empty".to_string(),
-            region => region.to_string(),
-        };
-        Some(format!(
-            ". Check the Region ({shown}) as well as the keys: on Supabase Storage a wrong Region \
-             also answers SignatureDoesNotMatch"
-        ))
+        // The value typed is not shown: a key or a token pasted there by
+        // mistake would end up in the error.
+        Some(
+            ". Check the Region as well as the keys: on Supabase Storage a wrong Region also \
+             answers SignatureDoesNotMatch"
+                .to_string(),
+        )
     }
 
     /// `supabase_region_mismatch_hint` for requests sent through `s3_request_bytes`.
@@ -3665,9 +3666,10 @@ impl S3Provider {
 
     /// Whether `key` is Supabase's zero-byte folder placeholder: a `PUT x/`
     /// there is stored as `x/.emptyFolderPlaceholder` (measured 2026-12-27).
-    /// A non-zero object of that name, or one off a Supabase host, is a file.
-    fn is_supabase_folder_placeholder(&self, key: &str, size: u64) -> bool {
-        size == 0
+    /// An object of that name with content or of unknown size, or one off a
+    /// Supabase host, is a file.
+    fn is_supabase_folder_placeholder(&self, key: &str, size: Option<u64>) -> bool {
+        size == Some(0)
             && key.rsplit('/').next() == Some(SUPABASE_FOLDER_PLACEHOLDER)
             && self.is_supabase_endpoint()
     }
@@ -3686,7 +3688,8 @@ impl S3Provider {
         }
         let placeholder = format!("/{folder}/{SUPABASE_FOLDER_PLACEHOLDER}");
         match self.stat_with_headers(&placeholder).await {
-            Ok((marker, _)) if marker.size == 0 => {
+            // The size the reply declares: `marker.size` is 0 also without one.
+            Ok((marker, headers)) if ObjectFacts::of_head(&headers).size == Some(0) => {
                 let name = folder.rsplit('/').next().unwrap_or(folder).to_string();
                 let mut entry = RemoteEntry::directory(name, format!("/{folder}/"));
                 entry.modified = marker.modified;
@@ -7282,10 +7285,9 @@ impl S3Provider {
                                 };
                                 let key = repair_double_utf8_key(key, repair_mojibake);
                                 let key = key.as_str();
-                                let size: u64 = c_size
-                                    .as_ref()
-                                    .and_then(|s| s.trim().parse().ok())
-                                    .unwrap_or(0);
+                                let listed_size: Option<u64> =
+                                    c_size.as_ref().and_then(|s| s.trim().parse().ok());
+                                let size = listed_size.unwrap_or(0);
                                 // A key that ends in `/` is a directory
                                 // marker, not a file, and so is Supabase's
                                 // zero-byte `.emptyFolderPlaceholder`;
@@ -7293,7 +7295,7 @@ impl S3Provider {
                                 // has a use for it.
                                 let marker_folder = if key.ends_with('/') {
                                     Some(key.trim_end_matches('/'))
-                                } else if self.is_supabase_folder_placeholder(key, size) {
+                                } else if self.is_supabase_folder_placeholder(key, listed_size) {
                                     key.strip_suffix(SUPABASE_FOLDER_PLACEHOLDER)
                                         .map(|folder| folder.trim_end_matches('/'))
                                 } else {
@@ -11167,10 +11169,7 @@ impl StorageProvider for S3Provider {
                 .iter()
                 .filter(|(key, state)| {
                     !(key.as_str() == own_marker.as_str()
-                        && state
-                            .facts
-                            .size
-                            .is_some_and(|size| self.is_supabase_folder_placeholder(key, size)))
+                        && self.is_supabase_folder_placeholder(key, state.facts.size))
                 })
                 .map(|(key, _)| key.as_str())
                 .collect();
@@ -11366,7 +11365,13 @@ impl StorageProvider for S3Provider {
                 Some(&[("list-type", "2"), ("max-keys", "0")]),
                 None,
             )
-            .await?;
+            .await
+            .inspect_err(|error| {
+                // A refusal already turned into an error (a Supabase 403).
+                if matches!(error, ProviderError::AuthenticationFailed(_)) {
+                    self.connected = false;
+                }
+            })?;
 
         if response.status() == StatusCode::FORBIDDEN {
             self.connected = false;
@@ -23456,15 +23461,16 @@ mod tests {
             .fastly_region_mismatch_hint(400, invalid_request_body())
             .expect("a 400 InvalidRequest on a mismatched region");
         assert!(message.contains("Set Region to eu-central-1"), "{message}");
-        assert!(message.contains("(empty)"), "{message}");
+        assert!(message.contains("the Region is empty"), "{message}");
         assert!(!message.contains("Invalid request"), "{message}");
 
         let provider = fastly_provider("https://us-east.object.fastlystorage.app", "us-east-1");
         let message = provider
             .fastly_region_mismatch_hint(400, invalid_request_body())
             .unwrap();
-        assert!(message.contains("(us-east-1)"), "{message}");
         assert!(message.contains("Set Region to us-east."), "{message}");
+        // A key pasted in the Region field by mistake stays out of the error.
+        assert!(!message.contains("us-east-1"), "{message}");
     }
 
     /// The message appears only for the status, the code and the host together.
@@ -36431,6 +36437,16 @@ mod supabase_tests {
             assert_eq!(entries[0].size, 12);
             assert_eq!(entries[0].path, "/x/.emptyFolderPlaceholder");
         }
+        // So does one whose size the listing leaves out or garbles.
+        for size in ["", "<Size></Size>", "<Size>many</Size>"] {
+            let xml = format!(
+                "<ListBucketResult><IsTruncated>false</IsTruncated><Contents>\
+                 <Key>x/.emptyFolderPlaceholder</Key>{size}</Contents></ListBucketResult>"
+            );
+            let (entries, _) = real_host.parse_listing_of(&xml, false, "x").unwrap();
+            assert_eq!(entries.len(), 1, "{size}: {entries:?}");
+            assert!(!entries[0].is_dir, "{size}");
+        }
         for key in [
             "x/.emptyFolderPlaceholder.bak",
             "x/not.emptyFolderPlaceholder",
@@ -36498,6 +36514,74 @@ mod supabase_tests {
         provider.force_supabase = false;
         assert!(provider.stat("/x/").await.is_err());
         assert_eq!(events.lock().unwrap().0.len(), 1);
+    }
+
+    /// A reply without `Content-Length` does not say the placeholder is empty.
+    #[tokio::test]
+    async fn supabase_stat_of_a_folder_needs_a_declared_zero_size() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for (length, is_folder) in [("Content-Length: 0\r\n", true), ("", false)] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                while let Ok((mut socket, _)) = listener.accept().await {
+                    let mut request = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+                        match socket.read(&mut chunk).await {
+                            Ok(read) if read > 0 => request.extend_from_slice(&chunk[..read]),
+                            _ => break,
+                        }
+                    }
+                    let found = String::from_utf8_lossy(&request)
+                        .lines()
+                        .next()
+                        .is_some_and(|line| line.contains(".emptyFolderPlaceholder"));
+                    let reply = if found {
+                        format!("HTTP/1.1 200 OK\r\n{length}Connection: close\r\n\r\n")
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    };
+                    let _ = socket.write_all(reply.as_bytes()).await;
+                }
+            });
+            let mut provider = make_provider(Some(&format!("http://{addr}")));
+            provider.connected = true;
+            provider.force_supabase = true;
+            match provider.stat("/x/").await {
+                Ok(entry) => assert!(is_folder && entry.is_dir, "{length:?}: {entry:?}"),
+                Err(error) => assert!(
+                    !is_folder && matches!(error, ProviderError::NotFound(_)),
+                    "{length:?}: {error:?}"
+                ),
+            }
+            server.abort();
+        }
+    }
+
+    /// The refusal of a dead key reaches `keep_alive` as an error here, not as
+    /// a 403: the session counts as closed all the same.
+    #[tokio::test]
+    async fn a_keep_alive_refused_by_supabase_closes_the_session() {
+        let body = "<Error><Code>SignatureDoesNotMatch</Code><Message>bad</Message></Error>";
+        for (status, body, still_connected) in [
+            (403, body, false),
+            (403, "<Error/>", false),
+            (200, "<ok/>", true),
+        ] {
+            let (origin, _log, server) = fixed_reply_server(status, body, &[]).await;
+            let mut provider = make_provider(Some(&origin));
+            provider.connected = true;
+            provider.force_supabase = true;
+            assert_eq!(
+                provider.keep_alive().await.is_ok(),
+                still_connected,
+                "{body}"
+            );
+            assert_eq!(provider.is_connected(), still_connected, "{body}");
+            server.abort();
+        }
     }
 
     #[tokio::test]
@@ -37040,14 +37124,17 @@ mod supabase_tests {
         let local = path.to_str().unwrap();
 
         let mut provider = make_provider(Some(&origin));
-        provider.config.region = "us-west-1".to_string();
+        // A session token pasted in the Region field by mistake.
+        let pasted = "pasted-session-token-0123456789";
+        provider.config.region = pasted.to_string();
+        provider.config.session_token = Some(secrecy::SecretString::from(pasted.to_string()));
         provider.connected = true;
         provider.force_supabase = true;
         let error = provider.upload(local, "/x.bin", None).await.unwrap_err();
         let msg = error.to_string();
         assert!(msg.contains(server_text), "server text kept: {msg}");
         assert!(msg.contains("as well as the keys"), "{msg}");
-        assert!(msg.contains("us-west-1"), "{msg}");
+        assert!(!msg.contains(pasted), "{msg}");
         assert!(!msg.contains("Set Region to"), "{msg}");
 
         let mut provider2 = provider.clone();
@@ -37055,6 +37142,7 @@ mod supabase_tests {
         let msg = error.to_string();
         assert!(msg.contains(server_text), "server text kept: {msg}");
         assert!(msg.contains("as well as the keys"), "{msg}");
+        assert!(!msg.contains(pasted), "{msg}");
         let error = provider
             .create_multipart_upload("m.bin", None, None)
             .await
@@ -37062,6 +37150,7 @@ mod supabase_tests {
         let msg = error.to_string();
         assert!(msg.contains(server_text), "{msg}");
         assert!(msg.contains("as well as the keys"), "{msg}");
+        assert!(!msg.contains(pasted), "{msg}");
         let error = provider
             .upload_part_internal("m.bin", "u1", 1, b"part".to_vec())
             .await
@@ -37069,6 +37158,7 @@ mod supabase_tests {
         let msg = error.to_string();
         assert!(msg.contains(server_text), "{msg}");
         assert!(msg.contains("as well as the keys"), "{msg}");
+        assert!(!msg.contains(pasted), "{msg}");
 
         // Not Supabase: no region hint, original error text stays.
         let mut plain = make_provider(Some(&origin));
