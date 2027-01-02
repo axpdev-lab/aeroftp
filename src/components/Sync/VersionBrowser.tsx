@@ -109,7 +109,8 @@ export const VersionBrowser: React.FC<VersionBrowserProps> = ({ filePath, initia
             {/* The cleanup that waits for a yes is of whole folders, not of one file. */}
             {!filePath && <VersionsCleanupQuestion refreshKey={round} onPending={countPending} onChanged={countChange} />}
             {unread && <p role="alert" className="text-xs text-red-600 dark:text-red-400 break-words">{unread}</p>}
-            {shown && <FolderVersions key={`${keyOf(shown)} ${filePath}`} scope={shown.scope} filePath={filePath} round={round} onPending={countPending} onChanged={countChange} />}
+            {/* A pair moved to another folder is as another pair: its versions are others. */}
+            {shown && <FolderVersions key={`${keyOf(shown)} ${shown.folder} ${filePath}`} scope={shown.scope} filePath={filePath} round={round} onPending={countPending} onChanged={countChange} />}
             {view && folders.length === 0 && <p className="text-xs text-gray-500 text-center py-4">{t('cloud.noVersions')}</p>}
         </div>
     );

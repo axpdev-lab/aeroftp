@@ -216,11 +216,17 @@ pub(crate) fn refuse_another_account(
     }
 }
 
-/// [`refuse_another_account`] for the active account, as far as it can be told
-/// with the vault closed: an entry that records its account always.
-pub fn refuse_inactive(config: &CloudConfig) -> Result<(), String> {
+/// Why `config` is not of the active account, in the words of the CLI, as far
+/// as it can be told with the vault closed: of an entry that records its account
+/// always. `None` if it is of that account; an error where the accounts cannot
+/// be read, which says nothing of whose it is.
+pub fn why_inactive(config: &CloudConfig) -> Result<Option<String>, String> {
     let user = active_user(&user_partitions::open_or_init_cli()?)?;
-    refuse_another_account(None, config, user)
+    Ok(match standing(None, config, user)? {
+        Standing::Active => None,
+        Standing::AnotherAccount => Some(ANOTHER_ACCOUNT.to_string()),
+        Standing::Unknown => Some(cli_text(UNCONFIRMED)),
+    })
 }
 
 /// Whether `config`, which names a server of the account `user`, is of that
@@ -1445,9 +1451,9 @@ pub(crate) mod tests {
             let stored = cloud_config::load_cloud_config();
             assert_eq!(stored.account, config.account);
             assert_eq!(stored.setup_id, config.setup_id);
-            assert_eq!(refuse_inactive(&config), Err(ANOTHER_ACCOUNT.to_string()));
+            assert_eq!(why_inactive(&config), Ok(Some(ANOTHER_ACCOUNT.to_string())));
             bench.activate(bench.first);
-            assert_eq!(refuse_inactive(&config), Ok(()));
+            assert_eq!(why_inactive(&config), Ok(None));
             bench.activate(bench.second);
 
             config.account = Some("an account that is gone".to_string());

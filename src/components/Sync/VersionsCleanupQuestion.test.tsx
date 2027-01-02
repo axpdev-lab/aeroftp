@@ -133,10 +133,11 @@ it('says why a cleanup failed, and the question stays', async () => {
 it('says how many versions could not be deleted, after a yes and with the button', async () => {
     const some = deleted({ deleted_count: 1, freed_bytes: 1, failed_count: 2, error: 'Read-only file system' });
     const text = texts.versionsCleanupFailed.replace('{error}', '2 (Read-only file system)');
+    const named = texts.versionsCleanupFailed.replace('{error}', '/docs: 2 (Read-only file system)');
     answer({ get_versions_cleanup: [state()], confirm_versions_cleanup: { deleted: some, state: state({ automatic: true, waiting: null }) } });
     await show(createElement(VersionsCleanupQuestion, {}));
     await press(texts.versionsCleanupDelete);
-    expect(alerts()).toEqual([text]);
+    expect(alerts()).toEqual([named]);
 
     answer({ ...noVersions, cleanup_versions: some });
     await show(createElement(VersionBrowser, {}));
@@ -145,6 +146,20 @@ it('says how many versions could not be deleted, after a yes and with the button
     answer({ ...noVersions, cleanup_versions: deleted() });
     await press(texts.cleanupVersions);
     expect(alerts()).toEqual([]);
+});
+
+it('says once what a yes could not delete, when its folder is counted again', async () => {
+    const why = '2 (Read-only file system)';
+    const some = deleted({ failed_count: 2, error: 'Read-only file system' });
+    const after = state({ automatic: true, waiting: null });
+    answer({ ...noVersions, get_versions_cleanup: [state()], confirm_versions_cleanup: { deleted: some, state: after } });
+    await show(createElement(VersionsCleanupQuestion, { refreshKey: 1 }));
+    await press(texts.versionsCleanupDelete);
+    const other = state({ scope: 'two', folder: '/other', automatic: true, waiting: null, failed: why });
+    const text = (folder: string) => texts.versionsCleanupFailed.replace('{error}', `${folder}: ${why}`);
+    answer({ ...noVersions, get_versions_cleanup: [{ ...after, failed: why }, other] });
+    await show(createElement(VersionsCleanupQuestion, { refreshKey: 2 }));
+    expect(alerts()).toEqual([text('/docs'), text('/other')]);
 });
 
 it('"Not now" hides the question from the panel, and the versions window goes on asking', async () => {
@@ -251,6 +266,21 @@ it('the versions window keeps its folder while something runs in it, and when a 
     await show(createElement(VersionBrowser, { initialScope: b.scope, refreshKey: 2 }));
     expect(host.querySelector('select')!.value).toBe('b');
     expect(calls('list_all_file_versions').pop()).toEqual({ scope: placed.scope });
+});
+
+it('a pair moved to another folder shows none of the versions of the one before', async () => {
+    const before = pair('/a', '/a', 'one');
+    const after = pair('/b', '/a', 'one');
+    const old = { archive_path: '/a/.aeroversions/kept~1.txt', original_relative: 'kept.txt', archived_at: 'then', size: 1 };
+    answer({ ...noVersions, list_versions_folders: [before], list_all_file_versions: [old] });
+    await show(createElement(VersionBrowser, { refreshKey: 1 }));
+    expect(host.textContent).toContain('kept.txt');
+    const replies = { ...noVersions, list_versions_folders: [after] } as Record<string, unknown>;
+    // The new folder is still being read.
+    vi.mocked(invoke).mockImplementation(command => command === 'list_all_file_versions' ? new Promise(() => {}) : Promise.resolve(replies[command]));
+    await show(createElement(VersionBrowser, { refreshKey: 2 }));
+    expect(host.textContent).toContain('/b');
+    expect(host.textContent).not.toContain('kept.txt');
 });
 
 it('a restore that fails after a sync placed the remote folder still says so', async () => {

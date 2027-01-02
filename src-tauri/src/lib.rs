@@ -29134,7 +29134,8 @@ mod restore_version_tests {
 #[tauri::command]
 async fn cleanup_versions(scope: String) -> Result<sync_versioning::CleanupStats, String> {
     tokio::task::spawn_blocking(move || {
-        cloud_versions_cleanup::clean_now(&cloud_config_in_scope(&scope)?)
+        let configs = cloud_configs_of_this_account();
+        cloud_versions_cleanup::clean_now(&in_scope_with_one_rule(configs, &scope)?)
     })
     .await
     .unwrap_or_else(|err| Err(format!("cleanup_versions task failed: {err}")))
@@ -29162,15 +29163,43 @@ fn cloud_configs_on_of_this_account() -> Vec<cloud_config::CloudConfig> {
     configs
 }
 
-/// The one of `configs`, just read, that `scope` names.
+/// The one of `configs`, just read, that `scope` names. Its versions are read
+/// and restored in its folder: one that is no full path would be looked for in
+/// the folder AeroFTP runs in.
 fn in_scope(
     configs: Vec<cloud_config::CloudConfig>,
     scope: &str,
 ) -> Result<cloud_config::CloudConfig, String> {
-    configs
+    let config = configs
         .into_iter()
         .find(|config| cloud_service::CloudService::review_scope(config) == scope)
-        .ok_or_else(|| "This AeroCloud folder is not configured any more".to_string())
+        .ok_or("This AeroCloud folder is not configured any more")?;
+    if !config.local_folder.is_absolute() {
+        return Err("The local folder is not set, or is not a full path".to_string());
+    }
+    Ok(config)
+}
+
+/// [`in_scope`] for what deletes versions by the rule of the pair. Two pairs can
+/// have the same folders and server: nobody can tell whose rule was meant where
+/// theirs are not the same.
+fn in_scope_with_one_rule(
+    configs: Vec<cloud_config::CloudConfig>,
+    scope: &str,
+) -> Result<cloud_config::CloudConfig, String> {
+    let found = in_scope(configs.clone(), scope)?;
+    let another_rule = configs.iter().any(|config| {
+        cloud_service::CloudService::review_scope(config) == scope
+            && config.versioning_strategy != found.versioning_strategy
+    });
+    if another_rule {
+        return Err(
+            "Two AeroCloud pairs have these folders, with different rules for old \
+             versions. Give them the same rule, or remove one of them."
+                .to_string(),
+        );
+    }
+    Ok(found)
 }
 
 /// The pair that `scope` names, on or off, as it is now.
@@ -29198,7 +29227,7 @@ async fn confirm_versions_cleanup(
 ) -> Result<cloud_versions_cleanup::Confirmed, String> {
     tokio::task::spawn_blocking(move || {
         cloud_versions_cleanup::confirm(
-            &in_scope(cloud_configs_on_of_this_account(), &scope)?,
+            &in_scope_with_one_rule(cloud_configs_on_of_this_account(), &scope)?,
             &shown,
         )
     })
@@ -35349,16 +35378,20 @@ mod background_sync_quit_guard_tests {
     #[test]
     fn a_pair_is_found_by_its_scope_on_or_off() {
         crate::cloud_service::baseline_tests::with_isolated_index(async {
+            let root = std::env::temp_dir();
             let pair = |folder: &str, enabled: bool| {
                 let mut pair =
                     cloud_pairs::CloudPathPair::from_legacy(&cloud_config::CloudConfig::default());
                 pair.id = folder.to_string();
-                pair.local_path = folder.into();
+                pair.local_path = match folder {
+                    "" => std::path::PathBuf::new(),
+                    name => root.join(name),
+                };
                 pair.enabled = enabled;
                 pair
             };
             cloud_pairs::with_cloud_pairs_mut(|list| {
-                list.pairs = vec![pair("/a", true), pair("/b", false), pair("", true)];
+                list.pairs = vec![pair("a", true), pair("b", false), pair("", true)];
                 Ok(())
             })
             .unwrap();
@@ -35368,11 +35401,11 @@ mod background_sync_quit_guard_tests {
             };
             assert_eq!(
                 folders(configs_of(saved_enabled_cloud_configs())),
-                [std::path::PathBuf::from("/a")]
+                [root.join("a")]
             );
             let pairs = saved_cloud_configs();
             let ids: Vec<_> = pairs.iter().map(|(id, _)| id.as_deref()).collect();
-            assert_eq!(ids, [Some("/a"), Some("/b")]);
+            assert_eq!(ids, [Some("a"), Some("b")]);
             let all = configs_of(pairs);
             for config in &all {
                 let scope = cloud_service::CloudService::review_scope(config);
@@ -35381,6 +35414,46 @@ mod background_sync_quit_guard_tests {
             }
             assert!(in_scope(all, "another").is_err());
         });
+    }
+
+    /// Two pairs with the same folders and server are one scope. Their versions
+    /// can be looked at; they are deleted by a rule only where it is one.
+    #[test]
+    fn versions_are_not_deleted_by_the_rule_of_another_pair() {
+        use sync_versioning::VersioningStrategy;
+        let keeps = |max_copies: u32, enabled: bool| cloud_config::CloudConfig {
+            enabled,
+            local_folder: std::env::temp_dir().join("same"),
+            versioning_strategy: VersioningStrategy::Simple { max_copies },
+            ..Default::default()
+        };
+        let scope = cloud_service::CloudService::review_scope(&keeps(1, true));
+        for first_is_on in [true, false] {
+            let two = vec![keeps(1, first_is_on), keeps(10, true)];
+            assert!(in_scope(two.clone(), &scope).is_ok());
+            assert!(in_scope_with_one_rule(two, &scope).is_err());
+        }
+        let alike = vec![keeps(10, false), keeps(10, true)];
+        let found = in_scope_with_one_rule(alike, &scope).unwrap();
+        assert_eq!(
+            found.versioning_strategy,
+            keeps(10, true).versioning_strategy
+        );
+    }
+
+    /// A pair can be saved with "." as its folder: that is the one AeroFTP runs
+    /// in, where no version is read and nothing is restored.
+    #[test]
+    fn a_folder_that_is_no_full_path_is_not_in_scope() {
+        let of = |folder: &std::path::Path| cloud_config::CloudConfig {
+            local_folder: folder.to_path_buf(),
+            ..Default::default()
+        };
+        let full = std::env::temp_dir();
+        for (folder, found) in [(std::path::Path::new("."), false), (full.as_path(), true)] {
+            let scope = cloud_service::CloudService::review_scope(&of(folder));
+            assert_eq!(in_scope(vec![of(folder)], &scope).is_ok(), found);
+        }
     }
 
     /// CodeRabbit #1685 (7AYfRO): watcher stop cleanup must resolve enabled

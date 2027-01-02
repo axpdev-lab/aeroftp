@@ -284,6 +284,9 @@ pub struct CleanupStats {
     /// It was told to go no further, so there may be more to delete.
     #[serde(skip)]
     pub stopped: bool,
+    /// How many copies it had still to delete when it was told so.
+    #[serde(skip)]
+    pub left: u32,
 }
 
 /// A copy in `.aeroversions`, as a cleanup sees it.
@@ -605,10 +608,12 @@ impl SyncVersioning {
     }
 
     /// Run cleanup based on the configured strategy.
-    pub fn cleanup(&self) -> Result<CleanupStats, String> {
+    #[cfg(test)]
+    fn cleanup(&self) -> Result<CleanupStats, String> {
         self.cleanup_at(Utc::now())
     }
 
+    #[cfg(test)]
     fn cleanup_at(&self, now: DateTime<Utc>) -> Result<CleanupStats, String> {
         if !self.is_enabled() {
             return Ok(CleanupStats::default());
@@ -679,17 +684,19 @@ impl SyncVersioning {
         if !self.is_enabled() {
             return Ok(stats);
         }
+        let mut left = copies.len() as u32;
         stats.stopped = go_on()?.is_none();
         if stats.stopped {
+            stats.left = left;
             return Ok(stats);
         }
         self.remove_stopped_restores();
-        let mut left = copies.len() as u32;
         for copy in copies {
             let _held = match go_on() {
                 Ok(Some(held)) => held,
                 Ok(None) => {
                     stats.stopped = true;
+                    stats.left = left;
                     return Ok(stats);
                 }
                 Err(e) => {

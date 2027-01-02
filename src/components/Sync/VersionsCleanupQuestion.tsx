@@ -111,7 +111,7 @@ export const VersionsCleanupQuestion: React.FC<VersionsCleanupQuestionProps> = (
             return;
         }
         const error = notDeleted(done.deleted);
-        if (error) setNotice(t('cloud.versionsCleanupFailed', { error }));
+        if (error) setNotice(t('cloud.versionsCleanupFailed', { error: `${state.folder}: ${error}` }));
     });
 
     const notNow = (state: CleanupState) => send(async () => {
@@ -133,11 +133,12 @@ export const VersionsCleanupQuestion: React.FC<VersionsCleanupQuestionProps> = (
     const asked = states.filter(state => state.waiting && !(onShowVersions && state.not_now));
     const notCounted = onShowVersions ? [] : states.filter(state => state.error);
     const failed = states.filter(state => state.failed && !notCounted.includes(state));
-    const alerts = [
+    // Counted again after a yes, a folder says by itself what was not deleted.
+    const alerts = [...new Set([
         ...failed.map(({ folder, failed: why }) => t('cloud.versionsCleanupFailed', { error: `${folder}: ${why}` })),
         ...(unread ? [`${t('cloud.cleanupVersions')}: ${unread}`] : []),
         ...(notice ? [notice] : []),
-    ];
+    ])];
     if (asked.length === 0 && notCounted.length === 0 && alerts.length === 0) return null;
 
     return (

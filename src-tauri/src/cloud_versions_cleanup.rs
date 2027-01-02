@@ -15,7 +15,8 @@
 //! are saved whole by a window that may have read them earlier. A file that
 //! cannot be read is no yes.
 
-use crate::cloud_config::CloudConfig;
+use crate::cloud_config::{with_cloud_config_mut, CloudConfig};
+use crate::cloud_pairs::with_cloud_pairs_mut;
 use crate::sync::{index_filename, sync_index_dir};
 use crate::sync_versioning::{CleanupStats, SavedCopy, SyncVersioning, VersioningStrategy};
 use chrono::{DateTime, SubsecRound, Utc};
@@ -34,6 +35,12 @@ const LOOKED_EVERY: Duration = Duration::from_secs(86400);
 const TRIED_AGAIN_AFTER: Duration = Duration::from_secs(3600);
 
 const FORMAT: u32 = 1;
+
+/// Why a confirmation deleted less than what it was given for, or nothing.
+const SETTINGS_CHANGED: &str = "the settings of this folder changed meanwhile";
+
+const ANOTHER_RULE: &str = "Another AeroCloud pair keeps old versions in this local folder by a \
+    different rule, so none was deleted. Give the pairs the same rule, or remove one of them.";
 
 /// What the user is asked to delete: the versions past the rule at `as_of`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -217,7 +224,8 @@ impl Record {
 
 #[cfg(test)]
 thread_local! {
-    /// Run once by [`confirm`], after what it checks and before the yes.
+    /// Run once, before a yes is written: by [`confirm`] after what it checks, by
+    /// [`look`] after the count.
     static BEFORE_YES: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -340,7 +348,20 @@ fn look(config: &CloudConfig, path: &Path, now: DateTime<Utc>) -> Result<Option<
         Stored::Record(before) if *before == record => {}
         // With nothing to ask, the file that cannot be read stays as it is.
         Stored::Unreadable if record.waiting.is_none() => {}
-        _ => record.save(path)?,
+        _ => {
+            #[cfg(test)]
+            if record.confirmed {
+                BEFORE_YES.take().into_iter().for_each(|run| run());
+            }
+            record.save(path)?;
+        }
+    }
+    // Settings changed during the count found no answer to forget, and this yes
+    // would be there when the earlier ones come back. A change made from here on
+    // finds it.
+    if record.confirmed && !matches!(before, Stored::Record(_)) && !yes_is_of_the_settings(config) {
+        forget(path)?;
+        return Ok(None);
     }
     Ok(Some(Found {
         record,
@@ -390,19 +411,114 @@ fn state_at(config: &CloudConfig, now: DateTime<Utc>) -> Result<CleanupState, St
 }
 
 /// Delete what is past the rule now, as the button of the versions window asks.
-/// Waits for another cleanup of the folder, here or in the CLI.
+/// Waits for another cleanup of the folder, here or in the CLI, and deletes
+/// nothing more once the settings `config` was read from have changed.
 pub fn clean_now(config: &CloudConfig) -> Result<CleanupStats, String> {
+    clean_now_if(config, is_saved)
+}
+
+fn clean_now_if(
+    config: &CloudConfig,
+    is_saved: impl Fn(&CloudConfig) -> Result<bool, String>,
+) -> Result<CleanupStats, String> {
     let _lock = lock(config)?;
-    let stats = versioning_of(config).cleanup()?;
-    worked(config, &stats);
+    if !is_saved(config)? {
+        return Err(format!("{SETTINGS_CHANGED}, so nothing was deleted"));
+    }
+    let versioning = versioning_of(config);
+    let (expired, _) = versioning.expired(Utc::now())?;
+    let mut stats = versioning.delete(expired, || Ok(is_saved(config)?.then_some(())))?;
+    count_what_a_change_left(&mut stats);
+    if stats.failed_count == 0 {
+        worked(config);
+    }
     Ok(stats)
 }
 
+/// A deletion the user asked for that changed settings ended: what it left was
+/// not deleted, and why.
+fn count_what_a_change_left(stats: &mut CleanupStats) {
+    if stats.stopped {
+        stats.failed_count += stats.left;
+        stats
+            .error
+            .get_or_insert_with(|| SETTINGS_CHANGED.to_string());
+    }
+}
+
+/// Whether the saved settings still have the folders and the rule of `config`.
+/// An error where another pair keeps its versions in the same folder by another
+/// rule.
+fn is_saved(config: &CloudConfig) -> Result<bool, String> {
+    let saved = saved_setups()?;
+    refuse_another_rule(config, &saved)?;
+    Ok(saved.iter().any(|now| same_setup(config, now)))
+}
+
+/// Whether an automatic yes can stay. Settings that cannot be read do not say so.
+fn yes_is_of_the_settings(config: &CloudConfig) -> bool {
+    saved_setups().is_ok_and(|saved| {
+        // Most tests save no settings.
+        #[cfg(test)]
+        if saved.iter().all(|now| !now.enabled) {
+            return true;
+        }
+        saved.iter().any(|now| same_setup(config, now))
+    })
+}
+
+/// The versions of a local folder are in one place, whatever server each of its
+/// pairs syncs with. Nobody can tell which pair saved one, so none is deleted
+/// where another pair, on or off, keeps them by another rule.
+fn refuse_another_rule(config: &CloudConfig, saved: &[CloudConfig]) -> Result<(), String> {
+    let another = saved.iter().any(|now| {
+        now.local_folder == config.local_folder
+            && now.versioning_strategy != config.versioning_strategy
+            && now.versioning_strategy != VersioningStrategy::Disabled
+    });
+    match another {
+        true => Err(ANOTHER_RULE.to_string()),
+        false => Ok(()),
+    }
+}
+
+/// The setups as they are saved, on or off. Read under the lock of the settings:
+/// a save forgets the answer and then writes, and between the two the file still
+/// has the earlier rule.
+fn saved_setups() -> Result<Vec<CloudConfig>, String> {
+    let mut saved: Vec<CloudConfig> = with_cloud_pairs_mut(|list| {
+        Ok(list
+            .pairs
+            .iter()
+            .map(|pair| pair.to_cloud_config())
+            .collect())
+    })?;
+    if saved.is_empty() {
+        saved.push(with_cloud_config_mut(|config| Ok(config.clone()))?);
+    }
+    Ok(saved)
+}
+
 /// Delete what the user was shown, `shown`, and let the cleanup run by itself
-/// from now on. If it is not what is there any more, nothing is deleted.
+/// from now on. If it is not what is there any more, nothing is deleted, and
+/// neither is it if the settings `config` was read from have changed.
 pub fn confirm(config: &CloudConfig, shown: &Waiting) -> Result<Confirmed, String> {
+    confirm_if(config, shown, is_saved)
+}
+
+fn confirm_if(
+    config: &CloudConfig,
+    shown: &Waiting,
+    is_saved: impl FnOnce(&CloudConfig) -> Result<bool, String>,
+) -> Result<Confirmed, String> {
     let path = file_of(config)?;
     let _lock = lock(config)?;
+    // Whoever counted the versions with settings read before a change has asked
+    // the question again after it was forgotten. Nobody does from here on: that
+    // takes the lock, and a change made later forgets this question.
+    if !is_saved(config)? {
+        return Err(format!("{SETTINGS_CHANGED}, so nothing was deleted"));
+    }
     let changed = || {
         Ok(Confirmed {
             deleted: None,
@@ -438,8 +554,21 @@ pub fn confirm(config: &CloudConfig, shown: &Waiting) -> Result<Confirmed, Strin
     };
     record.save(&path)?;
     drop(answers);
-    let stats = versioning.delete(expired, || record.hold(&path))?;
-    worked(config, &stats);
+    let done = versioning.delete(expired, || record.hold(&path));
+    let failed = match &done {
+        Ok(stats) => failure(stats),
+        Err(e) => Some(e.clone()),
+    };
+    match (failed, Setting::of(config)) {
+        // The cycle that found the question has had its look of the day.
+        (Some(e), Some(setting)) => {
+            let (at, failed) = (Instant::now(), Some(e));
+            tried().insert(setting, Tried { at, failed });
+        }
+        _ => worked(config),
+    }
+    let mut stats = done?;
+    count_what_a_change_left(&mut stats);
     Ok(Confirmed {
         deleted: Some(stats),
         // The settings can have been changed since the yes, and it be forgotten.
@@ -488,12 +617,15 @@ fn tried() -> std::sync::MutexGuard<'static, HashMap<Setting, Tried>> {
     TRIED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// How many versions a cleanup could not delete, and why.
+fn failure(stats: &CleanupStats) -> Option<String> {
+    let error = stats.error.as_ref()?;
+    Some(format!("{} ({error})", stats.failed_count))
+}
+
 /// A cleanup the user asked for deleted all it had to: what an earlier one could
 /// not do is done.
-fn worked(config: &CloudConfig, stats: &CleanupStats) {
-    if stats.failed_count > 0 {
-        return;
-    }
+fn worked(config: &CloudConfig) {
     let Some(setting) = Setting::of(config) else {
         return;
     };
@@ -545,8 +677,7 @@ fn after_cycle_at(config: &CloudConfig, now: Instant, go_on: impl Fn() -> bool) 
                 let (count, bytes) = (stats.deleted_count, stats.freed_bytes);
                 tracing::info!("Deleted {count} old versions, {bytes} bytes");
             }
-            let count = stats.failed_count;
-            stats.error.map(|e| format!("{count} ({e})"))
+            failure(&stats)
         }
         Err(e) => Some(e),
     };
@@ -576,6 +707,7 @@ fn clean(
     // Read under the lock, right before anything is deleted.
     match look(config, &path, now)? {
         Some(found) if found.record.confirmed => {
+            refuse_another_rule(config, &saved_setups()?)?;
             let versioning = versioning_of(config);
             let expired = match found.expired {
                 // These and no others: the answer was checked against them.
@@ -610,6 +742,12 @@ fn forget(path: &Path) -> Result<(), String> {
     remove(path).or_else(|e| std::fs::write(path, b"").map_err(|_| e))
 }
 
+fn same_setup(a: &CloudConfig, b: &CloudConfig) -> bool {
+    a.local_folder == b.local_folder
+        && a.remote_folder == b.remote_folder
+        && a.versioning_strategy == b.versioning_strategy
+}
+
 /// Forget the answer for each setup of `before` that `after` does not have with
 /// the same folders and rule: versions turned off and on again are asked about
 /// again, and so is a folder that was removed and comes back. To call before
@@ -621,13 +759,8 @@ pub(crate) fn forget_changed(before: &[CloudConfig], after: &[CloudConfig]) -> R
     if crate::portable::test_data_root_override().is_none() {
         return Ok(());
     }
-    let same = |a: &CloudConfig, b: &CloudConfig| {
-        a.local_folder == b.local_folder
-            && a.remote_folder == b.remote_folder
-            && a.versioning_strategy == b.versioning_strategy
-    };
     for config in before {
-        if after.iter().any(|now| same(config, now)) {
+        if after.iter().any(|now| same_setup(config, now)) {
             continue;
         }
         file_of(config)
@@ -640,7 +773,6 @@ pub(crate) fn forget_changed(before: &[CloudConfig], after: &[CloudConfig]) -> R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cloud_pairs::with_cloud_pairs_mut;
     use crate::cloud_service::baseline_tests::with_isolated_index;
     use chrono::TimeDelta;
     use std::cell::Cell;
@@ -656,6 +788,29 @@ mod tests {
             ..CloudConfig::default()
         };
         (local, config)
+    }
+
+    /// The configs of these tests are not saved in the settings.
+    fn confirm(config: &CloudConfig, shown: &Waiting) -> Result<Confirmed, String> {
+        confirm_if(config, shown, |_| Ok(true))
+    }
+
+    fn clean_now(config: &CloudConfig) -> Result<CleanupStats, String> {
+        clean_now_if(config, |_| Ok(true))
+    }
+
+    fn save_pairs(configs: &[&CloudConfig]) {
+        with_cloud_pairs_mut(|list| {
+            let pairs = configs.iter().enumerate().map(|(n, config)| {
+                let mut pair = crate::cloud_pairs::CloudPathPair::from_legacy(config);
+                pair.id = format!("pair-{n}");
+                pair.versioning_strategy = config.versioning_strategy.clone();
+                pair
+            });
+            list.pairs = pairs.collect();
+            Ok(())
+        })
+        .unwrap();
     }
 
     /// A version of `note.txt` made `days` ago, or one to come if negative.
@@ -915,6 +1070,133 @@ mod tests {
         });
     }
 
+    /// The CLI read the settings, then another rule was saved and the question
+    /// forgotten. Counted with what it read, the question is there again, with
+    /// the same code: it is not one of the saved rule, and nothing is deleted.
+    /// The button, which can have waited for another cleanup, is the same.
+    #[test]
+    fn a_yes_with_settings_read_before_a_change_deletes_nothing() {
+        with_isolated_index(async {
+            for (changed, button) in [(true, false), (true, true), (false, false), (false, true)] {
+                let (_local, config) = setup();
+                let save = |rule: VersioningStrategy| {
+                    with_cloud_pairs_mut(|list| {
+                        let mut pair = crate::cloud_pairs::CloudPathPair::from_legacy(&config);
+                        pair.versioning_strategy = rule;
+                        list.pairs = vec![pair];
+                        Ok(())
+                    })
+                    .unwrap();
+                };
+                save(config.versioning_strategy.clone());
+                let old = version(&config, 40);
+                let shown = state(&config).unwrap().waiting.unwrap();
+                if changed {
+                    save(VersioningStrategy::Disabled);
+                    assert!(!file_of(&config).unwrap().exists());
+                }
+                let again = state(&config).unwrap().waiting.unwrap();
+                assert_eq!(again.code, shown.code);
+                let refused = match button {
+                    true => super::clean_now(&config).is_err(),
+                    false => super::confirm(&config, &again).is_err(),
+                };
+                let case = format!("changed: {changed}, button: {button}");
+                assert_eq!((refused, old.exists()), (changed, changed), "{case}");
+            }
+        });
+    }
+
+    /// The button too ends where the settings change, and says what it left.
+    #[test]
+    fn the_button_deletes_nothing_more_after_a_change() {
+        with_isolated_index(async {
+            let (_local, config) = setup();
+            save_pairs(&[&config]);
+            let old = [40, 50].map(|days| version(&config, days));
+            let off = CloudConfig {
+                versioning_strategy: VersioningStrategy::Disabled,
+                ..config.clone()
+            };
+            let change = move || save_pairs(&[&off]);
+            crate::sync_versioning::BEFORE_REMOVE.set(Some(Box::new(change)));
+            let stats = super::clean_now(&config).unwrap();
+            assert_eq!((stats.deleted_count, stats.failed_count), (1, 1));
+            assert_eq!(stats.error.as_deref(), Some(SETTINGS_CHANGED));
+            assert_eq!(old.iter().filter(|old| old.exists()).count(), 1);
+        });
+    }
+
+    /// Another rule is saved while an empty folder is being counted: the yes that
+    /// needed no question is not there when the earlier rule comes back.
+    #[test]
+    fn an_automatic_yes_does_not_outlive_its_settings() {
+        with_isolated_index(async {
+            for changed in [false, true] {
+                let (_local, config) = setup();
+                save_pairs(&[&config]);
+                let off = CloudConfig {
+                    versioning_strategy: VersioningStrategy::Disabled,
+                    ..config.clone()
+                };
+                if changed {
+                    BEFORE_YES.set(Some(Box::new(move || save_pairs(&[&off]))));
+                }
+                assert_eq!(state(&config).unwrap().automatic, !changed);
+                save_pairs(&[&config]);
+                let made_since = version(&config, -1);
+                let cleaned = cleaned_at(&config, in_days(40));
+                assert_eq!(cleaned, (!changed).then_some(1), "changed: {changed}");
+                assert_eq!(made_since.exists(), changed);
+            }
+        });
+    }
+
+    /// One local folder synced with two servers has one place for its versions:
+    /// the shorter rule does not delete what the other pair keeps.
+    #[test]
+    fn versions_another_pair_keeps_are_not_deleted() {
+        with_isolated_index(async {
+            let longer = VersioningStrategy::TrashCan { max_age_days: 90 };
+            for (on, rule, kept) in [
+                (true, longer.clone(), true),
+                (false, longer, true),
+                (true, VersioningStrategy::Disabled, false),
+                (true, setup().1.versioning_strategy, false),
+            ] {
+                let (_local, config) = setup();
+                save_pairs(&[&config]);
+                version(&config, 40);
+                let shown = state(&config).unwrap().waiting.unwrap();
+                super::confirm(&config, &shown).unwrap();
+                let other = CloudConfig {
+                    enabled: on,
+                    remote_folder: "/elsewhere".to_string(),
+                    versioning_strategy: rule,
+                    ..config.clone()
+                };
+                save_pairs(&[&config, &other]);
+                let case = format!("{other:?}");
+                let why = |refused: Option<String>| {
+                    assert_eq!(refused.as_deref(), kept.then_some(ANOTHER_RULE), "{case}");
+                };
+
+                let old = version(&config, 40);
+                why(clean(&config, Utc::now(), || true).err());
+                assert_eq!(old.exists(), kept, "{case}");
+                let old = version(&config, 40);
+                why(super::clean_now(&config).err());
+                assert_eq!(old.exists(), kept, "{case}");
+                // Asked again, as after a change of the rule.
+                std::fs::remove_file(file_of(&config).unwrap()).unwrap();
+                let old = version(&config, 40);
+                let shown = state(&config).unwrap().waiting.unwrap();
+                why(super::confirm(&config, &shown).err());
+                assert_eq!(old.exists(), kept, "{case}");
+            }
+        });
+    }
+
     /// Nobody forgets an answer between the check and the yes, nor the reverse.
     #[test]
     fn an_answer_is_confirmed_or_forgotten_one_at_a_time() {
@@ -1136,7 +1418,9 @@ mod tests {
             let answer = file_of(&config).unwrap();
             take_back(&answer);
             let done = confirm(&config, &shown).unwrap();
-            assert_eq!(done.deleted.unwrap().deleted_count, 1);
+            let stats = done.deleted.unwrap();
+            assert_eq!((stats.deleted_count, stats.failed_count), (1, 1));
+            assert_eq!(stats.error.as_deref(), Some(SETTINGS_CHANGED));
             assert!(!done.state.automatic && left() == 1);
 
             let shown = state(&config).unwrap().waiting.unwrap();
@@ -1418,6 +1702,38 @@ mod tests {
             allow(0o700);
             assert!(failed().is_some_and(|e| e.starts_with("1 (")) && old.exists());
             after_cycle_at(&config, start + TRIED_AGAIN_AFTER, || true);
+            assert!(failed().is_none() && !old.exists());
+        });
+    }
+
+    /// The cycle that found the question has looked already: what the yes could
+    /// not delete is tried again an hour later, not at the look of the next day.
+    #[cfg(unix)]
+    #[test]
+    fn what_a_yes_could_not_delete_is_tried_again_an_hour_later() {
+        use std::os::unix::fs::PermissionsExt;
+        with_isolated_index(async {
+            let (_local, config) = setup();
+            let old = version(&config, 40);
+            assert!(after_cycle_at(&config, Instant::now(), || true));
+            let shown = state(&config).unwrap().waiting.unwrap();
+            let folder = old.parent().unwrap();
+            let allow = |mode| {
+                std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            allow(0o500);
+            if std::fs::write(folder.join("probe"), b"").is_ok() {
+                allow(0o700);
+                return; // root writes anywhere
+            }
+            let before = Instant::now();
+            confirm(&config, &shown).unwrap();
+            allow(0o700);
+            let failed = || states(std::slice::from_ref(&config)).remove(0).failed;
+            assert!(failed().is_some_and(|e| e.starts_with("1 (")));
+            let almost = before + TRIED_AGAIN_AFTER - Duration::from_secs(60);
+            assert!(!after_cycle_at(&config, almost, || true) && old.exists());
+            after_cycle_at(&config, Instant::now() + TRIED_AGAIN_AFTER, || true);
             assert!(failed().is_none() && !old.exists());
         });
     }

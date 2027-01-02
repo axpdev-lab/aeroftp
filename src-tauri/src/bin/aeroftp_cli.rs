@@ -17632,6 +17632,39 @@ async fn cmd_aerocloud(cli: &Cli, command: &AeroCloudCommands, format: OutputFor
     }
 }
 
+/// Where the cleanup of the old versions of a folder stands.
+fn versions_state_text(state: &ftp_client_gui_lib::cloud_versions_cleanup::CleanupState) -> String {
+    let folder = state.folder.display();
+    match &state.waiting {
+        Some(waiting) => format!(
+            "{folder}: old versions waiting for a confirmation: {} ({} bytes), code {}",
+            waiting.count, waiting.bytes, waiting.code
+        ),
+        None if state.automatic => {
+            format!("{folder}: old versions are cleaned up automatically")
+        }
+        None => format!("{folder}: no old version to delete"),
+    }
+}
+
+/// What a confirmed cleanup did, and its exit code: 4 where versions are left.
+fn versions_deleted_text(
+    stats: &ftp_client_gui_lib::sync_versioning::CleanupStats,
+    state: &ftp_client_gui_lib::cloud_versions_cleanup::CleanupState,
+) -> (String, i32) {
+    let (count, bytes) = (stats.deleted_count, stats.freed_bytes);
+    let deleted = format!("Versions deleted: {count} ({bytes} bytes)");
+    let Some(error) = &stats.error else {
+        return (format!("{deleted}. {}", versions_state_text(state)), 0);
+    };
+    let mut text = format!("{deleted}, not deleted: {} ({error}).", stats.failed_count);
+    // With the yes taken back halfway nobody has counted what is there now.
+    if state.automatic {
+        text = format!("{text} {}", versions_state_text(state));
+    }
+    (text, 4)
+}
+
 /// `aerocloud versions ...`: what to print, or the error, and the exit code.
 fn aerocloud_versions(
     command: &VersionsCommands,
@@ -17671,16 +17704,16 @@ fn aerocloud_versions(
     }
     // Only the cycles of a pair that is on clean up, and only for its account:
     // about the others there is nothing to answer here.
-    let left_out = |config: &cloud_config::CloudConfig| {
-        let why = match cloud_account::refuse_inactive(config) {
-            Err(e) => cloud_account::cli_text(&e),
-            Ok(()) if config.enabled => return None,
-            Ok(()) => "off, so its old versions are not cleaned up".to_string(),
+    let left_out = |config: &cloud_config::CloudConfig| -> Result<Option<String>, String> {
+        let why = match cloud_account::why_inactive(config)? {
+            Some(why) => why,
+            None if config.enabled => return Ok(None),
+            None => "off, so its old versions are not cleaned up".to_string(),
         };
-        Some(format!("{}: {why}", config.local_folder.display()))
+        Ok(Some(format!("{}: {why}", config.local_folder.display())))
     };
     let only_one = || match folders.as_slice() {
-        [(_, config)] => match left_out(config) {
+        [(_, config)] => match left_out(config).map_err(failed)? {
             Some(why) => Err(usage(why)),
             None => Ok(config),
         },
@@ -17688,19 +17721,7 @@ fn aerocloud_versions(
             "there is more than one AeroCloud pair: pass --pair <ID>".to_string(),
         )),
     };
-    let line = |state: &cleanup::CleanupState| {
-        let folder = state.folder.display();
-        match &state.waiting {
-            Some(waiting) => format!(
-                "{folder}: old versions waiting for a confirmation: {} ({} bytes), code {}",
-                waiting.count, waiting.bytes, waiting.code
-            ),
-            None if state.automatic => {
-                format!("{folder}: old versions are cleaned up automatically")
-            }
-            None => format!("{folder}: no old version to delete"),
-        }
-    };
+    let line = versions_state_text;
     let print =
         |value: serde_json::Value, text: String| if json { value.to_string() } else { text };
 
@@ -17711,22 +17732,25 @@ fn aerocloud_versions(
             let mut code = 0;
             for (id, config) in &folders {
                 let folder = &config.local_folder;
-                let mut value = if let Some(why) = left_out(config) {
-                    let value = serde_json::json!({ "folder": folder, "left_out": why });
-                    lines.push(why);
-                    value
-                } else {
+                let found = left_out(config).and_then(|why| match why {
+                    Some(why) => Ok(Err(why)),
+                    None => cleanup::state(config).map(Ok),
+                });
+                let mut value = match found {
+                    Ok(Ok(state)) => {
+                        lines.push(line(&state));
+                        serde_json::json!(state)
+                    }
+                    Ok(Err(why)) => {
+                        let value = serde_json::json!({ "folder": folder, "left_out": why });
+                        lines.push(why);
+                        value
+                    }
                     // One on a disk that is away does not hide the others.
-                    match cleanup::state(config) {
-                        Ok(state) => {
-                            lines.push(line(&state));
-                            serde_json::json!(state)
-                        }
-                        Err(e) => {
-                            code = 11;
-                            lines.push(format!("{}: {e}", folder.display()));
-                            serde_json::json!({ "folder": folder, "error": e })
-                        }
+                    Err(e) => {
+                        code = 11;
+                        lines.push(format!("{}: {e}", folder.display()));
+                        serde_json::json!({ "folder": folder, "error": e })
                     }
                 };
                 value["pair"] = serde_json::json!(id);
@@ -17746,16 +17770,7 @@ fn aerocloud_versions(
             let Some(stats) = &done.deleted else {
                 return Err(usage(format!("nothing was deleted. {}", line(&done.state))));
             };
-            let (failed, code) = match &stats.error {
-                Some(e) => (format!(", not deleted: {} ({e})", stats.failed_count), 4),
-                None => (String::new(), 0),
-            };
-            let text = format!(
-                "Versions deleted: {} ({} bytes){failed}. {}",
-                stats.deleted_count,
-                stats.freed_bytes,
-                line(&done.state)
-            );
+            let (text, code) = versions_deleted_text(stats, &done.state);
             Ok((print(serde_json::json!(done), text), code))
         }
         VersionsCommands::NotNow { .. } => {
@@ -97707,6 +97722,56 @@ mod tests {
         );
     }
 
+    /// A cleanup that ended before its last version exits with 4, and does not say
+    /// that none is left.
+    #[test]
+    fn a_cleanup_that_left_versions_says_so() {
+        use ftp_client_gui_lib::cloud_versions_cleanup::CleanupState;
+        use ftp_client_gui_lib::sync_versioning::{CleanupStats, VersioningStrategy};
+        let state = |automatic: bool| CleanupState {
+            scope: String::new(),
+            folder: "/docs".into(),
+            rule: VersioningStrategy::Staggered,
+            automatic,
+            not_now: false,
+            waiting: None,
+            error: None,
+            failed: None,
+        };
+        let stats = |failed_count: u32| CleanupStats {
+            deleted_count: 1,
+            freed_bytes: 3,
+            failed_count,
+            error: (failed_count > 0).then(|| "why".to_string()),
+            ..Default::default()
+        };
+        let goes_on = "/docs: old versions are cleaned up automatically";
+        let cases = [
+            (
+                0,
+                true,
+                0,
+                format!("Versions deleted: 1 (3 bytes). {goes_on}"),
+            ),
+            (
+                2,
+                true,
+                4,
+                format!("Versions deleted: 1 (3 bytes), not deleted: 2 (why). {goes_on}"),
+            ),
+            (
+                2,
+                false,
+                4,
+                "Versions deleted: 1 (3 bytes), not deleted: 2 (why).".to_string(),
+            ),
+        ];
+        for (failed, automatic, code, text) in cases {
+            let said = versions_deleted_text(&stats(failed), &state(automatic));
+            assert_eq!(said, (text, code));
+        }
+    }
+
     /// `aerocloud versions` counts and deletes the old versions of a pair that is
     /// on and of the active account, and says why it leaves out any other. A code
     /// is of one rule: after another was chosen it deletes nothing.
@@ -97787,6 +97852,21 @@ mod tests {
                 assert!(old("mine").exists() && folders[2]["automatic"] == false);
                 let (text, done) = confirm("mine", &folders[2]["waiting"]["code"]).unwrap();
                 assert!(done == 0 && !old("mine").exists(), "{text}");
+
+                // Accounts that cannot be read say nothing of whose a pair is.
+                let accounts = up::cli_db_path().unwrap();
+                for suffix in ["-wal", "-shm"] {
+                    let mut beside = accounts.clone().into_os_string();
+                    beside.push(suffix);
+                    let _ = std::fs::remove_file(beside);
+                }
+                std::fs::write(&accounts, [b'x'; 8192]).unwrap();
+                let all = VersionsCommands::Status { pair: None };
+                let (text, code) = aerocloud_versions(&all, true).unwrap();
+                assert!(code == 11 && !text.contains("left_out"), "{text}");
+                let pair = Some("mine".to_string());
+                let later = aerocloud_versions(&VersionsCommands::NotNow { pair }, true);
+                assert_eq!(later.unwrap_err().1, 11);
             });
             return;
         }
