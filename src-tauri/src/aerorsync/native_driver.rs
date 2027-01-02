@@ -1899,6 +1899,8 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     }
 
     /// Whether the remote command was started at least once.
+    // Only the link path asks, and that is Unix.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) fn any_session_opened(&self) -> bool {
         self.any_session_opened
     }

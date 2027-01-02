@@ -7960,10 +7960,9 @@ PY"#
     /// writer's `<name>.aerotmp`, and the symlink commit's link, which has a
     /// name of its own after that. Links are listed too: `exists()` follows
     /// a link, and one to nothing reads as absent.
-    #[cfg(unix)]
     fn temporaries_of(local: &Path) -> Vec<std::ffi::OsString> {
         let mut begins = local.file_name().unwrap().to_os_string();
-        begins.push(TEMP_SUFFIX);
+        begins.push(crate::aerorsync::streaming_writer::TEMP_SUFFIX);
         let begins = begins.to_string_lossy().into_owned();
         std::fs::read_dir(local.parent().unwrap())
             .unwrap()
