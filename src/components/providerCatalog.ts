@@ -329,6 +329,12 @@ export const PROVIDER_CATALOG: CatalogCompany[] = [
       healthCheckUrl: 'https://s3.fr-par.scw.cloud',
       searchAliases: ['scaleway', 'scw', 'scaleway object storage'],
       protocols: [{ label: 'S3', protocol: 's3', providerId: 'scaleway', category: 'object-storage', paid: true }] },
+    // No free plan (checked 2026-12-25): a monthly fee, so no free allowance is named.
+    { company: 'Akamai Cloud', parentCompany: 'Akamai', logoId: 'linode-object-storage', countryCode: 'US', freeStorageGb: null,
+      freeNote: 'paid plan',
+      healthCheckUrl: 'https://api.linode.com/v4/regions',
+      searchAliases: ['akamai', 'akamai cloud', 'linode', 'linode object storage', 'linodeobjects'],
+      protocols: [{ label: 'S3', protocol: 's3', providerId: 'linode-object-storage', category: 'object-storage', paid: true }] },
     { company: 'IBM Cloud Object Storage', parentCompany: 'IBM', logoId: 'ibm-cos', countryCode: 'US', freeStorageGb: null,
       freeNote: '12-month trial',
       healthCheckUrl: 'https://s3.eu-de.cloud-object-storage.appdomain.cloud',
@@ -559,6 +565,7 @@ export const PROVIDER_GRID: readonly ProviderGridTile[] = [
     { logoId: 'edge-storage', icon: 'edge-storage.png', docsPath: 'providers/edge-storage' },
     { logoId: 'altare', icon: 'altare.png', docsPath: 'providers/altare' },
     { logoId: 'scaleway', icon: 'scaleway.png', iconDark: 'scaleway-dark.png', docsPath: 'providers/scaleway' },
+    { logoId: 'linode-object-storage', icon: 'linode-object-storage.png', iconDark: 'linode-object-storage-dark.png', docsPath: 'providers/linode-object-storage' },
     { logoId: 'minio', icon: 'minio.png', docsPath: 'providers/minio' },
     { logoId: 'swift', icon: 'openstack-swift.svg', docsPath: 'protocols/swift', label: 'OpenStack Swift' },
     { logoId: 'yandex-storage', icon: 'yandexcloud.png', docsPath: 'providers/yandex-object-storage' },
@@ -836,6 +843,8 @@ const REGIONS_BY_LOGO: Record<string, string[]> = {
     'strg': ['NL', 'US'],
     'telnyx': ['US', 'DE', 'AU', 'CA'],
     'scaleway': ['FR', 'NL', 'PL', 'IT'],
+    // Where a new customer can create a bucket; older endpoints stay in the preset's list.
+    'linode-object-storage': ['US', 'DE', 'GB', 'FR', 'IN', 'ID', 'JP', 'SG', 'BR'],
     'yandex-storage': ['RU'],
 };
 
@@ -848,6 +857,14 @@ export function companyRegions(c: CatalogCompany): string[] {
     const regions = REGIONS_BY_LOGO[c.logoId];
     if (regions && regions.length) return regions;
     return c.countryCode ? [c.countryCode] : [];
+}
+
+/** Tokens a company is searchable by (name, parent, regions, note, protocol labels). */
+export function catalogSearchText(c: CatalogCompany): string {
+    return [c.company, c.parentCompany, c.countryCode, c.freeNote, ...companyRegions(c), ...c.protocols.flatMap(p => [p.label, p.labelOverride]), ...(c.searchAliases ?? [])]
+        .filter(Boolean)
+        .join(' ')
+        .toLowerCase();
 }
 
 /** One connection method as projected into the CLI catalog JSON. */

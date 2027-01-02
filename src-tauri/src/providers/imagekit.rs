@@ -1935,6 +1935,23 @@ fn validate_download_url(url: &str) -> Result<(), ProviderError> {
 
 #[cfg(test)]
 mod tests {
+    /// What each path names in a tab opened in a folder, which is what a sync
+    /// history of this provider relies on.
+    #[test]
+    fn an_absolute_path_is_read_from_the_same_place_in_every_opened_folder() {
+        let mut provider = ImageKitProvider::new(ImageKitConfig {
+            imagekit_id: "i".into(),
+            private_key: secrecy::SecretString::from("p".to_string()),
+            initial_path: None,
+        });
+        provider.current_path = "/opened".to_string();
+        crate::providers::path_resolution_guard::assert_opened_folder(
+            crate::providers::ProviderType::ImageKit,
+            "/opened",
+            |path| provider.resolve_path(path),
+        );
+    }
+
     #[test]
     fn sync_namespace_identity_binds_the_authenticated_api_key_not_display_url() {
         let mut provider = empty_provider();

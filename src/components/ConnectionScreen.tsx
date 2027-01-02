@@ -60,7 +60,7 @@ import { OAuthConnect } from './OAuthConnect';
 import { AlertDialog } from './Dialogs';
 import { IconPickerDialog } from './IconPickerDialog';
 import { optionsAcrossSshSwitch, presetFitsProtocol, storedPresetForSave, SWITCHABLE_PROTOCOLS } from '../utils/protocolSwitch';
-import { getProviderById, resolveS3Endpoint, resolveProfileS3Location, presetDefaultS3Region, parseS3EndpointParams, s3PresetCredentialLabel, ProviderConfig } from '../providers';
+import { getProviderById, resolveS3Endpoint, s3OptionsForEdit, presetDefaultS3Region, s3PresetCredentialLabel, ProviderConfig } from '../providers';
 import { isBlompAuthUrl, swiftOptionsForAuthUrl, swiftServerOrPresetDefault } from './swiftAuthUrl';
 import { credentialShapePresetId } from './credentialShapePreset';
 import { getProviderDocsUrl, getProviderGuideUrl, PROVIDER_DOCS_INDEX } from '../providers/docsLinks';
@@ -2491,36 +2491,7 @@ export const ConnectionScreen: React.FC<ConnectionScreenProps> = ({
         // Resolve endpoint and accountId from registry for S3 profiles
         let profileOptions = canonicalOptionsForEdit(profile.options, profile.protocol) as ProviderOptions;
         if (profile.protocol === 's3' && profile.providerId) {
-            const provider = getProviderById(profile.providerId);
-            if (provider) {
-                // Recover template parameters from an endpoint saved before the
-                // corresponding field existed (Cloudflare R2 account id, and the
-                // jurisdiction added later). Only fields the profile is missing
-                // are filled in: what the profile already states wins.
-                const template = provider.defaults?.endpointTemplate;
-                if (template?.includes('{accountId}') && profileOptions.endpoint) {
-                    const recovered = parseS3EndpointParams(provider.id, profileOptions.endpoint);
-                    if (recovered.accountId && !profileOptions.accountId) {
-                        profileOptions = { ...profileOptions, accountId: recovered.accountId };
-                    }
-                    if (recovered.jurisdiction && !profileOptions.jurisdiction) {
-                        profileOptions = { ...profileOptions, jurisdiction: recovered.jurisdiction };
-                    }
-                }
-
-                // Resolve endpoint if missing, with the rule the connect path
-                // uses: an endpoint carried only in the host (Cyberduck /
-                // restic imports) is kept, not replaced by the template.
-                if (!profileOptions.endpoint) {
-                    const location = resolveProfileS3Location(provider.id, profileOptions, profile.host);
-                    if (location.endpoint) {
-                        profileOptions = { ...profileOptions, endpoint: location.endpoint };
-                        if (location.region && !profileOptions.region) {
-                            profileOptions = { ...profileOptions, region: location.region };
-                        }
-                    }
-                }
-            }
+            profileOptions = s3OptionsForEdit(profile.providerId, profileOptions, profile.host);
         }
 
         // Legacy-profile migration: when the saved profile has a

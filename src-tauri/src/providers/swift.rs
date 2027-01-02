@@ -1521,6 +1521,17 @@ impl SwiftProvider {
         trimmed.to_string()
     }
 
+    /// The folder a listing of `path` reads, from the container root. `.` is the
+    /// folder `cd` reached; `normalize_path` alone reads it as the container
+    /// root, so every folder entered in the GUI showed the root.
+    fn listed_folder(&self, path: &str) -> String {
+        if path.is_empty() || path == "." || path == "./" {
+            Self::normalize_path(&self.current_path)
+        } else {
+            Self::normalize_path(path)
+        }
+    }
+
     // ─── Request with 401 retry ────────────────────────────────
 
     async fn swift_request(
@@ -1780,13 +1791,7 @@ impl StorageProvider for SwiftProvider {
     /// already sent; one that does not is an error instead of a loop. An
     /// empty page may be a 204 with no body.
     async fn list(&mut self, path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
-        // `.` is the folder `cd` reached; `normalize_path` alone reads it as the
-        // container root, so every folder entered in the GUI showed the root.
-        let prefix = if path.is_empty() || path == "." || path == "./" {
-            Self::normalize_path(&self.current_path)
-        } else {
-            Self::normalize_path(path)
-        };
+        let prefix = self.listed_folder(path);
         let prefix_query = if prefix.is_empty() {
             String::new()
         } else {
@@ -2549,6 +2554,21 @@ fn quota_from_account(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What each path names in a tab opened in a folder, which is what a sync
+    /// history of this provider relies on.
+    #[test]
+    fn an_absolute_path_is_read_from_the_same_place_in_every_opened_folder() {
+        let mut provider = test_provider();
+        for opened in ["/opened", "/other/folder"] {
+            provider.current_path = opened.to_string();
+            crate::providers::path_resolution_guard::assert_opened_folder(
+                crate::providers::ProviderType::Swift,
+                opened,
+                |path| provider.listed_folder(path),
+            );
+        }
+    }
 
     fn test_provider() -> SwiftProvider {
         SwiftProvider::new(SwiftConfig {

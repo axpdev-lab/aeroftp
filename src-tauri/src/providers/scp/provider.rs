@@ -1053,6 +1053,29 @@ impl tokio::io::AsyncWrite for CappedBuffer {
 mod tests {
     use super::*;
 
+    /// What each path names in a tab opened in a folder, which is what a sync
+    /// history of this provider relies on.
+    #[test]
+    fn an_absolute_path_is_read_from_the_same_place_in_every_opened_folder() {
+        let mut provider = ScpProvider::new(SftpConfig {
+            host: "example.com".to_string(),
+            port: 22,
+            username: "u".to_string(),
+            password: None,
+            private_key_path: None,
+            key_passphrase: None,
+            initial_path: None,
+            timeout_secs: 30,
+            trust_unknown_hosts: false,
+        });
+        provider.current_dir = "/opened".to_string();
+        crate::providers::path_resolution_guard::assert_opened_folder(
+            crate::providers::ProviderType::Scp,
+            "/opened",
+            |path| resolve_remote_path(&provider.current_dir, &provider.home_dir, path),
+        );
+    }
+
     #[test]
     fn joined_paths_and_last_components() {
         assert_eq!(join("/", "a b"), "/a b");

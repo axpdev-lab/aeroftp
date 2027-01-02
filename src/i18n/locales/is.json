@@ -1180,7 +1180,7 @@
             "imagePreviewBgCustom": "Sérsniðið",
             "showTransferProgress": "Sýna framvindustiku fyrir flutning",
             "aerocloudCompress": "Virkja þjöppun (AeroCompress zstd)",
-            "aerocloudCompressLevel": "Þjöppunarstig (1-22, 3 í jafnvægi)",
+            "aerocloudCompressLevel": "Þjöppunarstig (1-22, 3 = í jafnvægi)",
             "fileAssociations": "Skráartengsl",
             "fileAssociationsDesc": "Veldu hvaða skráartegundir opnast sjálfgefið með AeroFTP. Stýrikerfið hefur lokaorðið.",
             "fileAssociationsAeroFormats": "AeroFTP snið",
@@ -2343,7 +2343,8 @@
             "dosyaDesc": "Skýjageymsla með rusli, útgáfum og deilitenglum (5 GB ókeypis, ekkert greiðslukort nauðsynlegt)",
             "dosyaTooltip": "Innbyggt API Dosya: tengstu með dos_ API-lykli úr Prófíll > API-lyklar",
             "discoverDosyaApi": "Dosya yfir innbyggt API með API-lykli: rusl, útgáfur og deilitenglar (5 GB ókeypis, ekkert greiðslukort nauðsynlegt)",
-            "sponsorProgram": "{provider} styður AeroFTP í gegnum verkefnið {program}."
+            "sponsorProgram": "{provider} styður AeroFTP í gegnum verkefnið {program}.",
+            "discoverAkamaiCloud": "Akamai Cloud Object Storage (áður Linode): S3-samhæfð geymsla í Evrópu, Norður- og Suður-Ameríku og Asíu (greidd áskrift)"
         },
         "shortcuts": {
             "title": "Flýtilyklar",

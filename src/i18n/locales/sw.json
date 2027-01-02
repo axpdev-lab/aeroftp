@@ -2343,7 +2343,8 @@
             "dosyaDesc": "Hifadhi ya wingu yenye tupio, matoleo na viungo vya kushiriki (5 GB bila malipo, kadi haihitajiki)",
             "dosyaTooltip": "API asilia ya Dosya: unganisha kwa ufunguo wa API wa dos_ kutoka Wasifu > Funguo za API",
             "discoverDosyaApi": "Dosya kupitia API yake asilia kwa ufunguo wa API: tupio, matoleo na viungo vya kushiriki (5 GB bila malipo, kadi haihitajiki)",
-            "sponsorProgram": "{provider} inaunga mkono AeroFTP kupitia {program}."
+            "sponsorProgram": "{provider} inaunga mkono AeroFTP kupitia {program}.",
+            "discoverAkamaiCloud": "Akamai Cloud Object Storage (zamani Linode): hifadhi inayooana na S3 huko Ulaya, Amerika Kaskazini na Kusini, na Asia (mpango wa kulipia)"
         },
         "shortcuts": {
             "title": "Njia za Mkato",

@@ -1672,6 +1672,28 @@ impl StorageProvider for TwakeProvider {
 
 #[cfg(test)]
 mod tests {
+    /// What each path names in a tab opened in a folder, which is what a sync
+    /// history of this provider relies on.
+    #[test]
+    fn an_absolute_path_is_read_from_the_same_place_in_every_opened_folder() {
+        let mut provider = TwakeProvider::new(TwakeConfig {
+            credentials: TwakeCredentials {
+                instance: "https://example.test".into(),
+                client_id: "cid".into(),
+                client_secret: "s".into(),
+                registration_access_token: "r".into(),
+                refresh_token: "t".into(),
+            },
+            initial_path: None,
+        });
+        provider.current_path = "/opened".to_string();
+        crate::providers::path_resolution_guard::assert_opened_folder(
+            crate::providers::ProviderType::Twake,
+            "/opened",
+            |path| provider.resolve_path(path),
+        );
+    }
+
     #[test]
     fn sync_namespace_identity_tracks_authenticated_instance_and_client() {
         let mut provider = TwakeProvider::new(TwakeConfig {

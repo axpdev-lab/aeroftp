@@ -2343,7 +2343,8 @@
             "dosyaDesc": "Ամպային պահոց՝ աղբամանով, տարբերակներով և համօգտագործման հղումներով (5 GB անվճար, քարտ չի պահանջվում)",
             "dosyaTooltip": "Dosya-ի բնիկ API: միացեք dos_ API բանալիով՝ Պրոֆիլ > API բանալիներ բաժնից",
             "discoverDosyaApi": "Dosya իր բնիկ API-ով API բանալիով: աղբաման, տարբերակներ և համօգտագործման հղումներ (5 GB անվճար, քարտ չի պահանջվում)",
-            "sponsorProgram": "{provider}-ն աջակցում է AeroFTP-ին {program} ծրագրի միջոցով։"
+            "sponsorProgram": "{provider}-ն աջակցում է AeroFTP-ին {program} ծրագրի միջոցով։",
+            "discoverAkamaiCloud": "Akamai Cloud Object Storage (նախկինում՝ Linode): S3-ի հետ համատեղելի պահոց Եվրոպայում, Հյուսիսային և Հարավային Ամերիկայում և Ասիայում (վճարովի փաթեթ)"
         },
         "shortcuts": {
             "title": "Ստեղնաշարի դյուրանցումներ",

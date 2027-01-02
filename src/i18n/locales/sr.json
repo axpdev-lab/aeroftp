@@ -1180,7 +1180,7 @@
             "imagePreviewBgCustom": "Прилагођено",
             "showTransferProgress": "Прикажи траку напретка преноса",
             "aerocloudCompress": "Омогући компресију (AeroCompress zstd)",
-            "aerocloudCompressLevel": "Ниво компресије (1-22, 3 избалансирано)",
+            "aerocloudCompressLevel": "Ниво компресије (1-22, 3 = избалансирано)",
             "fileAssociations": "Асоцијације датотека",
             "fileAssociationsDesc": "Одаберите које типове датотека отвара AeroFTP подразумевано. OS је извор истине.",
             "fileAssociationsAeroFormats": "AeroFTP формати",
@@ -2343,7 +2343,8 @@
             "dosyaDesc": "Складиште у облаку са корпом, верзијама и везама за дељење (5 GB бесплатно, није потребна картица)",
             "dosyaTooltip": "Изворни API за Dosya: повежите се dos_ API кључем из Профил > API кључеви",
             "discoverDosyaApi": "Dosya преко изворног API-ја са API кључем: корпа, верзије и везе за дељење (5 GB бесплатно, није потребна картица)",
-            "sponsorProgram": "{provider} подржава AeroFTP кроз програм {program}."
+            "sponsorProgram": "{provider} подржава AeroFTP кроз програм {program}.",
+            "discoverAkamaiCloud": "Akamai Cloud Object Storage (раније Linode): складиште компатибилно са S3 у Европи, Северној и Јужној Америци и Азији (плаћени план)"
         },
         "shortcuts": {
             "title": "Пречице на тастатури",

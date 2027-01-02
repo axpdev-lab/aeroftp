@@ -7,6 +7,7 @@ import { ProviderType } from '../../types';
 import { getAllProviders, getProvidersByCategory, getProviderById } from '../../providers';
 import type { ProviderConfig, ProviderCategory } from '../../providers/types';
 import { CatalogCategoryId } from '../../types/catalog';
+import { PROVIDER_CATALOG } from '../providerCatalog';
 
 export interface DiscoverCategory {
     id: CatalogCategoryId;
@@ -177,6 +178,7 @@ export const DISCOVER_DESC_KEYS: Record<string, string> = {
     'edge-storage': 'protocol.discoverEdgeStorage',
     'altare-u3': 'protocol.discoverAltareU3',
     'scaleway': 'protocol.discoverScaleway',
+    'linode-object-storage': 'protocol.discoverAkamaiCloud',
     'yandex-storage': 'protocol.discoverYandexStorage',
     'digitalocean-spaces': 'protocol.discoverDigitalOceanSpaces',
     'oracle-cloud': 'protocol.discoverOracleCloud',
@@ -276,11 +278,21 @@ const BADGE_OVERRIDES: Record<string, string> = {
     'filelu-ftp': 'FTP',      // Plain FTP (port 21); the FTPS variant is not surfaced
 };
 
-/** Extra lowercase search terms per registry provider id, matched by the Add
- *  Services search on top of name/description/badge/protocol/id. */
-const SEARCH_ALIASES_OVERRIDES: Record<string, string[]> = {
-    'amazon-s3': ['aws', 'amazon web services', 's3', 'amazon'],
-};
+/** The tile with the search aliases of its catalog company beside its own, so
+ *  the grid finds a service by the same words as the list. A tile without a
+ *  preset id belongs to the company that lists its protocol without one. */
+function withCatalogAliases(item: DiscoverItem): DiscoverItem {
+    const company = PROVIDER_CATALOG.find(c => c.protocols.some(ref => item.providerId
+        ? ref.providerId === item.providerId
+        : !ref.providerId && ref.protocol === item.protocol));
+    if (!company?.searchAliases) return item;
+    return { ...item, searchAliases: [...new Set([...(item.searchAliases ?? []), ...company.searchAliases])] };
+}
+
+/** What the Add Services search matches a tile by. */
+export const discoverSearchText = (item: DiscoverItem): string =>
+    [item.name, item.description, item.badge, item.protocol, item.providerId, item.id, ...(item.searchAliases ?? [])]
+        .filter(Boolean).join(' ').toLowerCase();
 
 function registryToDiscoverItem(p: ProviderConfig): DiscoverItem {
     const autoBadge = p.protocol === 'sftp' ? 'SSH'
@@ -301,7 +313,6 @@ function registryToDiscoverItem(p: ProviderConfig): DiscoverItem {
         signupUrl: p.signupUrl,
         healthCheckUrl: p.healthCheckUrl,
         source: 'registry',
-        searchAliases: SEARCH_ALIASES_OVERRIDES[p.id],
     };
 }
 
@@ -328,8 +339,8 @@ export function buildDiscoverCategories(): DiscoverCategory[] {
                 'dosya-s3': 20, 'strg': 21, 'telnyx': 22, 'edge-storage': 23, 'altare-u3': 24,
                 // Asian providers
                 'alibaba-oss': 25, 'tencent-cos': 26, 'yandex-storage': 27,
-                // Trial-only / restricted signup: kept at the end
-                'quotaless-s3': 99, 'scaleway': 99,
+                // Paid, trial-only or restricted signup: kept at the end
+                'quotaless-s3': 99, 'scaleway': 99, 'linode-object-storage': 99,
             };
             const pa = priority[a.id] ?? 15;
             const pb = priority[b.id] ?? 15;
@@ -429,7 +440,7 @@ export function buildDiscoverCategories(): DiscoverCategory[] {
         },
     ];
 
-    return categories;
+    return categories.map(category => ({ ...category, items: category.items.map(withCatalogAliases) }));
 }
 
 /**

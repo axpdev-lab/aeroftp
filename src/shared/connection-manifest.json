@@ -607,7 +607,11 @@
   "presetAliases": {
     "backblaze-b2": "backblaze",
     "azure-blob": "azure",
-    "fastly-object-storage": "fastly"
+    "fastly-object-storage": "fastly",
+    "akamai": "linode-object-storage",
+    "akamai-cloud": "linode-object-storage",
+    "akamai-object-storage": "linode-object-storage",
+    "linode": "linode-object-storage"
   },
   "presets": [
     {
@@ -862,6 +866,17 @@
         "endpointTemplate": "https://s3.{region}.scw.cloud"
       },
       "firstRegion": "fr-par"
+    },
+    {
+      "id": "linode-object-storage",
+      "protocol": "s3",
+      "generic": false,
+      "defaults": {
+        "pathStyle": true,
+        "region": "us-iad-18",
+        "endpointTemplate": "https://{region}.linodeobjects.com"
+      },
+      "firstRegion": "us-iad-18"
     },
     {
       "id": "storj",

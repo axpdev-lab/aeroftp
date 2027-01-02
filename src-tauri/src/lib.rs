@@ -25118,14 +25118,14 @@ async fn compare_directories(
         .gui_history_snapshot(false)
         .await
         .map_err(|_| provider_commands::compare_target_refusal())?;
-    if (target.as_str(), epoch) != (scanned_target.0.as_str(), scanned_target.1) {
+    if (target.connection(), epoch) != (scanned_target.0.as_str(), scanned_target.1) {
         return Err(provider_commands::compare_target_refusal());
     }
     let index = sync::load_gui_sync_index(
         &local_path,
         &remote_path,
         profile_id.as_deref(),
-        &target,
+        target,
         provider_commands::dav_folder_for_compare(&dav_folder)?,
     )
     .ok()
@@ -25963,10 +25963,10 @@ async fn load_sync_index_cmd(
     let target = match expected_gui_target {
         Some(_) => {
             provider_state
-                .gui_target_identity(is_provider.unwrap_or(false))
+                .gui_sync_target(is_provider.unwrap_or(false))
                 .await?
         }
-        None => provider_commands::LOCAL_PAIR_TARGET_IDENTITY.to_string(),
+        None => provider_commands::LOCAL_PAIR_TARGET_IDENTITY.into(),
     };
     // The folder the connection opened, captured at its install and read
     // under the same pin (review on #1712). A run between two local folders
@@ -25981,7 +25981,7 @@ async fn load_sync_index_cmd(
             local_path,
             remote_path,
             profile_id,
-            &target,
+            target,
             dav_folder.current()?,
         )
     })
@@ -26063,7 +26063,7 @@ fn load_sync_index_cmd_blocking(
     local_path: String,
     remote_path: String,
     profile_id: Option<String>,
-    target: &str,
+    target: sync::SyncTarget,
     dav_folder: Option<&sync::DavFolderTarget>,
 ) -> Result<Option<SyncIndex>, String> {
     validate_path(&local_path)?;
@@ -26102,10 +26102,10 @@ async fn save_sync_index_cmd(
     let target = match expected_gui_target {
         Some(_) => {
             provider_state
-                .gui_target_identity(is_provider.unwrap_or(false))
+                .gui_sync_target(is_provider.unwrap_or(false))
                 .await?
         }
-        None => provider_commands::LOCAL_PAIR_TARGET_IDENTITY.to_string(),
+        None => provider_commands::LOCAL_PAIR_TARGET_IDENTITY.into(),
     };
     // The Jianguoyun folder binding of this save, read under the same pin
     // from the native GUI connection, which captured it at its install
@@ -26124,7 +26124,7 @@ async fn save_sync_index_cmd(
             &index,
             &intent_tokens.unwrap_or_default(),
             &retire_fence_tokens.unwrap_or_default(),
-            &target,
+            target,
             dav_folder.as_deref(),
         )
     })

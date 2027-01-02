@@ -1180,7 +1180,7 @@
             "imagePreviewBgCustom": "Pertsonalizatua",
             "showTransferProgress": "Erakutsi transferentziaren aurrerapen-barra",
             "aerocloudCompress": "Gaitu konpresioa (AeroCompress zstd)",
-            "aerocloudCompressLevel": "Konpresio-maila (1-22, 3 orekatua)",
+            "aerocloudCompressLevel": "Konpresio-maila (1-22, 3 = orekatua)",
             "fileAssociations": "Fitxategien elkarketak",
             "fileAssociationsDesc": "Aukeratu zer fitxategi mota irekitzen diren AeroFTP-rekin lehenetsi gisa. Sistema eragilea da egiaren iturria.",
             "fileAssociationsAeroFormats": "AeroFTP formatuak",
@@ -2343,7 +2343,8 @@
             "dosyaDesc": "Hodeiko biltegiratzea zakarrontziarekin, bertsioekin eta partekatzeko estekekin (5 GB doan, txartelik gabe)",
             "dosyaTooltip": "Dosya API natiboa: konektatu Profila > API gakoak ataleko dos_ API gako batekin",
             "discoverDosyaApi": "Dosya bere API natiboaren bidez API gako batekin: zakarrontzia, bertsioak eta partekatzeko estekak (5 GB doan, txartelik gabe)",
-            "sponsorProgram": "{provider} enpresak AeroFTP babesten du {program} programaren bidez."
+            "sponsorProgram": "{provider} enpresak AeroFTP babesten du {program} programaren bidez.",
+            "discoverAkamaiCloud": "Akamai Cloud Object Storage (lehen Linode): S3-rekin bateragarria den biltegiratzea Europan, Ameriketan eta Asian (ordainpeko plana)"
         },
         "shortcuts": {
             "title": "Teklatu lasterbideak",

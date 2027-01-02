@@ -1095,6 +1095,22 @@ fn validate_uploadcare_api_url(url: &str) -> Result<(), ProviderError> {
 mod tests {
     use super::*;
 
+    /// What each path names, which is what a sync history of this provider
+    /// relies on. It has no folders, so no tab can open one.
+    #[tokio::test]
+    async fn an_absolute_path_is_read_from_the_top_and_no_other_folder_opens() {
+        let mut provider = UploadcareProvider::new(demo_cfg());
+        for folder in ["/opened", "opened", "/other/folder"] {
+            assert!(provider.cd(folder).await.is_err(), "{folder}");
+            assert_eq!(provider.pwd().await.unwrap(), "/");
+        }
+        crate::providers::path_resolution_guard::assert_opened_folder(
+            crate::providers::ProviderType::Uploadcare,
+            "/",
+            normalize_path,
+        );
+    }
+
     /// The secret key goes only to api.uploadcare.com over https on its own
     /// port: another host, scheme or port, or user information, is refused
     /// before the request.

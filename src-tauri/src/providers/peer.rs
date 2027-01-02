@@ -456,6 +456,19 @@ impl StorageProvider for PeerProvider {
 
 #[cfg(test)]
 mod tests {
+    /// What each path names in a tab opened in a folder, which is what a sync
+    /// history of this provider relies on.
+    #[test]
+    fn an_absolute_path_is_read_from_the_same_place_in_every_opened_folder() {
+        let mut provider = PeerProvider::new(test_config(Path::new("/replica")));
+        provider.cwd = "/opened".to_string();
+        crate::providers::path_resolution_guard::assert_opened_folder(
+            crate::providers::ProviderType::Peer,
+            "/opened",
+            |path| provider.virtual_path(path).unwrap(),
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn probe_contract_peer_cannot_hide_an_unreadable_item() {

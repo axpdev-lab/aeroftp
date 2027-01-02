@@ -1180,7 +1180,7 @@
             "imagePreviewBgCustom": "Prilagođeno",
             "showTransferProgress": "Prikaži traku napretka prijenosa",
             "aerocloudCompress": "Omogući sažimanje (AeroCompress zstd)",
-            "aerocloudCompressLevel": "Razina sažimanja (1-22, 3 uravnoteženo)",
+            "aerocloudCompressLevel": "Razina sažimanja (1-22, 3 = uravnoteženo)",
             "fileAssociations": "Povezivanje datoteka",
             "fileAssociationsDesc": "Odaberite koje vrste datoteka se otvaraju AeroFTP-om prema zadanim postavkama. OS je izvor istine.",
             "fileAssociationsAeroFormats": "AeroFTP formati",
@@ -2343,7 +2343,8 @@
             "dosyaDesc": "Pohrana u oblaku sa smećem, verzijama i poveznicama za dijeljenje (5 GB besplatno, bez kartice)",
             "dosyaTooltip": "Izvorni API za Dosya: povežite se API ključem dos_ iz Profil > API ključevi",
             "discoverDosyaApi": "Dosya putem izvornog API-ja s API ključem: smeće, verzije i poveznice za dijeljenje (5 GB besplatno, bez kartice)",
-            "sponsorProgram": "{provider} podržava AeroFTP putem programa {program}."
+            "sponsorProgram": "{provider} podržava AeroFTP putem programa {program}.",
+            "discoverAkamaiCloud": "Akamai Cloud Object Storage (ranije Linode): pohrana kompatibilna sa S3 u Europi, Sjevernoj i Južnoj Americi te Aziji (plaćeni plan)"
         },
         "shortcuts": {
             "title": "Tipkovnički prečaci",

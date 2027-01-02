@@ -1180,7 +1180,7 @@
             "imagePreviewBgCustom": "Pasirinktinis",
             "showTransferProgress": "Rodyti perdavimo eigos juostą",
             "aerocloudCompress": "Įjungti glaudinimą (AeroCompress zstd)",
-            "aerocloudCompressLevel": "Glaudinimo lygis (1-22, 3 subalansuotas)",
+            "aerocloudCompressLevel": "Glaudinimo lygis (1-22, 3 = subalansuotas)",
             "fileAssociations": "Failų susiejimai",
             "fileAssociationsDesc": "Pasirinkite, kurie failų tipai atidaromi AeroFTP pagal numatytuosius nustatymus. OS yra tiesos šaltinis.",
             "fileAssociationsAeroFormats": "AeroFTP formatai",
@@ -2343,7 +2343,8 @@
             "dosyaDesc": "Debesų saugykla su šiukšliadėže, versijomis ir bendrinimo nuorodomis (5 GB nemokamai, kortelė nereikalinga)",
             "dosyaTooltip": "Dosya savasis API: prisijunkite naudodami dos_ API raktą iš Profilis > API raktai",
             "discoverDosyaApi": "Dosya per savąjį API su API raktu: šiukšliadėžė, versijos ir bendrinimo nuorodos (5 GB nemokamai, kortelė nereikalinga)",
-            "sponsorProgram": "{provider} remia AeroFTP per programą {program}."
+            "sponsorProgram": "{provider} remia AeroFTP per programą {program}.",
+            "discoverAkamaiCloud": "Akamai Cloud Object Storage (anksčiau Linode): su S3 suderinama saugykla Europoje, Šiaurės ir Pietų Amerikoje bei Azijoje (mokamas planas)"
         },
         "shortcuts": {
             "title": "Spartieji klavišai",

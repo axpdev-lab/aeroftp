@@ -299,6 +299,28 @@ export const ScalewayLogo: React.FC<LogoProps> = ({ size = 24 }) => (
     </>
 );
 
+// Akamai Cloud (Linode): brand blue on light themes, a lighter blue on dark ones.
+export const AkamaiCloudLogo: React.FC<LogoProps> = ({ size = 24 }) => (
+    <>
+        <img
+            src="/icons/providers/linode-object-storage-dark.png"
+            alt="Akamai Cloud"
+            width={size}
+            height={size}
+            className="hidden dark:block"
+            style={{ objectFit: 'contain' }}
+        />
+        <img
+            src="/icons/providers/linode-object-storage.png"
+            alt="Akamai Cloud"
+            width={size}
+            height={size}
+            className="block dark:hidden"
+            style={{ objectFit: 'contain' }}
+        />
+    </>
+);
+
 // GMX: PNG brand mark, rendered as img like Fastly
 export const GmxLogo: React.FC<LogoProps> = ({ size = 24 }) => (
     <img
@@ -855,6 +877,7 @@ export const PROVIDER_LOGOS: Record<string, React.FC<LogoProps>> = {
     'altare': AltareLogo,
     'altare-u3': AltareLogo,
     'scaleway': ScalewayLogo,
+    'linode-object-storage': AkamaiCloudLogo,
     'gmx': GmxLogo,
     'gmx-webdav': GmxLogo,
     'mailcom': MailcomLogo,

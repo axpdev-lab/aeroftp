@@ -6,6 +6,7 @@
 
 use crate::cloud_config::CloudConfig;
 use crate::credential_store;
+use crate::profile_loader::S3_TARGET_REGION_META_KEY;
 use crate::providers::{
     box_provider::BoxProvider,
     dropbox::{DropboxConfig, DropboxProvider},
@@ -218,7 +219,7 @@ pub(crate) fn current_endpoint_fingerprint(
 }
 
 /// Hash canonical structured identity without persisting credentials or depending on map order.
-fn identity_digest(value: serde_json::Value) -> String {
+pub(crate) fn identity_digest(value: serde_json::Value) -> String {
     use sha2::Digest;
     fn canonical(value: serde_json::Value) -> serde_json::Value {
         match value {
@@ -300,13 +301,16 @@ fn webdav_endpoint_binding(config: &ProviderConfig) -> Option<String> {
 /// nothing that tells one sign-in from another, and `None` is returned: the
 /// caller gives such a connection an identity of its own, never reused. Never
 /// secret: no password or token is part of it.
-pub(crate) fn gui_target_identity(
+///
+/// The folder the connection opened is part of it only where it decides what a
+/// path names ([`SyncTarget`](crate::sync::SyncTarget)).
+pub(crate) fn gui_sync_target(
     config: Option<&ProviderConfig>,
     provider_type: ProviderType,
     account: Option<&str>,
     oauth_client: Option<&str>,
     overlay: &serde_json::Value,
-) -> Option<String> {
+) -> Option<crate::sync::SyncTarget> {
     let account = account.filter(|value| !value.trim().is_empty());
     let oauth_client = oauth_client.filter(|value| !value.trim().is_empty());
     let value = match config {
@@ -334,7 +338,36 @@ pub(crate) fn gui_target_identity(
             "account": account?, "client": oauth_client, "overlay": overlay,
         }),
     };
-    Some(format!("target-v1:{}", identity_digest(value)))
+    let starts = config.map(profile_start_forms).unwrap_or_default();
+    Some(crate::sync::SyncTarget::of_connection(
+        value,
+        config.map_or(provider_type, |config| config.provider_type),
+        starts,
+    ))
+}
+
+/// The start folder of the profile a GUI connection was made from, as saved
+/// and as a connect opens it, with its `{username}` filled.
+fn profile_start_forms(config: &ProviderConfig) -> Vec<String> {
+    let Some(start) = config.extra.get("profile_start") else {
+        return Vec::new();
+    };
+    let username = config.username.as_deref().unwrap_or("");
+    let filled = crate::connection_manifest::expand_username_in_path(start, username).ok();
+    std::iter::once(start.clone()).chain(filled).collect()
+}
+
+/// [`gui_sync_target`] as the identity of the connection itself.
+#[cfg(test)]
+pub(crate) fn gui_target_identity(
+    config: Option<&ProviderConfig>,
+    provider_type: ProviderType,
+    account: Option<&str>,
+    oauth_client: Option<&str>,
+    overlay: &serde_json::Value,
+) -> Option<String> {
+    gui_sync_target(config, provider_type, account, oauth_client, overlay)
+        .map(|target| target.connection().to_string())
 }
 
 /// The target of a legacy FTP connection (`connect_ftp`), which has no
@@ -420,6 +453,13 @@ fn target_selectors(
         })
         .map(|(key, value)| (key.as_str(), value.as_str()))
         .collect();
+    if let Some(region) = config.extra.get(S3_TARGET_REGION_META_KEY) {
+        if region.is_empty() {
+            options.remove("region");
+        } else {
+            options.insert("region", region);
+        }
+    }
     // Dosya: the workspace is the tree read, under one name whichever option
     // carries it, so one workspace is one target.
     if config.provider_type == ProviderType::Dosya {
@@ -1412,6 +1452,39 @@ fn connection_extra(
                 continue;
             };
             extra.insert(k.clone(), value);
+        }
+        if provider_type == ProviderType::S3 {
+            // A param region does not win over the one the endpoint names:
+            // the signature needs the endpoint's, as for a saved profile
+            // (`apply_s3_profile_defaults`). The sync target keeps the
+            // replaced one (`S3_TARGET_REGION_META_KEY`).
+            let endpoint = extra
+                .get("endpoint")
+                .map(|endpoint| endpoint.trim())
+                .filter(|endpoint| !endpoint.is_empty())
+                .unwrap_or(&host);
+            let provider_id = profile
+                .and_then(|p| p.get("providerId"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(crate::connection_manifest::canonical_preset_id)
+                .unwrap_or_else(|| crate::bridge_shared::map_s3_provider_from_endpoint(endpoint));
+            if let Some(region) =
+                crate::profile_loader::s3_region_from_endpoint(provider_id, endpoint)
+            {
+                let replaced = extra.insert("region".to_string(), region.clone());
+                if replaced.as_deref() != Some(region.as_str()) {
+                    extra.insert(
+                        S3_TARGET_REGION_META_KEY.to_string(),
+                        replaced.unwrap_or_default(),
+                    );
+                } else if obj.contains_key("region") {
+                    // The param is what the target named, not the region of
+                    // the profile below it.
+                    extra.remove(S3_TARGET_REGION_META_KEY);
+                }
+            }
         }
     }
     if let Some(id) = profile
@@ -2769,6 +2842,188 @@ mod tests {
         );
         assert_ne!(identity(&moved), identity(&pre_pr_moved));
         CredentialStore::clear_cache();
+    }
+
+    /// A history recorded by 4.3.1 from a profile opened in its start folder is
+    /// the one of its tab reopened elsewhere, the `{username}` filled as the
+    /// connect fills it; no other login's.
+    #[test]
+    fn a_tab_reopened_elsewhere_knows_the_start_folder_of_its_profile() {
+        let target = |folder: &str, username: &str| {
+            let config = ProviderConfig {
+                name: "server".into(),
+                provider_type: ProviderType::Sftp,
+                host: "files.example".into(),
+                port: None,
+                username: Some(username.into()),
+                password: None,
+                initial_path: Some(folder.into()),
+                extra: HashMap::from([("profile_start".into(), "/home/{username}".into())]),
+            };
+            let none = serde_json::Value::Null;
+            gui_sync_target(Some(&config), config.provider_type, None, None, &none).unwrap()
+        };
+        let reopened = target("/tab", "alice");
+        assert!(reopened.owns(target("/home/alice", "alice").connection(), "/data"));
+        assert!(!reopened.owns(target("/home/bob", "alice").connection(), "/data"));
+        assert!(!reopened.owns(target("/home/bob", "bob").connection(), "/data"));
+    }
+
+    /// The folder opened can leave the identity of a history only where
+    /// something else says whose files they are: otherwise two accounts used in
+    /// one profile share a history, and a compare plans deletions from it.
+    #[test]
+    fn a_type_read_from_any_folder_names_its_account() {
+        // Every type, from the message of a name that is none of them.
+        let all = serde_json::from_str::<ProviderType>("\"none\"")
+            .unwrap_err()
+            .to_string();
+        let all: Vec<ProviderType> = all
+            .split('`')
+            .skip(3)
+            .step_by(2)
+            .map(|name| serde_json::from_value(name.into()).unwrap())
+            .collect();
+        assert!(all.contains(&ProviderType::Ftp) && all.contains(&ProviderType::Local));
+        // The types whose connection reports the account; the others name it in
+        // the settings the identity reads.
+        let reporting = [
+            (ProviderType::Proton, include_str!("providers/proton.rs")),
+            (
+                ProviderType::Proton,
+                include_str!("providers/proton_native/provider.rs"),
+            ),
+            (
+                ProviderType::Internxt,
+                include_str!("providers/internxt.rs"),
+            ),
+            (
+                ProviderType::Jottacloud,
+                include_str!("providers/jottacloud.rs"),
+            ),
+            (ProviderType::FileLu, include_str!("providers/filelu.rs")),
+            (ProviderType::Koofr, include_str!("providers/koofr.rs")),
+            (
+                ProviderType::OpenDrive,
+                include_str!("providers/opendrive.rs"),
+            ),
+            (
+                ProviderType::YandexDisk,
+                include_str!("providers/yandex_disk.rs"),
+            ),
+            (
+                ProviderType::GitHub,
+                include_str!("providers/github/mod.rs"),
+            ),
+            (
+                ProviderType::GitLab,
+                include_str!("providers/gitlab/mod.rs"),
+            ),
+            (ProviderType::Swift, include_str!("providers/swift.rs")),
+            (ProviderType::Immich, include_str!("providers/immich.rs")),
+            (ProviderType::Twake, include_str!("providers/twake.rs")),
+            (
+                ProviderType::ImageKit,
+                include_str!("providers/imagekit.rs"),
+            ),
+            (
+                ProviderType::Cloudinary,
+                include_str!("providers/cloudinary.rs"),
+            ),
+            (ProviderType::Dosya, include_str!("providers/dosya.rs")),
+            (
+                ProviderType::DrimeCloud,
+                include_str!("providers/drime_cloud.rs"),
+            ),
+        ];
+        let one_history = |provider_type, named: bool, account: Option<&str>| {
+            let target = |folder: &str| {
+                let mut extra = HashMap::new();
+                if named {
+                    extra.insert("public_key".to_string(), "key".to_string());
+                    extra.insert("drive_id".to_string(), "7".to_string());
+                }
+                if named && provider_type == ProviderType::Peer {
+                    extra.insert("peer_namespace".to_string(), "drive".to_string());
+                }
+                let config = ProviderConfig {
+                    name: "server".into(),
+                    provider_type,
+                    host: "files.example".into(),
+                    port: None,
+                    username: named.then(|| "alice".into()),
+                    password: None,
+                    initial_path: Some(folder.into()),
+                    extra,
+                };
+                let none = serde_json::Value::Null;
+                gui_sync_target(Some(&config), provider_type, account, None, &none).unwrap()
+            };
+            target("/one").identity_for("/docs") == target("/two").identity_for("/docs")
+        };
+        for provider in all {
+            assert!(!one_history(provider, false, None), "{provider}");
+            if crate::sync::opened_folder(provider) == crate::sync::OpenedFolder::Root {
+                assert!(!one_history(provider, true, Some("acct")), "{provider}");
+                continue;
+            }
+            assert!(one_history(provider, true, Some("acct")), "{provider}");
+            let sources: Vec<&str> = reporting
+                .iter()
+                .filter(|(kind, _)| *kind == provider)
+                .map(|(_, source)| *source)
+                .collect();
+            let reports = !sources.is_empty()
+                && sources.iter().all(|source| {
+                    source.contains("fn sync_namespace_identity(&self)")
+                        || source.contains("fn account_email(&self)")
+                });
+            assert!(
+                one_history(provider, true, None) || reports,
+                "{provider}: nothing names its account, so its `OpenedFolder` is `Root`"
+            );
+        }
+    }
+
+    /// Another bucket, endpoint or region is never the same target, whatever
+    /// folder either connection opened.
+    #[test]
+    fn an_s3_history_never_serves_another_bucket_endpoint_or_region() {
+        let target = |folder: Option<&str>, changed: Option<&str>| {
+            let mut extra = HashMap::from([
+                ("bucket".to_string(), "b".to_string()),
+                ("endpoint".to_string(), "https://s3.example".to_string()),
+                ("region".to_string(), "r1".to_string()),
+            ]);
+            if let Some(option) = changed {
+                extra.insert(option.to_string(), "other".to_string());
+            }
+            let config = ProviderConfig {
+                name: "s3".into(),
+                provider_type: ProviderType::S3,
+                host: "s3.example".into(),
+                port: None,
+                username: Some("key".into()),
+                password: None,
+                initial_path: folder.map(str::to_string),
+                extra,
+            };
+            let none = serde_json::Value::Null;
+            gui_sync_target(Some(&config), ProviderType::S3, None, None, &none).unwrap()
+        };
+        let here = target(None, None);
+        assert!(here.owns(target(Some("/docs"), None).connection(), "/docs"));
+        for option in ["bucket", "endpoint", "region"] {
+            for folder in [None, Some("/"), Some("/docs")] {
+                let other = target(folder, Some(option));
+                assert_ne!(other.identity_for("/docs"), here.identity_for("/docs"));
+                assert!(
+                    !here.owns(&other.identity_for("/docs"), "/docs"),
+                    "{option}"
+                );
+                assert!(!here.owns(other.connection(), "/docs"), "{option}");
+            }
+        }
     }
 
     /// The target a GUI sync index records changes with every selector of the
@@ -5758,6 +6013,155 @@ mod tests {
             Some("srv_1"),
             "a param must not redirect the per-profile token lookup"
         );
+    }
+
+    #[test]
+    fn connection_extra_signs_s3_with_the_region_the_endpoint_names() {
+        let wasabi = serde_json::json!({
+            "id": "srv_1",
+            "providerId": "wasabi",
+            "options": { "bucket": "b", "endpoint": "https://s3.eu-central-1.wasabisys.com" }
+        });
+        let custom = serde_json::json!({
+            "id": "srv_2",
+            "providerId": "wasabi",
+            "options": { "bucket": "b", "endpoint": "https://s3.example.com" }
+        });
+        let stale = serde_json::json!({ "region": "us-east-1" });
+        let moved = serde_json::json!({
+            "region": "us-east-1",
+            "endpoint": "https://s3.eu-west-1.wasabisys.com"
+        });
+        for (profile, host, params, expected) in [
+            (Some(&wasabi), "", &stale, "eu-central-1"),
+            (Some(&wasabi), "", &moved, "eu-west-1"),
+            (
+                None,
+                "s3.eu-central-2.wasabisys.com:443",
+                &stale,
+                "eu-central-2",
+            ),
+            // A host that names no region keeps the param.
+            (Some(&custom), "", &stale, "us-east-1"),
+            (None, "s3.example.com", &stale, "us-east-1"),
+        ] {
+            let (extra, _) = connection_extra(profile, ProviderType::S3, host, params);
+            assert_eq!(
+                extra.get("region").map(String::as_str),
+                Some(expected),
+                "{host} {params}"
+            );
+        }
+    }
+
+    /// 4.3.1 signed an imported Akamai profile with its stored region, so the
+    /// history of its folders names that one, or none when none was stored.
+    #[test]
+    fn a_saved_akamai_profile_keeps_the_sync_target_of_4_3_1() {
+        let host = "de-fra-1.linodeobjects.com";
+        let identity = |extra: HashMap<String, String>| {
+            let config = ProviderConfig {
+                name: "aerocloud".into(),
+                provider_type: ProviderType::S3,
+                host: host.into(),
+                port: Some(443),
+                username: Some("access-id".into()),
+                password: None,
+                initial_path: Some("/AeroCloud".into()),
+                extra,
+            };
+            resolved_target_identity(&config, &serde_json::Value::Null, None).unwrap()
+        };
+        let none = serde_json::json!({});
+        for (stored, params, target) in [
+            (Some("us-east-1"), &none, Some("us-east-1")),
+            (None, &none, None),
+            (Some("de-fra-1"), &none, Some("de-fra-1")),
+            (
+                Some("us-east-1"),
+                &serde_json::json!({ "region": "de-fra-1" }),
+                Some("de-fra-1"),
+            ),
+        ] {
+            let mut options = serde_json::json!({
+                "bucket": "b", "endpoint": "https://de-fra-1.linodeobjects.com"
+            });
+            if let Some(region) = stored {
+                options["region"] = region.into();
+            }
+            let profile = serde_json::json!({
+                "id": "srv_1", "providerId": "linode-object-storage", "options": options
+            });
+            let (extra, _) = connection_extra(Some(&profile), ProviderType::S3, host, params);
+            assert_eq!(
+                extra.get("region").map(String::as_str),
+                Some("de-fra-1"),
+                "{stored:?} {params}"
+            );
+            let mut before = extra.clone();
+            before.remove(S3_TARGET_REGION_META_KEY);
+            before.remove("region");
+            if let Some(region) = target {
+                before.insert("region".to_string(), region.to_string());
+            }
+            assert_eq!(identity(extra), identity(before), "{stored:?} {params}");
+        }
+    }
+
+    /// The region is part of the sync target, so signing with the endpoint's
+    /// must not turn a config that already syncs into a new target.
+    #[test]
+    fn connection_extra_keeps_the_sync_target_when_it_corrects_the_s3_region() {
+        let host = "s3.eu-central-1.wasabisys.com";
+        let profile = serde_json::json!({
+            "id": "srv_1",
+            "providerId": "wasabi",
+            "options": { "bucket": "b", "endpoint": "https://s3.eu-central-1.wasabisys.com" }
+        });
+        let identity = |extra: HashMap<String, String>| {
+            let config = ProviderConfig {
+                name: "aerocloud".into(),
+                provider_type: ProviderType::S3,
+                host: host.into(),
+                port: Some(443),
+                username: Some("access-id".into()),
+                password: None,
+                initial_path: Some("/AeroCloud".into()),
+                extra,
+            };
+            resolved_target_identity(&config, &serde_json::Value::Null, None).unwrap()
+        };
+        for (profile, params) in [
+            (Some(&profile), serde_json::json!({ "region": "us-east-1" })),
+            (
+                Some(&profile),
+                serde_json::json!({ "region": "eu-central-1" }),
+            ),
+            (
+                None,
+                serde_json::json!({ "bucket": "b", "region": "us-east-1" }),
+            ),
+            (None, serde_json::json!({ "bucket": "b" })),
+        ] {
+            let (extra, _) = connection_extra(profile, ProviderType::S3, host, &params);
+            assert_eq!(
+                extra.get("region").map(String::as_str),
+                Some("eu-central-1"),
+                "{params}"
+            );
+            // What the same config recorded before: the params over the profile.
+            let mut before = match profile {
+                Some(profile) => {
+                    crate::profile_loader::profile_connection_extra(profile, ProviderType::S3, host)
+                        .0
+                }
+                None => HashMap::new(),
+            };
+            for (key, value) in params.as_object().unwrap() {
+                before.insert(key.clone(), value.as_str().unwrap().to_string());
+            }
+            assert_eq!(identity(extra), identity(before), "{params}");
+        }
     }
 
     #[test]
