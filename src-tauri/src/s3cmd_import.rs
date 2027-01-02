@@ -128,10 +128,20 @@ fn map_s3cmd(section: &HashMap<String, String>) -> Result<MappedProfile, &'stati
     if !host.is_empty() && !default_aws_transport {
         let scheme = if use_https { "https" } else { "http" };
         let default_port = if use_https { 443 } else { 80 };
+        // s3cmd sends its requests under the path of the host it connects to
+        // (ConnMan.py). For a bucket that is `host_bucket` when the template
+        // names the bucket, else `host_base` (S3.py, `get_hostname`).
+        let connects_to = get("host_bucket")
+            .filter(|template| template.contains("%(bucket)s"))
+            .unwrap_or(&host_base_raw);
+        let base_path = crate::bridge_shared::split_endpoint(connects_to).map_or("", |parts| {
+            let path = parts.path.trim_end_matches('/');
+            path.strip_suffix("/%(bucket)s").unwrap_or(path)
+        });
         let endpoint = if port == default_port {
-            format!("{scheme}://{host}")
+            format!("{scheme}://{host}{base_path}")
         } else {
-            format!("{scheme}://{host}:{port}")
+            format!("{scheme}://{host}:{port}{base_path}")
         };
         options.insert("endpoint".into(), serde_json::Value::String(endpoint));
     }
@@ -355,7 +365,8 @@ pub struct S3cmdExportServer {
 ///
 /// `host_base` is the bare `host[:port]` of the endpoint the connection uses
 /// ([`crate::bridge_shared::resolve_export_endpoint`]); an endpoint base path
-/// or initial directory is a reported refusal because `.s3cfg` cannot hold it.
+/// or initial directory is a reported refusal: s3cmd sends requests under a
+/// path in `host_base` but signs them without it.
 /// `use_https` carries
 /// its scheme, and `host_bucket` is `host_base` itself when the connection
 /// addresses buckets path-style (s3cmd's own path-style switch), else the

@@ -960,6 +960,179 @@ fn every_exporter_writes_the_region_of_an_akamai_endpoint() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// An S3 endpoint can have a path of its own (Dosya). The formats
+/// that name only a host, or read the first path segment as the bucket, report
+/// the profile: dropping the path sends its keys to another address. rclone and
+/// the AWS config keep it.
+#[test]
+fn no_exporter_drops_the_path_of_an_s3_endpoint() {
+    use crate::*;
+    let _env = crate::test_env::lock();
+    let profile = |provider: &str, options: serde_json::Value| {
+        [json!({
+            "id": "srv-path", "name": "path", "host": "", "port": 443, "username": "AKPATH",
+            "protocol": "s3", "providerId": provider, "options": options
+        })]
+    };
+    let cases = [
+        (
+            profile("dosya-s3", json!({ "bucket": "tests" })),
+            "https://api.dosya.dev/s3",
+        ),
+        (
+            profile(
+                "custom-s3",
+                json!({ "bucket": "tests", "endpoint": "https://s3.example.test/gateway/v1/" }),
+            ),
+            "https://s3.example.test/gateway/v1",
+        ),
+    ];
+    // Every exporter that gets it wrong is named, not only the first.
+    let mut wrong: Vec<String> = Vec::new();
+    macro_rules! refuses {
+        ($export:path, $file:literal) => {
+            for (profiles, endpoint) in &cases {
+                let dir = tempfile::tempdir().unwrap();
+                let dest = dir.path().join($file);
+                let out = $export(&typed(profiles), &passwords(profiles), &dest).unwrap();
+                let reasons: Vec<&str> = out.skipped.iter().map(|s| s.reason.as_str()).collect();
+                let refused =
+                    matches!(reasons.as_slice(), [reason] if reason.contains("base path"));
+                if out.exported != 0 || !refused {
+                    wrong.push(format!(
+                        "{} {endpoint}: exported {}, {reasons:?}",
+                        stringify!($export),
+                        out.exported
+                    ));
+                }
+            }
+        };
+    }
+    refuses!(mc_import::export_mc, "config.json");
+    refuses!(s3cmd_import::export_s3cmd, "s3cfg");
+    refuses!(restic_import::export_restic, "restic.env");
+    refuses!(kopia_import::export_kopia, "repository.config");
+    refuses!(duplicacy_import::export_duplicacy, "preferences");
+    refuses!(winscp_import::export_winscp, "WinSCP.ini");
+    refuses!(filezilla_import::export_filezilla, "sitemanager.xml");
+    refuses!(cyberduck_import::export_cyberduck, "Bookmarks");
+    macro_rules! keeps {
+        ($export:path, $file:literal, $written:literal) => {
+            for (profiles, endpoint) in &cases {
+                let dir = tempfile::tempdir().unwrap();
+                let dest = dir.path().join($file);
+                $export(&typed(profiles), &passwords(profiles), &dest).unwrap();
+                let body = std::fs::read_to_string(dir.path().join($written)).unwrap_or_default();
+                if !body.contains(endpoint) {
+                    wrong.push(format!("{} {endpoint}: {body}", stringify!($export)));
+                }
+            }
+        };
+    }
+    keeps!(rclone_import::export_rclone, "rclone.conf", "rclone.conf");
+    keeps!(
+        aws_credentials_import::export_aws_credentials,
+        "credentials",
+        "config"
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The same profile without a path exports as before: a final `/` is no path.
+#[test]
+fn restic_and_duplicacy_still_export_an_s3_endpoint_without_a_path() {
+    use crate::*;
+    for endpoint in [
+        "https://s3.example.test:9000",
+        "https://s3.example.test:9000/",
+    ] {
+        let profiles = [json!({
+            "id": "srv-plain", "name": "plain", "host": "", "port": 443, "username": "AKPLAIN",
+            "protocol": "s3", "providerId": "custom-s3",
+            "options": { "bucket": "tests", "endpoint": endpoint, "pathStyle": true }
+        })];
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("restic.env");
+        let out =
+            restic_import::export_restic(&typed(&profiles), &passwords(&profiles), &dest).unwrap();
+        no_skips(&out);
+        let body = read(&dest);
+        assert!(
+            body.contains("s3:https://s3.example.test:9000/tests"),
+            "{endpoint}: {body}"
+        );
+        let dest = dir.path().join("preferences");
+        let out =
+            duplicacy_import::export_duplicacy(&typed(&profiles), &passwords(&profiles), &dest)
+                .unwrap();
+        no_skips(&out);
+        let body = read(&dest);
+        assert!(
+            body.contains("minios://s3.example.test:9000/tests"),
+            "{endpoint}: {body}"
+        );
+    }
+}
+
+/// s3cmd sends its requests under the path of the host it connects to, so the
+/// import keeps it: without it the profile sends the keys to another address.
+/// For a bucket that is `host_bucket` when it names the bucket.
+#[test]
+fn s3cmd_import_keeps_the_path_the_requests_go_under() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s3cfg");
+    for (host_base, host_bucket, use_https, endpoint) in [
+        (
+            "api.dosya.dev/s3",
+            "api.dosya.dev/s3",
+            "True",
+            "https://api.dosya.dev/s3",
+        ),
+        ("api.dosya.dev/s3/", "", "True", "https://api.dosya.dev/s3"),
+        (
+            "s3.example.test/gateway",
+            "%(bucket)s.s3.example.test",
+            "True",
+            "https://s3.example.test",
+        ),
+        (
+            "s3.example.test",
+            "%(bucket)s.s3.example.test/gateway/",
+            "True",
+            "https://s3.example.test/gateway",
+        ),
+        (
+            "s3.example.test",
+            "s3.example.test/gateway/%(bucket)s",
+            "True",
+            "https://s3.example.test/gateway",
+        ),
+        (
+            "https://u:p@s3.example.test:9000/gateway/v1?token=t#f",
+            "s3.example.test:9000",
+            "False",
+            "http://s3.example.test:9000/gateway/v1",
+        ),
+        ("s3.example.test/", "", "True", "https://s3.example.test"),
+    ] {
+        std::fs::write(
+            &path,
+            format!(
+                "[default]\naccess_key = AK\nsecret_key = SK\nhost_base = {host_base}\nhost_bucket = {host_bucket}\nuse_https = {use_https}\n"
+            ),
+        )
+        .unwrap();
+        let imported = crate::s3cmd_import::import_s3cmd(&path).unwrap();
+        let server = &imported.servers[0];
+        assert!(!server.host.contains('/'), "{host_base}: {}", server.host);
+        assert_eq!(
+            server.options.as_ref().unwrap()["endpoint"],
+            endpoint,
+            "{host_base} {host_bucket}"
+        );
+    }
+}
+
 /// Native B2 imported from another tool is stored as S3 with the
 /// `backblaze-b2` preset and no server. The formats with a B2 form of their
 /// own need none, so the endpoint rule must not take those profiles away.

@@ -863,6 +863,11 @@ fn restic_repo_with(
                 p.options.as_ref(),
                 p.provider_id.as_deref(),
             )?;
+            // restic takes the first path segment as the bucket, so it would
+            // open a bucket named after the endpoint's own path.
+            if endpoint.as_ref().is_some_and(|ep| !ep.path.is_empty()) {
+                return Err("restic cannot preserve an S3 endpoint base path".to_string());
+            }
             let base = endpoint
                 .map(|ep| ep.base_url())
                 .unwrap_or_else(|| "s3.amazonaws.com".to_string());
