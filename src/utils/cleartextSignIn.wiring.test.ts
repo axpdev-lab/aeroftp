@@ -24,6 +24,7 @@ type Scope = { onCancel: (cancel: () => void) => () => void; assert: () => void 
 let dialog: Dialog;
 let stored: ServerProfile;
 const merge = vi.fn();
+const question: { current: (() => void) | null } = { current: null };
 
 /** A profile as it was stored before the consent existed. */
 const saved = { id: 'p1', name: 'Lab', protocol: 'swift', host: 'http://keystone.lan:5000/v2.0', port: 443, username: 'u', options: { bucket: 'b' } } as ServerProfile;
@@ -34,7 +35,7 @@ const params = (): ConnectionParams => ({
 const accept = (value: ConnectionParams, scope?: Scope): Promise<ConnectionParams | null> => {
     const context = {
         unansweredCleartextHost, withCleartextConsent, profileWithCleartextConsent, mergeSavedServerProfile: merge,
-        setConfirmDialog: (next: Dialog) => { dialog = next; },
+        setConfirmDialog: (next: Dialog) => { dialog = next; }, endCleartextQuestionRef: question,
         t: (key: string, values?: object) => `${key} ${JSON.stringify(values ?? {})}`, logger: { warn: vi.fn() },
     };
     return new Function(...Object.keys(context), `${code}; return acceptCleartextSignIn;`)(...Object.values(context))(value, scope);
@@ -42,6 +43,7 @@ const accept = (value: ConnectionParams, scope?: Scope): Promise<ConnectionParam
 
 beforeEach(() => {
     dialog = null;
+    question.current = null;
     stored = saved;
     merge.mockReset().mockImplementation(async (_id: string, update: (p: ServerProfile) => ServerProfile) => { stored = update(stored); });
 });
@@ -92,6 +94,16 @@ describe('a saved profile with an http sign-in from before the consent', () => {
         expect(await pending).toBeNull();
         expect(dialog).toBeNull();
     });
+});
+
+it('a second connect that asks ends the first question, and both get an answer', async () => {
+    const first = accept(params());
+    const second = accept({ ...params(), server: 'http://other.lan:5000' });
+    expect(await first).toBeNull();
+    expect(dialog?.message).toContain('other.lan:5000');
+    dialog!.onConfirm();
+    expect((await second)?.options?.allowCleartextAuth).toBe(true);
+    expect(dialog).toBeNull();
 });
 
 it('asks nothing of a connection that sends no password in clear', async () => {

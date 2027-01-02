@@ -445,6 +445,8 @@ export function useCloudSync(options: UseCloudSyncOptions) {
       file_details?: { path: string; direction: string; size: number }[];
       preserved_backups?: { originalPath: string; backupPath: string }[];
       account: number | null;
+      /** The pair the event is about; none at the end of a whole cycle. */
+      review_scope?: string;
     }>('cloud_sync_complete', (event) => {
       const { activityLog: al, t: tr, account: inWindow } = callbacksRef.current;
       const result = event.payload;
@@ -479,7 +481,12 @@ export function useCloudSync(options: UseCloudSyncOptions) {
 
       tellRecoveryBackups(preservedBackups, result.account);
 
-      const refused = new Set(result.errors.map(refusedCleartextHost).filter((host): host is string => !!host));
+      // Only the end of a whole cycle, for the account in the window: the event
+      // of one pair says nothing of a refusal another pair still has.
+      const wholeCycle = result.review_scope === undefined && result.account === inWindow;
+      const refused = wholeCycle
+        ? new Set(result.errors.map(refusedCleartextHost).filter((host): host is string => !!host))
+        : toldRefusedHosts;
       for (const host of refused) {
         if (toldRefusedHosts.has(host)) continue;
         window.dispatchEvent(new CustomEvent('aeroftp-toast', {

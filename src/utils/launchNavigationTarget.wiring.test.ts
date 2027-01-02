@@ -575,6 +575,7 @@ describe('a launch navigates only on the tab it made active', () => {
             isSshProtocol: (protocol?: string) => protocol === 'sftp',
             normalizeProviderConnectionParams: (params: object) => params,
             acceptCleartextSignIn: async (params: unknown) => params, checkSftpHostKey: async () => false,
+            remoteConnectPhaseVersionRef: { current: 1 },
         });
         const scope = { assert: () => undefined, step: <T>(run: () => Promise<T>) => run() };
         const refused = await load<(id: string, scope: object) => Promise<boolean>>('switchSession', context('A'));
@@ -583,6 +584,26 @@ describe('a launch navigates only on the tab it made active', () => {
         const already = await load<(id: string, scope: object) => Promise<boolean>>('switchSession', context('B'));
         expect(await already('B', scope)).toBe(true);
         expect(await already('missing', scope)).toBe(false);
+    });
+
+    it.each(['the host key', 'the plain-HTTP sign-in'])('switchSession ends when a newer connect began while %s was asked', async (asked) => {
+        const phase = { current: 1 };
+        const closeAeroSyncForTornDownSession = vi.fn();
+        const setActiveSessionId = vi.fn();
+        const newer = () => { phase.current += 1; };
+        const switchSession = await load<(id: string, scope: object) => Promise<boolean>>('switchSession', {
+            // Nothing active: a switch that is refused would say so.
+            sessions: [tabB], activeSessionId: null, showRemotePanel: true, setShowRemotePanel: vi.fn(),
+            setActiveSessionId, setIsConnected: vi.fn(), ConnectScope: class {},
+            isSshProtocol: () => asked === 'the host key',
+            normalizeProviderConnectionParams: (params: object) => params, closeAeroSyncForTornDownSession,
+            checkSftpHostKey: async () => { newer(); return true; },
+            acceptCleartextSignIn: async (params: unknown) => { if (asked !== 'the host key') newer(); return params; },
+            remoteConnectPhaseVersionRef: phase,
+        });
+        expect(await switchSession('B', { assert: () => undefined, step: <T>(run: () => Promise<T>) => run() })).toBe(false);
+        expect(closeAeroSyncForTornDownSession).not.toHaveBeenCalled();
+        expect(setActiveSessionId).not.toHaveBeenCalled();
     });
 
     // App's navigateAfterLaunch with a commit the test settles by hand, and

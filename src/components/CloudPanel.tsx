@@ -1313,11 +1313,15 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
                 <CleartextSignInNotice
                     errors={status.type === 'error' ? [...cycleErrors, ...manualSyncErrors(status.message ?? '', (pairsOn ?? []).map(pair => pair.local))] : cycleErrors}
                     targets={hasCloudPairs && pairsOn ? pairsOn : config ? [{ profile: config.server_profile, profileId: config.server_profile_id }] : []}
-                    onAccepted={(host) => {
+                    onAccepted={(asked => (host: string) => {
+                        // The answer was for the setup on show when it was given, not for one that replaced it.
+                        if (asked !== configIdentity.current) return;
                         // The refusal is answered: one that still stands is told again by this sync.
-                        setWorkerErrors(previous => previous.filter(error => refusedCleartextHost(error) !== host));
+                        const open = (errors: string[]) => errors.filter(error => refusedCleartextHost(error) !== host);
+                        setWorkerErrors(open);
+                        setErrorsByScope(previous => Object.fromEntries(Object.entries(previous).map(([scope, errors]) => [scope, open(errors)])));
                         void handleSyncNow();
-                    }}
+                    })(configIdentity.current)}
                 />
                 <CloudReviewNotice entries={reviewFiles} errors={cycleErrors.filter(error => !refusedCleartextHost(error))} />
                 <CloudDashboard

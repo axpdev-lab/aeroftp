@@ -93,11 +93,14 @@ export const asksCleartextConsent = (target: Target): boolean => {
     return !!rule && endpointNeedsCleartextConsent(rule.address(target));
 };
 
-/** The host a connect of `target` must ask about first, or undefined when it needs no answer. */
+/**
+ * The host a connect of `target` must ask about first, or undefined when it needs no answer.
+ * `?` for an address that is no URL, as the refusal names it: its text can hold a password.
+ */
 export const unansweredCleartextHost = (target: Target): string | undefined => {
     const rule = ruleFor(target);
     if (!rule || !asksCleartextConsent(target) || hasConsent(target, rule.key)) return undefined;
-    return addressOrigin(rule.address(target))?.replace(/^http:\/\//, '') ?? rule.address(target).trim();
+    return addressOrigin(rule.address(target))?.replace(/^http:\/\//, '') ?? '?';
 };
 
 /** `target` with the consent the user just gave. */

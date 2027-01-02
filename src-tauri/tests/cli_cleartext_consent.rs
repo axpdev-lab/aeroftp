@@ -106,9 +106,10 @@ fn connects_only_while_accepted(protocol: &str, address: &str, host: &str) {
     assert_eq!(accepted["accepted"], true);
     assert_eq!(accepted["changed"], true);
     assert_eq!(json(&cli(root, &accept))["changed"], false);
-    // It goes on to the network now, and fails there.
+    // It goes on to the network now, and fails there: 1 is a connection that
+    // failed, where a refused setting is 5.
     let tried = connect();
-    assert_ne!(tried.status.code(), Some(0), "{}", describe(&tried));
+    assert_eq!(tried.status.code(), Some(1), "{}", describe(&tried));
     assert!(!refused_for_consent(&tried), "{}", describe(&tried));
 
     let revoked = json(&cli(

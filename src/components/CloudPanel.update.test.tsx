@@ -125,6 +125,35 @@ describe('AeroCloud Update settings and cycle reporting', () => {
         expect(host.textContent).not.toContain('connection.cleartextAuthConfirm');
         expect(host.textContent).toContain('other.txt: refused');
     });
+    it('closes the question of a pair too, and gives the consent to the one profile the sync selects by name', async () => {
+        const profile = (id: string) => ({ id, name: 'lab', host: 'http://keystone.lan:5000', protocol: 'swift', port: 443, username: 'u', options: {} });
+        mocks.profiles = async () => [profile('a'), profile('b')];
+        await mount([{ id: 'p', enabled: true, server_profile: 'lab', local_path: '/local', remote_path: '/remote' }]);
+        await React.act(async () => mocks.listeners.get('cloud_sync_complete')!({ payload: {
+            errors: ['The Swift sign-in address keystone.lan:5000 uses plain HTTP: allowCleartextAuth', 'other.txt: refused'],
+            uploaded: 0, downloaded: 0, skipped: 0, deleted: 0, conflicts: 0, skipped_details: [], review_scope: '[null,"lab","/local","/remote"]',
+        } }));
+        await React.act(async () => [...host.querySelectorAll('button')].find(button => button.textContent === 'connection.cleartextAuthAccept')!.click());
+        expect(mocks.saved.map(saved => (saved as { id: string }).id)).toEqual(['a']);
+        expect(host.textContent).not.toContain('connection.cleartextAuthConfirm');
+        expect(host.textContent).toContain('other.txt: refused');
+    });
+    it('starts no sync when the setup the answer was for is replaced while it is saved', async () => {
+        const profile = { id: 'a', name: 'lab', host: 'http://keystone.lan:5000', protocol: 'swift', port: 443, username: 'u', options: {} };
+        await mount([]);
+        await React.act(async () => mocks.listeners.get('cloud_sync_complete')!({ payload: {
+            errors: ['The Swift sign-in address keystone.lan:5000 uses plain HTTP: allowCleartextAuth'],
+            uploaded: 0, downloaded: 0, skipped: 0, deleted: 0, conflicts: 0, skipped_details: [],
+        } }));
+        let read!: (profiles: unknown[]) => void;
+        mocks.profiles = () => new Promise(resolve => { read = resolve; });
+        await React.act(async () => [...host.querySelectorAll('button')].find(button => button.textContent === 'connection.cleartextAuthAccept')!.click());
+        await confirmDisable();
+        await React.act(async () => { await Promise.resolve(); await Promise.resolve(); });
+        expect(host.querySelector('[data-testid="setup-complete"]')).toBeTruthy();
+        await React.act(async () => read([profile]));
+        expect(mocks.invoke.mock.calls.some(([command]) => command === 'trigger_cloud_sync')).toBe(false);
+    });
     it('takes the same answer for an S3 endpoint, under the option of S3', async () => {
         const profile = { id: 's', name: 'minio', host: '', protocol: 's3', port: 9000, username: 'u', options: { endpoint: 'http://minio.lan' } };
         mocks.profiles = async () => [profile];
@@ -1740,8 +1769,8 @@ describe('the AeroCloud identity the app offers the badges and the share link fo
         try {
             await mountProbe(() => ({ enabled: true, server_profile_id: 'srv_a', local_folder: '/a' }));
             await settle();
-            const cycle = (errors: string[]) => React.act(async () => mocks.listeners.get('cloud_sync_complete')!({ payload: {
-                errors, uploaded: 0, downloaded: 0, skipped: 0, deleted: 0, conflicts: 0, skipped_details: [], account: null,
+            const cycle = (errors: string[], of: object = {}) => React.act(async () => mocks.listeners.get('cloud_sync_complete')!({ payload: {
+                errors, uploaded: 0, downloaded: 0, skipped: 0, deleted: 0, conflicts: 0, skipped_details: [], account: null, ...of,
             } }));
             const refusal = 'failed to connect provider: Invalid configuration: The Swift sign-in address keystone.lan uses plain HTTP: allowCleartextAuth';
             await cycle([refusal]);
@@ -1751,6 +1780,12 @@ describe('the AeroCloud identity the app offers the badges and the share link fo
             expect(told[0].important).toBe(true);
             await React.act(async () => told[0].action!.onClick());
             expect(seen!.showCloudPanel).toBe(true);
+            // Another pair that went well, or the cycle of another account, changes nothing.
+            await cycle([], { review_scope: '[null,"nas","/b","/rb"]' });
+            await cycle([], { account: 2 });
+            await cycle([refusal]);
+            await cycle([refusal.replace('keystone.lan', 'of-another-account.lan')], { account: 2 });
+            expect(told).toHaveLength(1);
             await cycle([]);
             await cycle([refusal]);
             expect(told).toHaveLength(2);

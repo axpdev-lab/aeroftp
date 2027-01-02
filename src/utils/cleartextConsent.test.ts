@@ -160,6 +160,7 @@ describe('when a connect has to ask', () => {
         ['an endpoint URL beside a bare host', { ...swift('k.lan'), options: { endpoint: 'http://k.lan:5000' } }, 'k.lan:5000'],
         ['an endpoint URL beside a full address', { ...swift('https://k.lan'), options: { endpoint: 'http://k.lan:5000' } }, undefined],
         ['an address that only looks local', swift('http://evil.example#@127.0.0.1'), 'evil.example'],
+        ['an address that is no URL, whose text can hold a password', swift('http://u:secret@k.lan:port/v3'), '?'],
         ['plain WebDAV, which has its own rule', { ...swift('http://a.lan'), protocol: 'webdav' as const }, undefined],
     ])('%s', (_name, params, host) => {
         expect(unansweredCleartextHost(params)).toBe(host);

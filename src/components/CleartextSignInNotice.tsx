@@ -4,8 +4,8 @@
 import { useState } from 'react';
 import { TriangleAlert } from 'lucide-react';
 import { useTranslation } from '../i18n';
-import type { ServerProfile } from '../types';
 import { profileWithCleartextConsent, refusedCleartextHost } from '../utils/cleartextConsent';
+import { selectAeroCloudProfile } from '../utils/liveConnection';
 import { loadSavedServerProfilesStrict, mergeSavedServerProfile } from '../utils/serverProfileStore';
 
 /** The hosts AeroCloud was refused, once each, out of its errors. */
@@ -29,12 +29,10 @@ export function CleartextSignInNotice({ errors, targets, onAccepted }: {
         setSaving(true);
         setFailure(null);
         try {
-            // The id decides: the name beside it can be the one before a rename.
-            const used = (profile: ServerProfile) => targets.some(target => target.profileId
-                ? target.profileId === profile.id
-                : target.profile === (profile.name || profile.host));
-            const asked = (await loadSavedServerProfilesStrict())
-                .filter(profile => used(profile) && profileWithCleartextConsent(profile, host) !== profile);
+            // The profiles the sync selects, and no other of the same name.
+            const saved = await loadSavedServerProfilesStrict();
+            const used = new Set(targets.map(target => selectAeroCloudProfile(saved, target.profileId, target.profile)));
+            const asked = saved.filter(profile => used.has(profile) && profileWithCleartextConsent(profile, host) !== profile);
             for (const profile of asked) {
                 await mergeSavedServerProfile(profile.id, current => profileWithCleartextConsent(current, host));
             }

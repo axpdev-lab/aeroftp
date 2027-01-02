@@ -9347,6 +9347,9 @@ const App: React.FC = () => {
     }
   };
 
+  // Ends the question below while it is open, as declined.
+  const endCleartextQuestionRef = useRef<(() => void) | null>(null);
+
   /**
    * Asks before a connect that would send the sign-in over plain HTTP to
    * another machine, and keeps the answer on the saved profile. Resolves with
@@ -9355,9 +9358,13 @@ const App: React.FC = () => {
   const acceptCleartextSignIn = async (params: ConnectionParams, connectScope?: ConnectScope): Promise<ConnectionParams | null> => {
     const host = unansweredCleartextHost(params);
     if (host === undefined) return params;
+    // There is one dialog: a connect asked about while another waits for its
+    // answer takes its place, and the other must not wait for ever.
+    endCleartextQuestionRef.current?.();
     const accepted = await new Promise<boolean>((resolve) => {
-      const answer = (yes: boolean) => { remove?.(); setConfirmDialog(null); resolve(yes); };
+      const answer = (yes: boolean) => { remove?.(); endCleartextQuestionRef.current = null; setConfirmDialog(null); resolve(yes); };
       const remove = connectScope?.onCancel(() => answer(false));
+      endCleartextQuestionRef.current = () => answer(false);
       setConfirmDialog({
         message: t('connection.cleartextAuthConfirm', { host }),
         confirmLabel: t('connection.cleartextAuthAccept'),
@@ -10171,7 +10178,7 @@ const App: React.FC = () => {
         const consentedParams = await acceptCleartextSignIn(effectiveParams);
         if (!consentedParams || connectPhase !== remoteConnectPhaseVersionRef.current) {
           humanLog.updateEntry(logId, { status: 'cancelled' });
-          if (!consentedParams) setLoading(false);
+          if (connectPhase === remoteConnectPhaseVersionRef.current) setLoading(false);
           return;
         }
         effectiveParams = consentedParams;
@@ -10937,12 +10944,17 @@ const App: React.FC = () => {
     // asked before anything of the current tab changes: a refused key leaves
     // the user on that tab, connected as before. Asked after the switch, it
     // left the target tab showing over the previous tab's live connection.
+    // A newer connect that began meanwhile owns the workspace: this switch
+    // ends there, leaving its connection alone.
+    const phaseAsked = remoteConnectPhaseVersionRef.current;
     if (isSshProtocol(targetSession.connectionParams?.protocol)) {
       const target = normalizeProviderConnectionParams(targetSession.connectionParams);
       const accepted = await connectScope.step(() => checkSftpHostKey(target.server, target.port || 22, connectScope));
+      if (phaseAsked !== remoteConnectPhaseVersionRef.current) return false;
       if (!accepted) { if (fromParked) leaveNothingActive(); return false; }
     }
     const consentedParams = await connectScope.step(() => acceptCleartextSignIn(targetSession.connectionParams, connectScope));
+    if (phaseAsked !== remoteConnectPhaseVersionRef.current) return false;
     if (!consentedParams) { if (fromParked) leaveNothingActive(); return false; }
 
     // Same reason as the disconnect path: the scan belongs to the session being
@@ -11968,8 +11980,8 @@ const App: React.FC = () => {
             protocol, providerId: cloudServer.providerId, savedServerId: cloudServer.id,
             server: providerParams.server, port: providerParams.port, username: '', password: '', options: cloudServer.options,
           });
-          if (!consentedParams) throw new Error(CONNECT_CANCELLED_MARKER);
           if (!ownsPhase()) throw new Error(AEROCLOUD_OPEN_SUPERSEDED);
+          if (!consentedParams) throw new Error(CONNECT_CANCELLED_MARKER);
           providerParams.allow_cleartext_auth = loadedOptionOn(consentedParams.options, 'allowCleartextAuth');
           providerParams.allow_cleartext_endpoint = loadedOptionOn(consentedParams.options, 'allowCleartextEndpoint');
           await endCurrentConnection();
