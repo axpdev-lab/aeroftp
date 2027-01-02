@@ -4519,6 +4519,7 @@
                     "saveAsCopy": "Másolat mentése",
                     "saveReplace": "Eredeti felülírása",
                     "saveReplaceConfirm": "Ez felülírja az eredeti fájlt",
+                    "replaceFormatNote": "Az eredeti csak a saját formátumában írható felül. Ennek a formátumnak a használatához mentsen másolatot.",
                     "saveSaving": "Mentés...",
                     "saveSaved": "Kép sikeresen mentve",
                     "saveFailed": "A kép mentése sikertelen",
@@ -4529,7 +4530,9 @@
                     "formatLosslessNote": "Veszteségmentes formátum: a képpontok pontosan tárolódnak. A fenti veszteséges szerkesztések ettől még módosítják a képet.",
                     "formatLossyNote": "Veszteséges formátum: az újrakódolás eldob néhány képadatot, a veszteségmentes szerkesztéseket is.",
                     "reencodeWarnTitle": "Veszteséges formátumból veszteségesbe alakítás",
-                    "reencodeWarnNote": "Egy veszteséges formátum másikká alakítása újrakódolja a képet, és egy második, végleges minőségromlási réteget ad hozzá. Az eredeti formátum megtartása elkerüli ezt.",
+                    "reencodeWarnNote": "Egy veszteséges formátum másikká alakítása újrakódolja a képet, és egy második, végleges minőségromlási réteget ad hozzá. A veszteségmentes formátumban, például PNG-ben való mentés elkerüli ezt.",
+                    "oneFrameNote": "Ez a fájl több képkockát vagy oldalt tartalmaz. Csak az első kerül mentésre.",
+                    "oneFrameAck": "Az eredeti felülírása ennek ellenére, a többi képkocka vagy oldal elvesztésével",
                     "reencodeAck": "Megértettem, és mindenképp újra akarom kódolni",
                     "undo": "Visszavonás",
                     "redo": "Újra",
@@ -4540,7 +4543,8 @@
                     "cropRatioFree": "Szabad",
                     "cropRatioOriginal": "Eredeti",
                     "rotateCcw90Short": "90° balra",
-                    "rotateCw90Short": "90° jobbra"
+                    "rotateCw90Short": "90° jobbra",
+                    "webpLimit": "A veszteséges WebP oldalanként legfeljebb 16 383 pixelt támogat. Válassza a Veszteségmentes lehetőséget vagy méretezze át a képet."
                 },
                 "toggleTransparencyBg": "Átlátszósági háttér (váltás)"
             },

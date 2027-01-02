@@ -4519,6 +4519,7 @@
                     "saveAsCopy": "Lagre kopi",
                     "saveReplace": "Erstatt original",
                     "saveReplaceConfirm": "Dette vil overskrive originalfilen",
+                    "replaceFormatNote": "Originalen kan bare erstattes i sitt eget format. Lagre en kopi for å bruke dette.",
                     "saveSaving": "Lagrer...",
                     "saveSaved": "Bildet ble lagret",
                     "saveFailed": "Kunne ikke lagre bildet",
@@ -4529,7 +4530,9 @@
                     "formatLosslessNote": "Tapsfritt format: piksler lagres nøyaktig. Redigeringer med tap ovenfor endrer likevel bildet.",
                     "formatLossyNote": "Format med tap: omkoding forkaster noen bildedata, også tapsfrie redigeringer.",
                     "reencodeWarnTitle": "Konvertering fra tapsformat til tapsformat",
-                    "reencodeWarnNote": "Å konvertere ett tapsformat til et annet omkoder bildet og legger til enda en permanent generasjon med kvalitetstap. Å beholde originalformatet unngår det.",
+                    "reencodeWarnNote": "Å konvertere ett tapsformat til et annet omkoder bildet og legger til enda en permanent generasjon med kvalitetstap. Å lagre i et tapsfritt format, som PNG, unngår det.",
+                    "oneFrameNote": "Denne filen har flere bilder eller sider. Bare det første lagres.",
+                    "oneFrameAck": "Erstatt originalen likevel og mist de andre bildene eller sidene",
                     "reencodeAck": "Jeg forstår og vil omkode likevel",
                     "undo": "Angre",
                     "redo": "Gjør om",
@@ -4540,7 +4543,8 @@
                     "cropRatioFree": "Fri",
                     "cropRatioOriginal": "Original",
                     "rotateCcw90Short": "90° mot klokken",
-                    "rotateCw90Short": "90° med klokken"
+                    "rotateCw90Short": "90° med klokken",
+                    "webpLimit": "WebP med tap støtter opptil 16 383 piksler per side. Velg Tapsfri eller endre størrelsen på bildet."
                 },
                 "toggleTransparencyBg": "Gjennomsiktighetsbakgrunn (veksle)"
             },

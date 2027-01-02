@@ -4519,6 +4519,7 @@
                     "saveAsCopy": "Cadw copi",
                     "saveReplace": "Disodli'r gwreiddiol",
                     "saveReplaceConfirm": "Bydd hyn yn trosysgrifo'r ffeil wreiddiol",
+                    "replaceFormatNote": "Dim ond yn ei fformat ei hun y gellir disodli'r gwreiddiol. Cadwch gopi i ddefnyddio'r un yma.",
                     "saveSaving": "Yn cadw...",
                     "saveSaved": "Delwedd wedi'i chadw'n llwyddiannus",
                     "saveFailed": "Methwyd â chadw'r ddelwedd",
@@ -4529,7 +4530,9 @@
                     "formatLosslessNote": "Fformat di-golled: cedwir picseli yn union. Mae golygiadau colledus uchod yn dal i newid y ddelwedd.",
                     "formatLossyNote": "Fformat colledus: mae ail-amgodio yn taflu rhywfaint o ddata'r ddelwedd, gan gynnwys golygiadau di-golled.",
                     "reencodeWarnTitle": "Trosi colledus i golledus",
-                    "reencodeWarnNote": "Mae trosi un fformat colledus i un arall yn ail-amgodio'r ddelwedd ac yn ychwanegu ail genhedlaeth barhaol o golled. Mae cadw'r fformat gwreiddiol yn ei osgoi.",
+                    "reencodeWarnNote": "Mae trosi un fformat colledus i un arall yn ail-amgodio'r ddelwedd ac yn ychwanegu ail genhedlaeth barhaol o golled. Mae cadw mewn fformat di-golled, fel PNG, yn ei osgoi.",
+                    "oneFrameNote": "Mae gan y ffeil hon sawl ffrâm neu dudalen. Dim ond y gyntaf sy'n cael ei chadw.",
+                    "oneFrameAck": "Disodli'r gwreiddiol beth bynnag a cholli'r fframiau neu'r tudalennau eraill",
                     "reencodeAck": "Rwy'n deall ac eisiau ail-amgodio beth bynnag",
                     "undo": "Dadwneud",
                     "redo": "Ail-wneud",
@@ -4540,7 +4543,8 @@
                     "cropRatioFree": "Rhydd",
                     "cropRatioOriginal": "Gwreiddiol",
                     "rotateCcw90Short": "90° gwrthglocwedd",
-                    "rotateCw90Short": "90° clocwedd"
+                    "rotateCw90Short": "90° clocwedd",
+                    "webpLimit": "Mae WebP colledus yn cefnogi hyd at 16,383 picsel bob ochr. Dewiswch Di-golled neu ailfeintiwch y ddelwedd."
                 },
                 "toggleTransparencyBg": "Cefndir tryloywder (cylchdroi)"
             },

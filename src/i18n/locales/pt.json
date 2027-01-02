@@ -4519,6 +4519,7 @@
                     "saveAsCopy": "Salvar cópia",
                     "saveReplace": "Substituir original",
                     "saveReplaceConfirm": "Isto substituirá o arquivo original",
+                    "replaceFormatNote": "O original só pode ser substituído no próprio formato. Salve uma cópia para usar este.",
                     "saveSaving": "Salvando...",
                     "saveSaved": "Imagem salva com sucesso",
                     "saveFailed": "Falha ao salvar a imagem",
@@ -4529,7 +4530,9 @@
                     "formatLosslessNote": "Formato sem perdas: os pixels são armazenados exatamente. As edições com perdas acima ainda alteram a imagem.",
                     "formatLossyNote": "Formato com perdas: a recodificação descarta alguns dados da imagem, incluindo edições sem perdas.",
                     "reencodeWarnTitle": "Conversão de formato com perdas para outro com perdas",
-                    "reencodeWarnNote": "Converter um formato com perdas em outro recodifica a imagem e adiciona uma segunda geração permanente de perda de qualidade. Manter o formato original evita-o.",
+                    "reencodeWarnNote": "Converter um formato com perdas em outro recodifica a imagem e adiciona uma segunda geração permanente de perda de qualidade. Salvar em um formato sem perdas, como PNG, evita isso.",
+                    "oneFrameNote": "Este arquivo tem vários quadros ou páginas. Somente o primeiro é salvo.",
+                    "oneFrameAck": "Substituir o original mesmo assim e perder os outros quadros ou páginas",
                     "reencodeAck": "Compreendo e quero recodificar mesmo assim",
                     "undo": "Desfazer",
                     "redo": "Refazer",
@@ -4540,7 +4543,8 @@
                     "cropRatioFree": "Livre",
                     "cropRatioOriginal": "Original",
                     "rotateCcw90Short": "90° anti-horário",
-                    "rotateCw90Short": "90° horário"
+                    "rotateCw90Short": "90° horário",
+                    "webpLimit": "O WebP com perdas suporta até 16.383 pixels por lado. Escolha Sem perdas ou redimensione a imagem."
                 },
                 "toggleTransparencyBg": "Fundo de transparência (alternar)"
             },
