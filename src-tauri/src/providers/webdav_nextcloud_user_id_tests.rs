@@ -23,6 +23,8 @@ const EMAIL: &str = "alice@example.com";
 enum Names {
     Principal,
     OcsAlone,
+    /// The OCS address takes the question and never answers.
+    OcsSilent,
     Nowhere,
 }
 
@@ -61,6 +63,9 @@ async fn nextcloud(names: Names) -> (String, Seen, tokio::task::JoinHandle<()>) 
                     return (Code::OK, link.to_string());
                 }
                 match method.as_str() {
+                    "GET" if path == "/ocs/v1.php/cloud/user" && names == Names::OcsSilent => {
+                        std::future::pending().await
+                    }
                     "GET" if path == "/ocs/v1.php/cloud/user" && names == Names::OcsAlone => (
                         Code::OK,
                         format!(
@@ -321,6 +326,22 @@ async fn a_login_with_the_user_id_needs_no_lookup() {
     server.abort();
 }
 
+/// The question is part of the connect, so a server that leaves it without an
+/// answer does not hold the connect up for as long as a download may take.
+#[tokio::test]
+async fn a_silent_account_lookup_does_not_hold_up_the_connect() {
+    let (base, seen, server) = nextcloud(Names::OcsSilent).await;
+    let mut provider = profile(&base, EMAIL, Some("nextcloud"));
+    provider.metadata_timeout = std::time::Duration::from_secs(1);
+    tokio::time::timeout(std::time::Duration::from_secs(20), provider.connect())
+        .await
+        .expect("the lookup has a limit")
+        .unwrap();
+    assert_eq!(asked(&seen), 2);
+    assert!(!provider.transfer_optimization_hints().supports_multipart);
+    server.abort();
+}
+
 /// A server that names no id: files still open and upload in one request, and
 /// what needs the id is refused before any request is sent.
 #[tokio::test]
@@ -403,6 +424,30 @@ fn a_principal_answer_names_one_user_id_or_none() {
         "<d:current-user-principal><d:href>/principals/users/alice/</d:href><d:href>/principals/users/bob/</d:href></d:current-user-principal>",
     ] {
         assert_eq!(nextcloud_principal_id(&answer(prop)), None, "{prop}");
+    }
+    // The status of a propstat is that of its properties: an id under a
+    // refusal is not one, and does not stand in the way of one that is.
+    let named = |user: &str, status: &str| {
+        format!("<d:propstat><d:prop><d:current-user-principal><d:href>/principals/users/{user}/</d:href></d:current-user-principal></d:prop>{status}</d:propstat>")
+    };
+    let id = |propstats: &str| {
+        nextcloud_principal_id(&format!(
+            r#"<d:multistatus xmlns:d="DAV:"><d:response>{propstats}</d:response></d:multistatus>"#
+        ))
+    };
+    let ok = "<d:status>HTTP/1.1 200 OK</d:status>";
+    for refused in [
+        "<d:status>HTTP/1.1 403 Forbidden</d:status>",
+        "<d:status>HTTP/1.1 500 Internal Server Error</d:status>",
+        "<d:status>HTTP/1.1 200 OK</d:status><d:status>HTTP/1.1 403 Forbidden</d:status>",
+        "",
+    ] {
+        let bob = named("bob", refused);
+        let alice = named("alice", ok);
+        assert_eq!(id(&bob), None, "{refused}");
+        for both in [format!("{alice}{bob}"), format!("{bob}{alice}")] {
+            assert_eq!(id(&both).as_deref(), Some("alice"), "{refused}");
+        }
     }
     assert_eq!(nextcloud_ocs_id(r#"{"ocs":{"data":{"id":".."}}}"#), None);
     assert_eq!(nextcloud_ocs_id(r#"{"ocs":{"data":[]}}"#), None);

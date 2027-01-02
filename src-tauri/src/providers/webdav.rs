@@ -3579,15 +3579,18 @@ impl WebDavProvider {
     async fn ask_nextcloud_account(&self) -> Option<String> {
         let base = self.nextcloud_base_url()?;
         let principal = self
-            .request_url(
-                webdav_methods::propfind(),
-                &format!("{base}/remote.php/dav/"),
-            )
-            .header("Depth", "0")
-            .header("Content-Type", "application/xml")
-            .body(
-                r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>"#,
-            );
+            .send_replaying_digest(|| {
+                self.request_url(
+                    webdav_methods::propfind(),
+                    &format!("{base}/remote.php/dav/"),
+                )
+                .header("Depth", "0")
+                .header("Content-Type", "application/xml")
+                .body(
+                    r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>"#,
+                )
+            })
+            .await;
         if let Some(id) = successful_body(principal)
             .await
             .and_then(|xml| nextcloud_principal_id(&xml))
@@ -3601,13 +3604,19 @@ impl WebDavProvider {
         if !self.is_nextcloud_for_dav() {
             return None;
         }
+        // A GET has no limit as a whole, because a download has none: this one
+        // holds up the connect.
         let user = self
-            .request_url(
-                Method::GET,
-                &format!("{base}/ocs/v1.php/cloud/user?format=json"),
-            )
-            .header("OCS-APIREQUEST", "true")
-            .header("Accept", "application/json");
+            .send_replaying_digest(|| {
+                self.request_url(
+                    Method::GET,
+                    &format!("{base}/ocs/v1.php/cloud/user?format=json"),
+                )
+                .timeout(self.metadata_timeout)
+                .header("OCS-APIREQUEST", "true")
+                .header("Accept", "application/json")
+            })
+            .await;
         successful_body(user)
             .await
             .and_then(|json| nextcloud_ocs_id(&json))
@@ -5829,13 +5838,6 @@ fn confirmed_resourcetype(xml: &str) -> Option<(&'static str, String)> {
     reader.config_mut().trim_text(false);
     // The open elements, `None` for one outside DAV:.
     let mut stack: Vec<Option<String>> = Vec::new();
-    let is_at = |stack: &[Option<String>], shape: &[&str]| {
-        stack.len() == shape.len()
-            && stack
-                .iter()
-                .zip(shape)
-                .all(|(open, want)| open.as_deref() == Some(*want))
-    };
     let mut responses = 0usize;
     // The `resourcetype` elements of the propstat being read: a confirming
     // propstat has exactly one (review on #1712), so two that disagree
@@ -5932,15 +5934,19 @@ fn confirmed_resourcetype(xml: &str) -> Option<(&'static str, String)> {
     .then_some((*first, href))
 }
 
-/// Whether `stack` is inside the `DAV:status` that is a direct child of a
-/// `DAV:propstat` ([`confirmed_resourcetype`]).
-fn in_status(stack: &[Option<String>]) -> bool {
-    let shape = ["multistatus", "response", "propstat", "status"];
+/// Whether the open `DAV:` elements are exactly those of `shape`.
+fn is_at(stack: &[Option<String>], shape: &[&str]) -> bool {
     stack.len() == shape.len()
         && stack
             .iter()
             .zip(shape)
-            .all(|(open, want)| open.as_deref() == Some(want))
+            .all(|(open, want)| open.as_deref() == Some(*want))
+}
+
+/// Whether `stack` is inside the `DAV:status` that is a direct child of a
+/// `DAV:propstat` ([`confirmed_resourcetype`]).
+fn in_status(stack: &[Option<String>]) -> bool {
+    is_at(stack, &["multistatus", "response", "propstat", "status"])
 }
 
 /// Whether a propstat `status` is an HTTP status line (RFC 9110 section
@@ -6245,15 +6251,13 @@ fn nextcloud_principal_id(xml: &str) -> Option<String> {
     ];
     let mut reader = NsReader::from_str(xml);
     reader.config_mut().trim_text(false);
-    let is_href = |stack: &[Option<String>]| {
-        stack.len() == SHAPE.len()
-            && stack
-                .iter()
-                .zip(SHAPE)
-                .all(|(open, want)| open.as_deref() == Some(want))
-    };
+    let is_href = |stack: &[Option<String>]| is_at(stack, &SHAPE);
+    let is_propstat = |stack: &[Option<String>]| is_at(stack, &SHAPE[..3]);
     let mut stack: Vec<Option<String>> = Vec::new();
     let mut hrefs: Vec<String> = Vec::new();
+    // A propstat speaks for its properties only when its own status, one and
+    // not two that disagree, is a success. The status comes after them.
+    let (mut status, mut statuses, mut before) = (String::new(), 0, 0);
     loop {
         let (namespace, event) = reader.read_resolved_event().ok()?;
         let dav = matches!(namespace, ResolveResult::Bound(ns) if ns.into_inner() == "DAV:");
@@ -6264,10 +6268,25 @@ fn nextcloud_principal_id(xml: &str) -> Option<String> {
                 stack.push(dav.then(|| element.local_name().into_inner().to_string()));
                 if is_href(&stack) {
                     hrefs.push(String::new());
+                } else if in_status(&stack) {
+                    statuses += 1;
+                } else if is_propstat(&stack) {
+                    status.clear();
+                    statuses = 0;
+                    before = hrefs.len();
                 }
             }
             Event::End(_) => {
+                let confirmed = statuses == 1 && propstat_status_is_success(&status);
+                if is_propstat(&stack) && !confirmed {
+                    hrefs.truncate(before);
+                }
                 stack.pop();
+            }
+            Event::Text(ref text) if in_status(&stack) => status.push_str(text.as_ref()),
+            Event::CData(ref text) if in_status(&stack) => status.push_str(text.as_ref()),
+            Event::GeneralRef(ref reference) if in_status(&stack) => {
+                status.push_str(&super::xml_text::xml_entity_to_str(reference.as_ref())?);
             }
             Event::Text(ref text) if in_href => hrefs.last_mut()?.push_str(text.as_ref()),
             Event::CData(ref text) if in_href => hrefs.last_mut()?.push_str(text.as_ref()),
@@ -6288,9 +6307,9 @@ fn nextcloud_principal_id(xml: &str) -> Option<String> {
     }
 }
 
-/// The body of a 2xx answer to `request`, bounded; `None` for anything else.
-async fn successful_body(request: reqwest::RequestBuilder) -> Option<String> {
-    let response = request.send().await.ok()?;
+/// The body of a 2xx `answer`, bounded; `None` for anything else.
+async fn successful_body(answer: Result<reqwest::Response, ProviderError>) -> Option<String> {
+    let response = answer.ok()?;
     if !response.status().is_success() {
         return None;
     }
@@ -9028,10 +9047,10 @@ impl StorageProvider for WebDavProvider {
         // Nextcloud-class servers advertise chunked v2 multipart so the
         // shaped-graph builder can fan out into N parallel `UploadPart`
         // nodes. Vanilla WebDAV (`is_nextcloud_for_dav() == false`) keeps
-        // the legacy single-PUT path, and so does an account whose user id the
-        // server did not name.
+        // the legacy single-PUT path, and so does an account whose user id is
+        // not known: `begin_multipart_upload` refuses it.
         let (supports_multipart, multipart_threshold, multipart_part_size, multipart_max_parallel) =
-            if self.is_nextcloud_for_dav() && self.nextcloud_account != NextcloudAccount::Unknown {
+            if self.is_nextcloud_for_dav() && self.nextcloud_userid().is_some() {
                 (
                     true,
                     NEXTCLOUD_DAG_THRESHOLD,
@@ -17105,7 +17124,10 @@ exit 1
     fn nextcloud_chunked_advertised_when_provider_id_is_nextcloud() {
         let mut cfg = test_config("https://cloud.lab.example.test");
         cfg.provider_id = Some("nextcloud".to_string());
-        let p = WebDavProvider::new(cfg).expect("provider");
+        let mut p = WebDavProvider::new(cfg).expect("provider");
+        // Not before the account is known: the upload could not begin.
+        assert!(!p.transfer_optimization_hints().supports_multipart);
+        p.nextcloud_account = NextcloudAccount::Id("alice".to_string());
         let hints = p.transfer_optimization_hints();
         assert!(hints.supports_multipart);
         assert_eq!(hints.multipart_part_size, NEXTCLOUD_DAG_CHUNK_SIZE);
@@ -18643,6 +18665,38 @@ exit 1
             "rotated",
             "the replay must have used the rotated nonce"
         );
+    }
+
+    /// The account is asked about once per connect: a nonce that rotates right
+    /// then left its trash, versions and chunked uploads off until the next one.
+    #[tokio::test]
+    async fn a_rotated_nonce_does_not_hide_the_nextcloud_account() {
+        const NOT_FOUND: &str =
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        let answer = |status: &str, body: &str| -> &'static str {
+            let length = body.len();
+            Box::leak(
+                format!("HTTP/1.1 {status}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}")
+                    .into_boxed_str(),
+            )
+        };
+        let principal = answer(
+            "207 Multi-Status",
+            r#"<d:multistatus xmlns:d="DAV:"><d:response><d:propstat><d:prop><d:current-user-principal><d:href>/remote.php/dav/principals/users/alice/</d:href></d:current-user-principal></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#,
+        );
+        let ocs = answer("200 OK", r#"{"ocs":{"data":{"id":"alice"}}}"#);
+        for (case, answers) in [
+            ("principal", vec![ROTATED_401, principal]),
+            ("ocs", vec![NOT_FOUND, ROTATED_401, ocs]),
+        ] {
+            let requests = answers.len();
+            let (url, hits) = spawn_http_stub(answers).await;
+            let mut provider = digest_provider(&url);
+            provider.config.provider_id = Some("nextcloud".to_string());
+            let id = provider.ask_nextcloud_account().await;
+            assert_eq!(id.as_deref(), Some("alice"), "{case}");
+            assert_eq!(hits.load(Ordering::SeqCst), requests, "{case}");
+        }
     }
 
     /// A version restore, like every other data path, replays once on a
