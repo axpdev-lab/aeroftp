@@ -491,6 +491,28 @@ describe('ImageSaveDialog WebP source probe and encoding options', () => {
         expect(replaceBtn()?.disabled).toBe(false);
     });
 
+    it('does not start a second save while one from before a close still runs', async () => {
+        let finish: (result: unknown) => void = () => {};
+        const save = new Promise((resolve) => { finish = resolve; });
+        mocks.invoke.mockImplementation((command: string) => command === 'image_source_format'
+            ? Promise.resolve({ format: 'png', multiFrame: false })
+            : save);
+        const saves = () => mocks.invoke.mock.calls.filter(([command]) => command === 'process_image').length;
+
+        await renderDialog({ filePath: '/pics/a.png', fileName: 'a.png' });
+        await act(async () => replaceBtn()!.click());
+        await renderDialog({ filePath: '/pics/a.png', fileName: 'a.png', isOpen: false });
+        await renderDialog({ filePath: '/pics/a.png', fileName: 'a.png' });
+        expect(replaceBtn()!.disabled).toBe(true);
+        expect(saveCopyBtn()!.disabled).toBe(true);
+        await act(async () => replaceBtn()!.click());
+        expect(saves()).toBe(1);
+
+        await act(async () => finish({ path: '/pics/a.png' }));
+        await flush();
+        expect(replaceBtn()!.disabled).toBe(false);
+    });
+
     it('does not reuse the probe from a closed session when reopened', async () => {
         const firstProbe = deferred<ImageSource>();
         let call = 0;

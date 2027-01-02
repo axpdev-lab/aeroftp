@@ -27,7 +27,7 @@ import { useDraggableModal } from '../../../hooks/useDraggableModal';
 import { useGuardedClose } from '../../../hooks/useGuardedClose';
 import { GuardedCloseConfirm } from '../../GuardedCloseConfirm';
 
-interface ImageSaveDialogProps {
+export interface ImageSaveDialogProps {
     isOpen: boolean;
     filePath: string;
     fileName: string;
@@ -97,6 +97,8 @@ export const ImageSaveDialog: React.FC<ImageSaveDialogProps> = ({
 
     // Reset state and probe the real source encoding on each open. A cleanup
     // flag drops late replies from a closed dialog or a superseded file.
+    // `saving` stays: a save goes on after a close, and a second Replace beside
+    // it would apply the same edits to a file that already has them.
     useEffect(() => {
         if (!isOpen) return;
         let active = true;
@@ -107,7 +109,6 @@ export const ImageSaveDialog: React.FC<ImageSaveDialogProps> = ({
         setWebpLossless(true);
         setSource(null);
         setProbeError(null);
-        setSaving(null);
         setError(null);
         setAckReencode(false);
         setAckOneFrame(false);

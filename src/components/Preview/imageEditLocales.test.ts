@@ -44,6 +44,9 @@ describe('image save dialog texts', () => {
         ['fr', 'preview.image.edit.losslessHint', 'Réversible'],
         ['fr', 'preview.image.edit.losslessHint', 'préservés'],
         ['cs', 'preview.image.edit.lossless', 'Bezztrátový'],
+        ['vi', 'preview.image.edit.reencodeWarnNote', 'sang một định dạng mất dữ liệu khác'],
+        ['th', 'preview.image.edit.reencodeWarnNote', 'เป็นรูปแบบสูญเสียอีกรูปแบบหนึ่ง'],
+        ['el', 'preview.image.edit.formatLossyNote', 'ακόμη και όταν οι επεξεργασίες είναι χωρίς απώλειες'],
     ])('%s: %s keeps "%s"', (locale, key, text) => {
         const all = JSON.parse(readFileSync(resolve(LOCALES_DIR, `${locale}.json`), 'utf8')).translations;
         expect(key.split('.').reduce((node, part) => node[part], all)).toContain(text);

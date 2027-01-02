@@ -102,7 +102,12 @@ fn source_format(path: &Path) -> Result<ImageSource, String> {
         .map_err(|e| format!("Cannot read image: {e}"))?;
     // A file whose other frames cannot be told apart counts as having some:
     // a needless question costs less than an animation lost in silence.
-    let (format, multi_frame) = match image::guess_format(header) {
+    // `guess_format` does not know BigTIFF, which `process_image` opens by its
+    // extension.
+    let big_tiff = header.starts_with(b"II+\0") || header.starts_with(b"MM\0+");
+    let guessed = image::guess_format(header);
+    let (format, multi_frame) = match guessed {
+        _ if big_tiff => ("tiff", tiff_has_more_pages(reader).unwrap_or(true)),
         Ok(ImageFormat::WebP) => {
             let mut webp = image_webp::WebPDecoder::new(reader)
                 .map_err(|e| format!("Cannot inspect WebP: {e}"))?;
@@ -128,8 +133,13 @@ fn source_format(path: &Path) -> Result<ImageSource, String> {
 
 fn png_is_animated(reader: impl BufRead + Seek) -> Result<bool, png::DecodingError> {
     let reader = png::Decoder::new(reader).read_info()?;
-    let animation = reader.info().animation_control;
-    Ok(animation.is_some_and(|animation| animation.num_frames > 1))
+    let info = reader.info();
+    // A picture with no frame data of its own stands apart from the animation,
+    // for readers that do not know APNG: even one frame is then a second image.
+    let apart = info.frame_control.is_none();
+    Ok(info
+        .animation_control
+        .is_some_and(|animation| apart || animation.num_frames > 1))
 }
 
 fn gif_is_animated(reader: impl BufRead + Seek) -> image::ImageResult<bool> {
@@ -876,6 +886,26 @@ mod tests {
         // What cannot be read to its second page is not declared a still.
         let cut = &tiff_pages(1, true, false)[..12];
         assert!(source(cut).multi_frame);
+    }
+
+    /// One frame beside a picture of its own is two images.
+    #[test]
+    fn a_png_with_a_picture_outside_its_animation_has_two_images() {
+        let still = image::RgbaImage::from_pixel(4, 3, image::Rgba([9, 8, 7, 255]));
+        let mut beside = Vec::new();
+        let mut encoder = png::Encoder::new(&mut beside, 4, 3);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_animated(1, 0).unwrap();
+        encoder.set_sep_def_img(true).unwrap();
+        let mut writer = encoder.write_header().unwrap();
+        for _ in 0..2 {
+            writer.write_image_data(still.as_raw()).unwrap();
+        }
+        writer.finish().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("beside.png");
+        std::fs::write(&path, &beside).unwrap();
+        assert!(source_format(&path).unwrap().multi_frame);
     }
 
     /// A chain of directories with one entry each. Their content is never read.

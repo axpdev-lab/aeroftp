@@ -4530,7 +4530,7 @@
                     "formatLosslessNote": "Định dạng không mất dữ liệu: pixel được lưu chính xác. Các chỉnh sửa mất dữ liệu ở trên vẫn thay đổi hình ảnh.",
                     "formatLossyNote": "Định dạng mất dữ liệu: việc mã hóa lại loại bỏ một số dữ liệu hình ảnh, kể cả các chỉnh sửa không mất dữ liệu.",
                     "reencodeWarnTitle": "Chuyển đổi từ định dạng mất dữ liệu sang mất dữ liệu",
-                    "reencodeWarnNote": "Chuyển một định dạng mất dữ liệu sang định dạng khác sẽ mã hóa lại ảnh và thêm một thế hệ giảm chất lượng thứ hai vĩnh viễn. Lưu ở định dạng không mất dữ liệu, như PNG, sẽ tránh được điều này.",
+                    "reencodeWarnNote": "Chuyển một định dạng mất dữ liệu sang một định dạng mất dữ liệu khác sẽ mã hóa lại ảnh và thêm một thế hệ giảm chất lượng thứ hai vĩnh viễn. Lưu ở định dạng không mất dữ liệu, như PNG, sẽ tránh được điều này.",
                     "oneFrameNote": "Tệp này có nhiều khung hình hoặc trang. Chỉ khung hình hoặc trang đầu tiên được lưu.",
                     "oneFrameAck": "Vẫn thay thế bản gốc và mất các khung hình hoặc trang còn lại",
                     "reencodeAck": "Tôi hiểu và vẫn muốn mã hóa lại",

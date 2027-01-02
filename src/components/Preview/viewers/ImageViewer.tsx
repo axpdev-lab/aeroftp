@@ -636,13 +636,19 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
         setSaveDialogOpen(true);
     }, [cropMode, applyCropDraft, isEditLocked]);
 
+    // The picture on screen when a save ends may not be the one it was for: the
+    // dialog can be closed on a running save and another file opened.
+    const shownPathRef = useRef(file.path);
+    useLayoutEffect(() => { shownPathRef.current = file.path; }, [file.path]);
+
     const handleSaveResult = useCallback(async (result: ImageResult) => {
-        setSaveDialogOpen(false);
-        setSavedNotice(result);
         window.dispatchEvent(new CustomEvent('file-changed', {
             detail: { path: result.path },
         }));
         onImageSaved?.(result);
+        if (shownPathRef.current !== file.path) return;
+        setSaveDialogOpen(false);
+        setSavedNotice(result);
         if (result.path !== file.path) {
             // Saved as a copy: these edits are on disk, in the copy.
             setSavedEdit(history.present);
@@ -653,6 +659,7 @@ export const ImageViewer: React.FC<ImageViewerProps> = ({
         // second time to a file that already has them.
         try {
             const base64 = await invoke<string>('read_local_file_base64', { path: file.path });
+            if (shownPathRef.current !== file.path) return;
             const bytes = Uint8Array.from(atob(base64), (c) => c.charCodeAt(0));
             const url = URL.createObjectURL(new Blob([bytes], { type: IMAGE_MIME[fileExt] ?? 'application/octet-stream' }));
             setImageLoaded(false);
