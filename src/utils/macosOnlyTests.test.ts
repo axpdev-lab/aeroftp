@@ -28,20 +28,23 @@ const macosOnlyTests = (path: string, source: string): string[] => {
 /** The leg of the build that runs tests on a Mac, as the `if:` of a step says it. */
 const ON_MACOS = "matrix.target == 'macos' && matrix.arch == 'aarch64'";
 
+const STEP_KEYS = ['name', 'if', 'working-directory', 'run', 'env'];
+
 interface Workflow {
     jobs: Record<string, { steps?: { if?: string; run?: string }[] }>;
 }
 
 /**
  * The tests a build runs on a Mac. Only the steps of that leg count, and a step
- * with one more condition does not: it can be left out of a build. A command
- * that is commented out runs nothing.
+ * with one more condition or key does not: it can be left out of a build, or
+ * fail without failing it. A command counts only as the whole line written here:
+ * one more argument, such as `--exact`, can leave it with no test to run.
  */
 const macosFilters = (workflow: string): string[] =>
     Object.values((parse(workflow) as Workflow).jobs)
         .flatMap((job) => job.steps ?? [])
-        .filter((step) => step.if === ON_MACOS)
-        .flatMap((step) => [...(step.run ?? '').matchAll(/^[^#\n]*cargo test --locked --lib (\S+)/gm)])
+        .filter((step) => step.if === ON_MACOS && Object.keys(step).every((key) => STEP_KEYS.includes(key)))
+        .flatMap((step) => [...(step.run ?? '').matchAll(/^cargo test --locked --lib (\w+(?:::\w+)*)$/gm)])
         .map((match) => match[1]);
 
 describe('tests that only a Mac compiles', () => {
@@ -51,11 +54,14 @@ describe('tests that only a Mac compiles', () => {
     });
 
     it('count as run only by a command of a step that every build runs on a Mac', () => {
-        const step = (condition: string, command: string) =>
-            `      - if: ${condition}\n        run: |\n          ${command}\n`;
+        const step = (condition: string, command: string, key = '') =>
+            `      - if: ${condition}\n${key}        run: |\n          ${command}\n`;
         const workflow = `jobs:\n  build:\n    steps:\n${[
             step(ON_MACOS, '# cargo test --locked --lib commented'),
-            step(ON_MACOS, 'cargo test --locked --lib on_a_mac -- --nocapture'),
+            step(ON_MACOS, 'cargo test --locked --lib on_a_mac'),
+            step(ON_MACOS, 'cargo test --locked --lib no_full_name -- --exact'),
+            step(ON_MACOS, 'cargo test --locked --lib passes_anyway || true'),
+            step(ON_MACOS, 'cargo test --locked --lib may_fail', '        continue-on-error: true\n'),
             step("matrix.target == 'linux'", 'cargo test --locked --lib on_linux'),
             step(`${ON_MACOS} && inputs.extra`, 'cargo test --locked --lib on_demand'),
             '      - run: cargo test --locked --lib everywhere\n',
