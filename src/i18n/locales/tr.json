@@ -2334,7 +2334,8 @@
             "dosyaDesc": "Çöp kutusu, sürümler ve paylaşım bağlantıları sunan bulut depolama (5 GB ücretsiz, kart gerekmez)",
             "dosyaTooltip": "Dosya yerel API'si: Profil > API anahtarları bölümündeki bir dos_ API anahtarıyla bağlanın",
             "discoverDosyaApi": "API anahtarıyla yerel API üzerinden Dosya: çöp kutusu, sürümler ve paylaşım bağlantıları (5 GB ücretsiz, kart gerekmez)",
-            "sponsorProgram": "{provider}, {program} aracılığıyla AeroFTP'yi destekliyor."
+            "sponsorProgram": "{provider}, {program} aracılığıyla AeroFTP'yi destekliyor.",
+            "discoverAkamaiCloud": "Akamai Cloud Object Storage (eski adıyla Linode): Avrupa, Kuzey ve Güney Amerika ile Asya'da S3 uyumlu depolama (ücretli plan)"
         },
         "shortcuts": {
             "title": "Klavye Kısayolları",

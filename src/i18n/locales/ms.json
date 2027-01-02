@@ -2334,7 +2334,8 @@
             "dosyaDesc": "Storan awan dengan tong sampah, versi dan pautan kongsi (5 GB percuma, tanpa kad)",
             "dosyaTooltip": "API asli Dosya: sambung dengan kunci API dos_ daripada Profil > Kunci API",
             "discoverDosyaApi": "Dosya melalui API aslinya dengan kunci API: tong sampah, versi dan pautan kongsi (5 GB percuma, tanpa kad)",
-            "sponsorProgram": "{provider} menyokong AeroFTP melalui {program}."
+            "sponsorProgram": "{provider} menyokong AeroFTP melalui {program}.",
+            "discoverAkamaiCloud": "Akamai Cloud Object Storage (dahulunya Linode): storan serasi S3 di Eropah, Amerika Utara dan Selatan serta Asia (pelan berbayar)"
         },
         "shortcuts": {
             "title": "Pintasan Papan Kekunci",

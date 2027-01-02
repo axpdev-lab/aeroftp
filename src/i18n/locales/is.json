@@ -2334,7 +2334,8 @@
             "dosyaDesc": "Skýjageymsla með rusli, útgáfum og deilitenglum (5 GB ókeypis, ekkert greiðslukort nauðsynlegt)",
             "dosyaTooltip": "Innbyggt API Dosya: tengstu með dos_ API-lykli úr Prófíll > API-lyklar",
             "discoverDosyaApi": "Dosya yfir innbyggt API með API-lykli: rusl, útgáfur og deilitenglar (5 GB ókeypis, ekkert greiðslukort nauðsynlegt)",
-            "sponsorProgram": "{provider} styður AeroFTP í gegnum verkefnið {program}."
+            "sponsorProgram": "{provider} styður AeroFTP í gegnum verkefnið {program}.",
+            "discoverAkamaiCloud": "Akamai Cloud Object Storage (áður Linode): S3-samhæfð geymsla í Evrópu, Norður- og Suður-Ameríku og Asíu (greidd áskrift)"
         },
         "shortcuts": {
             "title": "Flýtilyklar",

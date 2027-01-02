@@ -2334,7 +2334,8 @@
             "dosyaDesc": "Pilvesalvestus prügikasti, versioonide ja jagamislinkidega (5 GB tasuta, kaarti pole vaja)",
             "dosyaTooltip": "Dosya natiivne API: ühenda dos_ API-võtmega jaotisest Profiil > API-võtmed",
             "discoverDosyaApi": "Dosya natiivse API kaudu API-võtmega: prügikast, versioonid ja jagamislingid (5 GB tasuta, kaarti pole vaja)",
-            "sponsorProgram": "{provider} toetab AeroFTP-d programmi {program} kaudu."
+            "sponsorProgram": "{provider} toetab AeroFTP-d programmi {program} kaudu.",
+            "discoverAkamaiCloud": "Akamai Cloud Object Storage (endine Linode): S3-ühilduv salvestusruum Euroopas, Põhja- ja Lõuna-Ameerikas ning Aasias (tasuline pakett)"
         },
         "shortcuts": {
             "title": "Kiirklahvid",

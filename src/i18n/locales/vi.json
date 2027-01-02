@@ -2334,7 +2334,8 @@
             "dosyaDesc": "Lưu trữ đám mây với thùng rác, phiên bản và liên kết chia sẻ (5 GB miễn phí, không cần thẻ)",
             "dosyaTooltip": "API gốc của Dosya: kết nối bằng khóa API dos_ từ Hồ sơ > Khóa API",
             "discoverDosyaApi": "Dosya qua API gốc với khóa API: thùng rác, phiên bản và liên kết chia sẻ (5 GB miễn phí, không cần thẻ)",
-            "sponsorProgram": "{provider} hỗ trợ AeroFTP thông qua {program}."
+            "sponsorProgram": "{provider} hỗ trợ AeroFTP thông qua {program}.",
+            "discoverAkamaiCloud": "Akamai Cloud Object Storage (trước đây là Linode): lưu trữ tương thích S3 tại Châu Âu, Bắc Mỹ, Nam Mỹ và Châu Á (gói trả phí)"
         },
         "shortcuts": {
             "title": "Phím tắt",

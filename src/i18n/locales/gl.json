@@ -2334,7 +2334,8 @@
             "dosyaDesc": "Almacenamento na nube con papeleira, versións e ligazóns para compartir (5 GB gratis, sen tarxeta)",
             "dosyaTooltip": "API nativa de Dosya: conéctate cunha chave API dos_ de Perfil > Chaves API",
             "discoverDosyaApi": "Dosya a través da súa API nativa cunha chave API: papeleira, versións e ligazóns para compartir (5 GB gratis, sen tarxeta)",
-            "sponsorProgram": "{provider} apoia AeroFTP a través do programa {program}."
+            "sponsorProgram": "{provider} apoia AeroFTP a través do programa {program}.",
+            "discoverAkamaiCloud": "Akamai Cloud Object Storage (antes Linode): almacenamento compatible con S3 en Europa, América e Asia (plan de pagamento)"
         },
         "shortcuts": {
             "title": "Atallos de teclado",

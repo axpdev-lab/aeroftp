@@ -877,6 +877,89 @@ fn no_exporter_turns_a_service_preset_without_an_endpoint_into_an_aws_entry() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A 4.3.1 import saved Akamai profiles with `us-east-1` next to the endpoint
+/// of another region. The profile signs with the endpoint's region, so that is
+/// the one every format with a region of its own is given.
+#[test]
+fn every_exporter_writes_the_region_of_an_akamai_endpoint() {
+    use crate::*;
+    let _env = crate::test_env::lock();
+    let profiles = [json!({
+        "id": "srv-akamai", "name": "akamai", "host": "", "port": 443, "username": "AKAMAI",
+        "protocol": "s3", "providerId": "linode-object-storage",
+        "options": {
+            "bucket": "tests", "region": "us-east-1",
+            "endpoint": "https://de-fra-1.linodeobjects.com", "pathStyle": true
+        }
+    })];
+    // Every exporter that gets it wrong is named, not only the first.
+    let mut wrong: Vec<String> = Vec::new();
+    macro_rules! writes {
+        ($export:path, $file:literal, $written:literal, $region:literal) => {{
+            let dir = tempfile::tempdir().unwrap();
+            let out = $export(
+                &typed(&profiles),
+                &passwords(&profiles),
+                &dir.path().join($file),
+            )
+            .unwrap();
+            assert!(
+                out.skipped.is_empty(),
+                "unexpected skips: {:?}",
+                out.skipped
+            );
+            let body = std::fs::read_to_string(dir.path().join($written)).unwrap();
+            let squeezed: String = body.split_whitespace().collect();
+            if !squeezed.contains($region) || body.contains("us-east-1") {
+                wrong.push(format!("{}: {body}", stringify!($export)));
+            }
+        }};
+    }
+    writes!(
+        rclone_import::export_rclone,
+        "rclone.conf",
+        "rclone.conf",
+        "region=de-fra-1"
+    );
+    writes!(
+        aws_credentials_import::export_aws_credentials,
+        "credentials",
+        "config",
+        "region=de-fra-1"
+    );
+    writes!(
+        cyberduck_import::export_cyberduck,
+        "",
+        "akamai.duck",
+        "<key>Region</key><string>de-fra-1</string>"
+    );
+    writes!(
+        s3cmd_import::export_s3cmd,
+        "s3cfg",
+        "s3cfg",
+        "bucket_location=de-fra-1"
+    );
+    writes!(
+        kopia_import::export_kopia,
+        "repository.config",
+        "repository.config",
+        "\"region\":\"de-fra-1\""
+    );
+    writes!(
+        duplicacy_import::export_duplicacy,
+        "preferences",
+        "preferences",
+        "minios://de-fra-1@de-fra-1.linodeobjects.com/tests"
+    );
+    writes!(
+        winscp_import::export_winscp,
+        "WinSCP.ini",
+        "WinSCP.ini",
+        "S3DefaultRegion=de-fra-1"
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Native B2 imported from another tool is stored as S3 with the
 /// `backblaze-b2` preset and no server. The formats with a B2 form of their
 /// own need none, so the endpoint rule must not take those profiles away.

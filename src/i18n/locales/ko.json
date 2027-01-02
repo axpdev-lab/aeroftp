@@ -2334,7 +2334,8 @@
             "dosyaDesc": "휴지통, 버전, 공유 링크를 지원하는 클라우드 스토리지 (5 GB 무료, 카드 불필요)",
             "dosyaTooltip": "Dosya 네이티브 API: 프로필 > API 키에서 받은 dos_ API 키로 연결",
             "discoverDosyaApi": "API 키로 네이티브 API를 통해 연결하는 Dosya: 휴지통, 버전, 공유 링크 (5 GB 무료, 카드 불필요)",
-            "sponsorProgram": "{provider}은(는) {program}을(를) 통해 AeroFTP를 지원합니다."
+            "sponsorProgram": "{provider}은(는) {program}을(를) 통해 AeroFTP를 지원합니다.",
+            "discoverAkamaiCloud": "Akamai Cloud Object Storage (구 Linode): 유럽, 남북 아메리카, 아시아의 S3 호환 스토리지 (유료 요금제)"
         },
         "shortcuts": {
             "title": "단축키",

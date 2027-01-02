@@ -2334,7 +2334,8 @@
             "dosyaDesc": "ที่เก็บข้อมูลบนคลาวด์พร้อมถังขยะ เวอร์ชัน และลิงก์แชร์ (ฟรี 5 GB, ไม่ต้องใช้บัตร)",
             "dosyaTooltip": "API เนทีฟของ Dosya: เชื่อมต่อด้วยคีย์ API dos_ จาก โปรไฟล์ > คีย์ API",
             "discoverDosyaApi": "Dosya ผ่าน API เนทีฟด้วยคีย์ API: ถังขยะ เวอร์ชัน และลิงก์แชร์ (ฟรี 5 GB, ไม่ต้องใช้บัตร)",
-            "sponsorProgram": "{provider} สนับสนุน AeroFTP ผ่าน {program}"
+            "sponsorProgram": "{provider} สนับสนุน AeroFTP ผ่าน {program}",
+            "discoverAkamaiCloud": "Akamai Cloud Object Storage (เดิมชื่อ Linode): ที่เก็บข้อมูลที่เข้ากันได้กับ S3 ในยุโรป อเมริกาเหนือและใต้ และเอเชีย (แพ็กเกจแบบชำระเงิน)"
         },
         "shortcuts": {
             "title": "แป้นพิมพ์ลัด",

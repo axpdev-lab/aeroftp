@@ -2,7 +2,10 @@
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
 import { describe, expect, it } from 'vitest';
-import { buildDiscoverCategories, DISCOVER_DESC_KEYS, getTotalServiceCount } from './discoverData';
+import { buildDiscoverCategories, DISCOVER_DESC_KEYS, discoverSearchText, getTotalServiceCount } from './discoverData';
+import { catalogSearchText, PROVIDER_CATALOG } from '../providerCatalog';
+import panelRaw from './DiscoverPanel.tsx?raw';
+import tableRaw from './CatalogTable.tsx?raw';
 import enLocale from '../../i18n/locales/en.json';
 import dialogRaw from '../ProvidersDialog.tsx?raw';
 import pickerRaw from '../IconPickerDialog.tsx?raw';
@@ -109,5 +112,40 @@ describe('Add Service grid: Dosya SFTP tile', () => {
         const priority = pickerRaw.slice(pickerRaw.indexOf('const POPULARITY_PRIORITY'), pickerRaw.indexOf('const CUSTOM_ICONS_KEY'));
         expect(priority).toContain("'altare-u3'");
         expect(priority).not.toContain("'scaleway'");
+    });
+});
+
+describe('Add Service search aliases', () => {
+    const tiles = buildDiscoverCategories().flatMap(c => c.items);
+
+    it('finds the Akamai tile and row by the names of the service', () => {
+        const tile = tiles.find(i => i.providerId === 'linode-object-storage')!;
+        const row = PROVIDER_CATALOG.find(c => c.logoId === 'linode-object-storage')!;
+        for (const word of ['akamai', 'linode', 'linodeobjects']) {
+            expect(discoverSearchText(tile), word).toContain(word);
+            expect(catalogSearchText(row), word).toContain(word);
+        }
+    });
+
+    it('finds every service by its catalog aliases, in the grid as in the list', () => {
+        let checked = 0;
+        for (const company of PROVIDER_CATALOG.filter(c => c.searchAliases?.length)) {
+            const own = tiles.filter(tile => company.protocols.some(ref => ref.providerId
+                ? tile.providerId === ref.providerId
+                : !tile.providerId && tile.protocol === ref.protocol));
+            expect(own, company.company).not.toHaveLength(0);
+            for (const alias of company.searchAliases!) {
+                checked++;
+                expect(catalogSearchText(company), `${company.company}: ${alias}`).toContain(alias);
+                for (const tile of own) expect(discoverSearchText(tile), `${tile.id}: ${alias}`).toContain(alias);
+            }
+        }
+        expect(checked).toBeGreaterThan(50);
+        expect(tiles.find(i => i.id === 'amazon-s3')!.searchAliases).toEqual(expect.arrayContaining(['aws', 'amazon web services', 's3', 'amazon']));
+    });
+
+    it('is the text both views filter by', () => {
+        expect(panelRaw).toContain('discoverSearchText(item).includes(q)');
+        expect(tableRaw).toContain('catalogSearchText(');
     });
 });

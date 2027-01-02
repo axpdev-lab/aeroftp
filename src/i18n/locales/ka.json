@@ -2334,7 +2334,8 @@
             "dosyaDesc": "ღრუბლოვანი საცავი ნაგვით, ვერსიებით და გაზიარების ბმულებით (5 GB უფასო, ბარათი არ არის საჭირო)",
             "dosyaTooltip": "Dosya-ს მშობლიური API: დაუკავშირდით dos_ API გასაღებით განყოფილებიდან პროფილი > API გასაღებები",
             "discoverDosyaApi": "Dosya მშობლიური API-ით API გასაღებით: ნაგავი, ვერსიები და გაზიარების ბმულები (5 GB უფასო, ბარათი არ არის საჭირო)",
-            "sponsorProgram": "{provider} მხარს უჭერს AeroFTP-ს პროგრამის {program} მეშვეობით."
+            "sponsorProgram": "{provider} მხარს უჭერს AeroFTP-ს პროგრამის {program} მეშვეობით.",
+            "discoverAkamaiCloud": "Akamai Cloud Object Storage (ყოფილი Linode): S3-თან თავსებადი საცავი ევროპაში, ჩრდილოეთ და სამხრეთ ამერიკასა და აზიაში (ფასიანი გეგმა)"
         },
         "shortcuts": {
             "title": "კლავიატურის მალსახმობები",

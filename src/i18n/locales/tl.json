@@ -2334,7 +2334,8 @@
             "dosyaDesc": "Cloud storage na may basurahan, mga bersyon at mga share link (5 GB libre, hindi kailangan ng card)",
             "dosyaTooltip": "Native API ng Dosya: kumonekta gamit ang dos_ API key mula sa Profile > Mga API key",
             "discoverDosyaApi": "Dosya sa pamamagitan ng native API nito na may API key: basurahan, mga bersyon at mga share link (5 GB libre, hindi kailangan ng card)",
-            "sponsorProgram": "Sinusuportahan ng {provider} ang AeroFTP sa pamamagitan ng {program}."
+            "sponsorProgram": "Sinusuportahan ng {provider} ang AeroFTP sa pamamagitan ng {program}.",
+            "discoverAkamaiCloud": "Akamai Cloud Object Storage (dating Linode): storage na compatible sa S3 sa Europa, Hilaga at Timog Amerika, at Asya (may bayad na plan)"
         },
         "shortcuts": {
             "title": "Keyboard Shortcuts",

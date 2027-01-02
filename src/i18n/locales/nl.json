@@ -2334,7 +2334,8 @@
             "dosyaDesc": "Cloudopslag met prullenbak, versies en deellinks (5 GB gratis, geen kaart vereist)",
             "dosyaTooltip": "Native API van Dosya: maak verbinding met een dos_ API-sleutel uit Profiel > API-sleutels",
             "discoverDosyaApi": "Dosya via de native API met een API-sleutel: prullenbak, versies en deellinks (5 GB gratis, geen kaart vereist)",
-            "sponsorProgram": "{provider} ondersteunt AeroFTP via het {program}."
+            "sponsorProgram": "{provider} ondersteunt AeroFTP via het {program}.",
+            "discoverAkamaiCloud": "Akamai Cloud Object Storage (voorheen Linode): S3-compatibele opslag in Europa, Noord- en Zuid-Amerika en Azië (betaald abonnement)"
         },
         "shortcuts": {
             "title": "Sneltoetsen",

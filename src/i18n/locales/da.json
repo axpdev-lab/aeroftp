@@ -2334,7 +2334,8 @@
             "dosyaDesc": "Cloudlagring med papirkurv, versioner og delingslinks (5 GB gratis, uden kort)",
             "dosyaTooltip": "Dosya native API: forbind med en dos_ API-nøgle fra Profil > API-nøgler",
             "discoverDosyaApi": "Dosya via dets native API med en API-nøgle: papirkurv, versioner og delingslinks (5 GB gratis, uden kort)",
-            "sponsorProgram": "{provider} støtter AeroFTP gennem {program}."
+            "sponsorProgram": "{provider} støtter AeroFTP gennem {program}.",
+            "discoverAkamaiCloud": "Akamai Cloud Object Storage (tidligere Linode): S3-kompatibel lagring i Europa, Nord- og Sydamerika og Asien (betalt abonnement)"
         },
         "shortcuts": {
             "title": "Tastaturgenveje",

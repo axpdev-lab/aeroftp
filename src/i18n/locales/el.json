@@ -2334,7 +2334,8 @@
             "dosyaDesc": "Αποθήκευση στο cloud με κάδο, εκδόσεις και συνδέσμους κοινής χρήσης (5 GB δωρεάν, χωρίς κάρτα)",
             "dosyaTooltip": "Εγγενές API του Dosya: συνδεθείτε με κλειδί API dos_ από Προφίλ > Κλειδιά API",
             "discoverDosyaApi": "Dosya μέσω του εγγενούς API του με κλειδί API: κάδος, εκδόσεις και σύνδεσμοι κοινής χρήσης (5 GB δωρεάν, χωρίς κάρτα)",
-            "sponsorProgram": "Η {provider} υποστηρίζει το AeroFTP μέσω του προγράμματος {program}."
+            "sponsorProgram": "Η {provider} υποστηρίζει το AeroFTP μέσω του προγράμματος {program}.",
+            "discoverAkamaiCloud": "Akamai Cloud Object Storage (πρώην Linode): αποθήκευση συμβατή με S3 στην Ευρώπη, τη Βόρεια και Νότια Αμερική και την Ασία (πρόγραμμα επί πληρωμή)"
         },
         "shortcuts": {
             "title": "Συντομεύσεις πληκτρολογίου",

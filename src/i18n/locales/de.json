@@ -2334,7 +2334,8 @@
             "dosyaDesc": "Cloud-Speicher mit Papierkorb, Versionen und Freigabelinks (5 GB kostenlos, keine Karte erforderlich)",
             "dosyaTooltip": "Native Dosya-API: Verbindung mit einem dos_-API-Schlüssel aus Profil > API-Schlüssel",
             "discoverDosyaApi": "Dosya über die native API mit einem API-Schlüssel: Papierkorb, Versionen und Freigabelinks (5 GB kostenlos, keine Karte erforderlich)",
-            "sponsorProgram": "{provider} unterstützt AeroFTP über das {program}."
+            "sponsorProgram": "{provider} unterstützt AeroFTP über das {program}.",
+            "discoverAkamaiCloud": "Akamai Cloud Object Storage (ehemals Linode): S3-kompatibler Speicher in Europa, Nord- und Südamerika und Asien (kostenpflichtiger Tarif)"
         },
         "shortcuts": {
             "title": "Tastenkombinationen",

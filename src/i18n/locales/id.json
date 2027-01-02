@@ -2334,7 +2334,8 @@
             "dosyaDesc": "Penyimpanan cloud dengan sampah, versi, dan tautan berbagi (5 GB gratis, tanpa kartu)",
             "dosyaTooltip": "API native Dosya: hubungkan dengan kunci API dos_ dari Profil > Kunci API",
             "discoverDosyaApi": "Dosya melalui API native-nya dengan kunci API: sampah, versi, dan tautan berbagi (5 GB gratis, tanpa kartu)",
-            "sponsorProgram": "{provider} mendukung AeroFTP melalui {program}."
+            "sponsorProgram": "{provider} mendukung AeroFTP melalui {program}.",
+            "discoverAkamaiCloud": "Akamai Cloud Object Storage (sebelumnya Linode): penyimpanan kompatibel S3 di Eropa, Amerika Utara dan Selatan, serta Asia (paket berbayar)"
         },
         "shortcuts": {
             "title": "Pintasan Keyboard",

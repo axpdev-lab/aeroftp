@@ -26,12 +26,12 @@ import {
     isTelnyxS3Profile,
 } from '../types';
 import { canonicalPresetId, getConnectionPreset } from '../providers/connectionManifest';
-import { withoutTrailingDots } from '../providers/s3HostMap';
+import { s3ProviderForHost, withoutTrailingDots } from '../providers/s3HostMap';
 import { connectTlsMode, isRelaxedValue, presetOwnsProfileAddress } from './profileSecurity';
 import { quotaView } from './quotaView';
 import { asciiLower, rustTrim } from './rustText';
 import { splitInlineHostPort } from './launchUrlProfile';
-import { isLocalOrFilenHost, readServerField, webdavSchemeUrl } from './legacyStartFolder';
+import { isLocalOrFilenHost, readServerField, s3ConnectUrl, webdavSchemeUrl } from './legacyStartFolder';
 import { USERNAME_TEMPLATE } from './usernameTemplate';
 
 const OAUTH_PROTOCOLS: ReadonlyArray<ProviderType> = [
@@ -118,6 +118,7 @@ const S3_PRESET_IDS = new Set<string>([
     'edge-storage',
     'altare-u3',
     'scaleway',
+    'linode-object-storage',
 ]);
 
 /** Lowercase, trim, strip scheme, userinfo, www., path, query and fragment. */
@@ -181,8 +182,8 @@ export const normalizeUser = (raw: string | undefined): string | undefined => {
 
 /**
  * Cross-protocol provider families. Koofr (WebDAV + REST), OpenDrive (WebDAV
- * + REST), pCloud (WebDAV + OAuth), Yandex Disk (WebDAV + OAuth + Object
- * Storage), FileLu (WebDAV + REST) all expose the same physical disk through
+ * + REST), pCloud (WebDAV + OAuth), Yandex Disk (WebDAV + OAuth),
+ * FileLu (WebDAV + REST) all expose the same physical disk through
  * multiple protocols. When a profile belongs to a known family AND the
  * username is dedup-able, the key uses the `family:` prefix so all surfaces
  * collapse into one drive.
@@ -197,11 +198,9 @@ const dedupFamily = (
     if (protocol === 'opendrive') return 'opendrive';
     if (providerId === 'pcloud-webdav' || providerId === 'pcloud') return 'pcloud';
     if (protocol === 'pcloud') return 'pcloud';
-    if (
-        providerId === 'yandex-storage-webdav'
-        || providerId === 'yandex-storage'
-        || providerId === 'yandexdisk'
-    ) return 'yandex';
+    // Yandex Object Storage is not the Disk, and its user name is an access
+    // key, which only the S3 key hashes.
+    if (providerId === 'yandex-storage-webdav' || providerId === 'yandexdisk') return 'yandex';
     if (protocol === 'yandexdisk') return 'yandex';
     if (providerId === 'filelu-webdav' || providerId === 'filelu') return 'filelu';
     if (protocol === 'filelu') return 'filelu';
@@ -825,11 +824,48 @@ export const withDosyaWorkspace = (options: ServerProfile['options'], workspace:
     return { ...options, workspace_id: value || undefined, workspace: undefined, bucket: value };
 };
 
+/**
+ * The server an S3 connection of `server` opens, read by the resolver the
+ * connection uses (`s3ConnectUrl`): the endpoint option before the server
+ * field, the port only when it is not the normal one of its scheme. Undefined
+ * when the profile names no server, or one that opens nothing. Only an Amazon
+ * S3 profile means Amazon without an address. Mirrors the Rust `s3_server`.
+ */
+const s3Server = (server: ServerProfile, providerId: string | undefined): string | undefined => {
+    const url = s3ConnectUrl({ ...server, providerId });
+    if (url === null) {
+        const preset = getConnectionPreset(providerId ?? '');
+        const amazon = preset?.id === 'amazon-s3';
+        const named = (!preset || preset.generic) && !!rustTrim(server.host ?? '');
+        return amazon || named ? 's3.amazonaws.com' : undefined;
+    }
+    try {
+        return normalizeHost(new URL(url).host) || undefined;
+    } catch {
+        return undefined;
+    }
+};
+
+/**
+ * The preset a Custom S3 profile (or one with no preset id) belongs to by the
+ * server it opens (`s3Server`): one access key on one service is one account,
+ * whichever form saved the profile. Undefined for a host outside the shared
+ * table, for a preset that is itself keyed by its host, and without an access
+ * key, when nothing says that two profiles are one account. Mirrors the Rust
+ * `s3_preset_of_address`.
+ */
+const s3PresetOfAddress = (server: ServerProfile, providerId: string | undefined): string | undefined => {
+    if (!rustTrim(server.username ?? '')) return undefined;
+    const preset = s3ProviderForHost((s3Server(server, providerId) ?? '').split(':')[0]);
+    return isS3Preset(preset) ? preset : undefined;
+};
+
 export const getStorageDedupKey = (server: ServerProfile): string => {
     const proto = (server.protocol || 'ftp') as ProviderType;
     // A stored alias (`fastly-object-storage`) keys like its preset, or one
     // account counts twice, once per spelling. Mirrors the Rust `dedup_key`.
-    const canonical = canonicalPresetId(server.providerId) ?? undefined;
+    const saved = canonicalPresetId(server.providerId) ?? undefined;
+    const canonical = proto === 's3' && !isS3Preset(saved) ? s3PresetOfAddress(server, saved) ?? saved : saved;
     // A generic Nextcloud profile on a hosted preset's domain is that preset's
     // drive: it keys like the preset, as in the Rust `dedup_key`, or the profile
     // saved before the preset existed and the one an rclone import names after
@@ -911,7 +947,11 @@ export const getStorageDedupKey = (server: ServerProfile): string => {
         if (isS3Preset(providerId)) {
             return `s3:${providerId}:${hash}`;
         }
-        return `s3-host:${normalizeHost(server.host)}:${hash}`;
+        // A server of no preset is the address the connection opens, its port
+        // included: two gateways on one host are two storages. Without an
+        // address nothing says that two profiles are one account.
+        const address = s3Server(server, providerId);
+        return address ? `s3-host:${address}:${hash}` : `id:${server.id}`;
     }
 
     if (proto === 'azure') {

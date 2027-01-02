@@ -2334,7 +2334,8 @@
             "dosyaDesc": "Pilvitallennustila roskakorilla, versioilla ja jakolinkeillä (5 GB ilmaiseksi, ei korttia)",
             "dosyaTooltip": "Dosyan natiivi API: yhdistä dos_-API-avaimella kohdasta Profiili > API-avaimet",
             "discoverDosyaApi": "Dosya natiivin API:n kautta API-avaimella: roskakori, versiot ja jakolinkit (5 GB ilmaiseksi, ei korttia)",
-            "sponsorProgram": "{provider} tukee AeroFTP-ohjelmistoa ohjelman {program} kautta."
+            "sponsorProgram": "{provider} tukee AeroFTP-ohjelmistoa ohjelman {program} kautta.",
+            "discoverAkamaiCloud": "Akamai Cloud Object Storage (aiemmin Linode): S3-yhteensopiva tallennustila Euroopassa, Pohjois- ja Etelä-Amerikassa ja Aasiassa (maksullinen tilaus)"
         },
         "shortcuts": {
             "title": "Pikanäppäimet",

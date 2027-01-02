@@ -2334,7 +2334,8 @@
             "dosyaDesc": "带回收站、版本和共享链接的云存储（免费 5 GB，无需银行卡）",
             "dosyaTooltip": "Dosya 原生 API：使用“个人资料 > API 密钥”中的 dos_ API 密钥连接",
             "discoverDosyaApi": "通过原生 API 使用 API 密钥访问 Dosya：回收站、版本和共享链接（免费 5 GB，无需银行卡）",
-            "sponsorProgram": "{provider} 通过 {program} 支持 AeroFTP。"
+            "sponsorProgram": "{provider} 通过 {program} 支持 AeroFTP。",
+            "discoverAkamaiCloud": "Akamai Cloud Object Storage（原 Linode）：位于欧洲、美洲和亚洲的 S3 兼容存储（付费套餐）"
         },
         "shortcuts": {
             "title": "键盘快捷键",
