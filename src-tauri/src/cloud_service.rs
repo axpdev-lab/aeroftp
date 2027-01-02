@@ -22850,6 +22850,7 @@ pub(crate) mod baseline_tests {
             for case in ["none", "found", "appeared", "confirmed"] {
                 let local = tempfile::tempdir().unwrap();
                 let config = setup_config(local.path(), Some("one"));
+                crate::cloud_config::save_cloud_config(&config).unwrap();
                 let made = Utc::now() - chrono::Duration::days(60);
                 let versions = local.path().join(".aeroversions");
                 let old = versions.join(format!("note~{}.txt", made.format("%Y%m%d-%H%M%S")));
@@ -22893,6 +22894,7 @@ pub(crate) mod baseline_tests {
                 let local = data.path().join("sync");
                 std::fs::create_dir(&local).unwrap();
                 let config = setup_config(&local, Some("one"));
+                crate::cloud_config::save_cloud_config(&config).unwrap();
                 std::fs::write(local.join("note.txt"), b"new").unwrap();
                 let made = Utc::now() - chrono::Duration::days(60);
                 let name = format!("note~{}.txt", made.format("%Y%m%d-%H%M%S"));
