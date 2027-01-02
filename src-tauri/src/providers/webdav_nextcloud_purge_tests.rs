@@ -795,13 +795,15 @@ async fn nextcloud_purge_uses_files_root_for_a_rooted_path_on_a_bare_host() {
     assert!(!live.path.contains("/Sub/"), "{}", live.path);
 }
 
-/// Legacy detection stores `server_root` as `/remote.php/webdav/`.
+/// Legacy detection stores `server_root` as `/remote.php/webdav/`, and the
+/// connect then asks the server for the user id, which no address names.
 #[tokio::test]
 async fn nextcloud_purge_uses_files_root_for_legacy_webdav() {
     let (base, hits) = serve(false, false).await;
     let mut provider = WebDavProvider::new(webdav_config(&base, Some("nextcloud"))).unwrap();
     provider.connected = true;
     provider.server_root = Some("/remote.php/webdav/".to_string());
+    provider.nextcloud_account = NextcloudAccount::Id("user".to_string());
     let purged = provider
         .delete_permanent("/remote.php/webdav/legacy/x")
         .await;
