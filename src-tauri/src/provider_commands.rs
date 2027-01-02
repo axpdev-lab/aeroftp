@@ -12982,7 +12982,7 @@ pub async fn provider_compare_directories(
     // takes the serial walk) and the names the server holds more than once; only
     // the shared walker reports the other unseen paths, since the serial walk
     // fails the whole compare on the first directory that does not list.
-    let remote_boundaries: crate::sync_core::ScanBoundaries;
+    let mut remote_boundaries: crate::sync_core::ScanBoundaries;
     let list_model = resolve_provider_list_session_model(&state.provider, 8).await;
     if list_model.is_clone_pool() {
         use crate::sync_core::scan::ScanOptions;
@@ -13199,6 +13199,7 @@ pub async fn provider_compare_directories(
     // local counterparts in the compare. Those rows then read as present on one
     // side only, and a Mirror preset planned exactly the delete the boundary
     // exists to prevent. Both sides speak plaintext by the time we get here.
+    let scanned_versions = std::mem::take(&mut remote_boundaries.saved_versions);
     let bound = normalize_then_bound_compare_rows(
         &local_path,
         &mut local_files,
@@ -13207,6 +13208,12 @@ pub async fn provider_compare_directories(
         overlay_keys.as_ref(),
         crypt_kind.as_deref(),
     )?;
+    let remote_versions = compared_remote_versions(
+        scanned_versions,
+        overlay_keys.as_ref(),
+        &remote_files,
+        &options,
+    );
     // The only refusal `for_sync` builds for this caller comes from the remote
     // `unbounded` verdict, which the check above already answered, so this one
     // cannot fire today. It stays as the guard for a future refusal source: if
@@ -13249,7 +13256,8 @@ pub async fn provider_compare_directories(
     .ok()
     .flatten();
     let report = classify_with_summary(local_files, remote_files, &options, index.as_ref())
-        .with_left_out(bound.left_out(&local_seen), &options);
+        .with_left_out(bound.left_out(&local_seen), &options)
+        .with_saved_versions([&local_seen, &remote_versions], &options);
     info!(
         "Provider compare complete: {} differences out of {} examined (index: {})",
         // A row for a folder on both sides is not a difference to the window.
@@ -20114,6 +20122,7 @@ async fn walk_compare_remote_serially(
 
             // The entry's own name is matched too: it may hold a `/`.
             if excludes.is_excluded_entry(&relative_path, &entry.name) {
+                boundaries.note_saved_versions(&excludes, &relative_path, entry.is_walkable_dir());
                 continue;
             }
 
@@ -20271,6 +20280,35 @@ fn normalize_then_bound_compare_rows(
         remote_files,
         remote_boundaries,
     ))
+}
+
+/// The folders of saved versions of the remote side, by the names the compare
+/// uses. Under an overlay that is armed but not wrapped the scan met encrypted
+/// names: one it read in the clear counts only when the overlay reads it too,
+/// and the others come out of the rows, decrypted by now.
+fn compared_remote_versions(
+    scanned: Vec<String>,
+    keys: Option<&crate::crypt_overlay_provider::OverlayKeys>,
+    remote_files: &HashMap<String, crate::sync::FileInfo>,
+    options: &crate::sync::CompareOptions,
+) -> crate::sync_core::ScanBoundaries {
+    let Some(keys) = keys else {
+        return crate::sync_core::ScanBoundaries {
+            saved_versions: scanned,
+            ..Default::default()
+        };
+    };
+    let excludes = options.excludes_or_everything();
+    let mut named = crate::sync_core::ScanBoundaries::default();
+    for folder in &scanned {
+        if let Some(plain) = keys.decode_rel_path(folder, true) {
+            named.note_saved_versions(&excludes, &plain, true);
+        }
+    }
+    for (path, row) in remote_files {
+        named.note_saved_versions(&excludes, path, row.is_dir);
+    }
+    named
 }
 
 pub(crate) fn bound_compare_rows(
@@ -21931,6 +21969,47 @@ mod tests {
             vec!["parent/y.txt"],
             "the link's subtree and the directory above it are withdrawn, and the sibling file is still compared"
         );
+    }
+
+    /// Under an overlay that is armed but not wrapped the scan meets encrypted
+    /// names, so the folders of saved versions are named from the decrypted
+    /// rows. One in the clear counts only when the overlay leaves folder names
+    /// in the clear; otherwise it is no part of the compared tree.
+    #[test]
+    fn saved_versions_behind_an_overlay_are_named_by_their_plain_path() {
+        let options = crate::sync::CompareOptions {
+            exclude_patterns: Vec::new(),
+            ..Default::default()
+        };
+        let scanned = || vec![".aeroversions".to_string()];
+        let none = HashMap::new();
+        let plain = compared_remote_versions(scanned(), None, &none, &options);
+        assert_eq!(plain.saved_versions, [".aeroversions"]);
+
+        for (encrypted_folders, expected) in
+            [(true, "cloud/.aeroversions"), (false, ".aeroversions")]
+        {
+            let keys = rclone_keys_in_mode(
+                crate::rclone_crypt::FilenameEncryption::Standard,
+                encrypted_folders,
+            );
+            let wire = |name: &str| {
+                crate::rclone_crypt::encrypt_name(&keys.name_key, &keys.name_tweak, name)
+                    .expect("encrypt the segment")
+            };
+            let folder = format!("{}/{}", wire("cloud"), wire(".aeroversions"));
+            let overlay = crate::crypt_overlay_provider::OverlayKeys::Rclone(keys.clone());
+            let rows = if encrypted_folders {
+                normalize_remote_files_for_compare(
+                    &overlay,
+                    HashMap::from([(folder.clone(), compare_row(&folder, true))]),
+                )
+            } else {
+                HashMap::new()
+            };
+            let named = compared_remote_versions(scanned(), Some(&overlay), &rows, &options);
+            assert_eq!(named.saved_versions, [expected], "{encrypted_folders}");
+        }
     }
 
     /// With `directory_name_encryption` off, rclone leaves directory names in
@@ -33754,6 +33833,101 @@ mod walk_scope_tests {
             (1, 0, 4)
         );
         assert!(!sized.partial);
+    }
+
+    /// Every way the window scans a provider names the folders of saved
+    /// versions it leaves out: one listing at a time, several at once, and the
+    /// flat listing of a bucket. The scan is complete, and a folder the user
+    /// excluded is not named.
+    #[tokio::test]
+    async fn every_provider_scan_names_the_saved_versions_it_leaves_out() {
+        use crate::sync_core::scan::tests::WalkTreeProvider;
+        let tree = |pool| {
+            let file = |name: &str, path: &str| RemoteEntry::file(name.into(), path.into(), 4);
+            let folder = |name: &str, path: &str| RemoteEntry::directory(name.into(), path.into());
+            WalkTreeProvider::new(
+                HashMap::from([
+                    (
+                        "/root".into(),
+                        vec![
+                            file("a.txt", "/root/a.txt"),
+                            folder(".aeroversions", "/root/.aeroversions"),
+                            folder("cloud", "/root/cloud"),
+                        ],
+                    ),
+                    (
+                        "/root/.aeroversions".into(),
+                        vec![file("old.txt", "/root/.aeroversions/old.txt")],
+                    ),
+                    (
+                        "/root/cloud".into(),
+                        vec![folder(".aeroversions", "/root/cloud/.aeroversions")],
+                    ),
+                    (
+                        "/root/cloud/.aeroversions".into(),
+                        vec![file("old.txt", "/root/cloud/.aeroversions/old.txt")],
+                    ),
+                ]),
+                pool,
+            )
+        };
+        for (excluded, expected) in [
+            (vec![], vec![".aeroversions", "cloud/.aeroversions"]),
+            (vec!["cloud".to_string()], vec![".aeroversions"]),
+            (vec![".aeroversions".to_string()], vec![]),
+        ] {
+            let serial: Mutex<Option<Box<dyn StorageProvider>>> =
+                Mutex::new(Some(Box::new(tree(false))));
+            let (rows, mut seen) = walk_compare_remote_serially(
+                &serial,
+                "/root",
+                &excluded,
+                usize::MAX,
+                &AtomicBool::new(false),
+                &|| true,
+                &mut |_, _, _| {},
+            )
+            .await
+            .unwrap();
+            assert!(rows.contains_key("a.txt"));
+            assert!(rows.keys().all(|path| !path.contains(".aeroversions")));
+            seen.saved_versions.sort();
+            assert_eq!(seen.saved_versions, expected, "serial {excluded:?}");
+
+            let (bucket, server) = crate::used_scan::tests::s3_fast_path(
+                "<ListBucketResult><Contents><Key>a.txt</Key><Size>4</Size></Contents><Contents><Key>.aeroversions/old.txt</Key><Size>4</Size></Contents><Contents><Key>cloud/.aeroversions/old.txt</Key><Size>4</Size></Contents></ListBucketResult>",
+            )
+            .await;
+            for (case, root, provider) in [
+                (
+                    "pool",
+                    "/root",
+                    Box::new(tree(true)) as Box<dyn StorageProvider>,
+                ),
+                ("flat listing", "/", bucket),
+            ] {
+                let holder = Arc::new(Mutex::new(Some(provider)));
+                let model = resolve_provider_list_session_model(&holder, 2).await;
+                let options = crate::sync_core::scan::ScanOptions {
+                    exclude_patterns: excluded.clone(),
+                    ..Default::default()
+                };
+                let mut inventory =
+                    crate::sync_core::scan::scan_remote_inventory_with_provider_lock_checked(
+                        holder, root, &options, &model, None, None,
+                    )
+                    .await;
+                assert!(inventory.completeness.is_complete(), "{case} {excluded:?}");
+                let files: Vec<_> = inventory.files.iter().map(|row| &row.rel_path).collect();
+                assert_eq!(files, ["a.txt"], "{case} {excluded:?}");
+                inventory.boundaries.saved_versions.sort();
+                assert_eq!(
+                    inventory.boundaries.saved_versions, expected,
+                    "{case} {excluded:?}"
+                );
+            }
+            server.abort();
+        }
     }
 
     #[tokio::test]

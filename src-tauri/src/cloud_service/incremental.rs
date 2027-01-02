@@ -1488,6 +1488,7 @@ impl CloudService {
                     local_path: key.clone(),
                     remote_path: remote.clone(),
                     is_dir: false,
+                    saved_versions: false,
                 });
             }
         }

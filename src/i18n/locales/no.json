@@ -2652,7 +2652,8 @@
             "intervalHoursMany": "{count} timer",
             "resumeNeedsCompare": "Denne avbrutte synkroniseringen kan ikke gjenopptas trygt. Utfør en ny sammenligning før synkronisering.",
             "planStaleAfterBatch": "En annen filoperasjon ble fullført etter at denne planen ble beregnet. Utfør en ny sammenligning før synkronisering.",
-            "leftOut": "Ikke synkronisert, latt være uendret på begge sider: {count}. Hvert element er en symbolsk lenke, en sti som ikke kunne leses, eller et navn som finnes mer enn én gang på serveren."
+            "leftOut": "Ikke synkronisert, latt være uendret på begge sider: {count}. Hvert element er en symbolsk lenke, en sti som ikke kunne leses, eller et navn som finnes mer enn én gang på serveren.",
+            "savedVersions": "Versjoner lagret av AeroCloud synkroniseres ikke. Utelatte mapper: {count}. Hvis du vil ta vare på dem i en sikkerhetskopi, må du kopiere dem manuelt."
         },
         "ui": {
             "syncing": "Synkroniserer...",

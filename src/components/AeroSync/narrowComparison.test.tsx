@@ -189,6 +189,23 @@ describe('narrowComparison', () => {
         expect(state!.context.compareResult!.entries).toHaveLength(scanned.entries.length);
     });
 
+    it('asks about the saved versions as what they are, and stops naming the ones now excluded', async () => {
+        state = context();
+        const scanned = { ...result, leftOut: ['album/link'], savedVersions: ['.aeroversions', 'cloud/.aeroversions'] };
+        state.context = { ...state.context, compareResult: scanned };
+        await render(React.createElement(Harness));
+        leftOut([...scanned.entries.map(() => false), false, false, true]);
+        await React.act(async () => actions.narrowComparison(['cloud'], backup));
+        const asked = mocks.invoke.mock.calls.find(([cmd]) => cmd === 'compare_paths_left_out')![1] as { paths: unknown[] };
+        expect(asked.paths.slice(scanned.entries.length)).toEqual([
+            { local_path: 'album/link', remote_path: 'album/link', is_dir: false },
+            { local_path: '.aeroversions', remote_path: '.aeroversions', is_dir: true, saved_versions: true },
+            { local_path: 'cloud/.aeroversions', remote_path: 'cloud/.aeroversions', is_dir: true, saved_versions: true },
+        ]);
+        expect(state!.context.compareResult!.savedVersions).toEqual(['.aeroversions']);
+        expect(state!.context.compareResult!.leftOut).toEqual(['album/link']);
+    });
+
     it('lets a scan started meanwhile win', async () => {
         state = context();
         await render(React.createElement(Harness));

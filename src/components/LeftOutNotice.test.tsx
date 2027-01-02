@@ -5,14 +5,17 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
-import { LeftOutNotice } from './LeftOutNotice';
+import { LeftOutNotice, SavedVersionsNotice } from './LeftOutNotice';
 import { CloudReviewNotice } from './CloudReviewNotice';
 import { CompareTabContent } from './AeroSync/CompareTabContent';
 import { RemoteSyncResultDialog } from './AeroSync/RemoteSyncResultDialog';
 import { adaptFileComparisons } from '../utils/recursiveCompare';
 import type { SyncRunReport } from '../utils/remoteSyncRunner';
 
+const written = vi.hoisted((): string[] => []);
 vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn() }));
+vi.mock('../utils/pickPath', () => ({ pickSave: async () => '/report.json' }));
+vi.mock('@tauri-apps/plugin-fs', () => ({ writeTextFile: async (_path: string, text: string) => { written.push(text); } }));
 vi.mock('../i18n', () => ({
     useTranslation: () => (key: string, args?: Record<string, unknown>) => (args ? `${key} ${Object.values(args).join(' ')}` : key),
 }));
@@ -54,11 +57,11 @@ describe('what a sync left out', () => {
         expect(renderToStaticMarkup(<LeftOutNotice />)).toBe('');
     });
 
-    const compared = (leftOut?: string[]) => {
+    const compared = (leftOut?: string[], savedVersions?: string[]) => {
         const summary = {
             examined_count: 4, identical_count: 4, examined_bytes: 40, identical_bytes: 40,
         };
-        const result = adaptFileComparisons([], true, summary, null, leftOut);
+        const result = adaptFileComparisons([], true, summary, null, leftOut, savedVersions);
         return { result, shown: text(renderToStaticMarkup(<CompareTabContent
             result={result} leftLabel="l" rightLabel="r" canMirrorLeftToRight canMirrorRightToLeft
             onApplyMirrorLeftToRight={vi.fn()} onApplyMirrorRightToLeft={vi.fn()}
@@ -91,6 +94,51 @@ describe('what a sync left out', () => {
         expect(partial).not.toContain('bg-emerald-50');
         expect(partial).not.toContain('syncPanel.reportSuccess');
         expect(partial).toContain('syncPanel.leftOut 1');
+    });
+
+    // The comparison is complete without them: equal sides stay equal, and the
+    // text is information, in no amber box.
+    it('names the folders of saved versions and still calls the two sides equal', () => {
+        expect(compared().result.savedVersions).toBeUndefined();
+        expect(compared([], []).result).not.toHaveProperty('savedVersions');
+        const { result, shown } = compared(undefined, ['cloud/.aeroversions']);
+        expect(result.savedVersions).toEqual(['cloud/.aeroversions']);
+        expect(result.leftOut).toBeUndefined();
+        expect(shown).toContain('syncPanel.savedVersions 1');
+        expect(shown).toContain('cloud/.aeroversions');
+        expect(shown).toContain('0%');
+        expect(shown).not.toContain('syncPanel.leftOut');
+        expect(renderToStaticMarkup(<SavedVersionsNotice paths={['.aeroversions']} />)).not.toContain('amber');
+        expect(renderToStaticMarkup(<SavedVersionsNotice paths={[]} />)).toBe('');
+        expect(renderToStaticMarkup(<SavedVersionsNotice />)).toBe('');
+    });
+
+    it('leaves the green check on a run that did not copy the saved versions, and puts them in the exported report', async () => {
+        const dialog = (props: { leftOut?: string[]; savedVersions?: string[] }) =>
+            <RemoteSyncResultDialog report={report} {...props} onClose={vi.fn()} />;
+        const html = renderToStaticMarkup(dialog({ savedVersions: ['.aeroversions'] }));
+        expect(html).toContain('bg-emerald-50');
+        expect(html).toContain('syncPanel.reportSuccess');
+        expect(html).toContain('syncPanel.savedVersions 1');
+        expect(html).not.toContain('syncPanel.leftOut');
+
+        (globalThis as Record<string, unknown>).IS_REACT_ACT_ENVIRONMENT = true;
+        const exported = async (props: { leftOut?: string[]; savedVersions?: string[] }) => {
+            written.length = 0;
+            const host = document.createElement('div');
+            const root = createRoot(host);
+            await act(async () => root.render(dialog(props)));
+            const button = Array.from(host.querySelectorAll('button')).find(b => b.textContent === 'syncPanel.exportJSON')!;
+            await act(async () => button.click());
+            await act(async () => root.unmount());
+            expect(written).toHaveLength(1);
+            return JSON.parse(written[0]) as Record<string, unknown>;
+        };
+        expect(await exported({ savedVersions: ['.aeroversions'] })).toMatchObject({ uploaded: 1, savedVersions: ['.aeroversions'] });
+        const plain = await exported({});
+        expect(plain).not.toHaveProperty('savedVersions');
+        expect(plain).not.toHaveProperty('leftOut');
+        expect(await exported({ leftOut: ['a'] })).toMatchObject({ leftOut: ['a'] });
     });
 
     it('is named once by the AeroCloud notice, apart from the files to review', () => {

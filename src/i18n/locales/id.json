@@ -2652,7 +2652,8 @@
             "intervalHoursMany": "{count} jam",
             "resumeNeedsCompare": "Sinkronisasi yang terputus ini tidak dapat dilanjutkan dengan aman. Lakukan perbandingan baru sebelum menyinkronkan.",
             "planStaleAfterBatch": "Operasi file lain selesai setelah rencana ini dihitung. Lakukan perbandingan baru sebelum menyinkronkan.",
-            "leftOut": "Tidak disinkronkan, dibiarkan apa adanya di kedua sisi: {count}. Masing-masing adalah tautan simbolik, jalur yang tidak dapat dibaca, atau nama yang ada lebih dari satu kali di server."
+            "leftOut": "Tidak disinkronkan, dibiarkan apa adanya di kedua sisi: {count}. Masing-masing adalah tautan simbolik, jalur yang tidak dapat dibaca, atau nama yang ada lebih dari satu kali di server.",
+            "savedVersions": "Versi yang disimpan oleh AeroCloud tidak disinkronkan. Folder yang dilewati: {count}. Untuk menyimpannya dalam cadangan, salin folder tersebut secara manual."
         },
         "ui": {
             "syncing": "Menyinkronkan...",

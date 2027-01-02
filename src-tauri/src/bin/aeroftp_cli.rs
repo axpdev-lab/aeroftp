@@ -61997,6 +61997,7 @@ async fn cmd_sync_local_to_local(
         }
     }
 
+    stats.saved_versions_skipped.sort();
     let elapsed = start.elapsed();
     if matches!(format, OutputFormat::Json) {
         #[derive(Serialize)]
@@ -121705,21 +121706,19 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                 ..test_cli()
             };
 
-            let mut stats =
-                tokio::runtime::Runtime::new()
-                    .unwrap()
-                    .block_on(cmd_sync_local_to_local(
-                        &local,
-                        destination.path().to_str().unwrap(),
-                        dry_run,
-                        &exclude,
-                        true,
-                        &cli,
-                        OutputFormat::Json,
-                        Arc::new(AtomicBool::new(false)),
-                    ));
+            let stats = tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(cmd_sync_local_to_local(
+                    &local,
+                    destination.path().to_str().unwrap(),
+                    dry_run,
+                    &exclude,
+                    true,
+                    &cli,
+                    OutputFormat::Json,
+                    Arc::new(AtomicBool::new(false)),
+                ));
 
-            stats.saved_versions_skipped.sort();
             assert_eq!(stats.saved_versions_skipped, expected, "{exclude:?}");
             assert_eq!((stats.exit_code, stats.uploaded), (0, 1), "{exclude:?}");
             assert_eq!(destination.path().join("ordinary.txt").exists(), !dry_run);

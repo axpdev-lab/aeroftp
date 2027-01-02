@@ -2652,7 +2652,8 @@
             "intervalHoursMany": "{count} h",
             "resumeNeedsCompare": "Ova prekinuta sinkronizacija ne može se sigurno nastaviti. Prije sinkronizacije ponovno usporedite.",
             "planStaleAfterBatch": "Druga operacija s datotekama završila je nakon izračuna ovog plana. Prije sinkronizacije ponovno usporedite.",
-            "leftOut": "Nije sinkronizirano, ostavljeno nepromijenjeno na obje strane: {count}. Svaka je stavka simbolička poveznica, putanja koju nije bilo moguće pročitati ili naziv koji na poslužitelju postoji više puta."
+            "leftOut": "Nije sinkronizirano, ostavljeno nepromijenjeno na obje strane: {count}. Svaka je stavka simbolička poveznica, putanja koju nije bilo moguće pročitati ili naziv koji na poslužitelju postoji više puta.",
+            "savedVersions": "Verzije koje sprema AeroCloud ne sinkroniziraju se. Izostavljene mape: {count}. Da biste ih zadržali u sigurnosnoj kopiji, kopirajte ih ručno."
         },
         "ui": {
             "syncing": "Sinkronizacija...",

@@ -59,6 +59,7 @@ export function useAeroSyncContextActions(
         const result = context?.compareResult;
         if (!result) return;
         const named = result.leftOut ?? [];
+        const versions = result.savedVersions ?? [];
         const request = ++narrowRequest.current;
         const sequence = compareSequence.current;
         const current = () => request === narrowRequest.current && sequence === compareSequence.current;
@@ -72,14 +73,24 @@ export function useAeroSyncContextActions(
                         remote_path: entry.rightRelativePath ?? path,
                         is_dir: !!(entry.leftIsDir || entry.rightIsDir),
                     };
-                }).concat(named.map(path => ({ local_path: path, remote_path: path, is_dir: false }))),
+                }).concat(
+                    named.map(path => ({ local_path: path, remote_path: path, is_dir: false })),
+                    // The built-in rule leaves these out in any case: asked as
+                    // what they are, the answer is about the settings alone.
+                    versions.map(path => ({ local_path: path, remote_path: path, is_dir: true, saved_versions: true })),
+                ),
             });
             if (!current()) return;
             const leftOut = named.filter((_, index) => !hidden[result.entries.length + index]);
+            const savedVersions = versions.filter((_, index) => !hidden[result.entries.length + named.length + index]);
             const narrowed = withoutEntries(result, hidden.slice(0, result.entries.length));
             setState(previous => previous?.context.compareResult === result
                 ? { ...previous, context: { ...previous.context,
-                    compareResult: named.length > 0 ? { ...narrowed, leftOut } : narrowed,
+                    compareResult: {
+                        ...narrowed,
+                        ...(named.length > 0 ? { leftOut } : {}),
+                        ...(versions.length > 0 ? { savedVersions } : {}),
+                    },
                     compareExcludes: userExcludes,
                     compareBackupDir: backupDir,
                     compareNarrowed: true,

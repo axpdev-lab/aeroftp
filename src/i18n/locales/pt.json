@@ -2652,7 +2652,8 @@
             "intervalHoursMany": "{count} horas",
             "resumeNeedsCompare": "Esta sincronização interrompida não pode ser retomada em segurança. Faça uma nova comparação antes de sincronizar.",
             "planStaleAfterBatch": "Outra operação de ficheiros terminou depois de este plano ser calculado. Faça uma nova comparação antes de sincronizar.",
-            "leftOut": "Não sincronizados, deixados como estão nos dois lados: {count}. Cada item é um link simbólico, um caminho que não foi possível ler ou um nome que existe mais de uma vez no servidor."
+            "leftOut": "Não sincronizados, deixados como estão nos dois lados: {count}. Cada item é um link simbólico, um caminho que não foi possível ler ou um nome que existe mais de uma vez no servidor.",
+            "savedVersions": "As versões salvas pelo AeroCloud não são sincronizadas. Pastas deixadas de fora: {count}. Para mantê-las em um backup, copie-as manualmente."
         },
         "ui": {
             "syncing": "Sincronizando...",

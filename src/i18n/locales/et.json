@@ -2652,7 +2652,8 @@
             "intervalHoursMany": "{count} tundi",
             "resumeNeedsCompare": "Seda katkestatud sünkroonimist ei saa turvaliselt jätkata. Enne sünkroonimist võrdle uuesti.",
             "planStaleAfterBatch": "Pärast selle plaani arvutamist lõppes mõni muu failitoiming. Enne sünkroonimist võrdle uuesti.",
-            "leftOut": "Sünkroonimata, mõlemal poolel muutmata jäetud: {count}. Iga kirje on sümbolviit, tee, mida ei õnnestunud lugeda, või nimi, mis esineb serveris rohkem kui üks kord."
+            "leftOut": "Sünkroonimata, mõlemal poolel muutmata jäetud: {count}. Iga kirje on sümbolviit, tee, mida ei õnnestunud lugeda, või nimi, mis esineb serveris rohkem kui üks kord.",
+            "savedVersions": "AeroCloudi salvestatud versioone ei sünkroonita. Välja jäetud kaustad: {count}. Nende säilitamiseks varukoopias kopeerige need käsitsi."
         },
         "ui": {
             "syncing": "Sünkroniseerimine...",

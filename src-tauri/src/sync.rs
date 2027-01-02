@@ -156,6 +156,11 @@ pub struct CompareReport {
     /// called identical, whatever the rows say.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub left_out: Vec<String>,
+    /// Folders of saved versions (`.aeroversions`) on either side, left out by
+    /// rule and not by these options. Not part of [`Self::left_out`]: the
+    /// compare is complete without them, so the pair can still be identical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub saved_versions: Vec<String>,
     /// Non-blocked identical local file entries captured before identical file
     /// rows are omitted from `differences`. Only populated when
     /// `CompareOptions::collect_identical_files` is true so non-badge callers
@@ -191,6 +196,24 @@ impl CompareReport {
             .collect();
         self.left_out.sort();
         self.left_out.dedup();
+        self
+    }
+
+    /// Name the folders of saved versions the scans of the two sides met,
+    /// except the ones these options leave out anyway: the user asked for those.
+    /// Both sides are named, because a compare does not know which one a run
+    /// will read from.
+    pub fn with_saved_versions(
+        mut self,
+        sides: [&crate::sync_core::ScanBoundaries; 2],
+        options: &CompareOptions,
+    ) -> Self {
+        let excludes = options.excludes_or_everything();
+        let backup_dir = options.parsed_backup_dir().ok().flatten();
+        self.saved_versions = crate::sync_core::saved_versions_left_out(sides.map(Some), None);
+        self.saved_versions.retain(|folder| {
+            !CompareOptions::settings_leave_out_versions(&excludes, backup_dir.as_ref(), folder)
+        });
         self
     }
 }
@@ -356,6 +379,10 @@ pub struct ComparedPath {
     pub local_path: String,
     pub remote_path: String,
     pub is_dir: bool,
+    /// A folder of saved versions. No compare reads one, so the answer for it
+    /// is whether these options leave it out, the built-in rule apart.
+    #[serde(default)]
+    pub saved_versions: bool,
 }
 
 impl CompareOptions {
@@ -408,6 +435,17 @@ impl CompareOptions {
         })
     }
 
+    /// Whether the exclude list or the backup folder covers a folder of saved
+    /// versions, which the built-in rule leaves out in any case.
+    fn settings_leave_out_versions(
+        excludes: &crate::sync_exclude::ExcludeMatcher,
+        backup_dir: Option<&crate::sync_backup::BackupDir>,
+        folder: &str,
+    ) -> bool {
+        excludes.saved_versions_folder(folder, true).is_none()
+            || backup_dir.is_some_and(|dir| crate::sync_backup::is_backup_path(folder, dir))
+    }
+
     /// For each path of a finished compare, whether these options would have
     /// left it out, so a compare can be narrowed by the rule that built it. An
     /// invalid pattern or backup folder is an error, never a narrower answer.
@@ -420,6 +458,13 @@ impl CompareOptions {
         Ok(paths
             .iter()
             .map(|p| {
+                if p.saved_versions {
+                    return Self::settings_leave_out_versions(
+                        &excludes,
+                        backup_dir.as_ref(),
+                        &p.local_path,
+                    );
+                }
                 options.leaves_out(
                     &excludes,
                     backup_dir.as_ref(),
@@ -7105,6 +7150,7 @@ pub fn classify_with_summary(
         modify_window: options.modify_window,
         mirrored,
         left_out: Vec::new(),
+        saved_versions: Vec::new(),
         identical_local_files,
     }
 }
@@ -8395,6 +8441,10 @@ pub struct SyncJournal {
     /// run has no comparison, and names it in its result all the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left_out: Option<Vec<String>>,
+    /// The folders of saved versions the comparison named
+    /// ([`CompareReport::saved_versions`]), for the same result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved_versions: Option<Vec<String>>,
     /// Sync direction
     pub direction: CompareDirection,
     /// Retry policy used
@@ -8434,6 +8484,7 @@ impl SyncJournal {
             remote_dirs: None,
             local_dirs: None,
             left_out: None,
+            saved_versions: None,
             direction,
             retry_policy,
             verify_policy,
@@ -11247,6 +11298,7 @@ mod narrow_tests {
             local_path: path.into(),
             remote_path: path.into(),
             is_dir,
+            saved_versions: false,
         }
     }
 
@@ -11325,6 +11377,57 @@ mod narrow_tests {
             .is_none());
     }
 
+    /// No compare reads the saved versions, so a path in them is always left
+    /// out; asked about the folder itself, the answer is the user's own list
+    /// and backup folder, which then keep it from being named.
+    #[test]
+    fn saved_versions_are_named_unless_the_settings_leave_them_out() {
+        let versions = |path: &str| ComparedPath {
+            saved_versions: true,
+            ..row(path, true)
+        };
+        let folders = [
+            ".aeroversions",
+            "cloud/.aeroversions",
+            "backup/.aeroversions",
+        ];
+        let asked = folders.map(versions);
+        for (excluded, backup_dir, hidden) in [
+            (None, None, [false, false, false]),
+            (None, Some("backup"), [false, false, true]),
+            (Some("cloud"), None, [false, true, false]),
+            (Some(".aeroversions"), None, [true, true, true]),
+        ] {
+            let options = CompareOptions {
+                exclude_patterns: excluded.map(String::from).into_iter().collect(),
+                backup_dir: backup_dir.map(String::from),
+                ..CompareOptions::default()
+            };
+            let case = format!("{excluded:?} {backup_dir:?}");
+            assert_eq!(options.paths_left_out(&asked).unwrap(), hidden, "{case}");
+            let side = crate::sync_core::ScanBoundaries {
+                saved_versions: folders.map(String::from).to_vec(),
+                ..Default::default()
+            };
+            let report = classify_with_summary(HashMap::new(), HashMap::new(), &options, None)
+                .with_saved_versions([&side, &side], &options);
+            let mut named: Vec<&str> = folders
+                .into_iter()
+                .zip(hidden)
+                .filter_map(|(folder, hidden)| (!hidden).then_some(folder))
+                .collect();
+            named.sort();
+            assert_eq!(report.saved_versions, named, "{case}");
+        }
+        let plain = CompareOptions::default();
+        let rows = folders.map(|path| row(path, true));
+        assert_eq!(plain.paths_left_out(&rows).unwrap(), [true; 3]);
+        // The window sends the flag for these folders only.
+        let sent: ComparedPath =
+            serde_json::from_str(r#"{"local_path":"a","remote_path":"a","is_dir":false}"#).unwrap();
+        assert!(!sent.saved_versions);
+    }
+
     #[test]
     fn narrowing_reads_both_spellings_and_refuses_a_bad_pattern() {
         let options = CompareOptions {
@@ -11335,6 +11438,7 @@ mod narrow_tests {
             local_path: "open".into(),
             remote_path: "secret".into(),
             is_dir: false,
+            saved_versions: false,
         }];
         assert_eq!(options.paths_left_out(&rows).unwrap(), vec![true]);
         let bad = CompareOptions {
@@ -14368,10 +14472,12 @@ mod tests {
         ))
         .unwrap();
         assert!(older.as_object_mut().unwrap().remove("left_out").is_none());
+        assert!(older.get("saved_versions").is_none());
         save_sync_journal_in(dir.path(), &serde_json::from_value(older).unwrap()).unwrap();
         for written in ["once", "again"] {
             let text = std::fs::read_to_string(&path).unwrap();
             assert!(!text.contains("left_out"), "{written}: {text}");
+            assert!(!text.contains("saved_versions"), "{written}: {text}");
             assert_eq!(serde_json::to_string(&load()).unwrap(), text, "{written}");
             assert!(holds(), "{written}");
             assert_eq!(load().left_out, None, "{written}");
@@ -14380,6 +14486,7 @@ mod tests {
 
         let mut journal = load();
         journal.left_out = Some(vec!["album/link".into(), "photos".into()]);
+        journal.saved_versions = Some(vec![".aeroversions".into()]);
         for _ in 0..2 {
             save_sync_journal_in(dir.path(), &journal).unwrap();
             assert!(holds());
@@ -14387,6 +14494,10 @@ mod tests {
             assert_eq!(
                 journal.left_out.as_deref().unwrap(),
                 ["album/link", "photos"]
+            );
+            assert_eq!(
+                journal.saved_versions.as_deref().unwrap(),
+                [".aeroversions"]
             );
         }
     }

@@ -31,7 +31,7 @@ import { writeTextFile } from '@tauri-apps/plugin-fs';
 import { useTranslation } from '../../i18n';
 import { useDraggableModal } from '../../hooks/useDraggableModal';
 import { formatSize } from '../../utils/formatters';
-import { LeftOutNotice } from '../LeftOutNotice';
+import { LeftOutNotice, SavedVersionsNotice } from '../LeftOutNotice';
 import { groupErrorsByKind, type SyncRunReport } from '../../utils/remoteSyncRunner';
 
 export interface RemoteSyncResultDialogProps {
@@ -46,6 +46,9 @@ export interface RemoteSyncResultDialogProps {
     /** What the comparison this run came from left out: the run did not touch
      *  it, so the result is not shown as a full success. */
     leftOut?: string[];
+    /** The folders of saved versions that comparison named. No sync copies
+     *  them, so the run is still a full success. */
+    savedVersions?: string[];
     onClose: () => void;
 }
 
@@ -60,6 +63,7 @@ export const RemoteSyncResultDialog: React.FC<RemoteSyncResultDialogProps> = ({
     report,
     localLocal = false,
     leftOut = [],
+    savedVersions = [],
     onClose,
 }) => {
     const t = useTranslation();
@@ -97,7 +101,11 @@ export const RemoteSyncResultDialog: React.FC<RemoteSyncResultDialogProps> = ({
                 filters: [{ name: 'JSON', extensions: ['json'] }],
             });
             if (filePath) {
-                await writeTextFile(filePath, JSON.stringify(leftOut.length > 0 ? { ...report, leftOut } : report, null, 2));
+                await writeTextFile(filePath, JSON.stringify({
+                    ...report,
+                    ...(leftOut.length > 0 ? { leftOut } : {}),
+                    ...(savedVersions.length > 0 ? { savedVersions } : {}),
+                }, null, 2));
             }
         } catch {
             /* dialog cancelled or write error */
@@ -197,6 +205,7 @@ export const RemoteSyncResultDialog: React.FC<RemoteSyncResultDialogProps> = ({
                     </div>
 
                     <LeftOutNotice paths={leftOut} />
+                    <SavedVersionsNotice paths={savedVersions} />
 
                     {visibleStats.length > 0 && (
                         <div className="grid grid-cols-2 gap-2">

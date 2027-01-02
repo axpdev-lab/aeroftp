@@ -605,14 +605,14 @@ pub async fn walk_used_bytes(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::providers::types::S3Config;
 
     /// An S3 provider connected to a fake endpoint that answers every request
     /// with `body`, so `scan_used_bytes` takes the single-shot fast path. The
     /// handle returned is the server's: abort it at the end of the test.
-    async fn s3_fast_path(
+    pub(crate) async fn s3_fast_path(
         body: &'static str,
     ) -> (Box<dyn StorageProvider>, tokio::task::JoinHandle<()>) {
         let app = axum::Router::new().fallback(axum::routing::any(

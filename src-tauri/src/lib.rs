@@ -25083,7 +25083,7 @@ async fn compare_directories(
     }
     let (local_files, local_scan, local_seen) =
         local_result.map_err(|e| format!("Failed to scan local directory: {}", e))?;
-    let (remote_files, remote_scan) = remote_result?;
+    let (remote_files, remote_scan, remote_seen) = remote_result?;
 
     // CLAUDE-AV-B3-13: the rows below feed the Compare tab, and a Mirror preset
     // turns every "remote only" row into a remote delete. If the local walk
@@ -25133,7 +25133,7 @@ async fn compare_directories(
         &local_path,
         None,
         (local_files, local_seen),
-        (remote_files, Default::default()),
+        (remote_files, remote_seen),
         &options,
         index.as_ref(),
     );
@@ -25159,7 +25159,8 @@ type WalkedSide = (HashMap<String, FileInfo>, crate::sync_core::ScanBoundaries);
 /// rows are bounded first, with the same bound the provider compare applies:
 /// a path under a local link is left out on both sides, and classifies as
 /// nothing instead of as a file that one side deleted. The report names those
-/// paths, and the links with no twin on the other side.
+/// paths, and the links with no twin on the other side. It names apart the
+/// folders of saved versions either walk met, which bound nothing.
 fn classify_walked_pair(
     left_root: &str,
     right_root: Option<&str>,
@@ -25186,7 +25187,9 @@ fn classify_walked_pair(
             .left_out(&right_seen),
         );
     }
-    classify_with_summary(left_files, right_files, options, index).with_left_out(left_out, options)
+    classify_with_summary(left_files, right_files, options, index)
+        .with_left_out(left_out, options)
+        .with_saved_versions([&left_seen, &right_seen], options)
 }
 
 /// GAP-10: recursive comparison of two local directories.
@@ -25517,7 +25520,8 @@ pub async fn get_local_files_recursive_with_progress(
 /// half-read tree was reported as a clean, complete one. CLAUDE-AV-B3-13.
 ///
 /// The third element names the links the walk did not follow: they are in no
-/// row, and a compare must say so instead of calling the pair identical.
+/// row, and a compare must say so instead of calling the pair identical. It
+/// also names the folders of saved versions, which no compare reads.
 pub async fn get_local_files_recursive_checked(
     base_path: &str,
     _current_path: &str,
@@ -25631,6 +25635,10 @@ pub async fn get_local_files_recursive_checked(
             // Skip excluded paths, and a download's private stage folder with
             // what it holds: it is not content yet.
             if excludes.is_excluded(&relative_path) {
+                // The type comes from the listing, a link not followed.
+                if let Ok(kind) = entry.file_type().await {
+                    boundaries.note_saved_versions(&excludes, &relative_path, kind.is_dir());
+                }
                 continue;
             }
 
@@ -25774,6 +25782,9 @@ pub fn local_scan_progress_payload(
 /// list makes the files under it look deleted and takes your local copies with
 /// them. This walk hits the network, where a half-listed tree is far more
 /// ordinary than a half-read local disk.
+///
+/// The third element holds only the folders of saved versions the walk left
+/// out: this walk keeps no list of the links it meets.
 async fn get_remote_files_recursive_with_progress(
     ftp_manager: &mut ftp::FtpManager,
     base_path: &str,
@@ -25784,6 +25795,7 @@ async fn get_remote_files_recursive_with_progress(
     (
         HashMap<String, FileInfo>,
         crate::sync_core::ScanCompleteness,
+        crate::sync_core::ScanBoundaries,
     ),
     String,
 > {
@@ -25797,6 +25809,7 @@ async fn get_remote_files_recursive_with_progress(
     let scanned = async {
         let mut files = HashMap::new();
         let mut completeness = crate::sync_core::ScanCompleteness::default();
+        let mut boundaries = crate::sync_core::ScanBoundaries::default();
         // (absolute_path, depth): depth limit prevents infinite loops on servers
         // that list the current directory itself as a child entry.
         let mut dirs_to_process: Vec<(String, u32)> = vec![(base_path.to_string(), 0)];
@@ -25831,7 +25844,7 @@ async fn get_remote_files_recursive_with_progress(
                     // dialog was closed or reopened; a cancel with the dialog still
                     // open kept them and classified against a half-read tree.
                     completeness.truncated = true;
-                    return Ok((files, completeness));
+                    return Ok((files, completeness, boundaries));
                 }
             }
             if let Err(e) = ftp_manager.change_dir(&current_dir).await {
@@ -25887,6 +25900,11 @@ async fn get_remote_files_recursive_with_progress(
                 };
 
                 if excludes.is_excluded(&relative_path) {
+                    boundaries.note_saved_versions(
+                        &excludes,
+                        &relative_path,
+                        entry.is_dir && !entry.is_symlink,
+                    );
                     continue;
                 }
 
@@ -25921,7 +25939,7 @@ async fn get_remote_files_recursive_with_progress(
             on_listed(files.len(), remote_dirs_found, remote_bytes_found);
         }
 
-        Ok((files, completeness))
+        Ok((files, completeness, boundaries))
     }
     .await;
     // A session that could not go back was closed: the compare fails closed
@@ -50838,6 +50856,61 @@ mod scan_completeness_gate_tests {
             .expect("walk should not hard-error")
     }
 
+    /// The folders of saved versions of both sides are named, and two equal
+    /// sides are still equal: nothing is missing from the compare. What the
+    /// user excluded is not named.
+    #[tokio::test]
+    async fn the_compare_names_saved_versions_and_equal_sides_stay_equal() {
+        let left = tempfile::tempdir().unwrap();
+        let right = tempfile::tempdir().unwrap();
+        for (root, versions) in [(&left, ".aeroversions"), (&right, "cloud/.aeroversions")] {
+            std::fs::create_dir_all(root.path().join("cloud")).unwrap();
+            std::fs::write(root.path().join("cloud/a.txt"), b"same").unwrap();
+            std::fs::create_dir(root.path().join(versions)).unwrap();
+            std::fs::write(root.path().join(versions).join("old.txt"), b"saved").unwrap();
+        }
+        let (left, right) = (
+            left.path().to_str().unwrap(),
+            right.path().to_str().unwrap(),
+        );
+        for right_root in [None, Some(right)] {
+            for (excluded, expected) in [
+                (vec![], vec![".aeroversions", "cloud/.aeroversions"]),
+                (vec!["cloud".to_string()], vec![".aeroversions"]),
+                (vec![".aeroversions".to_string()], vec![]),
+            ] {
+                let (left_files, left_scan, left_seen) = scan(left).await;
+                let (right_files, right_scan, right_seen) = scan(right).await;
+                assert!(left_scan.is_complete() && right_scan.is_complete());
+                let options = CompareOptions {
+                    exclude_patterns: excluded.clone(),
+                    ..CompareOptions::default()
+                };
+                let report = classify_walked_pair(
+                    left,
+                    right_root,
+                    (left_files, left_seen),
+                    (right_files, right_seen),
+                    &options,
+                    None,
+                );
+                let case = format!("{right_root:?} {excluded:?}");
+                assert_eq!(report.saved_versions, expected, "{case}");
+                assert!(report.left_out.is_empty(), "{case}");
+                assert_eq!(
+                    report.summary.examined_count, report.summary.identical_count,
+                    "{case}"
+                );
+                let sent = serde_json::to_value(&report).unwrap();
+                assert_eq!(
+                    sent.get("saved_versions").is_some(),
+                    !expected.is_empty(),
+                    "{case}"
+                );
+            }
+        }
+    }
+
     /// Codex L2 3536: the GUI compare scan, which plans uploads, leaves a
     /// download's private stage folder out at any depth, with no exclude,
     /// and stays complete.
@@ -52399,7 +52472,7 @@ mod legacy_ftp_walk_tests {
     async fn the_ftp_sync_scan_reads_only_what_is_under_the_folder() {
         for (case, listings, refused) in STRAY_NAMES {
             let mut session = session_on(listings).await;
-            let (rows, scan) = tokio::time::timeout(
+            let (rows, scan, _) = tokio::time::timeout(
                 LIMIT,
                 get_remote_files_recursive_with_progress(
                     &mut session,
@@ -52419,6 +52492,41 @@ mod legacy_ftp_walk_tests {
         }
     }
 
+    /// The window names the folders of saved versions an FTP server holds, and
+    /// the scan is as complete as without them. One the user excluded is not
+    /// named.
+    #[tokio::test]
+    async fn the_ftp_sync_scan_names_the_saved_versions_it_leaves_out() {
+        const HELD: Listings = &[
+            ("/", &["x/"]),
+            ("/x", &["a.txt", ".aeroversions/", "cloud/"]),
+            ("/x/.aeroversions", &["old.txt"]),
+            ("/x/cloud", &[".aeroversions/", "b.txt"]),
+            ("/x/cloud/.aeroversions", &["old.txt"]),
+        ];
+        for (excluded, expected) in [
+            (vec![], vec![".aeroversions", "cloud/.aeroversions"]),
+            (vec!["cloud".to_string()], vec![".aeroversions"]),
+            (vec![".aeroversions".to_string()], vec![]),
+        ] {
+            let mut session = session_on(HELD).await;
+            let (rows, scan, mut seen) = get_remote_files_recursive_with_progress(
+                &mut session,
+                "/x",
+                &excluded,
+                None,
+                &|_, _, _| {},
+            )
+            .await
+            .unwrap();
+            assert!(scan.is_complete(), "{excluded:?}");
+            assert!(rows.contains_key("a.txt"), "{excluded:?}");
+            assert!(rows.keys().all(|path| !path.contains(".aeroversions")));
+            seen.saved_versions.sort();
+            assert_eq!(seen.saved_versions, expected, "{excluded:?}");
+        }
+    }
+
     #[tokio::test]
     async fn an_incomplete_ftp_sync_scan_is_refused_and_restores_the_session() {
         const INCOMPLETE: Listings = &[
@@ -52435,7 +52543,7 @@ mod legacy_ftp_walk_tests {
             let mut session = session_on(listings).await;
             session.change_dir("/shown").await.unwrap();
             let warnings = crate::providers::CallWarnings::default();
-            let (rows, scan) = warnings
+            let (rows, scan, _) = warnings
                 .scope(get_remote_files_recursive_with_progress(
                     &mut session,
                     "/x",
