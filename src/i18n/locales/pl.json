@@ -378,7 +378,10 @@
             "fieldR2AccountId": "ID konta Cloudflare ma 32 znaki szesnastkowe",
             "launchFolderUnavailable": "Nie udało się otworzyć folderu linku {folder}, więc zamiast niego wyświetlany jest {shown}.",
             "tabFolderUnavailable": "Nie udało się otworzyć folderu {folder}, więc zamiast niego wyświetlany jest {shown}.",
-            "supportsServerVersion": "Obsługuje v{version}"
+            "supportsServerVersion": "Obsługuje v{version}",
+            "swiftAllowCleartextAuth": "Ten adres logowania używa nieszyfrowanego HTTP. Zaakceptuj to dla tego serwera: hasło, token dostępu i każdy plik przechodzą przez sieć bez szyfrowania.",
+            "cleartextAuthConfirm": "{host} używa nieszyfrowanego HTTP. Twoje dane logowania i każdy plik przechodziłyby przez sieć bez szyfrowania. Połączyć mimo to?",
+            "cleartextAuthAccept": "Połącz bez szyfrowania"
         },
         "connectUrl": {
             "title": "Połącz z URL",
@@ -1343,7 +1346,8 @@
             "autostartStoreDisabledByPolicy": "Uruchamianie jest blokowane przez zasady urządzenia (zasady grupy). Skontaktuj się z administratorem.",
             "fileAssociationIntegrationStore": "Typy plików są rejestrowane przez pakiet Microsoft Store; zmień ustawienia domyślne w Ustawienia > Aplikacje > Aplikacje domyślne.",
             "importFailed": "Import nie powiódł się",
-            "keystorePartitionNotRestored": "Nie udało się przywrócić bazy danych kont. Nie zastosowano listy serwerów z kopii zapasowej."
+            "keystorePartitionNotRestored": "Nie udało się przywrócić bazy danych kont. Nie zastosowano listy serwerów z kopii zapasowej.",
+            "importSecurityCleartextAuth": "Hasło wysyłane przez nieszyfrowany adres logowania"
         },
         "devtools": {
             "title": "AeroTools",

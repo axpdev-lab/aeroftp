@@ -378,7 +378,10 @@
             "fieldR2AccountId": "Cloudflare kontuaren IDak 32 karaktere hamaseitar ditu",
             "launchFolderUnavailable": "Esteka honen karpeta ({folder}) ezin izan da ireki, beraz {shown} bistaratzen da horren ordez.",
             "tabFolderUnavailable": "{folder} karpeta ezin izan da ireki, beraz {shown} bistaratzen da horren ordez.",
-            "supportsServerVersion": "v{version} onartzen du"
+            "supportsServerVersion": "v{version} onartzen du",
+            "swiftAllowCleartextAuth": "Saio-hasierako helbidea HTTP soila erabiltzen du. Onartu zerbitzari honetarako: pasahitza, sarbide-tokena eta fitxategi guztiak zifratu gabe zeharkatzen dute sarea.",
+            "cleartextAuthConfirm": "{host} helbideak HTTP soila erabiltzen du. Zure saio-hasierako datuek eta fitxategi guztiek zifratu gabe zeharkatuko lukete sarea. Hala ere konektatu?",
+            "cleartextAuthAccept": "Konektatu zifratu gabe"
         },
         "connectUrl": {
             "title": "Konektatu URL batera",
@@ -1343,7 +1346,8 @@
             "autostartStoreDisabledByPolicy": "Abiaraztea gailuaren gidalerro batek blokeatu du (talde-gidalerroa). Jarri harremanetan administratzailearekin.",
             "fileAssociationIntegrationStore": "Fitxategi motak Microsoft Store paketeak erregistratzen ditu; aldatu lehenetsiak Ezarpenak > Aplikazioak > Aplikazio lehenetsiak atalean.",
             "importFailed": "Inportazioak huts egin du",
-            "keystorePartitionNotRestored": "Ezin izan da kontuen datu-basea leheneratu. Ez da aplikatu babeskopiako zerbitzarien zerrenda."
+            "keystorePartitionNotRestored": "Ezin izan da kontuen datu-basea leheneratu. Ez da aplikatu babeskopiako zerbitzarien zerrenda.",
+            "importSecurityCleartextAuth": "Zifratu gabeko saio-hasierako helbide batean bidalitako pasahitza"
         },
         "devtools": {
             "title": "AeroTools",

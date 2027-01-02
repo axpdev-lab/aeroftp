@@ -62,6 +62,28 @@ pub struct SwiftConfig {
     /// and the user opts in on the one profile that needs it, exactly as
     /// `verify_cert` already works on this same struct.
     pub allow_cleartext_storage_endpoint: bool,
+    /// Per-profile opt-in to signing in over plain HTTP.
+    ///
+    /// Its own option and not the storage one: a profile that accepted files
+    /// and a token in clear never accepted its password in clear, and the
+    /// Blomp preset turns the storage option on by itself.
+    pub allow_cleartext_auth: bool,
+}
+
+/// The saved option that accepts a plain-HTTP sign-in. Its name in a refusal
+/// is how AeroCloud and the app recognize one.
+pub const CLEARTEXT_AUTH_OPTION: &str = "allowCleartextAuth";
+
+/// How the refusal of an unaccepted plain-HTTP sign-in begins.
+const CLEARTEXT_SIGN_IN_REFUSAL: &str = "The Swift sign-in address ";
+
+/// Whether an error text is that refusal, alone or behind wrappers. It is
+/// final: the same connect is refused until the profile accepts the address.
+/// Twin: `isCleartextSignInRefusal` in `src/utils/cleartextConsent.ts`.
+pub fn is_cleartext_sign_in_refusal(raw: &str) -> bool {
+    raw.find(CLEARTEXT_SIGN_IN_REFUSAL).is_some_and(|at| {
+        super::types::is_wrappers_only(&raw[..at]) && raw[at..].contains(CLEARTEXT_AUTH_OPTION)
+    })
 }
 
 /// Presets whose object store genuinely offers no HTTPS, verified against the
@@ -140,6 +162,11 @@ impl SwiftConfig {
                         preset_publishes_cleartext_storage(id)
                             && preset_owns_auth_host(id, &config.host)
                     }),
+            // No preset signs in over plain HTTP, so only the profile says it.
+            allow_cleartext_auth: config
+                .extra
+                .get("allow_cleartext_auth")
+                .is_some_and(|v| v == "true"),
         })
     }
 }
@@ -280,6 +307,10 @@ impl SwiftProvider {
     ///
     /// Every token-bearing request stays bound to this origin through
     /// `validate_request_target`, and authenticated redirects are refused.
+    ///
+    /// The consent to sign in over plain HTTP covers the storage too: it was
+    /// asked for the password, the token and the files. A sign-in on this
+    /// machine asked for nothing, so it covers only storage on this machine.
     fn validate_storage_endpoint(&self, candidate: &str) -> Result<String, ProviderError> {
         let auth = reqwest::Url::parse(&self.config.auth_url).map_err(|e| {
             ProviderError::AuthenticationFailed(format!("Invalid Swift auth URL: {e}"))
@@ -297,15 +328,20 @@ impl SwiftProvider {
                 "Swift storage endpoint must not contain URL credentials".into(),
             ));
         }
-        if auth.scheme() == "https" && endpoint.scheme() != "https" {
-            if !self.config.allow_cleartext_storage_endpoint {
+        let cleartext = endpoint.scheme() != "https"
+            && (auth.scheme() == "https"
+                || crate::profile_export::endpoint_needs_cleartext_consent(Some(candidate)));
+        if cleartext {
+            let accepted_at_sign_in =
+                self.config.allow_cleartext_auth && self.signs_in_over_cleartext();
+            if !self.config.allow_cleartext_storage_endpoint && !accepted_at_sign_in {
                 // The switch now has a home, so the message names it. It stays
                 // useful for the profiles that never see the form: the CLI, MCP
                 // and AeroCloud carry the same key, which is why both are named
                 // rather than only the checkbox.
                 return Err(ProviderError::AuthenticationFailed(format!(
-                    "This Swift catalog serves object storage from {} over plain HTTP, \
-                     while authentication used HTTPS. The access token and every file \
+                    "This Swift catalog serves object storage from {} over plain HTTP. \
+                     The access token and every file \
                      would cross the network unencrypted, so the connection was refused. \
                      Accept it for this deployment with the cleartext object store option \
                      in the connection form, or set allow_cleartext_storage_endpoint on \
@@ -320,6 +356,37 @@ impl SwiftProvider {
             );
         }
         Ok(candidate.trim_end_matches('/').to_string())
+    }
+
+    /// Whether signing in sends the password over plain HTTP to another machine.
+    fn signs_in_over_cleartext(&self) -> bool {
+        crate::profile_export::endpoint_needs_cleartext_consent(Some(&self.config.auth_url))
+    }
+
+    /// Refuses a sign-in that would send the password in clear, unless the
+    /// profile accepts it for its server.
+    fn check_cleartext_sign_in(&self) -> Result<(), ProviderError> {
+        if !self.signs_in_over_cleartext() {
+            return Ok(());
+        }
+        let host = crate::profile_export::endpoint_authority(&self.config.auth_url);
+        if !self.config.allow_cleartext_auth {
+            // The safe way first, then every way to accept it: the profiles
+            // that never see a form (CLI, MCP, reconnects) end here too. What
+            // is at stake comes last, as some surfaces cut a message at 200
+            // characters.
+            return Err(ProviderError::InvalidConfig(format!(
+                "{CLEARTEXT_SIGN_IN_REFUSAL}{host} uses plain HTTP. Use https://, or accept it \
+                 with `aeroftp-cli profile-accept-cleartext` or in the connection form \
+                 ({CLEARTEXT_AUTH_OPTION}). Nothing was sent: the password, the access token and \
+                 every file would cross the network unencrypted."
+            )));
+        }
+        warn!(
+            "[SWIFT] sign-in address {host} is CLEARTEXT HTTP: password, token and payload are \
+             unencrypted (accepted on this profile)"
+        );
+        Ok(())
     }
 
     /// Every token-bearing request must stay on the origin selected by the
@@ -350,6 +417,9 @@ impl SwiftProvider {
     ///   - If root JSON contains "v2.0" → Keystone v2 (POST /v2.0/tokens)
     ///   - Otherwise → TempAuth v1 (GET /auth/v1.0)
     async fn authenticate(&mut self) -> Result<(), ProviderError> {
+        // Before the version probe: nothing is sent to an address the profile
+        // did not accept. A later sign-in (an expired token) passes here too.
+        self.check_cleartext_sign_in()?;
         let base = self.config.auth_url.trim_end_matches('/').to_string();
 
         // Probe root to detect auth version.
@@ -2558,6 +2628,7 @@ mod tests {
             verify_cert: true,
             // The shipping default: the downgrade guard is armed.
             allow_cleartext_storage_endpoint: false,
+            allow_cleartext_auth: false,
         })
     }
 
@@ -2570,6 +2641,7 @@ mod tests {
             password: SecretString::from("pw".to_string()),
             verify_cert: true,
             allow_cleartext_storage_endpoint: true,
+            allow_cleartext_auth: false,
         })
     }
 
@@ -4578,8 +4650,8 @@ mod tests {
     }
 
     /// A cleartext Keystone was never an HTTPS session to begin with, so there is
-    /// no downgrade to refuse: the guard must not start rejecting plain-HTTP
-    /// deployments that were consistent all along.
+    /// no downgrade to refuse: the consent to sign in over plain HTTP covers the
+    /// token and the files too, and no second one is asked.
     #[test]
     fn a_cleartext_auth_session_is_not_a_downgrade() {
         let p = SwiftProvider::new(SwiftConfig {
@@ -4588,12 +4660,171 @@ mod tests {
             password: SecretString::from("pw".to_string()),
             verify_cert: true,
             allow_cleartext_storage_endpoint: false,
+            allow_cleartext_auth: true,
         });
         assert_eq!(
             p.validate_storage_endpoint("http://objects.internal/v1/AUTH_a")
                 .unwrap(),
             "http://objects.internal/v1/AUTH_a"
         );
+    }
+
+    /// A sign-in on this machine crosses no network, so it asks for no consent
+    /// and stands for none: a catalog that then sends the token to another
+    /// machine over plain HTTP needs the storage one.
+    #[test]
+    fn a_loopback_sign_in_does_not_cover_cleartext_storage_elsewhere() {
+        let mut p = test_provider();
+        p.config.auth_url = "http://127.0.0.1:5000".to_string();
+        let message = p
+            .validate_storage_endpoint("http://objects.example.net/v1/AUTH_a")
+            .expect_err("the token would cross the network in clear")
+            .to_string();
+        assert!(
+            message.contains("allow_cleartext_storage_endpoint"),
+            "{message}"
+        );
+        for local in [
+            "http://127.0.0.1:8080/v1/AUTH_a",
+            "http://localhost/v1/AUTH_a",
+        ] {
+            assert!(p.validate_storage_endpoint(local).is_ok(), "{local}");
+        }
+        p.config.allow_cleartext_storage_endpoint = true;
+        assert!(p
+            .validate_storage_endpoint("http://objects.example.net/v1/AUTH_a")
+            .is_ok());
+    }
+
+    /// Signs in at an `http://` address that is not on this machine: a name
+    /// the client alone resolves to a local server. Returns the outcome and
+    /// how many requests that server received.
+    async fn sign_in_over_http(consent: bool, storage: bool) -> (Result<(), ProviderError>, usize) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&hits);
+        let app = axum::Router::new().fallback(axum::routing::any(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            async {
+                axum::Json(serde_json::json!({"access": {
+                    "token": {"id": "tok"},
+                    "serviceCatalog": [{"type": "object-store", "endpoints": [
+                        {"publicURL": "http://objects.example.net/v1/AUTH_a"}
+                    ]}]
+                }}))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let mut p = SwiftProvider::new(SwiftConfig {
+            auth_url: format!("http://keystone.example.com:{}/v2.0", addr.port()),
+            username: "user".to_string(),
+            password: SecretString::from("pw".to_string()),
+            verify_cert: true,
+            allow_cleartext_storage_endpoint: storage,
+            allow_cleartext_auth: consent,
+        });
+        p.client = Client::builder()
+            .resolve("keystone.example.com", addr)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .unwrap();
+        let outcome = p.authenticate().await;
+        (outcome, hits.load(Ordering::SeqCst))
+    }
+
+    /// Requested 321: without the profile's consent nothing is sent to a
+    /// plain-HTTP sign-in address, the version probe included, and the refusal
+    /// names the host, what is at stake and both ways to accept it. Accepting
+    /// cleartext storage is not accepting a password in clear.
+    #[tokio::test]
+    async fn an_http_sign_in_without_consent_sends_nothing() {
+        for storage in [false, true] {
+            let (outcome, requests) = sign_in_over_http(false, storage).await;
+            assert_eq!(requests, 0, "storage consent: {storage}");
+            let Err(ProviderError::InvalidConfig(message)) = outcome else {
+                panic!("refused as a configuration to change: {outcome:?}");
+            };
+            for part in [
+                "keystone.example.com",
+                "password",
+                "connection form",
+                "allowCleartextAuth",
+                "https://",
+            ] {
+                assert!(message.contains(part), "{part} missing from: {message}");
+            }
+            // MCP cuts a message at 200 characters: what to do is still there.
+            let cut = crate::providers::sanitize_plain_error(
+                &ProviderError::InvalidConfig(message.clone()).to_string(),
+            );
+            let safe = cut.find("https://").expect("the safe way is named");
+            let accept = cut.find("profile-accept-cleartext`").expect("the command");
+            assert!(safe < accept, "{cut}");
+            assert!(cut.contains("connection form"), "{cut}");
+            // As AeroCloud reports it: recognized, and never tried again.
+            let reported = format!(
+                "failed to connect provider: {}",
+                ProviderError::InvalidConfig(message)
+            );
+            assert!(is_cleartext_sign_in_refusal(&reported), "{reported}");
+            assert!(!crate::sync::classify_sync_error(&reported, None).retryable);
+            assert!(!is_cleartext_sign_in_refusal(&format!(
+                "failed to read \"/{reported}\""
+            )));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_http_sign_in_connects_once_accepted() {
+        let (outcome, requests) = sign_in_over_http(true, false).await;
+        outcome.expect("the profile accepted it");
+        assert!(requests > 0);
+    }
+
+    /// Only the literal `true` is consent, and the preset gives none.
+    #[test]
+    fn only_the_profile_accepts_an_http_sign_in() {
+        let accepted = |provider_id: &str, value: Option<&str>| {
+            let mut extra = std::collections::HashMap::new();
+            extra.insert("provider_id".to_string(), provider_id.to_string());
+            if let Some(value) = value {
+                extra.insert("allow_cleartext_auth".to_string(), value.to_string());
+            }
+            SwiftConfig::from_provider_config(&super::super::ProviderConfig {
+                name: "Swift".to_string(),
+                provider_type: ProviderType::Swift,
+                host: "http://authenticate.blomp.com".to_string(),
+                port: None,
+                username: Some("user".to_string()),
+                password: Some("pw".to_string()),
+                initial_path: None,
+                extra,
+            })
+            .expect("swift config")
+            .allow_cleartext_auth
+        };
+        assert!(accepted("custom-swift", Some("true")));
+        for value in [None, Some("false"), Some("yes"), Some("")] {
+            assert!(!accepted("blomp", value), "{value:?}");
+        }
+    }
+
+    /// An HTTPS Keystone that answers the login with a redirect to plain HTTP,
+    /// on the same host or not, gets no second post there.
+    #[test]
+    fn a_redirect_from_https_to_http_is_another_origin() {
+        let from = "https://keystone.example.com/v2.0/tokens";
+        for location in [
+            "http://keystone.example.com/v2.0/tokens/",
+            "http://keystone.example.com:443/v2.0/tokens/",
+            "http://other.example.com/v2.0/tokens",
+        ] {
+            let next = SwiftProvider::keystone_redirect_target(from, location).unwrap();
+            assert!(!SwiftProvider::same_origin_url(from, &next), "{location}");
+        }
     }
 
     #[test]
@@ -4715,6 +4946,7 @@ mod tests {
             password: SecretString::from("pw".to_string()),
             verify_cert: true,
             allow_cleartext_storage_endpoint: true,
+            allow_cleartext_auth: false,
         });
         provider
             .authenticate()
@@ -4743,6 +4975,7 @@ mod tests {
             password: SecretString::from("pw".to_string()),
             verify_cert: true,
             allow_cleartext_storage_endpoint: true,
+            allow_cleartext_auth: false,
         });
         let err = off
             .authenticate()
@@ -4787,6 +5020,7 @@ mod tests {
             // Blomp's catalog publishes cleartext object storage, so the preset
             // opts in; without this the downgrade guard refuses the endpoint.
             allow_cleartext_storage_endpoint: true,
+            allow_cleartext_auth: false,
         });
         p.authenticate().await.expect("blomp auth");
         let url = p.storage_url().unwrap();

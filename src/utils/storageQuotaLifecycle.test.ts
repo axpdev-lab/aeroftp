@@ -232,7 +232,7 @@ function switchHarness(tabs: SwitchTab[], activeId: string | null, options: {
       providerRootsAtInitialPath, scanCaptureAfterReconnect, quotaTabOf, isConnectCancelledError,
       isListingCancelled: (error: unknown) => String(error).includes('LISTING_CANCELLED'),
       normalizeProviderConnectionParams: (params: unknown) => params,
-      checkSftpHostKey: hostKey,
+      acceptCleartextSignIn: async (params: unknown) => params, checkSftpHostKey: hostKey,
       backendTeardownsRef: { current: 0 }, backendReplacementSeqRef: replaced,
       remoteConnectPhaseVersionRef: phase, remoteConnectPhaseRef: { current: false },
       supersedeOlderConnects: async () => {},

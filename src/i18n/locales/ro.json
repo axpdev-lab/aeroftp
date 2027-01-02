@@ -378,7 +378,10 @@
             "fieldR2AccountId": "ID-ul contului Cloudflare are 32 de caractere hexazecimale",
             "launchFolderUnavailable": "Folderul linkului {folder} nu a putut fi deschis, așa că se afișează {shown}.",
             "tabFolderUnavailable": "Folderul {folder} nu a putut fi deschis, așa că se afișează {shown}.",
-            "supportsServerVersion": "Compatibil cu v{version}"
+            "supportsServerVersion": "Compatibil cu v{version}",
+            "swiftAllowCleartextAuth": "Această adresă de autentificare folosește HTTP necriptat. Acceptați pentru acest server: parola, tokenul de acces și fiecare fișier traversează rețeaua necriptate.",
+            "cleartextAuthConfirm": "{host} folosește HTTP necriptat. Datele dvs. de autentificare și fiecare fișier ar traversa rețeaua necriptate. Conectați oricum?",
+            "cleartextAuthAccept": "Conectare fără criptare"
         },
         "connectUrl": {
             "title": "Conectare la URL",
@@ -1343,7 +1346,8 @@
             "autostartStoreDisabledByPolicy": "Pornirea este blocată de o politică a dispozitivului (politică de grup). Contactați administratorul.",
             "fileAssociationIntegrationStore": "Tipurile de fișiere sunt înregistrate de pachetul Microsoft Store; modificați valorile implicite în Setări > Aplicații > Aplicații implicite.",
             "importFailed": "Importul a eșuat",
-            "keystorePartitionNotRestored": "Baza de date a conturilor nu a putut fi restaurată. Lista de servere din copia de rezervă nu a fost aplicată."
+            "keystorePartitionNotRestored": "Baza de date a conturilor nu a putut fi restaurată. Lista de servere din copia de rezervă nu a fost aplicată.",
+            "importSecurityCleartextAuth": "Parolă trimisă printr-o adresă de autentificare necriptată"
         },
         "devtools": {
             "title": "AeroTools",

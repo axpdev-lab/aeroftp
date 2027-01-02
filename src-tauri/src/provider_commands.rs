@@ -2552,6 +2552,9 @@ pub struct ProviderConnectionParams {
     /// an HTTPS Keystone session. Absent or false means the downgrade guard is
     /// armed, which is the default for every profile that does not ask for it.
     pub allow_cleartext_storage: Option<bool>,
+    /// Swift only: explicit consent to a non-loopback HTTP sign-in address.
+    #[serde(default)]
+    pub allow_cleartext_auth: Option<bool>,
     /// S3: explicit consent to a non-loopback HTTP endpoint.
     #[serde(default)]
     pub allow_cleartext_endpoint: Option<bool>,
@@ -3115,6 +3118,9 @@ impl ProviderConnectionParams {
                 "allow_cleartext_storage_endpoint".to_string(),
                 "true".to_string(),
             );
+        }
+        if provider_type == ProviderType::Swift && self.allow_cleartext_auth == Some(true) {
+            extra.insert("allow_cleartext_auth".to_string(), "true".to_string());
         }
 
         // GitLab: accept_invalid_certs for self-hosted instances
@@ -23140,6 +23146,15 @@ mod tests {
         let swift =
             crate::providers::swift::SwiftConfig::from_provider_config(&config).expect("swift");
         assert!(swift.allow_cleartext_storage_endpoint);
+        // Files in clear are not a password in clear.
+        assert!(!swift.allow_cleartext_auth);
+        params.allow_cleartext_auth = Some(true);
+        let config = params.to_provider_config().expect("config");
+        assert!(
+            crate::providers::swift::SwiftConfig::from_provider_config(&config)
+                .expect("swift")
+                .allow_cleartext_auth
+        );
     }
 
     #[test]
@@ -24059,6 +24074,7 @@ mod tests {
             verify_cert: None,
             trust_pasv_address: None,
             allow_cleartext_storage: None,
+            allow_cleartext_auth: None,
             allow_cleartext_endpoint: None,
             two_factor_code: None,
             totp_secret: None,

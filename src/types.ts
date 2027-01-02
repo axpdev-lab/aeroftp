@@ -581,6 +581,10 @@ export interface ProviderOptions {
    *  armed: the storage endpoint carries the bearer token, so a silent
    *  downgrade exposes the whole account. Only the Blomp preset sets it. */
   allowCleartextStorage?: boolean;
+  /** Swift only. Consent to send the password to an http:// sign-in address
+   *  that is not on this machine. It belongs to the server it was given for
+   *  (src/utils/cleartextConsent.ts). */
+  allowCleartextAuth?: boolean;
 
   // WebDAV-specific scheme override and optional base collection path.
   // "auto" (default): port 443 -> https, port 80 -> http, localhost / RFC1918

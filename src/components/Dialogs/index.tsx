@@ -104,7 +104,7 @@ interface ConfirmDialogProps {
     onConfirm: () => void;
     onCancel: () => void;
     confirmLabel?: string;
-    confirmColor?: 'red' | 'blue' | 'green';
+    confirmColor?: 'red' | 'blue' | 'green' | 'orange';
     /** Optional third choice, rendered between Cancel and the confirm button. */
     secondaryLabel?: string;
     onSecondary?: () => void;
@@ -133,6 +133,7 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
         red: 'bg-red-500 hover:bg-red-600',
         blue: 'bg-blue-500 hover:bg-blue-600',
         green: 'bg-green-500 hover:bg-green-600',
+        orange: 'bg-orange-500 hover:bg-orange-600',
     };
 
     return (

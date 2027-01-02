@@ -378,7 +378,10 @@
             "fieldR2AccountId": "Cloudflare'i konto ID on 32 kuueteistkümnendmärki",
             "launchFolderUnavailable": "Lingi kausta {folder} ei õnnestunud avada, seega kuvatakse selle asemel {shown}.",
             "tabFolderUnavailable": "Kausta {folder} ei õnnestunud avada, seega kuvatakse selle asemel {shown}.",
-            "supportsServerVersion": "Toetab v{version}"
+            "supportsServerVersion": "Toetab v{version}",
+            "swiftAllowCleartextAuth": "See sisselogimisaadress kasutab krüptimata HTTP-d. Nõustu sellega selle serveri puhul: parool, juurdepääsuluba ja iga fail liiguvad võrgus krüptimata.",
+            "cleartextAuthConfirm": "{host} kasutab krüptimata HTTP-d. Sinu sisselogimisandmed ja iga fail liiguksid võrgus krüptimata. Ühendada ikkagi?",
+            "cleartextAuthAccept": "Ühenda krüptimata"
         },
         "connectUrl": {
             "title": "Ühenda URL-iga",
@@ -1343,7 +1346,8 @@
             "autostartStoreDisabledByPolicy": "Käivitus on seadme poliitikaga (rühmapoliitikaga) blokeeritud. Võtke ühendust administraatoriga.",
             "fileAssociationIntegrationStore": "Failitüübid registreerib Microsoft Store'i pakett; muutke vaikeväärtusi: Seaded > Rakendused > Vaikerakendused.",
             "importFailed": "Import nurjus",
-            "keystorePartitionNotRestored": "Kontode andmebaasi ei saanud taastada. Varukoopias olevat serverite loendit ei rakendatud."
+            "keystorePartitionNotRestored": "Kontode andmebaasi ei saanud taastada. Varukoopias olevat serverite loendit ei rakendatud.",
+            "importSecurityCleartextAuth": "Krüptimata sisselogimisaadressi kaudu saadetud parool"
         },
         "devtools": {
             "title": "AeroTools",

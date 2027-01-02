@@ -378,7 +378,10 @@
             "fieldR2AccountId": "Cloudflare-konto-ID:t har 32 hexadecimala tecken",
             "launchFolderUnavailable": "Länkens mapp {folder} kunde inte öppnas, så {shown} visas i stället.",
             "tabFolderUnavailable": "Mappen {folder} kunde inte öppnas, så {shown} visas i stället.",
-            "supportsServerVersion": "Stöder v{version}"
+            "supportsServerVersion": "Stöder v{version}",
+            "swiftAllowCleartextAuth": "Den här inloggningsadressen använder okrypterad HTTP. Acceptera det för den här servern: lösenordet, åtkomsttoken och varje fil passerar nätverket okrypterade.",
+            "cleartextAuthConfirm": "{host} använder okrypterad HTTP. Dina inloggningsuppgifter och varje fil skulle passera nätverket okrypterade. Anslut ändå?",
+            "cleartextAuthAccept": "Anslut okrypterat"
         },
         "connectUrl": {
             "title": "Anslut till URL",
@@ -1343,7 +1346,8 @@
             "autostartStoreDisabledByPolicy": "Start blockeras av en enhetsprincip (grupprincip). Kontakta administratören.",
             "fileAssociationIntegrationStore": "Filtyper registreras av Microsoft Store-paketet; ändra standardvärden i Inställningar > Appar > Standardappar.",
             "importFailed": "Importen misslyckades",
-            "keystorePartitionNotRestored": "Kontodatabasen kunde inte återställas. Serverlistan från säkerhetskopian användes inte."
+            "keystorePartitionNotRestored": "Kontodatabasen kunde inte återställas. Serverlistan från säkerhetskopian användes inte.",
+            "importSecurityCleartextAuth": "Lösenord skickat över en okrypterad inloggningsadress"
         },
         "devtools": {
             "title": "AeroTools",

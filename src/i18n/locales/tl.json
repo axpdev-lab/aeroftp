@@ -378,7 +378,10 @@
             "fieldR2AccountId": "Ang Cloudflare account ID ay may 32 hexadecimal na character",
             "launchFolderUnavailable": "Hindi mabuksan ang folder ng link na {folder}, kaya {shown} ang ipinapakita sa halip.",
             "tabFolderUnavailable": "Hindi mabuksan ang folder na {folder}, kaya {shown} ang ipinapakita sa halip.",
-            "supportsServerVersion": "Suportado: v{version}"
+            "supportsServerVersion": "Suportado: v{version}",
+            "swiftAllowCleartextAuth": "Ang address na ito ng sign-in ay gumagamit ng plain HTTP. Tanggapin ito para sa server na ito: ang password, ang access token at bawat file ay tumatawid sa network nang hindi naka-encrypt.",
+            "cleartextAuthConfirm": "{host} ay gumagamit ng plain HTTP. Ang iyong mga detalye ng sign-in at bawat file ay tatawid sa network nang hindi naka-encrypt. Kumonekta pa rin?",
+            "cleartextAuthAccept": "Kumonekta nang hindi naka-encrypt"
         },
         "connectUrl": {
             "title": "Kumonekta sa URL",
@@ -1343,7 +1346,8 @@
             "autostartStoreDisabledByPolicy": "Naharang ang startup ng patakaran sa device (group policy). Makipag-ugnayan sa iyong administrator.",
             "fileAssociationIntegrationStore": "Ang mga uri ng file ay nirerehistro ng Microsoft Store package; baguhin ang mga default sa Mga Setting > Mga app > Mga default na app.",
             "importFailed": "Hindi na-import",
-            "keystorePartitionNotRestored": "Hindi maibalik ang database ng mga account. Hindi ginamit ang listahan ng mga server mula sa backup."
+            "keystorePartitionNotRestored": "Hindi maibalik ang database ng mga account. Hindi ginamit ang listahan ng mga server mula sa backup.",
+            "importSecurityCleartextAuth": "Password na ipinadala sa hindi naka-encrypt na address ng sign-in"
         },
         "devtools": {
             "title": "AeroTools",

@@ -529,7 +529,10 @@
             "fieldR2AccountId": "L'ID account Cloudflare ha 32 caratteri esadecimali",
             "launchFolderUnavailable": "Non è stato possibile aprire la cartella del link {folder}, quindi viene mostrata {shown}.",
             "tabFolderUnavailable": "Non è stato possibile aprire la cartella {folder}, quindi viene mostrata {shown}.",
-            "supportsServerVersion": "Supporta v{version}"
+            "supportsServerVersion": "Supporta v{version}",
+            "swiftAllowCleartextAuth": "Questo indirizzo di accesso usa HTTP in chiaro. Accettalo per questo server: la password, il token di accesso e ogni file attraversano la rete non cifrati.",
+            "cleartextAuthConfirm": "{host} usa HTTP in chiaro. I tuoi dati di accesso e ogni file attraverserebbero la rete non cifrati. Connettere comunque?",
+            "cleartextAuthAccept": "Connetti senza cifratura"
         },
         "connectUrl": {
             "title": "Connetti a URL",
@@ -1857,7 +1860,8 @@
             "autostartStoreDisabledByPolicy": "L'avvio è bloccato da un criterio del dispositivo (criteri di gruppo). Contatta l'amministratore.",
             "fileAssociationIntegrationStore": "I tipi di file sono registrati dal pacchetto Microsoft Store; modifica i predefiniti in Impostazioni > App > App predefinite.",
             "importFailed": "Importazione non riuscita",
-            "keystorePartitionNotRestored": "Non è stato possibile ripristinare il database degli account. L'elenco dei server del backup non è stato applicato."
+            "keystorePartitionNotRestored": "Non è stato possibile ripristinare il database degli account. L'elenco dei server del backup non è stato applicato.",
+            "importSecurityCleartextAuth": "Password inviata su un indirizzo di accesso non cifrato"
         },
         "appearance": {
             "patternCross": "Croce",

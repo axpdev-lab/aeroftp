@@ -5,6 +5,11 @@ import { describe, it, expect } from 'vitest';
 import { endpointNeedsCleartextConsent } from './registry';
 
 describe('cleartext endpoint consent', () => {
+    it('reads the host as a connection does, not the text that looks like one', () => {
+        expect(endpointNeedsCleartextConsent('http://evil.example#@127.0.0.1')).toBe(true);
+        expect(endpointNeedsCleartextConsent('http://evil.example?@127.0.0.1')).toBe(true);
+    });
+
     it('asks for consent on plain HTTP that reaches a network', () => {
         expect(endpointNeedsCleartextConsent('http://minio.example.com:9000')).toBe(true);
         expect(endpointNeedsCleartextConsent('http://192.168.1.10:9000')).toBe(true);

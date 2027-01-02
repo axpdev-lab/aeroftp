@@ -32,6 +32,10 @@ struct RelaxationRule {
     /// can bring the relaxed value back when the connection is built.
     safe: Value,
     loopback_exempt: bool,
+    /// The option speaks of the profile's own address alone, never of one a
+    /// Swift catalog names, so a loopback address exempts it on Swift too.
+    #[serde(default)]
+    own_address_only: bool,
 }
 
 impl RelaxationRule {
@@ -114,8 +118,7 @@ pub fn security_relaxations_of(
     let swift = protocol
         .and_then(crate::connection_manifest::connection_spec)
         .is_some_and(|spec| spec.token == "swift");
-    let on_loopback = !swift
-        && !addresses.is_empty()
+    let on_loopback = !addresses.is_empty()
         && addresses
             .iter()
             .all(|address| crate::util::endpoint_stays_on_this_machine(address));
@@ -123,7 +126,7 @@ pub fn security_relaxations_of(
     let exempt = |rule: &RelaxationRule| {
         (preset_owns_the_address
             && preset.is_some_and(|preset| preset.defaults.contains_key(&rule.key)))
-            || (rule.loopback_exempt && on_loopback)
+            || (rule.loopback_exempt && on_loopback && (!swift || rule.own_address_only))
     };
     let mut found: Vec<Relaxation> = table()
         .relaxations
@@ -507,12 +510,22 @@ pub fn make_profile_safe(profile: &mut Value, keep: &[String]) -> Vec<String> {
 
 /// The relaxations of `incoming` that `existing` does not already carry with
 /// the same value: an overwrite that keeps a setting the user already has
-/// imports nothing new (Greptile on #1506 Requested 198).
-pub fn new_relaxations(incoming: Vec<Relaxation>, existing: &Value) -> Vec<Relaxation> {
+/// imports nothing new (Greptile on #1506 Requested 198). A consent to a
+/// plain-HTTP sign-in was given for one server: for another one it is new.
+pub fn new_relaxations(
+    incoming: Vec<Relaxation>,
+    profile: &Value,
+    existing: &Value,
+) -> Vec<Relaxation> {
     let already = security_relaxations(existing);
+    let same_server = crate::cleartext_consent::same_cleartext_server(profile, existing);
     incoming
         .into_iter()
-        .filter(|relaxation| !already.contains(relaxation))
+        .filter(|relaxation| {
+            !already.contains(relaxation)
+                || (relaxation.key == crate::providers::swift::CLEARTEXT_AUTH_OPTION
+                    && !same_server)
+        })
         .collect()
 }
 
@@ -704,6 +717,15 @@ mod tests {
                 .unwrap()
                 .allow_cleartext_storage_endpoint
         );
+        let swift = safe(
+            json!({"host": "http://keystone.example.com:5000", "protocol": "swift",
+            "options": {"allowCleartextAuth": true}}),
+        );
+        assert!(
+            !SwiftConfig::from_provider_config(&effective(&swift, ProviderType::Swift))
+                .unwrap()
+                .allow_cleartext_auth
+        );
         for options in [
             json!({"webdavScheme": "http"}),
             json!({"webdavScheme": "auto"}),
@@ -750,6 +772,7 @@ mod tests {
             "verifyCert",
             "allowCleartextEndpoint",
             "allowCleartextStorage",
+            "allowCleartextAuth",
             "webdavScheme",
             "trustPasvAddress",
             "trustUnknownHosts",
@@ -854,11 +877,26 @@ mod tests {
     #[test]
     fn a_relaxation_the_profile_already_has_is_not_new() {
         let existing = json!({"host": "dav.example.com", "options": {"verifyCert": false}});
-        let incoming = security_relaxations(&json!({"host": "dav.example.com",
-            "options": {"verifyCert": false, "trustPasvAddress": true}}));
-        let fresh = new_relaxations(incoming, &existing);
+        let profile = json!({"host": "dav.example.com",
+            "options": {"verifyCert": false, "trustPasvAddress": true}});
+        let fresh = new_relaxations(security_relaxations(&profile), &profile, &existing);
         let keys: Vec<&str> = fresh.iter().map(|r| r.key.as_str()).collect();
         assert_eq!(keys, ["trustPasvAddress"]);
+    }
+
+    /// An import that moves a profile to another plain-HTTP server does not
+    /// take along the consent the user gave for the old one.
+    #[test]
+    fn a_cleartext_consent_is_new_for_another_server() {
+        let swift = |host: &str| json!({"host": host, "protocol": "swift", "options": {"allowCleartextAuth": true}});
+        let existing = swift("http://k.lan:5000/v2.0");
+        let fresh = |host: &str| {
+            let profile = swift(host);
+            new_relaxations(security_relaxations(&profile), &profile, &existing).len()
+        };
+        assert_eq!(fresh("http://k.lan:5000/v3"), 0);
+        assert_eq!(fresh("http://k.lan:5001/v2.0"), 1);
+        assert_eq!(fresh("http://other.lan:5000/v2.0"), 1);
     }
 
     #[test]

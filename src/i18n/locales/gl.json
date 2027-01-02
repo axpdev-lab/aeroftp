@@ -378,7 +378,10 @@
             "fieldR2AccountId": "O ID de conta de Cloudflare ten 32 caracteres hexadecimais",
             "launchFolderUnavailable": "Non se puido abrir o cartafol da ligazón {folder}, polo que se mostra {shown}.",
             "tabFolderUnavailable": "Non se puido abrir o cartafol {folder}, polo que se mostra {shown}.",
-            "supportsServerVersion": "Admite v{version}"
+            "supportsServerVersion": "Admite v{version}",
+            "swiftAllowCleartextAuth": "Este enderezo de inicio de sesión usa HTTP sen cifrar. Acéptao para este servidor: o contrasinal, o testemuño de acceso e todos os ficheiros atravesan a rede sen cifrar.",
+            "cleartextAuthConfirm": "{host} usa HTTP sen cifrar. Os teus datos de inicio de sesión e todos os ficheiros atravesarían a rede sen cifrar. Conectar de todos xeitos?",
+            "cleartextAuthAccept": "Conectar sen cifrar"
         },
         "connectUrl": {
             "title": "Conectar a URL",
@@ -1343,7 +1346,8 @@
             "autostartStoreDisabledByPolicy": "O inicio está bloqueado por unha política do dispositivo (política de grupo). Contacte co administrador.",
             "fileAssociationIntegrationStore": "Os tipos de ficheiro rexístranse co paquete de Microsoft Store; cambie os predeterminados en Configuración > Aplicacións > Aplicacións predeterminadas.",
             "importFailed": "Fallou a importación",
-            "keystorePartitionNotRestored": "Non se puido restaurar a base de datos de contas. Non se aplicou a lista de servidores da copia de seguranza."
+            "keystorePartitionNotRestored": "Non se puido restaurar a base de datos de contas. Non se aplicou a lista de servidores da copia de seguranza.",
+            "importSecurityCleartextAuth": "Contrasinal enviado por un enderezo de inicio de sesión sen cifrar"
         },
         "devtools": {
             "title": "AeroTools",

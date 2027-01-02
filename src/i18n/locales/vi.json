@@ -378,7 +378,10 @@
             "fieldR2AccountId": "ID tài khoản Cloudflare gồm 32 ký tự thập lục phân",
             "launchFolderUnavailable": "Không thể mở thư mục của liên kết {folder}, nên {shown} được hiển thị thay thế.",
             "tabFolderUnavailable": "Không thể mở thư mục {folder}, nên {shown} được hiển thị thay thế.",
-            "supportsServerVersion": "Hỗ trợ v{version}"
+            "supportsServerVersion": "Hỗ trợ v{version}",
+            "swiftAllowCleartextAuth": "Địa chỉ đăng nhập này sử dụng HTTP không mã hóa. Chấp nhận cho máy chủ này: mật khẩu, mã thông báo truy cập và mọi tệp đi qua mạng mà không được mã hóa.",
+            "cleartextAuthConfirm": "{host} sử dụng HTTP không mã hóa. Thông tin đăng nhập của bạn và mọi tệp sẽ đi qua mạng mà không được mã hóa. Vẫn kết nối?",
+            "cleartextAuthAccept": "Kết nối không mã hóa"
         },
         "connectUrl": {
             "title": "Kết nối tới URL",
@@ -1343,7 +1346,8 @@
             "autostartStoreDisabledByPolicy": "Khởi động bị chặn bởi chính sách thiết bị (chính sách nhóm). Hãy liên hệ quản trị viên của bạn.",
             "fileAssociationIntegrationStore": "Các loại tệp được đăng ký bởi gói Microsoft Store; thay đổi mặc định trong Cài đặt > Ứng dụng > Ứng dụng mặc định.",
             "importFailed": "Nhập không thành công",
-            "keystorePartitionNotRestored": "Không thể khôi phục cơ sở dữ liệu tài khoản. Danh sách máy chủ từ bản sao lưu chưa được áp dụng."
+            "keystorePartitionNotRestored": "Không thể khôi phục cơ sở dữ liệu tài khoản. Danh sách máy chủ từ bản sao lưu chưa được áp dụng.",
+            "importSecurityCleartextAuth": "Mật khẩu được gửi qua địa chỉ đăng nhập không mã hóa"
         },
         "devtools": {
             "title": "AeroTools",

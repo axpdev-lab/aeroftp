@@ -511,7 +511,7 @@ fn build_plan(
                 if let Some(existing) = matched {
                     let incoming = serde_json::to_value(&server).unwrap_or(Value::Null);
                     if same_target_apart_from_relaxations(existing, &incoming, written_name) {
-                        relaxations = new_relaxations(relaxations, existing);
+                        relaxations = new_relaxations(relaxations, &incoming, existing);
                     }
                 }
             }

@@ -378,7 +378,10 @@
             "fieldR2AccountId": "Cloudflare konta ID ir 32 heksadecimālas rakstzīmes",
             "launchFolderUnavailable": "Saites mapi {folder} neizdevās atvērt, tāpēc tiek rādīta {shown}.",
             "tabFolderUnavailable": "Mapi {folder} neizdevās atvērt, tāpēc tiek rādīta {shown}.",
-            "supportsServerVersion": "Atbalsta v{version}"
+            "supportsServerVersion": "Atbalsta v{version}",
+            "swiftAllowCleartextAuth": "Šī pieteikšanās adrese izmanto nešifrētu HTTP. Pieņemiet to šim serverim: parole, piekļuves marķieris un katrs fails šķērso tīklu nešifrēti.",
+            "cleartextAuthConfirm": "{host} izmanto nešifrētu HTTP. Jūsu pieteikšanās dati un katrs fails šķērsotu tīklu nešifrēti. Tomēr savienot?",
+            "cleartextAuthAccept": "Savienot nešifrēti"
         },
         "connectUrl": {
             "title": "Izveidot savienojumu ar URL",
@@ -1343,7 +1346,8 @@
             "autostartStoreDisabledByPolicy": "Palaišana ir bloķēta ar ierīces politiku (grupas politiku). Sazinieties ar administratoru.",
             "fileAssociationIntegrationStore": "Failu tipus reģistrē Microsoft Store pakotne; mainiet noklusējumus: Iestatījumi > Lietotnes > Noklusējuma lietotnes.",
             "importFailed": "Importēšana neizdevās",
-            "keystorePartitionNotRestored": "Neizdevās atjaunot kontu datubāzi. Serveru saraksts no dublējumkopijas netika lietots."
+            "keystorePartitionNotRestored": "Neizdevās atjaunot kontu datubāzi. Serveru saraksts no dublējumkopijas netika lietots.",
+            "importSecurityCleartextAuth": "Parole, kas sūtīta caur nešifrētu pieteikšanās adresi"
         },
         "devtools": {
             "title": "AeroTools",

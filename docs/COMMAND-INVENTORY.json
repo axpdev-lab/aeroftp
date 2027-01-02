@@ -162,7 +162,7 @@
   },
   "app_version": "4.3.1",
   "cli": {
-    "count": 99,
+    "count": 100,
     "subcommands": [
       {
         "about": "Show detailed server info, account, and storage quota",
@@ -397,6 +397,10 @@
         "name": "pget"
       },
       {
+        "about": "Accept that a saved profile signs in over plain HTTP",
+        "name": "profile-accept-cleartext"
+      },
+      {
         "about": "Create a new server profile in the vault",
         "name": "profile-add"
       },
@@ -564,7 +568,7 @@
   },
   "counts": {
     "agent_tools": 39,
-    "cli_subcommands": 99,
+    "cli_subcommands": 100,
     "mcp_by_namespace": {
       "aeroftp_": 39,
       "other": 1,

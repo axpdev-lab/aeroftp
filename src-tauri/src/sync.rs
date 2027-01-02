@@ -7878,6 +7878,15 @@ pub fn classify_sync_error(raw: &str, file_path: Option<&str>) -> SyncErrorInfo 
             file_path: file_path.map(|s| s.to_string()),
         };
     }
+    // The address needs the user's consent: the same connect is refused again.
+    if crate::providers::swift::is_cleartext_sign_in_refusal(raw) {
+        return SyncErrorInfo {
+            kind: SyncErrorKind::Auth,
+            message: raw.to_string(),
+            retryable: false,
+            file_path: file_path.map(|s| s.to_string()),
+        };
+    }
     let lower = classification_text(raw, file_path);
 
     // An OS error is classified by its code before any text: the text is the

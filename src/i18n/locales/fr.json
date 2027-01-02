@@ -378,7 +378,10 @@
             "fieldR2AccountId": "L'ID de compte Cloudflare fait 32 caractères hexadécimaux",
             "launchFolderUnavailable": "Le dossier du lien {folder} n'a pas pu être ouvert, {shown} est donc affiché à la place.",
             "tabFolderUnavailable": "Le dossier {folder} n'a pas pu être ouvert, {shown} est donc affiché à la place.",
-            "supportsServerVersion": "Compatible v{version}"
+            "supportsServerVersion": "Compatible v{version}",
+            "swiftAllowCleartextAuth": "Cette adresse de connexion utilise le HTTP non chiffré. Acceptez-le pour ce serveur : le mot de passe, le jeton d'accès et chaque fichier traversent le réseau sans chiffrement.",
+            "cleartextAuthConfirm": "{host} utilise le HTTP non chiffré. Vos identifiants de connexion et chaque fichier traverseraient le réseau sans chiffrement. Se connecter quand même ?",
+            "cleartextAuthAccept": "Se connecter sans chiffrement"
         },
         "connectUrl": {
             "title": "Se connecter à une URL",
@@ -1343,7 +1346,8 @@
             "autostartStoreDisabledByPolicy": "Le démarrage est bloqué par une stratégie d'appareil (stratégie de groupe). Contactez votre administrateur.",
             "fileAssociationIntegrationStore": "Les types de fichiers sont enregistrés par le package Microsoft Store ; modifiez les valeurs par défaut dans Paramètres > Applications > Applications par défaut.",
             "importFailed": "Échec de l’importation",
-            "keystorePartitionNotRestored": "Impossible de restaurer la base de données des comptes. La liste des serveurs de la sauvegarde n’a pas été appliquée."
+            "keystorePartitionNotRestored": "Impossible de restaurer la base de données des comptes. La liste des serveurs de la sauvegarde n’a pas été appliquée.",
+            "importSecurityCleartextAuth": "Mot de passe envoyé via une adresse de connexion non chiffrée"
         },
         "devtools": {
             "title": "AeroTools",

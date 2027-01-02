@@ -24,6 +24,8 @@ import { SelectiveSyncTree } from './Sync/SelectiveSyncTree';
 import { VersionBrowser } from './Sync/VersionBrowser';
 import { CloudPairsEditor } from './CloudPairsEditor';
 import type { CloudPathPair } from '../types';
+import { CleartextSignInNotice } from './CleartextSignInNotice';
+import { refusedCleartextHost } from '../utils/cleartextConsent';
 import { CloudReviewNotice, type CloudSkippedEntry } from './CloudReviewNotice';
 import { ConfirmOverlay } from './common/ConfirmOverlay';
 import { MODAL_Z } from '../utils/modalLayers';
@@ -176,7 +178,7 @@ interface SyncResult {
 /** What the cycles of a pair left open, the errors by file and kind (`cloud_open_items` in Rust). */
 type OpenItems = { conflicts: string[]; errors: Record<string, string> };
 
-type PairTarget = { profile: string; local: string; remote: string };
+type PairTarget = { profile: string; profileId?: string | null; local: string; remote: string };
 
 /**
  * The pair a `review_scope` (`completion_payload` in Rust) is about, without
@@ -753,9 +755,9 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
             if (disowned()) return;
             setHasCloudPairs(pairs ? pairs.pairs.length > 0 : null);
             if (pairs) {
-                const targets = pairs.pairs.map(pair => ({ on: pair.enabled, profile: pair.server_profile, local: pair.local_path, remote: pair.remote_path }));
+                const targets = pairs.pairs.map(pair => ({ on: pair.enabled, profile: pair.server_profile, profileId: pair.server_profile_id, local: pair.local_path, remote: pair.remote_path }));
                 setPairsOn(targets.filter(pair => pair.on));
-                const setup = { profile: cfg.server_profile, local: cfg.local_folder, remote: cfg.remote_folder };
+                const setup = { profile: cfg.server_profile, profileId: cfg.server_profile_id, local: cfg.local_folder, remote: cfg.remote_folder };
                 keepScopes(scope => isScopeOf(scope, targets.length > 0 ? targets : [setup]));
             } else setPairsOn(null);
 
@@ -1308,7 +1310,12 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
                         {lifecycleError}
                     </div>
                 )}
-                <CloudReviewNotice entries={reviewFiles} errors={cycleErrors} />
+                <CleartextSignInNotice
+                    errors={status.type === 'error' ? [...cycleErrors, status.message ?? ''] : cycleErrors}
+                    targets={hasCloudPairs && pairsOn ? pairsOn : config ? [{ profile: config.server_profile, profileId: config.server_profile_id }] : []}
+                    onAccepted={() => { void handleSyncNow(); }}
+                />
+                <CloudReviewNotice entries={reviewFiles} errors={cycleErrors.filter(error => !refusedCleartextHost(error))} />
                 <CloudDashboard
                     config={config}
                     status={shownStatus}

@@ -378,7 +378,10 @@
             "fieldR2AccountId": "Cloudflare ID на сметка има 32 хексадецимални знаци",
             "launchFolderUnavailable": "Папката на врската {folder} не можеше да се отвори, затоа се прикажува {shown}.",
             "tabFolderUnavailable": "Папката {folder} не можеше да се отвори, затоа се прикажува {shown}.",
-            "supportsServerVersion": "Поддржува v{version}"
+            "supportsServerVersion": "Поддржува v{version}",
+            "swiftAllowCleartextAuth": "Оваа адреса за најава користи обичен HTTP. Прифатете го за овој сервер: лозинката, токенот за пристап и секоја датотека минуваат низ мрежата некриптирани.",
+            "cleartextAuthConfirm": "{host} користи обичен HTTP. Вашите податоци за најава и секоја датотека би минувале низ мрежата некриптирани. Поврзете се и покрај тоа?",
+            "cleartextAuthAccept": "Поврзи се некриптирано"
         },
         "connectUrl": {
             "title": "Поврзи се со URL",
@@ -1343,7 +1346,8 @@
             "autostartStoreDisabledByPolicy": "Стартувањето е блокирано од политика на уредот (групна политика). Контактирајте го администраторот.",
             "fileAssociationIntegrationStore": "Типовите датотеки се регистрирани од пакетот на Microsoft Store; сменете ги стандардните во Поставки > Апликации > Стандардни апликации.",
             "importFailed": "Увозот не успеа",
-            "keystorePartitionNotRestored": "Базата на податоци за сметките не можеше да се врати. Списокот со сервери од резервната копија не беше применет."
+            "keystorePartitionNotRestored": "Базата на податоци за сметките не можеше да се врати. Списокот со сервери од резервната копија не беше применет.",
+            "importSecurityCleartextAuth": "Лозинка испратена преку нешифрирана адреса за најава"
         },
         "devtools": {
             "title": "AeroTools",

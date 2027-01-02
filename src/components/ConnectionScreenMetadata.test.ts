@@ -306,6 +306,71 @@ describe('4shared and Swift share the modern QuickConnect columns', () => {
         expect((container.textContent ?? '').split('statusBar.filesInClear').length - 1).toBe(shown);
     });
 
+    describe('the consent to sign in over plain HTTP', () => {
+        const consentBox = () => [...container.querySelectorAll('label')]
+            .find(l => l.textContent?.includes('connection.swiftAllowCleartextAuth'))?.querySelector('input') ?? null;
+        const edit = async (host: string, options: ServerProfile['options'] = {}) => {
+            profiles = [{ id: 'edited', name: 'Lab', port: 443, username: 'user', password: 'fixture-password', protocol: 'swift', host, options } as ServerProfile];
+            await renderEditor();
+        };
+        const typeAddress = async (value: string) => {
+            if (!container.querySelector('input[placeholder="connection.swiftAuthUrl"]')) {
+                await act(async () => button('connection.optionalSettings').click());
+                await act(async () => button('common.edit').click());
+                await act(async () => button('protocol.advancedUnlock').click());
+            }
+            const input = container.querySelector<HTMLInputElement>('input[placeholder="connection.swiftAuthUrl"]')!;
+            await act(async () => {
+                Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value);
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+            });
+        };
+
+        it.each([
+            ['https', 'https://keystone.example.test'],
+            ['this computer', 'http://127.0.0.1:5000'],
+        ])('is not shown for %s', async (_name, host) => {
+            await edit(host);
+            expect(consentBox()).toBeNull();
+        });
+
+        it('is shown without opening the optional settings, and is saved once ticked', async () => {
+            await edit('http://keystone.lan:5000');
+            expect(consentBox()?.checked).toBe(false);
+            await act(async () => consentBox()!.click());
+            expect(consentBox()?.checked).toBe(true);
+            await act(async () => button('common.save').click());
+            expect(profiles[0].options?.allowCleartextAuth).toBe(true);
+        });
+
+        it('leaves with another server, comes back with its own, and is not saved for the other', async () => {
+            await edit('http://keystone.lan:5000/v2.0', { allowCleartextAuth: true });
+            expect(consentBox()?.checked).toBe(true);
+            await typeAddress('http://other.lan:5000/v2.0');
+            expect(consentBox()?.checked).toBe(false);
+            await typeAddress('http://keystone.lan:5000/auth/v1.0');
+            expect(consentBox()?.checked).toBe(true);
+            await typeAddress('http://other.lan:5000');
+            await act(async () => button('common.save').click());
+            expect(profiles[0].host).toBe('http://other.lan:5000');
+            expect(profiles[0].options?.allowCleartextAuth).toBeUndefined();
+        });
+
+        it('does not come back ticked when an https profile turns to http', async () => {
+            await edit('https://keystone.lan:5000', { allowCleartextAuth: true });
+            await typeAddress('http://keystone.lan:5000');
+            expect(consentBox()?.checked).toBe(false);
+        });
+
+        it('takes the place of the one for the files', async () => {
+            await edit('http://keystone.lan:5000');
+            await typeAddress('http://keystone.lan:5000');
+            expect(container.textContent).not.toContain('connection.swiftAllowCleartextStorage');
+            await typeAddress('https://keystone.lan:5000');
+            expect(container.textContent).toContain('connection.swiftAllowCleartextStorage');
+        });
+    });
+
     const GUIDE_URL = 'https://www.blomp.com/apps/aeroftp/';
     const guideLink = () => container.querySelector<HTMLAnchorElement>(`a[href="${GUIDE_URL}"]`);
 
@@ -1853,7 +1918,7 @@ describe('An AeroCloud open after an abandoned sign-in', () => {
             connectTlsMode: () => undefined,
             webdavConnectBasePath: () => null,
             isSshProtocol: () => false,
-            checkSftpHostKey: vi.fn(async () => true),
+            acceptCleartextSignIn: async (params: unknown) => params, checkSftpHostKey: vi.fn(async () => true),
             CONNECT_CANCELLED_MARKER: 'cancelled',
         };
         const connect = new Function(...Object.keys(ctx), `${code}; return connectToCloudServer;`)(...Object.values(ctx));
@@ -2176,7 +2241,7 @@ describe('Bot-named runs of the backend replacement checks', () => {
         const switchSession = await runAppSlice(source, {
             sessions: [target], activeSessionId: 'other-tab', backendReplacementSeqRef: seq, confirmBackendConnection,
             logger, activityLog, invoke, runConnect, remoteFiles: [], localFiles: [],
-            isSshProtocol: () => false, isOAuthProvider: () => false, isFourSharedProvider: () => false, usesProviderApi: () => false,
+            acceptCleartextSignIn: async (params: unknown) => params, isSshProtocol: () => false, isOAuthProvider: () => false, isFourSharedProvider: () => false, usesProviderApi: () => false,
             probeAliveArgs: () => ({}), loadedOptionOn: () => false, isListingCancelled: () => false, isConnectCancelledError: () => false, isFolderGone,
             withRemoteListSpinner: (fn: () => unknown) => fn(), t: (key: string) => key, humanLog: { logRaw: () => 'log' },
         }, 'switchSession');
@@ -2425,7 +2490,7 @@ describe('The used-storage scan of a WebDAV tab after a tab switch', () => {
             remoteFiles: [], localFiles: [], invoke, runConnect, backendReplacementSeqRef: seq, logger, notify,
             humanLog: { logRaw: () => 'log' }, withRemoteListSpinner: (fn: () => unknown) => fn(),
             isListingCancelled: () => false, isConnectCancelledError: () => false,
-            isSshProtocol, isOAuthProvider, isFourSharedProvider, usesProviderApi, probeAliveArgs,
+            acceptCleartextSignIn: async (params: unknown) => params, isSshProtocol, isOAuthProvider, isFourSharedProvider, usesProviderApi, probeAliveArgs,
             isFilenDesktopBridge, withFilenBridgeCredentialDefaults, scpFallbackConnectParam,
             connectTlsMode, loadedCertificateCheck, webdavConnectBasePath, loadedOptionOn,
             providerRootsAtInitialPath, scanCaptureAfterReconnect, resolveProfileS3Location,
@@ -3616,7 +3681,7 @@ describe('Reviewed ownership of a connect', () => {
             cloudServerString: 'ftp.example.test:21', cloudConfig: { remote_folder: '/sync' }, cloudPassword: 'p', cloudFilenApiKey: null, cloudPasswordStaysInRust: false,
             resolveProfileS3Location: () => ({ endpoint: null, signingRegion: undefined }), scpFallbackConnectParam: () => ({}),
             loadedCertificateCheck: () => true, loadedOption: () => undefined, loadedOptionOn: () => false,
-            isSshProtocol: (protocol: string) => protocol === 'sftp', checkSftpHostKey: async () => { await fake.hostKey(); return true; },
+            isSshProtocol: (protocol: string) => protocol === 'sftp', acceptCleartextSignIn: async (params: unknown) => params, checkSftpHostKey: async () => { await fake.hostKey(); return true; },
         }, 'connectToCloudServer');
         const ui = { activeSessionId: 'old-tab' as string | null };
         return { refs, fake, runConnect, connect, ui, connectB: (kind: 'provider' | 'ftp') => connectB(refs, accounting, fake, ui, kind) };
@@ -4138,7 +4203,7 @@ describe('Reviewed ownership of a connect', () => {
             isConnectCancelledError: () => false, isListingCancelled: () => false,
             loadSavedServerProfiles: async () => [{ id: 'cloud', name: 'nas', protocol: 'sftp', providerId: null, host: 'dav.example.test', port: 443, username: 'u', options: {} }],
             selectAeroCloudProfile: (servers: { id: string }[]) => servers[0],
-            usesProviderApi: () => true, connectionViaLabel: () => 'WebDAV', isSshProtocol: () => false, savedPasswordStaysInRust,
+            acceptCleartextSignIn: async (params: unknown) => params, usesProviderApi: () => true, connectionViaLabel: () => 'WebDAV', isSshProtocol: () => false, savedPasswordStaysInRust,
             // The tab live at A's click is the cloud's own server: the same-server branch.
             isConnected: true, liveConnectionParams: {}, isSameConnection: () => true, normalizeProviderConnectionParams: (params: unknown) => params,
             activeSessionId: 'old-tab', setActiveSessionId: (id: string | null) => { ui.activeSessionId = id; },
@@ -4191,7 +4256,7 @@ describe('Reviewed ownership of a connect', () => {
             isConnectCancelledError: () => false, isListingCancelled: () => false,
             loadSavedServerProfiles: async () => profiles.map(id => ({ id, name: 'nas', protocol: 'webdav', providerId: null, host: 'dav.example.test', port: 443, username: 'u', options: {} })),
             selectAeroCloudProfile: (servers: { id: string }[]) => servers[0],
-            usesProviderApi: () => true, connectionViaLabel: () => 'WebDAV', isSshProtocol: () => false,
+            acceptCleartextSignIn: async (params: unknown) => params, usesProviderApi: () => true, connectionViaLabel: () => 'WebDAV', isSshProtocol: () => false,
             isConnected: true, liveConnectionParams: {}, isSameConnection: () => sameServer, mayReuseForAeroCloud: () => true,
             normalizeProviderConnectionParams: (params: unknown) => params,
             activeSessionId: 'old-tab', setActiveSessionId: vi.fn(), setShowCloudPanel: vi.fn(),
@@ -4250,7 +4315,7 @@ describe('Reviewed ownership of a connect', () => {
             isConnectCancelledError: () => false, isListingCancelled: () => false,
             loadSavedServerProfiles: async () => [{ id: 'cloud', name: 'nas', protocol: 'webdav', providerId: null, host: 'dav.example.test', port: 443, username: 'u', options: {} }],
             selectAeroCloudProfile: (servers: { id: string }[]) => servers[0],
-            usesProviderApi: () => true, connectionViaLabel: () => 'WebDAV', isSshProtocol: () => false,
+            acceptCleartextSignIn: async (params: unknown) => params, usesProviderApi: () => true, connectionViaLabel: () => 'WebDAV', isSshProtocol: () => false,
             // The live tab is the cloud's own server: the same-server branch.
             isConnected: true, liveConnectionParams: {}, isSameConnection: () => true, mayReuseForAeroCloud: () => true,
             normalizeProviderConnectionParams: (params: unknown) => params,
@@ -4346,7 +4411,7 @@ describe('Reviewed ownership of a connect', () => {
             loadSavedServerProfiles: async () => [{ id: 'cloud', name: 'nas', protocol: hostKeyRefused ? 'sftp' : 'webdav', providerId: null, host: 'dav.example.test', port: hostKeyRefused ? 22 : 443, username: 'u', options: {} }],
             selectAeroCloudProfile: (servers: { id: string }[]) => servers[0],
             usesProviderApi: () => true, connectionViaLabel: () => 'WebDAV',
-            isSshProtocol: (protocol: string) => protocol === 'sftp', checkSftpHostKey: async () => false,
+            isSshProtocol: (protocol: string) => protocol === 'sftp', acceptCleartextSignIn: async (params: unknown) => params, checkSftpHostKey: async () => false,
             // The live tab is the cloud's own server, except where the open
             // reconnects to check a host key.
             isConnected: true, liveConnectionParams: {}, isSameConnection: () => !hostKeyRefused, mayReuseForAeroCloud: () => true,
@@ -4613,7 +4678,7 @@ describe('A connect overtaken while its SSH host key prompt is open', () => {
                 remoteConnectPhaseVersionRef: ref,
                 logId: 'log-a',
                 isSshProtocol: (protocol: string) => protocol === 'sftp',
-                checkSftpHostKey: async () => { if (overtake) ref.current += 1; return true; },
+                acceptCleartextSignIn: async (params: unknown) => params, checkSftpHostKey: async () => { if (overtake) ref.current += 1; return true; },
                 setLoading: vi.fn(),
                 humanLog: { updateEntry: vi.fn() },
                 parkActiveSession: vi.fn(),

@@ -574,7 +574,7 @@ describe('a launch navigates only on the tab it made active', () => {
             setActiveSessionId, setIsConnected: vi.fn(), ConnectScope: class {},
             isSshProtocol: (protocol?: string) => protocol === 'sftp',
             normalizeProviderConnectionParams: (params: object) => params,
-            checkSftpHostKey: async () => false,
+            acceptCleartextSignIn: async (params: unknown) => params, checkSftpHostKey: async () => false,
         });
         const scope = { assert: () => undefined, step: <T>(run: () => Promise<T>) => run() };
         const refused = await load<(id: string, scope: object) => Promise<boolean>>('switchSession', context('A'));

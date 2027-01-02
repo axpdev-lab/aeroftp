@@ -195,6 +195,7 @@ pub fn secret_destination(config: &crate::providers::ProviderConfig) -> Result<S
         || [
             "allow_cleartext_endpoint",
             "allow_cleartext_storage_endpoint",
+            "allow_cleartext_auth",
         ]
         .iter()
         .any(|key| option(key).is_some_and(|value| value.eq_ignore_ascii_case("true")))

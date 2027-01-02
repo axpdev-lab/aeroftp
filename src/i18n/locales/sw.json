@@ -378,7 +378,10 @@
             "fieldR2AccountId": "Kitambulisho cha akaunti ya Cloudflare kina herufi 32 za hexadesimal",
             "launchFolderUnavailable": "Folda ya kiungo {folder} haikuweza kufunguliwa, kwa hivyo {shown} inaonyeshwa badala yake.",
             "tabFolderUnavailable": "Folda {folder} haikuweza kufunguliwa, kwa hivyo {shown} inaonyeshwa badala yake.",
-            "supportsServerVersion": "Inasaidia v{version}"
+            "supportsServerVersion": "Inasaidia v{version}",
+            "swiftAllowCleartextAuth": "Anwani hii ya kuingia inatumia HTTP wazi. Ikubali kwa seva hii: nenosiri, tokeni ya ufikiaji na kila faili hupita kwenye mtandao bila kusimbwa.",
+            "cleartextAuthConfirm": "{host} inatumia HTTP wazi. Maelezo yako ya kuingia na kila faili yatapita kwenye mtandao bila kusimbwa. Unganisha hata hivyo?",
+            "cleartextAuthAccept": "Unganisha bila usimbaji"
         },
         "connectUrl": {
             "title": "Unganisha kwa URL",
@@ -1343,7 +1346,8 @@
             "autostartStoreDisabledByPolicy": "Uanzishaji umezuiwa na sera ya kifaa (sera ya kikundi). Wasiliana na msimamizi wako.",
             "fileAssociationIntegrationStore": "Aina za faili husajiliwa na kifurushi cha Microsoft Store; badilisha chaguo-msingi katika Mipangilio > Programu > Programu chaguo-msingi.",
             "importFailed": "Uagizaji umeshindikana",
-            "keystorePartitionNotRestored": "Hifadhidata ya akaunti haikuweza kurejeshwa. Orodha ya seva kutoka kwenye nakala rudufu haikutumika."
+            "keystorePartitionNotRestored": "Hifadhidata ya akaunti haikuweza kurejeshwa. Orodha ya seva kutoka kwenye nakala rudufu haikutumika.",
+            "importSecurityCleartextAuth": "Nenosiri lililotumwa kupitia anwani ya kuingia isiyosimbwa"
         },
         "devtools": {
             "title": "AeroTools",

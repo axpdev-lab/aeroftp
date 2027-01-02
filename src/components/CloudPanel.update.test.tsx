@@ -23,6 +23,7 @@ const mocks = vi.hoisted(() => ({
     isStopping: false,
     closePairsEditor: null as null | (() => void),
     profiles: async () => [] as unknown[],
+    saved: [] as unknown[],
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: mocks.invoke }));
 vi.mock('@tauri-apps/api/event', () => ({ emit: vi.fn() }));
@@ -31,7 +32,14 @@ vi.mock('../hooks/useTauriListener', () => ({
     createTauriListener: (name: string, callback: (event: { payload: unknown }) => void) => { mocks.listeners.set(name, callback); return () => {}; },
 }));
 vi.mock('../hooks/useTraySync', () => ({ useTraySync: () => ({ isRunning: false, isStopping: mocks.isStopping, startBackgroundSync: () => mocks.startBackgroundSync() }) }));
-vi.mock('../utils/serverProfileStore', () => ({ loadSavedServerProfiles: () => mocks.profiles() }));
+vi.mock('../utils/serverProfileStore', () => ({
+    loadSavedServerProfiles: () => mocks.profiles(),
+    loadSavedServerProfilesStrict: () => mocks.profiles(),
+    mergeSavedServerProfile: async (id: string, update: (profile: unknown) => unknown) => {
+        const profiles = (await mocks.profiles()) as { id: string }[];
+        mocks.saved.push(update(profiles.find(profile => profile.id === id)));
+    },
+}));
 vi.mock('../i18n', () => ({ useTranslation: () => (key: string) => key, useI18n: () => ({ t: (key: string) => key, language: 'en' }) }));
 vi.mock('./AeroCloudProtocols', () => ({ AeroCloudMaturityBadge: () => null, useAeroCloudCaveat: () => () => null }));
 vi.mock('./SyncScheduler', () => ({ SyncScheduler: () => null }));
@@ -49,7 +57,7 @@ let host: HTMLDivElement;
 afterEach(async () => {
     if (root) await React.act(async () => root!.unmount());
     host?.remove(); root = undefined; mocks.listeners.clear(); mocks.invoke.mockReset();
-    mocks.startBackgroundSync = async () => {}; mocks.isStopping = false; mocks.closePairsEditor = null; mocks.profiles = async () => [];
+    mocks.startBackgroundSync = async () => {}; mocks.isStopping = false; mocks.closePairsEditor = null; mocks.profiles = async () => []; mocks.saved = [];
 });
 
 async function mount(pairs: unknown[] | null, onClose: () => void = vi.fn(), configReadable: () => boolean = () => true, account?: number) {
@@ -91,6 +99,28 @@ describe('AeroCloud Update settings and cycle reporting', () => {
         } }));
         expect(host.textContent).toContain('cloud.conflictsCount');
         expect(host.querySelector('[role="alert"]')?.textContent).toContain('blocked 20 deletes');
+    });
+    it('asks for the consent a refused sign-in needs, saves it on the synced profile alone and syncs again', async () => {
+        const refusal = 'failed to connect provider: Invalid configuration: The Swift sign-in address keystone.lan:5000 uses plain HTTP and is not on this machine. Accept it with allowCleartextAuth on the profile.';
+        const saved = (id: string, name: string, host_: string) => ({ id, name, host: host_, protocol: 'swift', port: 443, username: 'u', options: {} });
+        mocks.profiles = async () => [
+            // Renamed after the pair was made: the id still names it.
+            saved('a', 'renamed', 'http://keystone.lan:5000/v2.0'),
+            // The same server, and the old name, but not what AeroCloud syncs with.
+            saved('b', 'swift', 'http://keystone.lan:5000/v2.0'),
+        ];
+        await mount([{ id: 'p', enabled: true, server_profile: 'swift', server_profile_id: 'a', local_path: '/local', remote_path: '/remote' }]);
+        await React.act(async () => mocks.listeners.get('cloud_sync_complete')!({ payload: {
+            errors: [refusal, 'other.txt: refused'], uploaded: 0, downloaded: 0, skipped: 0, deleted: 0, conflicts: 0, skipped_details: [],
+        } }));
+        const alerts = [...host.querySelectorAll('[role="alert"]')].map(alert => alert.textContent);
+        expect(alerts.some(text => text?.includes('connection.cleartextAuthConfirm'))).toBe(true);
+        expect(host.textContent).toContain('other.txt: refused');
+        expect(host.textContent).not.toContain('The Swift sign-in address');
+        const accept = [...host.querySelectorAll('button')].find(button => button.textContent === 'connection.cleartextAuthAccept')!;
+        await React.act(async () => accept.click());
+        expect(mocks.saved).toEqual([{ ...saved('a', 'renamed', 'http://keystone.lan:5000/v2.0'), options: { allowCleartextAuth: true } }]);
+        expect(mocks.invoke.mock.calls.some(([command]) => command === 'trigger_cloud_sync')).toBe(true);
     });
     it('shows nothing of a cycle of the account that left the window', async () => {
         await mount([], vi.fn(), () => true, 2);
@@ -1687,6 +1717,34 @@ describe('the AeroCloud identity the app offers the badges and the share link fo
         }
     });
 
+    it('tells a refused plain-HTTP sign-in once, and again only after a cycle without it', async () => {
+        locked = false;
+        const told: { important?: boolean; action?: { onClick: () => void } }[] = [];
+        const onToast = (event: Event) => { told.push((event as CustomEvent).detail); };
+        window.addEventListener('aeroftp-toast', onToast);
+        try {
+            await mountProbe(() => ({ enabled: true, server_profile_id: 'srv_a', local_folder: '/a' }));
+            await settle();
+            const cycle = (errors: string[]) => React.act(async () => mocks.listeners.get('cloud_sync_complete')!({ payload: {
+                errors, uploaded: 0, downloaded: 0, skipped: 0, deleted: 0, conflicts: 0, skipped_details: [], account: null,
+            } }));
+            const refusal = 'failed to connect provider: Invalid configuration: The Swift sign-in address keystone.lan uses plain HTTP: allowCleartextAuth';
+            await cycle([refusal]);
+            await cycle([refusal]);
+            expect(told).toHaveLength(1);
+            // Shown whatever the toast setting is: the sync stands still.
+            expect(told[0].important).toBe(true);
+            await React.act(async () => told[0].action!.onClick());
+            expect(seen!.showCloudPanel).toBe(true);
+            await cycle([]);
+            await cycle([refusal]);
+            expect(told).toHaveLength(2);
+        } finally {
+            window.removeEventListener('aeroftp-toast', onToast);
+            locked = true;
+        }
+    });
+
     it('records what is told behind the lock screen only once the account is back', async () => {
         const backup = { originalPath: '/a/x', backupPath: '/a/x.bak' };
         let who: number | null = 1;
@@ -2178,6 +2236,7 @@ describe('every reply applied belongs to the operation that asked', () => {
         ["try { await invoke('provider_disconnect', { expectedGeneration: providerGeneration }); }", PHASE_THROW],
         ["try { await invoke('disconnect_ftp', { expectedGeneration: ftpGeneration }); }", null, 'the teardown ends: its callers check right after it'],
         ['const accepted = await checkSftpHostKey(', PHASE_THROW],
+        ['const consentedParams = await acceptCleartextSignIn(', PHASE_THROW],
         ['await endCurrentConnection();', PHASE_THROW],
         ["await runConnect('provider_connect', providerParams);", null, 'the connect ends: both callers check right after it'],
         ['await endCurrentConnection();', PHASE_THROW],

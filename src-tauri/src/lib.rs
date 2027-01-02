@@ -1121,6 +1121,7 @@ pub(crate) mod test_env {
         let _env = lock();
     }
 }
+pub mod cleartext_consent;
 pub mod connection_manifest;
 pub mod jianguoyun_dav_folder;
 pub mod launch_url;
@@ -1203,7 +1204,7 @@ mod url_handlers;
 // The CLI's import listings mark a profile whose endpoint would need cleartext
 // consent, and they share the predicate with the S3 provider rather than
 // re-deciding it. The module stays private; only the predicate is re-exported.
-pub use profile_export::endpoint_needs_cleartext_consent;
+pub use profile_export::{cleartext_consent_address, endpoint_needs_cleartext_consent};
 mod provider_bulk_commands;
 mod provider_commands;
 // PD-CLI-CONV-B: the next four modules are exposed for the `aeroftp-cli`
@@ -32244,7 +32245,7 @@ async fn background_sync_worker_for_epoch(app: Option<AppHandle>, worker_epoch: 
                                         started,
                                         completed,
                                         false,
-                                        true,
+                                        e.worth_retrying(),
                                         crate::windows_packaging::is_packaged(),
                                         true,
                                         false,
@@ -41509,7 +41510,11 @@ fn prepare_import(
                 .iter()
                 .find(|p| p.get("id").and_then(|v| v.as_str()) == Some(planned.id.as_str()))
             {
-                relaxations = profile_security::new_relaxations(relaxations, existing);
+                relaxations = profile_security::new_relaxations(
+                    relaxations,
+                    &serde_json::to_value(&*server).unwrap_or_default(),
+                    existing,
+                );
             }
         }
         if relaxations.is_empty() {

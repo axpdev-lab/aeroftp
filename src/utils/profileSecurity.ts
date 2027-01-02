@@ -21,6 +21,8 @@ interface RelaxationRule {
     /** Stored explicitly in the safe state, so no preset default or auto rule brings the relaxed value back. */
     safe: string | boolean;
     loopbackExempt: boolean;
+    /** Speaks of the profile's own address alone, so loopback exempts it on Swift too. */
+    ownAddressOnly?: boolean;
 }
 
 /** The i18n key that names each option of `src/shared/profile-security-relaxations.json`. */
@@ -28,6 +30,7 @@ export const RELAXATION_LABEL_KEYS: Record<string, string> = {
     verifyCert: 'settings.importSecurityVerifyCert',
     allowCleartextEndpoint: 'settings.importSecurityCleartextEndpoint',
     allowCleartextStorage: 'settings.importSecurityCleartextStorage',
+    allowCleartextAuth: 'settings.importSecurityCleartextAuth',
     webdavScheme: 'settings.importSecurityPlainHttp',
     trustPasvAddress: 'settings.importSecurityPasvAddress',
     trustUnknownHosts: 'settings.importSecurityUnknownHostKeys',
@@ -204,7 +207,7 @@ export const securityRelaxations = (profile: ProfileSecurityInput): Relaxation[]
     const protocol = profile.protocol ? connectionProtocol(profile.protocol)?.token : undefined;
     // Swift's catalog can send the storage traffic elsewhere: a loopback auth
     // host proves nothing about where the token goes.
-    const onLoopback = protocol !== 'swift' && addresses.length > 0 && addresses.every(endpointStaysOnThisMachine);
+    const onLoopback = addresses.length > 0 && addresses.every(endpointStaysOnThisMachine);
     // A preset owns its defaults only at the address it fixes: an imported
     // file can name a local-bridge preset and point it at a remote server.
     const presetHosts = [presetDefaults?.server, presetDefaults?.endpoint]
@@ -214,7 +217,7 @@ export const securityRelaxations = (profile: ProfileSecurityInput): Relaxation[]
     const presetOwnsTheAddress = !!presetDefaults && addresses.every(address =>
         endpointStaysOnThisMachine(address) || presetHosts.includes(endpointHost(address) ?? ''));
     const exempt = (rule: RelaxationRule) =>
-        (presetOwnsTheAddress && !!presetDefaults && rule.key in presetDefaults) || (rule.loopbackExempt && onLoopback);
+        (presetOwnsTheAddress && !!presetDefaults && rule.key in presetDefaults) || (rule.loopbackExempt && onLoopback && (protocol !== 'swift' || !!rule.ownAddressOnly));
     const found: Relaxation[] = [];
     for (const rule of rules) {
         if (exempt(rule)) continue;

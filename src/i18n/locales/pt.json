@@ -378,7 +378,10 @@
             "fieldR2AccountId": "O ID da conta Cloudflare tem 32 caracteres hexadecimais",
             "launchFolderUnavailable": "Não foi possível abrir a pasta do link {folder}, por isso {shown} é mostrada.",
             "tabFolderUnavailable": "Não foi possível abrir a pasta {folder}, por isso {shown} é mostrada.",
-            "supportsServerVersion": "Suporta v{version}"
+            "supportsServerVersion": "Suporta v{version}",
+            "swiftAllowCleartextAuth": "Este endereço de início de sessão usa HTTP sem criptografia. Aceite para este servidor: a senha, o token de acesso e todos os arquivos atravessam a rede sem criptografia.",
+            "cleartextAuthConfirm": "{host} usa HTTP sem criptografia. Os seus dados de início de sessão e todos os arquivos atravessariam a rede sem criptografia. Conectar mesmo assim?",
+            "cleartextAuthAccept": "Conectar sem criptografia"
         },
         "connectUrl": {
             "title": "Conectar a URL",
@@ -1343,7 +1346,8 @@
             "autostartStoreDisabledByPolicy": "A inicialização está bloqueada por uma política do dispositivo (política de grupo). Fale com o administrador.",
             "fileAssociationIntegrationStore": "Os tipos de arquivo são registrados pelo pacote do Microsoft Store; altere os padrões em Configurações > Aplicativos > Aplicativos padrão (pt-BR) ou Definições > Aplicações > Aplicações predefinidas (pt-PT).",
             "importFailed": "Falha na importação",
-            "keystorePartitionNotRestored": "Não foi possível restaurar a base de dados de contas. A lista de servidores da cópia de segurança não foi aplicada."
+            "keystorePartitionNotRestored": "Não foi possível restaurar a base de dados de contas. A lista de servidores da cópia de segurança não foi aplicada.",
+            "importSecurityCleartextAuth": "Senha enviada por um endereço de início de sessão sem criptografia"
         },
         "devtools": {
             "title": "AeroTools",

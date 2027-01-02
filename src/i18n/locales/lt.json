@@ -378,7 +378,10 @@
             "fieldR2AccountId": "Cloudflare paskyros ID turi 32 šešioliktainius simbolius",
             "launchFolderUnavailable": "Nuorodos aplanko {folder} nepavyko atidaryti, todėl rodomas {shown}.",
             "tabFolderUnavailable": "Aplanko {folder} nepavyko atidaryti, todėl rodomas {shown}.",
-            "supportsServerVersion": "Palaiko v{version}"
+            "supportsServerVersion": "Palaiko v{version}",
+            "swiftAllowCleartextAuth": "Šis prisijungimo adresas naudoja neužšifruotą HTTP. Priimkite tai šiam serveriui: slaptažodis, prieigos raktas ir kiekvienas failas keliauja tinklu neužšifruoti.",
+            "cleartextAuthConfirm": "{host} naudoja neužšifruotą HTTP. Jūsų prisijungimo duomenys ir kiekvienas failas keliautų tinklu neužšifruoti. Vis tiek prisijungti?",
+            "cleartextAuthAccept": "Prisijungti be šifravimo"
         },
         "connectUrl": {
             "title": "Prisijungti prie URL",
@@ -1343,7 +1346,8 @@
             "autostartStoreDisabledByPolicy": "Paleidimą blokuoja įrenginio strategija (grupės strategija). Kreipkitės į administratorių.",
             "fileAssociationIntegrationStore": "Failų tipus registruoja Microsoft Store paketas; numatytąsias programas pakeiskite skiltyje Parametrai > Programėlės > Numatytosios programėlės.",
             "importFailed": "Importuoti nepavyko",
-            "keystorePartitionNotRestored": "Nepavyko atkurti paskyrų duomenų bazės. Serverių sąrašas iš atsarginės kopijos nebuvo pritaikytas."
+            "keystorePartitionNotRestored": "Nepavyko atkurti paskyrų duomenų bazės. Serverių sąrašas iš atsarginės kopijos nebuvo pritaikytas.",
+            "importSecurityCleartextAuth": "Slaptažodis, išsiųstas per neužšifruotą prisijungimo adresą"
         },
         "devtools": {
             "title": "AeroTools",

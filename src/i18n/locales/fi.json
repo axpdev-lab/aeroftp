@@ -378,7 +378,10 @@
             "fieldR2AccountId": "Cloudflare-tilin ID on 32 heksadesimaalimerkkiä",
             "launchFolderUnavailable": "Linkin kansiota {folder} ei voitu avata, joten sen sijaan näytetään {shown}.",
             "tabFolderUnavailable": "Kansiota {folder} ei voitu avata, joten sen sijaan näytetään {shown}.",
-            "supportsServerVersion": "Tukee v{version}"
+            "supportsServerVersion": "Tukee v{version}",
+            "swiftAllowCleartextAuth": "Tämä kirjautumisosoite käyttää salaamatonta HTTP:tä. Hyväksy se tälle palvelimelle: salasana, käyttöoikeustunnus ja jokainen tiedosto kulkevat verkon läpi salaamattomina.",
+            "cleartextAuthConfirm": "{host} käyttää salaamatonta HTTP:tä. Kirjautumistietosi ja jokainen tiedosto kulkisivat verkon läpi salaamattomina. Yhdistetäänkö silti?",
+            "cleartextAuthAccept": "Yhdistä salaamatta"
         },
         "connectUrl": {
             "title": "Yhdistä URL-osoitteeseen",
@@ -1343,7 +1346,8 @@
             "autostartStoreDisabledByPolicy": "Käynnistys on estetty laitteen käytännöllä (ryhmäkäytäntö). Ota yhteyttä järjestelmänvalvojaan.",
             "fileAssociationIntegrationStore": "Tiedostotyypit rekisteröi Microsoft Store -paketti; muuta oletusasetuksia: Asetukset > Sovellukset > Oletussovellukset.",
             "importFailed": "Tuonti epäonnistui",
-            "keystorePartitionNotRestored": "Tilitietokantaa ei voitu palauttaa. Varmuuskopion palvelinluetteloa ei otettu käyttöön."
+            "keystorePartitionNotRestored": "Tilitietokantaa ei voitu palauttaa. Varmuuskopion palvelinluetteloa ei otettu käyttöön.",
+            "importSecurityCleartextAuth": "Salasana lähetetty salaamattoman kirjautumisosoitteen kautta"
         },
         "devtools": {
             "title": "AeroTools",

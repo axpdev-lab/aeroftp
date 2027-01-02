@@ -378,7 +378,10 @@
             "fieldR2AccountId": "L'ID de compte de Cloudflare té 32 caràcters hexadecimals",
             "launchFolderUnavailable": "No s'ha pogut obrir la carpeta de l'enllaç {folder}, per això es mostra {shown}.",
             "tabFolderUnavailable": "No s'ha pogut obrir la carpeta {folder}, per això es mostra {shown}.",
-            "supportsServerVersion": "Admet v{version}"
+            "supportsServerVersion": "Admet v{version}",
+            "swiftAllowCleartextAuth": "Aquesta adreça d'inici de sessió utilitza HTTP en text clar. Accepti-ho per a aquest servidor: la contrasenya, el testimoni d'accés i tots els fitxers travessen la xarxa sense xifrar.",
+            "cleartextAuthConfirm": "{host} utilitza HTTP en text clar. Les seves dades d'inici de sessió i tots els fitxers travessarien la xarxa sense xifrar. Connectar de totes maneres?",
+            "cleartextAuthAccept": "Connectar sense xifrar"
         },
         "connectUrl": {
             "title": "Connecta't a una URL",
@@ -1343,7 +1346,8 @@
             "autostartStoreDisabledByPolicy": "L'inici automàtic està bloquejat per una política del dispositiu (política de grup). Contacteu amb l'administrador.",
             "fileAssociationIntegrationStore": "Els tipus de fitxers estan registrats pel paquet de Microsoft Store; canvieu els predeterminats a Configuració > Aplicacions > Aplicacions predeterminades.",
             "importFailed": "Ha fallat la importació",
-            "keystorePartitionNotRestored": "No s'ha pogut restaurar la base de dades dels comptes. No s'ha aplicat la llista de servidors de la còpia de seguretat."
+            "keystorePartitionNotRestored": "No s'ha pogut restaurar la base de dades dels comptes. No s'ha aplicat la llista de servidors de la còpia de seguretat.",
+            "importSecurityCleartextAuth": "Contrasenya enviada per una adreça d'inici de sessió sense xifrar"
         },
         "devtools": {
             "title": "AeroTools",

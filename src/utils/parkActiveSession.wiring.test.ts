@@ -172,9 +172,9 @@ describe('a connect parks the live tab before it ends the connection', () => {
         expect(body.split('setIsConnected(true);').length - 1).toBe(1);
         expect(body.slice(body.indexOf('setActiveSessionId(sessionId);'), success)).toContain('await ');
         expect(body).toContain('const fromParked = activeSessionId === null;');
-        // The refused host key, a cancelled scope, the two cancel branches and
+        // The refused host key, the declined cleartext sign-in, a cancelled scope, the two cancel branches and
         // the failure branch.
-        expect(body.split('leaveNothingActive();').length - 1).toBe(5);
+        expect(body.split('leaveNothingActive();').length - 1).toBe(6);
         // A cancelled scope (the card's Cancel, the controller's Stop) throws
         // from the catch before the branches: it leaves nothing active first,
         // while the switch still owns the phase, then rethrows.

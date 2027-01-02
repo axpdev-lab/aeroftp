@@ -15,6 +15,7 @@
 import { useState, useCallback, useEffect, useRef, useLayoutEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { createTauriListener } from './useTauriListener';
+import { refusedCleartextHost } from '../utils/cleartextConsent';
 import { logger } from '../utils/logger';
 import { selectAeroCloudProfile } from '../utils/liveConnection';
 import { loadSavedServerProfiles } from '../utils/serverProfileStore';
@@ -316,6 +317,9 @@ export function useCloudSync(options: UseCloudSyncOptions) {
     let lastCloudLogStatus = '';
     let lastCloudLogTime = 0;
     let cloudSyncLogId: string | null = null;
+    // The refused sign-ins already told: every cycle is refused again until
+    // the user answers, and one notice is enough.
+    let toldRefusedHosts = new Set<string>();
 
     // Listen for cloud sync status events: createTauriListener protects
     // against the orphan-listener race when cleanup fires before `listen()` resolves.
@@ -474,6 +478,21 @@ export function useCloudSync(options: UseCloudSyncOptions) {
       }
 
       tellRecoveryBackups(preservedBackups, result.account);
+
+      const refused = new Set(result.errors.map(refusedCleartextHost).filter((host): host is string => !!host));
+      for (const host of refused) {
+        if (toldRefusedHosts.has(host)) continue;
+        window.dispatchEvent(new CustomEvent('aeroftp-toast', {
+          detail: {
+            type: 'warning',
+            title: 'AeroCloud',
+            message: tr('connection.cleartextAuthConfirm', { host }),
+            important: true,
+            action: { label: tr('common.open'), onClick: () => setShowCloudPanel(true) },
+          },
+        }));
+      }
+      toldRefusedHosts = refused;
 
       // Also emit per-file records for clearer activity browsing/copying
       if (!hasErrors && syncedFiles.length > 0) {

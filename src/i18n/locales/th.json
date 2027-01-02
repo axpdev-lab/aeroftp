@@ -378,7 +378,10 @@
             "fieldR2AccountId": "รหัสบัญชี Cloudflare มี 32 ตัวอักษรฐานสิบหก",
             "launchFolderUnavailable": "ไม่สามารถเปิดโฟลเดอร์ของลิงก์ {folder} ได้ จึงแสดง {shown} แทน",
             "tabFolderUnavailable": "ไม่สามารถเปิดโฟลเดอร์ {folder} ได้ จึงแสดง {shown} แทน",
-            "supportsServerVersion": "รองรับ v{version}"
+            "supportsServerVersion": "รองรับ v{version}",
+            "swiftAllowCleartextAuth": "ที่อยู่ลงชื่อเข้าใช้นี้ใช้ HTTP แบบไม่เข้ารหัส ยอมรับสำหรับเซิร์ฟเวอร์นี้: รหัสผ่าน โทเค็นการเข้าถึงและไฟล์ทุกไฟล์จะผ่านเครือข่ายโดยไม่ถูกเข้ารหัส",
+            "cleartextAuthConfirm": "{host} ใช้ HTTP แบบไม่เข้ารหัส ข้อมูลการลงชื่อเข้าใช้ของคุณและไฟล์ทุกไฟล์จะผ่านเครือข่ายโดยไม่ถูกเข้ารหัส เชื่อมต่ออยู่ดีหรือไม่?",
+            "cleartextAuthAccept": "เชื่อมต่อโดยไม่เข้ารหัส"
         },
         "connectUrl": {
             "title": "เชื่อมต่อไปยัง URL",
@@ -1343,7 +1346,8 @@
             "autostartStoreDisabledByPolicy": "การเริ่มต้นถูกบล็อกโดยนโยบายอุปกรณ์ (นโยบายกลุ่ม) โปรดติดต่อผู้ดูแลระบบของคุณ",
             "fileAssociationIntegrationStore": "ชนิดไฟล์ได้รับการลงทะเบียนโดยแพคเกจ Microsoft Store; เปลี่ยนค่าเริ่มต้นใน การตั้งค่า > แอป > แอปเริ่มต้น",
             "importFailed": "นำเข้าไม่สำเร็จ",
-            "keystorePartitionNotRestored": "ไม่สามารถกู้คืนฐานข้อมูลบัญชีได้ จึงไม่ได้นำรายชื่อเซิร์ฟเวอร์จากข้อมูลสำรองมาใช้"
+            "keystorePartitionNotRestored": "ไม่สามารถกู้คืนฐานข้อมูลบัญชีได้ จึงไม่ได้นำรายชื่อเซิร์ฟเวอร์จากข้อมูลสำรองมาใช้",
+            "importSecurityCleartextAuth": "รหัสผ่านที่ส่งผ่านที่อยู่ลงชื่อเข้าใช้ที่ไม่เข้ารหัส"
         },
         "devtools": {
             "title": "AeroTools",
