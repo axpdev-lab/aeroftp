@@ -1264,6 +1264,21 @@ describe('storageDedup', () => {
             .not.toBe(s3('custom-s3', 'us-ord-1.linodeobjects.com', undefined, ' '));
     });
 
+    // The cases of `a_key_never_names_the_access_key_of_an_s3_profile` in storage_dedup.rs.
+    it('never names the access key of an S3 profile', () => {
+        for (const [providerId, host] of [
+            ['yandex-storage', 'storage.yandexcloud.net'],
+            ['custom-s3', 'storage.yandexcloud.net'],
+            ['custom-s3', 'de-fra-1.linodeobjects.com'],
+            ['dosya-s3', 'api.dosya.dev'],
+            [undefined, 's3.example.com'],
+        ] as const) {
+            const key = getStorageDedupKey(make({ id: 'a', protocol: 's3', providerId, host, username: 'keyexample01' }));
+            expect(key, `${providerId} ${host}`).toMatch(/^s3/);
+            expect(key, `${providerId} ${host}`).not.toContain('keyexample01');
+        }
+    });
+
     it('counts an Akamai account once when a Custom S3 profile and an rclone import name it', () => {
         const quota = { protocol: 's3' as const, username: 'KEYEXAMPLE0001', used: 1_000_000_000, total: 5_000_000_000 };
         const summary = aggregateByDedupKey([

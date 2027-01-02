@@ -368,7 +368,7 @@ fn s3_preset_of_address(profile: &ProfileView<'_>) -> Option<&'static str> {
 
 /// Cross-protocol provider families. Koofr exposes WebDAV + REST that map to
 /// the same physical disk; OpenDrive does the same; pCloud has WebDAV + OAuth;
-/// Yandex Disk has WebDAV + OAuth + Object Storage. When a profile belongs to
+/// Yandex Disk has WebDAV + OAuth. When a profile belongs to
 /// a known family AND the username is dedup-able, the key uses the `family:`
 /// prefix so all surfaces of the same account collapse into one drive.
 fn dedup_family(provider_id: Option<&str>, protocol: &str) -> Option<&'static str> {
@@ -379,9 +379,9 @@ fn dedup_family(provider_id: Option<&str>, protocol: &str) -> Option<&'static st
         (_, "opendrive") => Some("opendrive"),
         (Some("pcloud-webdav") | Some("pcloud"), _) => Some("pcloud"),
         (_, "pcloud") => Some("pcloud"),
-        (Some("yandex-storage-webdav") | Some("yandex-storage") | Some("yandexdisk"), _) => {
-            Some("yandex")
-        }
+        // Yandex Object Storage is not the Disk, and its user name is an
+        // access key, which only the S3 key hashes.
+        (Some("yandex-storage-webdav") | Some("yandexdisk"), _) => Some("yandex"),
         (_, "yandexdisk") => Some("yandex"),
         (Some("filelu-webdav") | Some("filelu"), _) => Some("filelu"),
         (_, "filelu") => Some("filelu"),
@@ -803,7 +803,8 @@ fn hosted_preset_has_regional_servers(provider_id: &str) -> bool {
 /// (`s3_preset_of_address`) keys like that preset, so a Custom S3 profile and
 /// an import of the same account are one storage; and an `s3-host` key names
 /// the address the connection opens (`s3_server`), its port included, or the
-/// profile itself when there is none (#1854).
+/// profile itself when there is none; and Yandex Object Storage keys like the
+/// other S3 presets, no longer like Yandex Disk (#1854).
 pub const DEDUP_KEY_REVISION: &str = "5";
 
 pub fn dedup_key(profile: &ProfileView<'_>) -> String {
@@ -2529,6 +2530,33 @@ mod tests {
             key(custom, frankfurt, None, " "),
             key(custom, "us-ord-1.linodeobjects.com", None, " ")
         );
+    }
+
+    /// The cases of `never names the access key of an S3 profile` in
+    /// src/utils/storageDedup.test.ts.
+    #[test]
+    fn a_key_never_names_the_access_key_of_an_s3_profile() {
+        for (provider, host) in [
+            (Some("yandex-storage"), "storage.yandexcloud.net"),
+            (Some("custom-s3"), "storage.yandexcloud.net"),
+            (Some("custom-s3"), "de-fra-1.linodeobjects.com"),
+            (Some("dosya-s3"), "api.dosya.dev"),
+            (None, "s3.example.com"),
+        ] {
+            let key = dedup_key(&ProfileView {
+                id: "a",
+                protocol: "s3",
+                provider_id: provider,
+                host,
+                port: 443,
+                username: "keyexample01",
+                used: None,
+                total: None,
+                options: None,
+            });
+            assert!(key.starts_with("s3"), "{provider:?} {host}: {key}");
+            assert!(!key.contains("keyexample01"), "{provider:?} {host}: {key}");
+        }
     }
 
     #[test]

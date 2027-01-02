@@ -182,8 +182,8 @@ export const normalizeUser = (raw: string | undefined): string | undefined => {
 
 /**
  * Cross-protocol provider families. Koofr (WebDAV + REST), OpenDrive (WebDAV
- * + REST), pCloud (WebDAV + OAuth), Yandex Disk (WebDAV + OAuth + Object
- * Storage), FileLu (WebDAV + REST) all expose the same physical disk through
+ * + REST), pCloud (WebDAV + OAuth), Yandex Disk (WebDAV + OAuth),
+ * FileLu (WebDAV + REST) all expose the same physical disk through
  * multiple protocols. When a profile belongs to a known family AND the
  * username is dedup-able, the key uses the `family:` prefix so all surfaces
  * collapse into one drive.
@@ -198,11 +198,9 @@ const dedupFamily = (
     if (protocol === 'opendrive') return 'opendrive';
     if (providerId === 'pcloud-webdav' || providerId === 'pcloud') return 'pcloud';
     if (protocol === 'pcloud') return 'pcloud';
-    if (
-        providerId === 'yandex-storage-webdav'
-        || providerId === 'yandex-storage'
-        || providerId === 'yandexdisk'
-    ) return 'yandex';
+    // Yandex Object Storage is not the Disk, and its user name is an access
+    // key, which only the S3 key hashes.
+    if (providerId === 'yandex-storage-webdav' || providerId === 'yandexdisk') return 'yandex';
     if (protocol === 'yandexdisk') return 'yandex';
     if (providerId === 'filelu-webdav' || providerId === 'filelu') return 'filelu';
     if (protocol === 'filelu') return 'filelu';

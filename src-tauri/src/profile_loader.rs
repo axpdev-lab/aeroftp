@@ -14,6 +14,11 @@ use std::collections::HashMap;
 pub const S3_PROVIDER_ID_META_KEY: &str = "_aeroftp_s3_provider_id";
 pub const S3_ENDPOINT_SOURCE_META_KEY: &str = "_aeroftp_s3_endpoint_source";
 pub const S3_REGION_SOURCE_META_KEY: &str = "_aeroftp_s3_region_source";
+/// The region an S3 config named in its sync target before the one of its
+/// endpoint replaced it for signing; blank when it named none. The bucket is
+/// the same, so the target keeps the old name and with it the sync history
+/// made under it.
+pub const S3_TARGET_REGION_META_KEY: &str = "_aeroftp_s3_target_region";
 pub const S3_PATH_STYLE_SOURCE_META_KEY: &str = "_aeroftp_s3_path_style_source";
 
 /// Per-profile vault key for an imported AWS STS session token (AWS-11).
@@ -1177,6 +1182,16 @@ pub fn apply_s3_profile_defaults(
             let source = if stored.as_deref() == Some(named.as_str()) {
                 "profile"
             } else {
+                // Versions up to 4.3.1 had no Akamai preset: they signed with
+                // the stored region, and the sync history names it.
+                if crate::connection_manifest::canonical_preset_id(provider_id)
+                    == "linode-object-storage"
+                {
+                    extra.insert(
+                        S3_TARGET_REGION_META_KEY.to_string(),
+                        stored.unwrap_or_default(),
+                    );
+                }
                 "endpoint"
             };
             extra.insert("region".to_string(), named);

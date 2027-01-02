@@ -6,6 +6,7 @@
 
 use crate::cloud_config::CloudConfig;
 use crate::credential_store;
+use crate::profile_loader::S3_TARGET_REGION_META_KEY;
 use crate::providers::{
     box_provider::BoxProvider,
     dropbox::{DropboxConfig, DropboxProvider},
@@ -348,12 +349,6 @@ pub(crate) fn legacy_ftp_target_identity(server: &str, username: &str) -> String
         }))
     )
 }
-
-/// The region an S3 config named in its target before the one of its endpoint
-/// replaced it for signing ([`connection_extra`]); blank when it named none.
-/// The bucket is the same, so the target keeps the old name and with it the
-/// sync history made under it.
-const S3_TARGET_REGION_META_KEY: &str = "_aeroftp_s3_target_region";
 
 /// The login or namespace selector a builder consumes, and the options that
 /// can change the addressed namespace.
@@ -1452,6 +1447,10 @@ fn connection_extra(
                         S3_TARGET_REGION_META_KEY.to_string(),
                         replaced.unwrap_or_default(),
                     );
+                } else if obj.contains_key("region") {
+                    // The param is what the target named, not the region of
+                    // the profile below it.
+                    extra.remove(S3_TARGET_REGION_META_KEY);
                 }
             }
         }
@@ -5838,6 +5837,60 @@ mod tests {
                 Some(expected),
                 "{host} {params}"
             );
+        }
+    }
+
+    /// 4.3.1 signed an imported Akamai profile with its stored region, so the
+    /// history of its folders names that one, or none when none was stored.
+    #[test]
+    fn a_saved_akamai_profile_keeps_the_sync_target_of_4_3_1() {
+        let host = "de-fra-1.linodeobjects.com";
+        let identity = |extra: HashMap<String, String>| {
+            let config = ProviderConfig {
+                name: "aerocloud".into(),
+                provider_type: ProviderType::S3,
+                host: host.into(),
+                port: Some(443),
+                username: Some("access-id".into()),
+                password: None,
+                initial_path: Some("/AeroCloud".into()),
+                extra,
+            };
+            resolved_target_identity(&config, &serde_json::Value::Null, None).unwrap()
+        };
+        let none = serde_json::json!({});
+        for (stored, params, target) in [
+            (Some("us-east-1"), &none, Some("us-east-1")),
+            (None, &none, None),
+            (Some("de-fra-1"), &none, Some("de-fra-1")),
+            (
+                Some("us-east-1"),
+                &serde_json::json!({ "region": "de-fra-1" }),
+                Some("de-fra-1"),
+            ),
+        ] {
+            let mut options = serde_json::json!({
+                "bucket": "b", "endpoint": "https://de-fra-1.linodeobjects.com"
+            });
+            if let Some(region) = stored {
+                options["region"] = region.into();
+            }
+            let profile = serde_json::json!({
+                "id": "srv_1", "providerId": "linode-object-storage", "options": options
+            });
+            let (extra, _) = connection_extra(Some(&profile), ProviderType::S3, host, params);
+            assert_eq!(
+                extra.get("region").map(String::as_str),
+                Some("de-fra-1"),
+                "{stored:?} {params}"
+            );
+            let mut before = extra.clone();
+            before.remove(S3_TARGET_REGION_META_KEY);
+            before.remove("region");
+            if let Some(region) = target {
+                before.insert("region".to_string(), region.to_string());
+            }
+            assert_eq!(identity(extra), identity(before), "{stored:?} {params}");
         }
     }
 
