@@ -146,23 +146,8 @@ mod tests {
 
     #[test]
     fn post_commit_non_cancelled_is_always_hard_error() {
-        // Enumerate every non-cancel kind; post-commit must hard error.
-        let kinds = [
-            AerorsyncErrorKind::UnsupportedVersion,
-            AerorsyncErrorKind::InvalidFrame,
-            AerorsyncErrorKind::TransportFailure,
-            AerorsyncErrorKind::NegotiationFailed,
-            AerorsyncErrorKind::PlannerRejected,
-            AerorsyncErrorKind::IllegalStateTransition,
-            AerorsyncErrorKind::RemoteError,
-            AerorsyncErrorKind::UnexpectedMessage,
-            AerorsyncErrorKind::HostKeyRejected,
-            AerorsyncErrorKind::PinnedKeyMismatch,
-            AerorsyncErrorKind::PinnedPasswordMismatch,
-            AerorsyncErrorKind::PinnedLoginRefused,
-            AerorsyncErrorKind::Internal,
-        ];
-        for kind in kinds {
+        let kinds = AerorsyncErrorKind::ALL.into_iter();
+        for kind in kinds.filter(|kind| *kind != AerorsyncErrorKind::Cancelled) {
             assert_eq!(
                 matrix_row(kind, true),
                 FallbackVerdict::HardError,
@@ -178,6 +163,7 @@ mod tests {
             AerorsyncErrorKind::NegotiationFailed,
             AerorsyncErrorKind::TransportFailure,
             AerorsyncErrorKind::RemoteError,
+            AerorsyncErrorKind::RemoteCommandFailed,
         ] {
             assert_eq!(
                 matrix_row(kind, false),
@@ -243,32 +229,9 @@ mod tests {
 
     #[test]
     fn fallback_verdict_is_total_over_all_kinds() {
-        // Coverage pin: every variant must appear in one of the kind
-        // lists above. Adding a new variant to AerorsyncErrorKind
-        // without touching this file is caught by the exhaustive match
-        // in `classify_fallback` at compile time; this test guarantees
-        // the intent is intentional rather than incidental.
-        //
-        // Build a list of all kinds explicitly and assert that each
-        // yields a deterministic (kind, committed) → verdict. Any
-        // accidental drift in classify_fallback surfaces here.
-        let all = [
-            AerorsyncErrorKind::UnsupportedVersion,
-            AerorsyncErrorKind::InvalidFrame,
-            AerorsyncErrorKind::TransportFailure,
-            AerorsyncErrorKind::NegotiationFailed,
-            AerorsyncErrorKind::PlannerRejected,
-            AerorsyncErrorKind::IllegalStateTransition,
-            AerorsyncErrorKind::RemoteError,
-            AerorsyncErrorKind::UnexpectedMessage,
-            AerorsyncErrorKind::Cancelled,
-            AerorsyncErrorKind::HostKeyRejected,
-            AerorsyncErrorKind::PinnedKeyMismatch,
-            AerorsyncErrorKind::PinnedPasswordMismatch,
-            AerorsyncErrorKind::PinnedLoginRefused,
-            AerorsyncErrorKind::Internal,
-        ];
-        for kind in all {
+        // Adding a kind is caught by the exhaustive match in
+        // `classify_fallback` at compile time; this goes through all of them.
+        for kind in AerorsyncErrorKind::ALL {
             for committed in [false, true] {
                 let verdict = matrix_row(kind, committed);
                 match verdict {

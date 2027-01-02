@@ -303,7 +303,10 @@ impl DeltaSyncResult {
         }
         Self {
             delta_refused: true,
-            ..Self::hard_error(format!("the server did not take the file: {message}"))
+            ..Self::hard_error(format!(
+                "the server did not confirm the upload, so the file there may be the old one \
+                 or the new one: {message}"
+            ))
         }
     }
 }
@@ -4779,6 +4782,13 @@ mod tests {
                     "{label}: {result:?}"
                 );
                 assert_eq!(result.delta_refused, hint, "{label}: {result:?}");
+                // The file may have taken its name before the connection was lost.
+                let unsure = |error: &String| error.contains("may be the old one or the new one");
+                assert_eq!(
+                    result.hard_error.as_ref().is_some_and(unsure),
+                    hint,
+                    "{label}"
+                );
                 assert_eq!(result.cancelled, label.ends_with("cancelled"), "{label}");
             }
         }

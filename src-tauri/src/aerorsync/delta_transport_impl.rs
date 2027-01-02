@@ -3291,6 +3291,8 @@ mod tests {
                     (Ok(report), Some(_)) => {
                         assert_eq!(report.upload_proof, *proof, "{label}");
                         assert_eq!(!report.warnings.is_empty(), *said, "{label}: {report:?}");
+                        let moved = (report.session.bytes_sent, report.session.bytes_received);
+                        assert!(moved.0 > 0 && moved.1 > 0, "{label}: {moved:?}");
                     }
                     (Err(_), None) => {}
                     _ => panic!("{label}: {result:?}"),

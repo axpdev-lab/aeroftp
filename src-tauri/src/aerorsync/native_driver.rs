@@ -5144,6 +5144,8 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             Err(e) if self.file_confirmed() => {
                 self.upload_proof = Some(UploadProof::Confirmed);
                 self.upload_remark.get_or_insert(e.detail);
+                self.session_stats.bytes_sent = self.sent_data_bytes;
+                self.session_stats.bytes_received = self.received_raw_bytes;
                 self.close_stream().await;
                 self.phase = AerorsyncSessionPhase::Complete;
                 Ok(())

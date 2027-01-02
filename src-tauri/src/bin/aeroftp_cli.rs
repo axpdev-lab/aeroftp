@@ -7980,23 +7980,31 @@ fn without_delta_hint(delta_refused: bool) -> &'static str {
 /// command.
 fn print_warnings(warnings: &[String]) {
     for warning in warnings {
-        eprintln!("Warning: {warning}");
+        eprintln!("Warning: {}", terminal_text(warning));
     }
 }
 
-fn print_error(format: OutputFormat, msg: &str, code: i32) {
-    let redacted;
-    let msg = if redacting_errors() {
-        redacted = community_benchmark::benchmark_redact_text(msg);
-        redacted.as_str()
+/// `msg` without what a command that redacts its errors keeps to itself.
+fn redacted(msg: &str) -> String {
+    if redacting_errors() {
+        community_benchmark::benchmark_redact_text(msg)
     } else {
-        msg
-    };
+        msg.to_string()
+    }
+}
+
+/// [`redacted`] for the terminal: the server chooses some of these words, and
+/// they must not move the cursor or change the colors.
+fn terminal_text(msg: &str) -> String {
+    sanitize_filename(&redacted(msg))
+}
+
+fn print_error(format: OutputFormat, msg: &str, code: i32) {
     match format {
-        OutputFormat::Text => eprintln!("Error: {}", sanitize_filename(msg)),
+        OutputFormat::Text => eprintln!("Error: {}", terminal_text(msg)),
         OutputFormat::Json => {
             // JSON errors go to stderr so stdout remains clean for piping
-            eprintln!("{}", cli_error_json(msg, code));
+            eprintln!("{}", cli_error_json(&redacted(msg), code));
         }
     }
 }
@@ -92307,7 +92315,14 @@ mod tests {
 
     #[test]
     fn benchmark_error_redaction_ends_with_the_command_368() {
+        // What a warning or an error shows, with a name the server chose in it.
+        let told = "a\x1b[2Jb\r.txt: refused by https://dav.example.net/SYNTHDIR/f";
+        let shown = || terminal_text(told);
         assert!(!redacting_errors());
+        assert_eq!(
+            shown(),
+            "ab.txt: refused by https://dav.example.net/SYNTHDIR/f"
+        );
         {
             let _outer = RedactErrorsGuard::new();
             {
@@ -92317,6 +92332,7 @@ mod tests {
                 assert!(redacting_errors());
             }
             assert!(redacting_errors());
+            assert!(shown().starts_with("ab.txt: refused by") && !shown().contains("SYNTHDIR"));
         }
         assert!(!redacting_errors());
     }
