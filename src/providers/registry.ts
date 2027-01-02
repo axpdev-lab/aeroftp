@@ -14,7 +14,7 @@
 import type { ProviderConfig, ProviderCategory, BaseProtocol, ProviderRegistry } from './types';
 import type { ProviderOptions } from '../types';
 import { getConnectionPreset } from './connectionManifest';
-import { s3ProviderForEndpoint } from './s3HostMap';
+import { s3ProviderForEndpoint, withoutTrailingDots } from './s3HostMap';
 
 // ============================================================================
 // Cloudflare R2 jurisdictions
@@ -48,6 +48,15 @@ export const jurisdictionSegment = (value?: string | null): string =>
     R2_JURISDICTIONS.find(j => j.value === (value || '').trim().toLowerCase())?.segment ?? '';
 
 /**
+ * The host of an S3 endpoint, or of an endpoint template: no scheme, port,
+ * path or query, and no final dot of a fully qualified name, which the shared
+ * host table ignores too. Mirrors `host_of` of `region_from_s3_template` in
+ * src-tauri/src/profile_loader.rs.
+ */
+const s3EndpointHost = (endpoint: string): string =>
+    withoutTrailingDots(endpoint.trim().replace(/^https?:\/\//i, '').split(/[/?#]/)[0].split(':')[0]);
+
+/**
  * Read back, from an endpoint host, the template parameters that produced it.
  *
  * The inverse of `resolveS3Endpoint` for the parameters a saved profile may be
@@ -71,7 +80,7 @@ export const parseS3EndpointParams = (
     const template = providerRegistry.getById(providerId)?.defaults?.endpointTemplate;
     if (!template) return {};
 
-    const host = endpoint.replace(/^https?:\/\//i, '').replace(/[/?#].*$/, '');
+    const host = s3EndpointHost(endpoint);
     const escape = (v: string) => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const segments = R2_JURISDICTIONS.map(j => j.segment).filter(Boolean);
 
@@ -3017,10 +3026,9 @@ const regionFromS3Template = (template: string, endpoint: string): string | unde
     // suffix while the endpoint's port was cut, so no endpoint ever matched.
     // The same rule as region_from_s3_template in Rust, down to its ASCII-only
     // lowercase: a Kelvin sign does not fold to `k` there.
-    const hostOf = (v: string) => v.trim().replace(/^https?:\/\//i, '').split(/[/?#]/)[0].split(':')[0];
-    const [prefix, suffix, ...rest] = hostOf(template).split('{region}');
+    const [prefix, suffix, ...rest] = s3EndpointHost(template).split('{region}');
     if (suffix === undefined || rest.length || prefix.includes('{') || suffix.includes('{')) return undefined;
-    const host = hostOf(endpoint).replace(/[A-Z]/g, c => c.toLowerCase());
+    const host = s3EndpointHost(endpoint).replace(/[A-Z]/g, c => c.toLowerCase());
     if (!host.startsWith(prefix) || !host.endsWith(suffix)) return undefined;
     // An internal endpoint names its region with a suffix and an accelerate
     // endpoint names none (Greptile on #1525); the same lists as
@@ -3103,6 +3111,19 @@ export const s3OptionsForEdit = (
     const provider = getProviderById(providerId);
     if (!provider) return saved;
     let options = saved;
+    // Resolve endpoint if missing, with the rule the connect path
+    // uses: an endpoint carried only in the host (Cyberduck /
+    // restic imports) is kept, not replaced by the template. First, so that
+    // the steps below read that endpoint too.
+    if (!options.endpoint) {
+        const location = resolveProfileS3Location(provider.id, options, host);
+        if (location.endpoint) {
+            options = { ...options, endpoint: location.endpoint };
+            if (location.region && !options.region) {
+                options = { ...options, region: location.region };
+            }
+        }
+    }
     // Recover template parameters from the endpoint (Cloudflare R2 account id
     // and jurisdiction). An endpoint the R2 template parses wins over stored
     // values that contradict it, because the connection uses the endpoint:
@@ -3117,18 +3138,6 @@ export const s3OptionsForEdit = (
                 accountId: recovered.accountId,
                 jurisdiction: recovered.jurisdiction,
             };
-        }
-    }
-    // Resolve endpoint if missing, with the rule the connect path
-    // uses: an endpoint carried only in the host (Cyberduck /
-    // restic imports) is kept, not replaced by the template.
-    if (!options.endpoint) {
-        const location = resolveProfileS3Location(provider.id, options, host);
-        if (location.endpoint) {
-            options = { ...options, endpoint: location.endpoint };
-            if (location.region && !options.region) {
-                options = { ...options, region: location.region };
-            }
         }
     }
     // The region the endpoint names wins on every preset, as it does on the

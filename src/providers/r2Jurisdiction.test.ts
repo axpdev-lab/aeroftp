@@ -79,6 +79,9 @@ describe('Cloudflare R2 jurisdiction', () => {
             .toEqual({ accountId: 'a1b2c3', jurisdiction: 'eu' });
         expect(parseS3EndpointParams('cloudflare-r2', 'a1b2c3.us.r2.cloudflarestorage.com/bucket'))
             .toEqual({ accountId: 'a1b2c3', jurisdiction: 'us' });
+        // A port and the final dot of a fully qualified name are not the host.
+        expect(parseS3EndpointParams('cloudflare-r2', 'https://a1b2c3.eu.r2.cloudflarestorage.com.:443/'))
+            .toEqual({ accountId: 'a1b2c3', jurisdiction: 'eu' });
     });
 
     it('recovers nothing from a host that is not this provider', () => {
@@ -161,6 +164,19 @@ describe('s3OptionsForEdit on Cloudflare R2', () => {
                 endpoint,
             };
             expect(s3OptionsForEdit('cloudflare-r2', saved)).toEqual(saved);
+        }
+    });
+
+    it('recovers both from an endpoint carried only in the host', () => {
+        for (const [host, accountId, jurisdiction] of [
+            ['https://realacc.eu.r2.cloudflarestorage.com', 'realacc', 'eu'],
+            ['realacc.r2.cloudflarestorage.com:443', 'realacc', undefined],
+            ['realacc.us.r2.cloudflarestorage.com.', 'realacc', 'us'],
+        ] as const) {
+            const shown = s3OptionsForEdit('cloudflare-r2', { bucket: 'b', region: 'auto' }, host);
+            expect(shown.accountId, host).toBe(accountId);
+            expect(shown.jurisdiction, host).toBe(jurisdiction);
+            expect(shown.endpoint, host).toBe(host);
         }
     });
 });

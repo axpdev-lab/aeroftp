@@ -518,3 +518,21 @@ describe('regionMenuOptions', () => {
         expect(protocolSelectorSource).toContain('{regionMenuOptions(regionField.options!, options.region).map(opt => (');
     });
 });
+
+// The same cases as `s3_region_ignores_the_final_dot_of_the_endpoint_host` in
+// src-tauri/src/profile_loader.rs.
+describe('the final dot of an endpoint host', () => {
+    it.each([
+        ['linode-object-storage', 'https://us-east-1.linodeobjects.com.', 'us-east-1'],
+        ['linode-object-storage', 'us-east-1.linodeobjects.com.:443', 'us-east-1'],
+        ['coritan', 'https://s3.fra.coritan.com.:7337/', 'fra'],
+        ['mega-s4', 'https://s3.eu-central-1.s4.mega.io.', 'eu-central-1'],
+        ['strg', 's3.us-east-1.strg.com..', 'us-east-1'],
+        ['linode-object-storage', 'bucket.us-east-1.linodeobjects.com.', undefined],
+    ])('%s %s names %s', (providerId, endpoint, region) => {
+        const location = resolveProfileS3Location(providerId, { endpoint, region: 'stored-1' }, '');
+        expect(location.signingRegion).toBe(region ?? 'stored-1');
+        // The stored endpoint is used as written.
+        expect(location.endpoint).toBe(endpoint);
+    });
+});

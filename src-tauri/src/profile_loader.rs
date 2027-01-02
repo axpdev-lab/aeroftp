@@ -1017,12 +1017,15 @@ fn region_from_s3_template(template: &str, endpoint: &str) -> Option<String> {
     // The host alone, of the template as of the endpoint: a template that
     // names its port (`s3.{region}.coritan.com:7337`) kept the port in its
     // suffix while the endpoint's port was cut, so no endpoint ever matched.
+    // The final dot of a fully qualified name is not part of it either, as in
+    // the shared host table that picked the preset.
     fn host_of(value: &str) -> Option<&str> {
         without_scheme(value.trim())
             .split(['/', '?', '#'])
             .next()?
             .split(':')
             .next()
+            .map(|host| host.trim_end_matches('.'))
     }
     let template = host_of(template)?;
     let (prefix, suffix) = template.split_once("{region}")?;
@@ -2420,6 +2423,52 @@ mod tests {
                 s3_region_from_endpoint(preset, endpoint).as_deref(),
                 region,
                 "{preset} {endpoint}"
+            );
+        }
+    }
+
+    /// The same cases as `the final dot of an endpoint host` in
+    /// src/providers/s3ProfileLocation.test.ts.
+    #[test]
+    fn s3_region_ignores_the_final_dot_of_the_endpoint_host() {
+        for (preset, endpoint, region) in [
+            (
+                "linode-object-storage",
+                "https://us-east-1.linodeobjects.com.",
+                Some("us-east-1"),
+            ),
+            (
+                "linode-object-storage",
+                "us-east-1.linodeobjects.com.:443",
+                Some("us-east-1"),
+            ),
+            ("coritan", "https://s3.fra.coritan.com.:7337/", Some("fra")),
+            (
+                "mega-s4",
+                "https://s3.eu-central-1.s4.mega.io.",
+                Some("eu-central-1"),
+            ),
+            ("strg", "s3.us-east-1.strg.com..", Some("us-east-1")),
+            (
+                "linode-object-storage",
+                "bucket.us-east-1.linodeobjects.com.",
+                None,
+            ),
+        ] {
+            let mut extra = HashMap::from([
+                ("region".to_string(), "stored-1".to_string()),
+                ("endpoint".to_string(), endpoint.to_string()),
+            ]);
+            apply_s3_profile_defaults(&mut extra, Some(preset), "");
+            assert_eq!(
+                extra.get("region").map(String::as_str),
+                region.or(Some("stored-1")),
+                "{preset} {endpoint}"
+            );
+            assert_eq!(
+                extra.get("endpoint").map(String::as_str),
+                Some(endpoint),
+                "the stored endpoint is used as written"
             );
         }
     }
