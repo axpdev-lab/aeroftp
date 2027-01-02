@@ -1924,6 +1924,11 @@ impl ZohoWorkdriveProvider {
 
     /// Resolve a file path to its Zoho ID (helper that splits parent/file)
     async fn resolve_file_id(&mut self, path: &str) -> Result<String, ProviderError> {
+        Ok(self.resolve_item(path).await?.id)
+    }
+
+    /// The file or folder that is at `path`.
+    async fn resolve_item(&mut self, path: &str) -> Result<FileResource, ProviderError> {
         let path_is_absolute = path.starts_with('/');
         let path = path.trim_matches('/');
         let (parent_path, file_name) = if let Some(pos) = path.rfind('/') {
@@ -1936,9 +1941,18 @@ impl ZohoWorkdriveProvider {
             .find_in_parent(path_is_absolute, parent_path, file_name)
             .await?;
 
-        let file = found.ok_or_else(|| ProviderError::NotFound(path.to_string()))?;
+        found.ok_or_else(|| ProviderError::NotFound(path.to_string()))
+    }
 
-        Ok(file.id)
+    /// Move the item `id`, found at `path`, to the trash and forget the path.
+    async fn trash_at(&mut self, path: &str, id: &str) -> Result<(), ProviderError> {
+        self.trash_by_id(id).await?;
+        info!("Moved to trash: {}", path);
+        self.forget_folder(path);
+        // The live root must stop offering this team folder. Its id stays
+        // available to the trash scan, which lists teamfolders/{id}/trashedfiles.
+        self.retire_discovered_team_folder(id);
+        Ok(())
     }
 
     /// Check if authenticated
@@ -2882,16 +2896,19 @@ impl ZohoWorkdriveProvider {
     /// `docs <date and time>`: under that name nothing finds it again, so it
     /// is moved to the trash, by its id and only while it is empty, and the
     /// create fails. An answer without the name is settled by the parent's
-    /// listing.
+    /// listing. Only a folder that the parent lists now and did not list
+    /// `before` the create is this create's own, and nothing else is removed.
     async fn confirm_created_name(
         &self,
         path: &str,
         wanted: &str,
         parent_id: &str,
+        before: &[String],
         answer: &str,
     ) -> Result<(), ProviderError> {
+        let id = answered_item_id(answer);
+        let id = id.as_deref();
         let answer: serde_json::Value = serde_json::from_str(answer).unwrap_or_default();
-        let id = answer["data"]["id"].as_str().filter(|id| !id.is_empty());
         let mut stored = answer["data"]["attributes"]["name"]
             .as_str()
             .map(str::to_string);
@@ -2917,22 +2934,44 @@ impl ZohoWorkdriveProvider {
                 return Ok(());
             }
         }
-        let (Some(id), Some(stored)) = (id, stored) else {
+        let Some(stored) = stored else {
             return Err(ProviderError::ServerError(format!(
                 "Zoho WorkDrive accepted the create of the folder {path}, but does not list it"
             )));
         };
-        let removed = match self.list_folder(id).await {
-            Ok(content) if content.is_empty() => self.trash_by_id(id).await.is_ok(),
-            _ => false,
-        };
-        let twin = siblings.ok().and_then(|siblings| {
+        if id.is_some_and(|id| before.iter().any(|known| known == id)) {
+            return Err(ProviderError::ServerError(format!(
+                "Zoho WorkDrive answered the create of the folder {path} with '{stored}', which \
+                 was there already. Nothing was removed."
+            )));
+        }
+        let siblings = siblings.unwrap_or_default();
+        let made = id.filter(|id| {
             siblings
-                .into_iter()
-                .filter(|entry| entry.id != id)
-                .map(|entry| entry.attributes.name)
-                .find(|name| name.to_lowercase() == wanted.to_lowercase())
+                .iter()
+                .any(|entry| entry.id == *id && entry.is_folder())
         });
+        let content = match made {
+            Some(id) => self.list_folder(id).await.ok().map(|content| (id, content)),
+            None => None,
+        };
+        let outcome = match content {
+            Some((id, content)) if content.is_empty() => match self.trash_by_id(id).await {
+                Ok(()) => "That folder was moved to the trash.".to_string(),
+                // The answer can be lost after the move was made.
+                Err(e) => format!(
+                    "Whether that folder was moved to the trash is not known ({e}): look for it in \
+                     the parent folder and in the trash."
+                ),
+            },
+            Some(_) => "That folder is not empty and was not removed.".to_string(),
+            None => "That folder was not removed.".to_string(),
+        };
+        let twin = siblings
+            .into_iter()
+            .filter(|entry| Some(entry.id.as_str()) != id)
+            .map(|entry| entry.attributes.name)
+            .find(|name| name.to_lowercase() == wanted.to_lowercase());
         Err(ProviderError::InvalidPath(format!(
             "{} {}",
             match twin {
@@ -2942,11 +2981,7 @@ impl ZohoWorkdriveProvider {
                 ),
                 None => format!("Zoho WorkDrive made the folder {path} as '{stored}'."),
             },
-            if removed {
-                "That folder was moved to the trash."
-            } else {
-                "That folder is still there."
-            }
+            outcome
         )))
     }
 
@@ -3591,6 +3626,18 @@ impl ZohoWorkdriveProvider {
         parent: &str,
         name: &str,
     ) -> Result<(String, Option<FileResource>), ProviderError> {
+        let (parent_id, entry, _) = self.find_among_siblings(absolute, parent, name).await?;
+        Ok((parent_id, entry))
+    }
+
+    /// [`Self::find_in_parent`], and the ids of everything in the parent when
+    /// its listing was what answered.
+    async fn find_among_siblings(
+        &mut self,
+        absolute: bool,
+        parent: &str,
+        name: &str,
+    ) -> Result<(String, Option<FileResource>, Vec<String>), ProviderError> {
         let at_root = parent.is_empty() && (absolute || self.current_path == "/");
         let resolved = self.parent_folder_with_listing(absolute, parent).await?;
         if at_root {
@@ -3608,17 +3655,20 @@ impl ZohoWorkdriveProvider {
             };
             if let Some(id) = team {
                 self.list_folder(&id).await?;
-                return Ok((resolved.id, Some(FileResource::discovered_folder(id, name))));
+                let found = FileResource::discovered_folder(id, name);
+                return Ok((resolved.id, Some(found), Vec::new()));
             }
             if self.privatespace_id.is_none() {
                 return Err(ProviderError::NotFound(format!("/{name}")));
             }
         }
-        let entry = match resolved.listing {
-            Some(files) => files.into_iter().find(|f| f.attributes.name == name),
-            None => self.find_by_name(name, &resolved.id).await?,
+        let siblings = match resolved.listing {
+            Some(files) => files,
+            None => self.list_folder(&resolved.id).await?,
         };
-        Ok((resolved.id, entry))
+        let ids = siblings.iter().map(|f| f.id.clone()).collect();
+        let entry = siblings.into_iter().find(|f| f.attributes.name == name);
+        Ok((resolved.id, entry, ids))
     }
 
     /// Accept only root identifiers returned by this account's discovery.
@@ -4657,8 +4707,8 @@ impl StorageProvider for ZohoWorkdriveProvider {
             ("", path)
         };
 
-        let (parent_id, found) = self
-            .find_in_parent(path_is_absolute, parent_path, folder_name)
+        let (parent_id, found, before) = self
+            .find_among_siblings(path_is_absolute, parent_path, folder_name)
             .await?;
 
         // `mkdir` is not documented as idempotent. An existing child of this
@@ -4736,44 +4786,33 @@ impl StorageProvider for ZohoWorkdriveProvider {
         }
 
         let answer = resp.text().await.unwrap_or_default();
-        self.confirm_created_name(path, folder_name, &parent_id, &answer)
+        self.confirm_created_name(path, folder_name, &parent_id, &before, &answer)
             .await?;
         info!("Created folder: {}", path);
         Ok(())
     }
 
     async fn delete(&mut self, path: &str) -> Result<(), ProviderError> {
-        let original_path = path;
-        let path_is_absolute = path.starts_with('/');
-        let path = path.trim_matches('/');
-        let (parent_path, file_name) = if let Some(pos) = path.rfind('/') {
-            (&path[..pos], &path[pos + 1..])
-        } else {
-            ("", path)
-        };
-
-        let (_parent_id, found) = self
-            .find_in_parent(path_is_absolute, parent_path, file_name)
-            .await?;
-
-        let file = found.ok_or_else(|| ProviderError::NotFound(path.to_string()))?;
-
-        self.trash_by_id(&file.id).await?;
-
-        info!("Moved to trash: {}", path);
-        self.forget_folder(original_path);
-        // The live root must stop offering this team folder. Its id stays
-        // available to the trash scan, which lists teamfolders/{id}/trashedfiles.
-        self.retire_discovered_team_folder(&file.id);
-        Ok(())
+        let item = self.resolve_item(path).await?;
+        self.trash_at(path, &item.id).await
     }
 
     async fn rmdir(&mut self, path: &str) -> Result<(), ProviderError> {
         // Round 2 of the 4.2.1 review: the API's delete takes a folder's
-        // content along, so a folder that lists anything is refused here and
-        // only one that listed empty reaches it.
-        self.refuse_non_empty_dir(path).await?;
-        self.delete(path).await
+        // content along, so a folder that lists anything is refused here. The
+        // folder removed is the one that listed empty, by its id: the path can
+        // name another one by then.
+        let folder = self.resolve_item(path).await?;
+        if !folder.is_folder() {
+            return Err(ProviderError::InvalidPath(format!(
+                "Not a directory: {path}"
+            )));
+        }
+        let content = self.list_folder(&folder.id).await?;
+        if !content.is_empty() {
+            return Err(super::directory_not_empty(path, content.len()));
+        }
+        self.trash_at(path, &folder.id).await
     }
 
     async fn rmdir_recursive(&mut self, path: &str) -> Result<(), ProviderError> {
@@ -5071,7 +5110,7 @@ impl StorageProvider for ZohoWorkdriveProvider {
             // a partial copy, never retried another way (a download and
             // upload would leave a second copy), and it says what is left.
             let body = resp.text().await.unwrap_or_default();
-            let Some(copy_id) = copied_item_id(&body) else {
+            let Some(copy_id) = answered_item_id(&body) else {
                 self.forget_folder(to);
                 return Err(ProviderError::PartialCopy(format!(
                     "Copied {file_name} into the destination folder, but the server did not say which item is the copy, so it keeps the name {file_name} instead of {to_name}; rename it there instead of copying again"
@@ -5643,12 +5682,12 @@ impl StorageProvider for ZohoWorkdriveProvider {
     }
 }
 
-/// The id of the item a WorkDrive copy created, from the copy's answer:
+/// The id of the item a WorkDrive copy or create made, from its answer:
 /// `data` is one resource object or a list of them, and the id is the
 /// object's `id` (some answers carry it as `attributes.resource_id`). It
-/// becomes a path segment of the rename, so anything but a plain id names no
-/// item: `../files/other` would rename another one.
-fn copied_item_id(body: &str) -> Option<String> {
+/// becomes a path segment of the request that follows, so anything but a plain
+/// id names no item: `../files/other` would change another one.
+fn answered_item_id(body: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(body).ok()?;
     let item = match &value["data"] {
         serde_json::Value::Array(items) => items.first()?.clone(),
@@ -8273,6 +8312,129 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A provider over a WorkDrive stand-in where every folder is empty but
+    /// the root, which lists `root(calls so far)`; `answer` is that to a
+    /// create, and every call is recorded. With `loses_patches` a change
+    /// arrives and its answer does not.
+    async fn recorded_root(
+        root: fn(&[String]) -> String,
+        answer: serde_json::Value,
+        loses_patches: bool,
+    ) -> (
+        ZohoWorkdriveProvider,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = calls.clone();
+        let app = axum::Router::new().fallback(axum::routing::any(
+            move |method: axum::http::Method, uri: axum::http::Uri| {
+                let call = format!("{method} {}", uri.path());
+                let so_far = {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push(call.clone());
+                    seen.clone()
+                };
+                let text = match call.as_str() {
+                    "GET /workdrive/api/v1/privatespace/ROOT/files" => root(&so_far),
+                    _ if method == "GET" => listing_json(&[], None),
+                    _ => answer.to_string(),
+                };
+                async move {
+                    if loses_patches && method == "PATCH" {
+                        // Closes the connection without an answer.
+                        panic!("the answer is lost");
+                    }
+                    text
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.ok() });
+        let mut provider = ZohoWorkdriveProvider::new(config("com"));
+        provider.endpoint_override = Some(format!("http://{addr}"));
+        provider.test_access_token = Some("test-token".into());
+        provider.connected = true;
+        provider.privatespace_id = Some("ROOT".into());
+        provider.folder_cache.insert("/".into(), "ROOT".into());
+        provider.current_folder_id = "ROOT".into();
+        (provider, calls)
+    }
+
+    fn patches(calls: &std::sync::Mutex<Vec<String>>) -> Vec<String> {
+        let calls = calls.lock().unwrap();
+        let patches = calls.iter().filter(|call| call.starts_with("PATCH"));
+        patches.cloned().collect()
+    }
+
+    /// The id in the answer to a create becomes a path of the cleanup: one
+    /// that is no plain id names nothing, and one that was in the folder
+    /// before is not what the create made. Here it is that of `Docs`, empty.
+    #[tokio::test]
+    async fn a_create_never_cleans_up_a_folder_it_did_not_make() {
+        const OTHER: &str = "docs 02-01-2027 05:43:05:238";
+        for (id, says) in [
+            ("../files/D", "was not removed"),
+            ("D?x=1", "was not removed"),
+            ("D#x", "was not removed"),
+            ("D", "was there already"),
+        ] {
+            let (mut provider, calls) = recorded_root(
+                |_| listing_json(&[("D", "Docs", true)], None),
+                serde_json::json!({ "data": { "id": id, "attributes": { "name": OTHER } } }),
+                false,
+            )
+            .await;
+            let error = provider.mkdir("/docs").await.unwrap_err().to_string();
+            assert!(patches(&calls).is_empty(), "{id}: {calls:?}");
+            assert!(error.contains(says), "{id}: {error}");
+            let calls = calls.lock().unwrap();
+            assert!(
+                !calls
+                    .iter()
+                    .any(|call| call.contains("/files/")
+                        && !call.ends_with("/privatespace/ROOT/files")),
+                "{id}: {calls:?}"
+            );
+        }
+    }
+
+    /// The folder can be in the trash when the answer to that is lost.
+    #[tokio::test]
+    async fn a_cleanup_without_an_answer_is_not_told_as_undone() {
+        const OTHER: &str = "docs 02-01-2027 05:43:05:238";
+        let (mut provider, calls) = recorded_root(
+            |calls| match calls.iter().any(|call| call.starts_with("POST")) {
+                true => listing_json(&[("D", "Docs", true), ("N", OTHER, true)], None),
+                false => listing_json(&[("D", "Docs", true)], None),
+            },
+            serde_json::json!({ "data": { "id": "N", "attributes": { "name": OTHER } } }),
+            true,
+        )
+        .await;
+        let error = provider.mkdir("/docs").await.unwrap_err().to_string();
+        assert_eq!(patches(&calls), ["PATCH /workdrive/api/v1/files/N"]);
+        assert!(error.contains("is not known"), "{error}");
+        assert!(error.contains("'docs' and 'Docs'"), "{error}");
+    }
+
+    /// The folder found empty is the one removed, also when another has its
+    /// name by then.
+    #[tokio::test]
+    async fn an_rmdir_removes_only_the_folder_it_found_empty() {
+        let (mut provider, calls) = recorded_root(
+            |calls| {
+                let read = calls.iter().any(|call| call.ends_with("/files/A/files"));
+                listing_json(&[(if read { "B" } else { "A" }, "a", true)], None)
+            },
+            serde_json::json!({}),
+            false,
+        )
+        .await;
+        provider.rmdir("/a").await.unwrap();
+        assert_eq!(patches(&calls), ["PATCH /workdrive/api/v1/files/A"]);
     }
 
     /// After `/a` moved to `/b`, the cache still mapped `/a` (and `/a/sub`)

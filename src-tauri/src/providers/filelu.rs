@@ -242,6 +242,18 @@ impl FolderListResult {
             || self.total_files != Some(self.files.len());
     }
 
+    /// Refuse to put a file under the name of a folder: FileLu would keep both
+    /// side by side, at one path of ours. Every page lists all the folders, so
+    /// an incomplete listing of files settles this too.
+    fn refuse_a_folder_named(&self, name: &str, path: &str) -> Result<(), ProviderError> {
+        if self.folders.iter().any(|d| d.name.as_deref() == Some(name)) {
+            return Err(ProviderError::InvalidPath(format!(
+                "{path} is a folder on FileLu: a file cannot take its name"
+            )));
+        }
+        Ok(())
+    }
+
     fn require_complete(self) -> Result<Self, ProviderError> {
         if self.truncated {
             Err(incomplete_listing_error())
@@ -1113,10 +1125,11 @@ impl FileLuProvider {
         let mut agree = sized.len() == listing.files.len();
         for file in &mut listing.files {
             let code = file.file_code.as_deref().unwrap_or_default();
-            if let Some(other) = sized.remove(code) {
-                file.size = other.size;
-                file.is_public = other.is_public;
-            }
+            // Without its code there the two hold different files, and a size
+            // the first answer stated is not checked by anything.
+            let other = sized.remove(code);
+            file.size = other.as_ref().and_then(|other| other.size);
+            file.is_public = other.and_then(|other| other.is_public);
             agree &= file.size.is_some();
         }
         Ok(agree)
@@ -1337,7 +1350,7 @@ impl FileLuProvider {
     }
 
     /// The item at `path`, which may have been read up to [`CACHE_TRUST`] ago:
-    /// for reads, and for a change of a file, which its code names alone.
+    /// for reads only. A change looks it up again ([`Self::resolve_now`]).
     async fn resolve_path_entry(&mut self, path: &str) -> Result<CacheEntry, ProviderError> {
         self.resolve_path_entry_mode(path, false).await
     }
@@ -1462,9 +1475,10 @@ impl FileLuProvider {
         Ok(self.resolve_folder(path).await?.fld_id)
     }
 
-    /// The item at `path` for a change that depends on where a folder is now:
-    /// read again from the root, since a folder in the trash still answers
-    /// by its id and what is uploaded or moved there is lost to view.
+    /// The item at `path` for a change, read again from the root. A folder in
+    /// the trash still answers by its id, and what is uploaded or moved there
+    /// is lost to view; a file code still names its file after that file, or a
+    /// folder above it, was moved and another took the path.
     async fn resolve_now(&mut self, path: &str) -> Result<CacheEntry, ProviderError> {
         self.resolve_path_entry_with(path, false, false).await
     }
@@ -1478,15 +1492,6 @@ impl FileLuProvider {
             )));
         }
         Ok(entry.fld_id)
-    }
-
-    /// The item a delete or a move takes from `path`.
-    async fn resolve_to_take(&mut self, path: &str) -> Result<CacheEntry, ProviderError> {
-        let entry = self.resolve_path_entry(path).await?;
-        if entry.is_dir {
-            return self.resolve_now(path).await;
-        }
-        Ok(entry)
     }
 
     async fn resolve_folder(&mut self, path: &str) -> Result<CacheEntry, ProviderError> {
@@ -1503,6 +1508,12 @@ impl FileLuProvider {
 
     async fn resolve_file_code(&mut self, path: &str) -> Result<String, ProviderError> {
         let entry = self.resolve_path_entry(path).await?;
+        entry.code(path).map(str::to_string)
+    }
+
+    /// The code of the file that is at `path` now, for a change of it.
+    async fn file_code_now(&mut self, path: &str) -> Result<String, ProviderError> {
+        let entry = self.resolve_now(path).await?;
         entry.code(path).map(str::to_string)
     }
 
@@ -1541,8 +1552,8 @@ impl FileLuProvider {
                     .await
                     .map_err(|e| {
                         ProviderError::Other(format!(
-                            "renamed {norm_from} to {new_name_at_source}, but moving it to {to_parent} \
-                             failed, so it is still there: {e}"
+                            "renamed {norm_from} to {new_name_at_source}, but its move to {to_parent} \
+                             was not confirmed, so it can be in either folder: {e}"
                         ))
                     })?;
             } else {
@@ -1551,8 +1562,8 @@ impl FileLuProvider {
                     .await
                     .map_err(|e| {
                         ProviderError::Other(format!(
-                            "moved {norm_from} to {old_name_at_destination}, but renaming it to \
-                             {new_name} failed, so it is still there: {e}"
+                            "moved {norm_from} to {old_name_at_destination}, but its rename to \
+                             {new_name} was not confirmed, so it can have either name: {e}"
                         ))
                     })?;
             }
@@ -1619,6 +1630,35 @@ impl FileLuProvider {
             Some(e) => Err(e),
             None => Ok(()),
         }
+    }
+
+    /// Remove `entry`, found at `norm`, and forget what the cache holds there.
+    async fn remove_at(&mut self, norm: &str, entry: &CacheEntry) -> Result<(), ProviderError> {
+        self.remove_entry(entry).await?;
+        if !entry.is_dir && !entry.file_code.is_empty() {
+            // Bounded like the path cache. A lost record only means a later
+            // purge of that path purges nothing.
+            if self.trashed_codes.len() >= PATH_CACHE_MAX {
+                self.trashed_codes.clear();
+            }
+            self.trashed_codes
+                .insert(norm.to_string(), entry.file_code.clone());
+        }
+
+        let parent = norm
+            .rfind('/')
+            .map(|i| {
+                if i == 0 {
+                    "/".to_string()
+                } else {
+                    norm[..i].to_string()
+                }
+            })
+            .unwrap_or_else(|| "/".to_string());
+        self.path_cache.remove(norm);
+        self.invalidate_cache_under(norm);
+        self.invalidate_cache_under(&parent);
+        Ok(())
     }
 
     /// Whether `path` names an item, file or folder.
@@ -1785,7 +1825,8 @@ impl FileLuProvider {
                     if trashed {
                         "That copy was moved to the FileLu trash."
                     } else {
-                        "That copy is still in the folder."
+                        "Whether that copy was moved to the trash is not known: look for it in \
+                         the folder and in the FileLu trash."
                     }
                 )));
             }
@@ -1812,8 +1853,8 @@ impl FileLuProvider {
                 };
                 if let Err(e) = removed {
                     warn_user(format!(
-                        "FileLu: {target} was uploaded, but the file it replaces is still there \
-                         under the same name: {e}"
+                        "FileLu: {target} was uploaded, but the removal of the file it replaces, \
+                         listed under the same name, was not confirmed: {e}"
                     ));
                 }
                 self.invalidate_cache_under(dest_dir);
@@ -2027,7 +2068,7 @@ impl FileLuProvider {
             return Err(ProviderError::NotConnected);
         }
         let norm = self.resolve_path(path);
-        let file_code = self.resolve_file_code(&norm).await?;
+        let file_code = self.file_code_now(&norm).await?;
         let url = self.api_url_with(
             "file/set_password",
             &[("file_code", &file_code), ("file_password", password)],
@@ -2046,7 +2087,7 @@ impl FileLuProvider {
             return Err(ProviderError::NotConnected);
         }
         let norm = self.resolve_path(path);
-        let file_code = self.resolve_file_code(&norm).await?;
+        let file_code = self.file_code_now(&norm).await?;
         let flag = if only_me { "1" } else { "0" };
         let url = self.api_url_with(
             "file/only_me",
@@ -2716,6 +2757,7 @@ impl StorageProvider for FileLuProvider {
         // decides (see below). A listing that fails or is incomplete stops the
         // upload: going on could leave a second file with the name.
         let before = self.list_folder(fld_id).await?.require_complete()?;
+        before.refuse_a_folder_named(&filename, &norm)?;
         let replaced_code = before
             .files
             .iter()
@@ -2887,7 +2929,8 @@ impl StorageProvider for FileLuProvider {
         // failed (timeout, server) would turn the create into a duplicate.
         match self.destination_id(&norm).await {
             Ok(_) => return Ok(()), // Already exists, skip creation
-            Err(ProviderError::NotFound(_)) | Err(ProviderError::InvalidPath(_)) => {}
+            Err(ProviderError::NotFound(_)) => {}
+            // Also when a file has the name: FileLu would keep both.
             Err(e) => return Err(e),
         }
 
@@ -2941,43 +2984,32 @@ impl StorageProvider for FileLuProvider {
             return Err(ProviderError::NotConnected);
         }
         let norm = self.resolve_path(path);
-        let entry = self.resolve_to_take(&norm).await?;
-        self.remove_entry(&entry).await?;
-        if !entry.is_dir && !entry.file_code.is_empty() {
-            // Bounded like the path cache. A lost record only means a later
-            // purge of that path purges nothing.
-            if self.trashed_codes.len() >= PATH_CACHE_MAX {
-                self.trashed_codes.clear();
-            }
-            self.trashed_codes
-                .insert(norm.clone(), entry.file_code.clone());
-        }
-
-        let parent = norm
-            .rfind('/')
-            .map(|i| {
-                if i == 0 {
-                    "/".to_string()
-                } else {
-                    norm[..i].to_string()
-                }
-            })
-            .unwrap_or_else(|| "/".to_string());
-        self.path_cache.remove(&norm);
-        self.invalidate_cache_under(&norm);
-        self.invalidate_cache_under(&parent);
-        Ok(())
+        let entry = self.resolve_now(&norm).await?;
+        self.remove_at(&norm, &entry).await
     }
 
     async fn rmdir(&mut self, path: &str) -> Result<(), ProviderError> {
+        if !self.connected {
+            return Err(ProviderError::NotConnected);
+        }
         // Round 2 of the 4.2.1 review: the API's delete takes a folder's
-        // content along, so a folder that lists anything is refused here and
-        // only one that listed empty reaches it. The path is read again first,
-        // so that the folder listed is the one there now.
+        // content along, so a folder that lists anything is refused here. The
+        // folder removed is the one that listed empty, by its id: the path can
+        // name another one by then.
         let norm = self.resolve_path(path);
-        self.resolve_now(&norm).await?;
-        self.refuse_non_empty_dir(path).await?;
-        self.delete(path).await
+        let entry = self.resolve_now(&norm).await?;
+        if !entry.is_dir {
+            return Err(ProviderError::InvalidPath(format!(
+                "Not a directory: {path}"
+            )));
+        }
+        let content = self.list_folder(entry.fld_id).await?;
+        let held = content.files.len() + content.folders.len();
+        if held > 0 {
+            return Err(super::directory_not_empty(path, held));
+        }
+        content.require_complete()?;
+        self.remove_at(&norm, &entry).await
     }
 
     async fn rmdir_recursive(&mut self, path: &str) -> Result<(), ProviderError> {
@@ -3012,7 +3044,7 @@ impl StorageProvider for FileLuProvider {
         let mut out = Vec::with_capacity(paths.len());
         for path in paths {
             let norm = self.resolve_path(path);
-            out.push(match self.resolve_path_entry(&norm).await {
+            out.push(match self.resolve_now(&norm).await {
                 Ok(entry) if !entry.is_dir && !entry.file_code.is_empty() => {
                     Ok(Some(entry.file_code))
                 }
@@ -3073,7 +3105,7 @@ impl StorageProvider for FileLuProvider {
             })
             .unwrap_or_else(|| "/".to_string());
 
-        let entry = self.resolve_to_take(&norm_from).await?;
+        let entry = self.resolve_now(&norm_from).await?;
         let renames_a_file =
             !entry.is_dir && norm_from.rsplit('/').next() != Some(new_name.as_str());
         if renames_a_file {
@@ -3123,7 +3155,7 @@ impl StorageProvider for FileLuProvider {
             Err(e) => return Err(e),
         };
         // The source must be there before anything changes.
-        let source = self.resolve_to_take(&norm_from).await?;
+        let source = self.resolve_now(&norm_from).await?;
         super::refuse_replace_across_types(to, source.is_dir, occupant.is_dir)?;
         let (to_parent, to_name) = match norm_to.rsplit_once('/') {
             Some(("", name)) => ("/".to_string(), name.to_string()),
@@ -3315,7 +3347,7 @@ impl StorageProvider for FileLuProvider {
             return Err(ProviderError::NotConnected);
         }
         let norm = self.resolve_path(path);
-        let file_code = self.resolve_file_code(&norm).await?;
+        let file_code = self.file_code_now(&norm).await?;
 
         // Make file public (only_me=0) and return the canonical FileLu link
         let url = self.api_url_with(
@@ -3389,6 +3421,8 @@ impl StorageProvider for FileLuProvider {
         // not leave a new copy next to the source.
         let file_code = self.resolve_file_code(&norm_from).await?;
         let dest_fld_id = self.destination_id(&dest_dir).await?;
+        let there = self.list_folder(dest_fld_id).await?;
+        there.refuse_a_folder_named(&dest_name, &norm_to)?;
         let fld_id_str = dest_fld_id.to_string();
         // Step 1: Clone the file (creates copy in same folder)
         let clone_url = self.api_url_with("file/clone", &[("file_code", &file_code)]);
@@ -4642,9 +4676,11 @@ mod tests {
             let seen = calls.clone();
             let app = axum::Router::new().fallback(axum::routing::get(
                 move |uri: axum::http::Uri| {
-                    // A folder is looked up again before its settings change.
+                    // The item is looked up again before its settings change.
                     let answer = if uri.path() == "/api/folder/list" {
-                        (200, r#"{"status":200,"result":{"files":[],"total_files":0,"folders":[{"name":"dir","fld_id":1,"fld_token":"folder-token"}]}}"#)
+                        (200, r#"{"status":200,"result":{"files":[{"name":"f.txt","file_code":"FILE","fld_id":0}],"total_files":1,"folders":[{"name":"dir","fld_id":1,"fld_token":"folder-token"}]}}"#)
+                    } else if uri.path() == "/api/file/info" {
+                        (200, r#"{"status":200,"result":[{"filecode":"FILE","size":4}]}"#)
                     } else {
                         seen.fetch_add(1, Ordering::SeqCst);
                         (status, body)
@@ -6288,14 +6324,15 @@ mod tests {
     }
 
     /// A provider whose trash (`files/deleted`) holds `trash` as
-    /// `(name, file_code)`, with the folder `/d` (fld 7) cached.
+    /// `(name, file_code)`, with the folder `/d` (fld 7) cached, which holds
+    /// `a.txt` (`MINE`).
     async fn provider_with_trash(
         trash: &'static [(&'static str, &'static str)],
     ) -> (
         FileLuProvider,
         std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     ) {
-        let (mut provider, calls) = provider_against(move |_, path, _| match path {
+        let (mut provider, calls) = provider_against(move |_, path, query| match path {
             "/api/files/deleted" => serde_json::json!({
                 "status": 200,
                 "result": trash
@@ -6304,6 +6341,10 @@ mod tests {
                     .collect::<Vec<_>>()
             })
             .to_string(),
+            LISTING if query["folder_path"] == "/" => {
+                r#"{"status":200,"result":{"files":[],"folders":[{"name":"d","fld_id":7}]}}"#.into()
+            }
+            LISTING => r#"{"status":200,"result":{"files":[{"name":"a.txt","file_code":"MINE"}],"folders":[]}}"#.into(),
             _ => r#"{"status":200,"msg":"OK"}"#.to_string(),
         })
         .await;

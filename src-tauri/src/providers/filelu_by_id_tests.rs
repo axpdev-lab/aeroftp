@@ -41,7 +41,15 @@ struct Account {
     calls: Vec<String>,
     /// `file/list` no longer knows any folder id.
     file_list_lost_its_ids: bool,
+    /// What `folder/list` says the files of a folder are, when not its own.
+    misstated_files: Option<(u64, Value)>,
+    /// Done once, right after `folder/list` answered for this folder id.
+    after_listing: Option<(u64, AfterListing)>,
+    /// `file/remove` does its work and answers an error.
+    remove_loses_its_answer: bool,
 }
+
+type AfterListing = Box<dyn FnOnce(&mut Account) + Send>;
 
 type Shared = Arc<Mutex<Account>>;
 
@@ -232,10 +240,16 @@ impl Account {
                 if id != 0 && !self.folders.iter().any(|f| f.id == id) {
                     return json!({"status": 403, "msg": "Folder not exist or not yours"});
                 }
-                let files = self.rows(Some(id), false);
-                let total = files.len();
-                result(json!({"files": files, "folders": self.folder_rows(id),
-                    "total_files": total}))
+                let mut files = json!(self.rows(Some(id), false));
+                let total = files.as_array().unwrap().len();
+                if let Some((_, other)) = self.misstated_files.as_ref().filter(|m| m.0 == id) {
+                    files = other.clone();
+                }
+                let folders = self.folder_rows(id);
+                if self.after_listing.as_ref().is_some_and(|then| then.0 == id) {
+                    (self.after_listing.take().unwrap().1)(self);
+                }
+                result(json!({"files": files, "folders": folders, "total_files": total}))
             }
             "/api/file/list" => {
                 let id = number("fld_id").filter(|id| {
@@ -306,8 +320,11 @@ impl Account {
                     "/api/file/remove" => file.trashed = true,
                     "/api/file/rename" => file.name = q["name"].clone(),
                     "/api/file/set_folder" => file.folder = number("fld_id").unwrap(),
-                    "/api/file/only_me" => (),
+                    "/api/file/only_me" | "/api/file/set_password" => (),
                     _ => panic!("{path}"),
+                }
+                if self.remove_loses_its_answer && path == "/api/file/remove" {
+                    return json!({"status": 500});
                 }
                 ok
             }
@@ -719,4 +736,166 @@ async fn only_a_part_fetched_by_code_is_gone_on_from() {
             .collect();
         assert_eq!(asked.last(), Some(&range), "{base}: {calls:?}");
     }
+}
+
+/// A provider that has just looked at `/work` and, when `seen`, at its
+/// `report.txt`; then someone else moved that folder to `/archive` and made a
+/// `/work` with a `report.txt` of its own. Also the codes of the two files,
+/// the archived one first.
+async fn work_archived(seen: bool) -> (FileLuProvider, Shared, [String; 2]) {
+    let mut account = Account::default();
+    let old = account.add_folder(0, "work");
+    let other = account.add_folder(0, "other");
+    let archived = account.add_file(old, "report.txt", "archived");
+    account.add_file(other, "new.txt", "new");
+    let (mut p, account, _) = provider_on(account).await;
+    assert!(p.stat("/work").await.unwrap().is_dir);
+    if seen {
+        assert_eq!(p.stat("/work/report.txt").await.unwrap().size, 8);
+    }
+    let current = {
+        let mut account = account.lock().unwrap();
+        account.folders[0].name = "archive".into();
+        let new = account.add_folder(0, "work");
+        account.add_file(new, "report.txt", "current")
+    };
+    (p, account, [archived, current])
+}
+
+/// The code found below a folder read a moment ago was that of the archived
+/// file, and a delete or a move took it.
+#[tokio::test]
+async fn a_delete_or_a_move_takes_the_file_that_is_there_now() {
+    for seen in [false, true] {
+        let kept = ["/archive/", "/archive/report.txt=archived", "/other/"];
+        let new = "/other/new.txt=new";
+
+        let (mut p, account, _) = work_archived(seen).await;
+        p.delete("/work/report.txt").await.unwrap();
+        let tree = account.lock().unwrap().tree();
+        assert_eq!(tree, [&kept[..], &[new, "/work/"]].concat(), "delete");
+
+        let (mut p, account, _) = work_archived(seen).await;
+        p.rename("/work/report.txt", "/other/r.txt").await.unwrap();
+        let tree = account.lock().unwrap().tree();
+        let after = [new, "/other/r.txt=current", "/work/"];
+        assert_eq!(tree, [&kept[..], &after].concat(), "move");
+
+        let (mut p, account, _) = work_archived(seen).await;
+        p.replace("/work/report.txt", "/other/new.txt")
+            .await
+            .unwrap();
+        let tree = account.lock().unwrap().tree();
+        let after = ["/other/new.txt=current", "/work/"];
+        assert_eq!(tree, [&kept[..], &after].concat(), "replace");
+    }
+}
+
+/// The same for what a change leaves in place: making the archived file public
+/// for a link to the other one would show it to whoever has the link. The code
+/// that a later purge is given names a file too.
+#[tokio::test]
+async fn a_change_of_a_file_is_made_to_the_one_that_is_there_now() {
+    let (mut p, account, [archived, current]) = work_archived(true).await;
+    let path = "/work/report.txt";
+    let identities = p.capture_trash_identities(&[path.to_string()]).await;
+    assert_eq!(identities[0].as_ref().unwrap().as_ref(), Some(&current));
+
+    let (mut p, account_2, codes) = work_archived(true).await;
+    assert_eq!(codes, [archived.clone(), current.clone()], "setup");
+    let link = p.create_share_link(path, ShareLinkOptions::default()).await;
+    assert!(link.unwrap().url.ends_with(&current));
+    let (mut p, account_3, _) = work_archived(true).await;
+    p.set_file_privacy(path, false).await.unwrap();
+    let (mut p, account_4, _) = work_archived(true).await;
+    p.set_file_password(path, "pw").await.unwrap();
+    for account in [account, account_2, account_3, account_4] {
+        let calls = account.lock().unwrap().calls.clone();
+        assert!(calls.iter().all(|c| !c.contains(&archived)), "{calls:?}");
+    }
+}
+
+/// Both listings hold one file, but not the same one: the size in the first
+/// answer is that of neither as far as anyone knows.
+#[tokio::test]
+async fn a_size_without_its_code_in_the_other_listing_is_not_kept() {
+    let (mut p, account, _) = twins().await;
+    {
+        let mut account = account.lock().unwrap();
+        let id = account.folder("/Docs", true).unwrap();
+        let other = json!([{"name": "x.txt", "file_code": "GONE", "fld_id": id, "size": 7}]);
+        account.misstated_files = Some((id, other));
+    }
+    let listed = p.list("/Docs").await;
+    assert!(
+        matches!(listed, Err(ProviderError::ParseError(_))),
+        "{listed:?}"
+    );
+    let warnings = super::super::CallWarnings::default();
+    let shown = warnings.scope(p.list_for_display("/Docs")).await.unwrap();
+    assert!(shown.iter().all(|e| e.size != 7), "{shown:?}");
+    let warnings = warnings.take();
+    assert!(
+        warnings.iter().any(|w| w.contains("inconsistent")),
+        "{warnings:?}"
+    );
+}
+
+/// The folder found empty is the one removed, also when another has its path
+/// by then.
+#[tokio::test]
+async fn an_rmdir_removes_only_the_folder_it_found_empty() {
+    let mut account = Account::default();
+    let empty = account.add_folder(0, "work");
+    account.after_listing = Some((
+        empty,
+        Box::new(|account| {
+            account.folders[0].name = "moved".into();
+            let new = account.add_folder(0, "work");
+            account.add_file(new, "keep.txt", "kept");
+        }),
+    ));
+    let (mut p, account, _) = provider_on(account).await;
+    p.rmdir("/work").await.unwrap();
+    let account = account.lock().unwrap();
+    assert!(account.after_listing.is_none(), "setup");
+    assert_eq!(account.tree(), ["/work/", "/work/keep.txt=kept"]);
+}
+
+/// FileLu keeps a file and a folder of one name side by side, at one path of
+/// ours: neither is made next to the other.
+#[tokio::test]
+async fn a_file_and_a_folder_never_share_a_name() {
+    let (mut p, account, _) = twins().await;
+    let local = local_file("x");
+    let from = local.path().to_str().unwrap();
+    let as_folder = p.upload(from, "/docs", None).await;
+    let copied = p.server_side_copy("/Docs/a.txt", "/docs").await;
+    for refused in [as_folder, copied] {
+        let error = refused.unwrap_err();
+        assert!(matches!(error, ProviderError::InvalidPath(_)), "{error:?}");
+        assert!(error.to_string().contains("/docs is a folder"), "{error}");
+    }
+    let refused = p.mkdir("/docs/a.txt").await;
+    assert!(
+        matches!(refused, Err(ProviderError::InvalidPath(_))),
+        "{refused:?}"
+    );
+    let account = account.lock().unwrap();
+    assert_eq!(account.tree(), TWINS);
+    assert!(account.calls.is_empty(), "{:?}", account.calls);
+}
+
+/// The stray copy is in the trash already when the answer says it failed.
+#[tokio::test]
+async fn a_removal_without_an_answer_is_not_told_as_undone() {
+    let mut account = Account::default();
+    account.add_folder(0, "d");
+    account.remove_loses_its_answer = true;
+    let (mut p, account, _) = provider_on(account).await;
+    let local = local_file("after");
+    let from = local.path().to_str().unwrap();
+    let error = p.upload(from, "/d/a~.txt", None).await.unwrap_err();
+    assert!(error.to_string().contains("is not known"), "{error}");
+    assert_eq!(account.lock().unwrap().tree(), ["/d/"]);
 }
