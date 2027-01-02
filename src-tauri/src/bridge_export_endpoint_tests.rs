@@ -903,7 +903,11 @@ fn every_exporter_writes_the_region_of_an_akamai_endpoint() {
                 &dir.path().join($file),
             )
             .unwrap();
-            no_skips(&out);
+            assert!(
+                out.skipped.is_empty(),
+                "unexpected skips: {:?}",
+                out.skipped
+            );
             let body = std::fs::read_to_string(dir.path().join($written)).unwrap();
             let squeezed: String = body.split_whitespace().collect();
             if !squeezed.contains($region) || body.contains("us-east-1") {
