@@ -12458,8 +12458,10 @@ mod macos_acl {
 
     /// Create the file `path`, new, to write, and this account's alone from
     /// its creation ([`Alone`]). A disk that takes no ACL hands none down: the
-    /// file is created with its mode, and read to have no entry. One that
-    /// cannot be removed is an error, and the empty file goes.
+    /// file is created with its mode, and read to have no entry. One that has
+    /// an entry all the same may be open to another account already, which goes
+    /// on reading also once the entry is removed: [`create_inside`] makes
+    /// another in its place. Where that fails, the empty file goes.
     pub(super) fn create_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
         use std::os::fd::FromRawFd;
         use std::os::unix::fs::OpenOptionsExt;
@@ -12470,16 +12472,35 @@ mod macos_acl {
             // SAFETY: a new descriptor nothing else owns.
             return Ok(unsafe { std::fs::File::from_raw_fd(made) });
         }
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)?;
-        if let Err(e) = clear(&file) {
-            drop(file);
-            let _ = std::fs::remove_file(path);
-            return Err(e);
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true).mode(0o600);
+        let file = options.open(path)?;
+        let entries = read(&file);
+        if matches!(entries, Ok(None)) {
+            return Ok(file);
         }
+        drop(file);
+        let alone = entries.and_then(|_| create_inside(path, &options));
+        if alone.is_err() {
+            let _ = std::fs::remove_file(path);
+        }
+        alone
+    }
+
+    /// Create a file in a private folder beside `path`, where nothing is handed
+    /// down to it and nobody else can open it, and give it the name `path` in
+    /// place of the empty file there.
+    fn create_inside(
+        path: &std::path::Path,
+        options: &std::fs::OpenOptions,
+    ) -> std::io::Result<std::fs::File> {
+        let folder = PrivateFolder::create(path)?;
+        let inside = folder.path().join("new");
+        let file = options.open(&inside)?;
+        // A server can give a new file an entry of its own. Nobody else can have
+        // opened it here, so removing it is enough.
+        clear(&file)?;
+        std::fs::rename(&inside, path)?;
         Ok(file)
     }
 
@@ -12493,11 +12514,21 @@ mod macos_acl {
             return Ok(());
         }
         std::fs::DirBuilder::new().mode(0o700).create(path)?;
-        if let Err(e) = std::fs::File::open(path).and_then(|folder| clear(&folder)) {
+        if let Err(e) = close_folder(path) {
             let _ = std::fs::remove_dir(path);
             return Err(e);
         }
         Ok(())
+    }
+
+    /// Remove the entries of the new folder `path`. What another account made
+    /// in it before would stay its own: a folder that is not empty is refused.
+    pub(super) fn close_folder(path: &std::path::Path) -> std::io::Result<()> {
+        clear(&std::fs::File::open(path)?)?;
+        match std::fs::read_dir(path)?.next() {
+            None => Ok(()),
+            Some(_) => Err(std::io::Error::other("the new folder is not empty")),
+        }
     }
 
     /// Make the new, empty folder `path` again with [`create_folder`], under

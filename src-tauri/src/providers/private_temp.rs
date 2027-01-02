@@ -25,7 +25,7 @@
 //! A disk that keeps no Unix permissions (FAT, exFAT, many CIFS mounts) gives
 //! every file the same ones, and may refuse to change them. That fails no
 //! download: what cannot be changed stays as it is. Only a new macOS temporary
-//! that keeps an entry of its folder's list does, before its first byte. On
+//! that cannot be kept from its folder's list does, before its first byte. On
 //! Windows there is nothing to do, and nothing is done.
 
 use std::fs::{File, OpenOptions};
@@ -474,7 +474,9 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn what_is_private_on_macos_is_so_from_its_creation() {
-        use crate::macos_acl::{create_folder_again, CLEARED, CLEAR_FAILS, TAKES_NO_ACL};
+        use crate::macos_acl::{
+            close_folder, create_folder_again, CLEARED, CLEAR_FAILS, FOLDER_MADE, TAKES_NO_ACL,
+        };
         let dir = tempfile::tempdir().unwrap();
         let granted = std::process::Command::new("/bin/chmod")
             .args([
@@ -511,21 +513,45 @@ mod tests {
         let held = aside.join("planted");
         std::fs::write(&held, b"").unwrap();
         create_folder_again(&aside).unwrap_err();
+        close_folder(&aside).unwrap_err();
         assert!(held.exists());
 
         // A disk that takes no access list: created as any file, then checked.
+        // The one that had an entry is opened as another account could have
+        // opened it, and gets nothing of what is written to the temporary.
         TAKES_NO_ACL.set(true);
         let temp = dir.path().join("checked");
-        drop(super::create(&temp).unwrap());
+        let early = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let (opened, seen) = (std::rc::Rc::clone(&early), temp.clone());
+        FOLDER_MADE.set(Some(Box::new(move |_: &Path| {
+            *opened.borrow_mut() = Some(std::fs::File::open(&seen).unwrap());
+        })));
+        let mut file = super::create(&temp).unwrap();
+        FOLDER_MADE.set(None);
+        std::io::Write::write_all(&mut file, b"secret").unwrap();
         assert!(!open_to_others(&temp) && mode(&temp) == 0o600);
-        assert_eq!(CLEARED.get(), 1);
+        assert_eq!(std::fs::read(&temp).unwrap(), b"secret");
+        let early = early.take().expect("the first file was replaced");
+        assert_eq!(std::io::read_to_string(early).unwrap(), "");
+        assert_eq!(CLEARED.get(), 1, "the private folder");
+        let plain_folder = tempfile::tempdir().unwrap();
+        let temp = plain_folder.path().join("no entry");
+        drop(super::create(&temp).unwrap());
+        assert_eq!(mode(&temp), 0o600);
+        let names = || {
+            let entries = std::fs::read_dir(dir.path()).unwrap();
+            let mut names: Vec<_> = entries.map(|e| e.unwrap().file_name()).collect();
+            names.sort();
+            names
+        };
+        let before = names();
         CLEAR_FAILS.set(true);
         let (temp, folder) = (dir.path().join("refused"), dir.path().join("folder"));
         super::create(&temp).unwrap_err();
         crate::macos_acl::create_folder(&folder).unwrap_err();
         TAKES_NO_ACL.set(false);
         CLEAR_FAILS.set(false);
-        assert!(!temp.exists() && !folder.exists(), "left behind");
+        assert_eq!(names(), before, "left behind");
     }
 
     /// CodeRabbit on #1852: an entry can keep a user out. A finished file that
