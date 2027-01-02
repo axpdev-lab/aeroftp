@@ -64,9 +64,9 @@ async function until(check: () => boolean) {
     }
 }
 it('stops the actual saved-profile handler while its credential read is pending', async () => {
-    // SFTP keeps the page-side password read (`savedPasswordStaysInRust` is
-    // false for SSH protocols), so the read this test pends on still happens.
-    state.profiles[0].protocol = 'sftp';
+    // InfiniCloud keeps the page-side password read (`savedPasswordStaysInRust`
+    // is false for it), so the read this test pends on still happens.
+    Object.assign(state.profiles[0], { protocol: 'webdav', providerId: 'infinicloud' });
     let release!: (value: string) => void;
     state.invoke.mockImplementation(name => name === 'get_credential' ? new Promise(resolve => { release = resolve; }) : Promise.resolve(undefined));
     await mount(); const scope = new ConnectScope(); let pending!: ReturnType<ProfileConnector>;
@@ -115,8 +115,8 @@ it('prevents OAuth key continuations from opening authentication after Stop', as
     expect(connect).not.toHaveBeenCalled();
 });
 it('checks account changes after the actual credential wait without exposing the secret', async () => {
-    // SFTP keeps the page-side password read, as above.
-    state.profiles[0].protocol = 'sftp';
+    // InfiniCloud keeps the page-side password read, as above.
+    Object.assign(state.profiles[0], { protocol: 'webdav', providerId: 'infinicloud' });
     let release!: (value: string) => void;
     state.invoke.mockImplementation(name => name === 'get_credential' ? new Promise(resolve => { release = resolve; }) : Promise.resolve(undefined));
     await mount(); let pending!: ReturnType<ProfileConnector>;
@@ -178,8 +178,8 @@ it('connects a saved S3 profile without reading its password, leaving it to Rust
     expect(connect.mock.calls[0][0]).toMatchObject({ password: '', useSavedCredential: true, savedServerId: 'fixture' });
     expect(state.invoke.mock.calls.map(([name]) => name)).not.toContain('get_credential');
 });
-it('still reads and sends the saved password of an SFTP profile', async () => {
-    state.profiles[0].protocol = 'sftp';
+it('still reads and sends the saved password of an InfiniCloud profile', async () => {
+    Object.assign(state.profiles[0], { protocol: 'webdav', providerId: 'infinicloud' });
     state.invoke.mockImplementation(name => name === 'get_credential' ? Promise.resolve('saved-secret') : Promise.resolve(undefined));
     await mount();
     await act(async () => { await connector('fixture', new ConnectScope()); });

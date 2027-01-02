@@ -13,6 +13,8 @@ describe('savedPasswordStaysInRust', () => {
     ['webdav', undefined],
     ['ftp', undefined],
     ['filen', undefined],
+    ['sftp', undefined],
+    ['scp', undefined],
   ] as const)('%s stays in Rust', (protocol, providerId) => {
     expect(savedPasswordStaysInRust(protocol as ProviderType, providerId)).toBe(true);
   });
@@ -21,8 +23,6 @@ describe('savedPasswordStaysInRust', () => {
     ['no protocol', undefined, undefined],
     ['an OAuth provider', 'dropbox', undefined],
     ['4shared', 'fourshared', undefined],
-    ['SSH (the DevTools terminal needs it)', 'sftp', undefined],
-    ['SCP', 'scp', undefined],
     ['GitHub', 'github', undefined],
     ['InfiniCloud', 'webdav', 'infinicloud'],
     ['a Filen Desktop bridge', 'webdav', 'filen-desktop-webdav'],
@@ -31,6 +31,15 @@ describe('savedPasswordStaysInRust', () => {
   ] as const)('%s reads the password in the page', (_name, protocol, providerId) => {
     expect(savedPasswordStaysInRust(protocol as ProviderType | undefined, providerId)).toBe(false);
   });
+});
+
+// The DevTools terminal logs in by itself, outside provider_connect: a session
+// whose password stayed in Rust has none to give it, so it gets the reference.
+it('the SSH terminal is given the saved profile of a session that holds no password', () => {
+  const app = readFileSync(resolve(__dirname, '../App.tsx'), 'utf8');
+  const login = app.match(/const sshLogin = useMemo\([\s\S]*?\[canOpenSshShell, liveConnectionParams\]\);/)?.[0] ?? '';
+  expect(login).toContain('liveConnectionParams.useSavedCredential');
+  expect(login).toContain('savedProfileId');
 });
 
 // A session tab keeps the params of its connect and logs in with them again

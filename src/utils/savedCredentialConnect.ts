@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
-import { isFourSharedProvider, isOAuthProvider, isSshProtocol, usesProviderApi, type ProviderType } from '../types';
+import { isFourSharedProvider, isOAuthProvider, usesProviderApi, type ProviderType } from '../types';
 import { isFilenDesktopBridge } from './filenDesktopBridge';
 
 /**
@@ -16,8 +16,6 @@ export const savedPasswordStaysInRust = (protocol: ProviderType | undefined, pro
   if (!protocol || !usesProviderApi(protocol)) return false;
   // An OAuth or 4shared account has no password: its token is already in Rust.
   if (isOAuthProvider(protocol) || isFourSharedProvider(protocol)) return false;
-  // The DevTools SSH terminal opens with the session's password.
-  if (isSshProtocol(protocol)) return false;
   // GitHub blanks the password on purpose in its authorize and app modes, so
   // that the backend injects the token it holds: a saved one must not replace it.
   if (protocol === 'github') return false;

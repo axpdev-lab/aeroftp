@@ -4136,7 +4136,7 @@ describe('Reviewed ownership of a connect', () => {
             CONNECT_SUPERSEDED_MARKER: 'CONNECT_SUPERSEDED', CONNECT_CANCELLED_MARKER: 'CONNECT_CANCELLED',
             isConnectSupersededError: (error: unknown) => error instanceof Error && error.message === 'CONNECT_SUPERSEDED',
             isConnectCancelledError: () => false, isListingCancelled: () => false,
-            loadSavedServerProfiles: async () => [{ id: 'cloud', name: 'nas', protocol: 'sftp', providerId: null, host: 'dav.example.test', port: 443, username: 'u', options: {} }],
+            loadSavedServerProfiles: async () => [{ id: 'cloud', name: 'nas', protocol: 'webdav', providerId: 'infinicloud', host: 'dav.example.test', port: 443, username: 'u', options: {} }],
             selectAeroCloudProfile: (servers: { id: string }[]) => servers[0],
             usesProviderApi: () => true, connectionViaLabel: () => 'WebDAV', isSshProtocol: () => false, savedPasswordStaysInRust,
             // The tab live at A's click is the cloud's own server: the same-server branch.

@@ -24,6 +24,7 @@ const backend = vi.hoisted(() => ({
     openings: [] as string[],
     closed: [] as string[],
     hosts: [] as string[],
+    logins: [] as Array<Record<string, unknown>>,
     keys: [] as Array<string | null | undefined>,
     notices: [] as string[],
     notes: [] as string[],
@@ -38,6 +39,7 @@ vi.mock('@tauri-apps/api/core', () => ({ invoke: vi.fn(async (command: string, a
         const { openingId, host, privateKeyPath } = args as { openingId: string; host: string; privateKeyPath?: string | null };
         backend.openings.push(openingId);
         backend.hosts.push(host);
+        backend.logins.push(args as Record<string, unknown>);
         backend.keys.push(privateKeyPath);
         await backend.opening;
         if (backend.refuse) throw 'The server refused to open a shell';
@@ -104,6 +106,7 @@ beforeEach(() => {
     backend.openings = [];
     backend.closed = [];
     backend.hosts = [];
+    backend.logins = [];
     backend.keys = [];
     backend.notices = [];
     backend.notes = [];
@@ -149,6 +152,31 @@ it('reports ready only once both listeners are registered and the screen is clea
         'ssh_shell_resize 132x40',
         'ssh_shell_ready',
     ]);
+});
+
+it('asks Rust for the password of a saved profile and sends none', async () => {
+    const sshConnection = { host: 'example.test', port: 22, username: 'user', savedProfileId: 'srv-1' };
+    await act(async () => root.render(h(SSHTerminal, { sshConnection })));
+    await click('button:has(svg.lucide-globe)');
+    expect(backend.logins).toEqual([expect.objectContaining({ profileId: 'srv-1', useSavedCredential: true, password: null })]);
+});
+
+it('sends a typed password as it is and asks for no saved one', async () => {
+    const sshConnection = { host: 'example.test', port: 22, username: 'user', password: 'typed' };
+    await act(async () => root.render(h(SSHTerminal, { sshConnection })));
+    await click('button:has(svg.lucide-globe)');
+    expect(backend.logins).toEqual([expect.objectContaining({ password: 'typed', useSavedCredential: false })]);
+});
+
+// Two saved profiles can name one user of one server and hold two passwords.
+it('a tab never logs in with the saved profile of another session', async () => {
+    backend.refuse = true;
+    const first = { host: 'example.test', port: 22, username: 'user', savedProfileId: 'srv-1' };
+    await act(async () => root.render(h(SSHTerminal, { sshConnection: first })));
+    await click('button:has(svg.lucide-globe)');
+    await act(async () => root.render(h(SSHTerminal, { sshConnection: { ...first, savedProfileId: 'srv-2' } })));
+    await click('button[title="devtools.terminalPanel.start"]');
+    expect(backend.logins.map(login => login.profileId)).toEqual(['srv-1', 'srv-1']);
 });
 
 it('shows a refused shell as an error and offers to start again', async () => {

@@ -5718,6 +5718,7 @@ const App: React.FC = () => {
     port: liveConnectionParams.port || 22,
     username: liveConnectionParams.username,
     privateKeyPath: liveConnectionParams.options?.private_key_path,
+    savedProfileId: liveConnectionParams.useSavedCredential ? liveConnectionParams.savedServerId : undefined,
   } : null, [canOpenSshShell, liveConnectionParams]);
   const openSshShell = useCallback(() => {
     if (!sshLogin) return;

@@ -38,6 +38,8 @@ export interface ShellTarget {
     port: number;
     username: string;
     privateKeyPath?: string;
+    /** The saved profile whose password Rust reads, when the page has none. */
+    savedProfileId?: string;
 }
 
 let openShell: ((target: ShellTarget) => void) | null = null;

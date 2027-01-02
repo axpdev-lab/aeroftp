@@ -2651,23 +2651,40 @@ impl ProviderConnectionParams {
         &self,
         user_id: Option<i64>,
     ) -> Result<ProviderConfig, String> {
-        self.to_provider_config_reading(user_id, &|key| {
-            let store = crate::credential_store::CredentialStore::from_cache().ok_or_else(|| {
-                "The credential vault is locked, so this profile's saved password cannot be read"
-                    .to_string()
-            })?;
-            crate::profile_loader::resolve_saved_secret_owner_aware(&store, user_id, key)
+        self.to_connect_config_for_user(user_id)
+            .map(|(config, _)| config)
+    }
+
+    /// [`Self::to_provider_config_for_user`], with why the saved password of an
+    /// SSH profile could not be read: the connect goes on without it.
+    fn to_connect_config_for_user(
+        &self,
+        user_id: Option<i64>,
+    ) -> Result<(ProviderConfig, Option<String>), String> {
+        self.to_connect_config_reading(user_id, &|key| {
+            crate::profile_loader::saved_secret_from_vault(user_id, key)
         })
     }
 
-    /// [`Self::to_provider_config_for_user`] with the reader of a saved
-    /// profile secret given by the caller: the vault in the app, a table in
-    /// a test.
+    #[cfg(test)]
     fn to_provider_config_reading(
         &self,
         user_id: Option<i64>,
         read_saved: &dyn Fn(&str) -> Result<Option<String>, String>,
     ) -> Result<ProviderConfig, String> {
+        self.to_connect_config_reading(user_id, read_saved)
+            .map(|(config, _)| config)
+    }
+
+    /// [`Self::to_connect_config_for_user`] with the reader of a saved
+    /// profile secret given by the caller: the vault in the app, a table in
+    /// a test.
+    fn to_connect_config_reading(
+        &self,
+        user_id: Option<i64>,
+        read_saved: &dyn Fn(&str) -> Result<Option<String>, String>,
+    ) -> Result<(ProviderConfig, Option<String>), String> {
+        let mut unread = None;
         // A saved profile whose password the webview does not hold: read here,
         // for the account this connect was captured for, before anything is
         // built from the username or the password (a provider's public key, a
@@ -2679,18 +2696,29 @@ impl ProviderConnectionParams {
             self.use_saved_credential,
             self.profile_id.as_deref(),
         ) {
-            if let Some((username, secret)) = crate::profile_loader::saved_profile_credential(
-                profile_id,
-                &self.username,
-                |key| read_saved(key),
-            )? {
+            let credential = if matches!(self.protocol.to_lowercase().as_str(), "sftp" | "scp") {
+                let (credential, why) = crate::profile_loader::saved_ssh_credential(
+                    profile_id,
+                    &self.username,
+                    read_saved,
+                );
+                unread = why;
+                credential
+            } else {
+                crate::profile_loader::saved_profile_credential(
+                    profile_id,
+                    &self.username,
+                    read_saved,
+                )?
+            };
+            if let Some((username, secret)) = credential {
                 let mut saved = self.clone();
                 saved.username = username;
                 saved.password = secret;
-                return saved.build_provider_config(user_id, read_saved);
+                return Ok((saved.build_provider_config(user_id, read_saved)?, None));
             }
         }
-        self.build_provider_config(user_id, read_saved)
+        Ok((self.build_provider_config(user_id, read_saved)?, unread))
     }
 
     /// The config of these params as they are: the username and the password
@@ -3589,6 +3617,16 @@ pub async fn provider_connect(
     Ok(connected)
 }
 
+/// The error of a connect whose provider did not connect. `unread_password` is
+/// why the saved password was not used, told only when the login was refused.
+fn connect_failure(error: &ProviderError, unread_password: Option<&str>) -> String {
+    let refused = matches!(error, ProviderError::AuthenticationFailed(_));
+    crate::profile_loader::with_unread_password(
+        format!("Connection failed: {error}"),
+        unread_password.filter(|_| refused),
+    )
+}
+
 /// Body of [`provider_connect`]. `prepare` runs the work the connect needs
 /// before its provider is built (the AeroShare replica), `went_on_over_scp`
 /// reports an SFTP profile that went on over SCP. `account_stamp` receives
@@ -3621,7 +3659,7 @@ where
     let connect_token = params.connect_token.clone();
     let registration = ConnectRegistration::new(cancel_registry, connect_token.as_deref());
 
-    let mut config = params.to_provider_config_for_user(owner.user())?;
+    let (mut config, unread_password) = params.to_connect_config_for_user(owner.user())?;
     owner.validate()?;
     let _ = account_stamp.set(crate::profile_loader::account_stamp(
         config.username.as_deref(),
@@ -3669,7 +3707,7 @@ where
             provider
                 .connect()
                 .await
-                .map_err(|e| format!("Connection failed: {}", e))
+                .map_err(|e| connect_failure(&e, unread_password.as_deref()))
         })
         .await?;
 
@@ -23726,6 +23764,45 @@ mod tests {
             .to_provider_config_reading(None, &locked)
             .unwrap_err();
         assert!(err.contains("the vault is locked"), "{err}");
+    }
+
+    /// A profile that logs in with its key alone connected with the vault locked
+    /// while the page read the password: in Rust the read that fails is told
+    /// only when the server refuses the login. Other protocols still stop
+    /// (`a_connect_reads_the_saved_password_only_when_it_asks`).
+    #[test]
+    fn an_ssh_connect_goes_on_without_a_saved_password_it_cannot_read() {
+        let mut params = s3_params(None);
+        params.username = "alice".to_string();
+        params.password = String::new();
+        params.profile_id = Some("srv_ssh".to_string());
+        params.use_saved_credential = Some(true);
+        for protocol in ["sftp", "SCP"] {
+            params.protocol = protocol.to_string();
+            let read = |answer: Result<Option<String>, String>| {
+                params
+                    .to_connect_config_reading(None, &move |_: &str| answer.clone())
+                    .unwrap()
+            };
+            let (config, unread) = read(Ok(Some("s3cret".to_string())));
+            assert_eq!(config.password.as_deref(), Some("s3cret"), "{protocol}");
+            assert_eq!(unread, None);
+
+            let (config, unread) = read(Ok(None));
+            assert_eq!(config.password.as_deref(), Some(""), "{protocol}");
+            assert_eq!(unread, None, "a profile with its key alone has none saved");
+
+            let (config, unread) = read(Err("the vault is locked".to_string()));
+            assert_eq!(config.password.as_deref(), Some(""), "{protocol}");
+            assert_eq!(unread.as_deref(), Some("the vault is locked"));
+            let refused = ProviderError::AuthenticationFailed("rejected".to_string());
+            let message = connect_failure(&refused, unread.as_deref());
+            assert!(message.contains("rejected"), "{message}");
+            assert!(message.contains("the vault is locked"), "{message}");
+            let unreachable = ProviderError::ConnectionFailed("no route".to_string());
+            let message = connect_failure(&unreachable, unread.as_deref());
+            assert!(!message.contains("the vault is locked"), "{message}");
+        }
     }
 
     /// The form stores a password raw, so a saved password that happens to

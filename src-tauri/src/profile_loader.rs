@@ -921,6 +921,45 @@ pub fn account_stamp(
         .collect()
 }
 
+/// [`saved_profile_credential`] for an SSH login, which can do without a
+/// password: a key, or the server itself, may let the user in. So a read that
+/// fails does not stop the login: its error is the second value, for
+/// [`with_unread_password`] when the server refuses.
+pub fn saved_ssh_credential<F>(
+    profile_id: &str,
+    profile_username: &str,
+    read: F,
+) -> (Option<(String, String)>, Option<String>)
+where
+    F: FnOnce(&str) -> Result<Option<String>, String>,
+{
+    match saved_profile_credential(profile_id, profile_username, read) {
+        Ok(credential) => (credential, None),
+        Err(unread) => (None, Some(unread)),
+    }
+}
+
+/// The refusal of an SSH login that went on without the saved password, which
+/// may be the only reason: `unread` is why it could not be read.
+pub fn with_unread_password(refusal: String, unread: Option<&str>) -> String {
+    match unread {
+        Some(unread) => {
+            format!("{refusal}. The saved password was not used, it could not be read: {unread}")
+        }
+        None => refusal,
+    }
+}
+
+/// [`resolve_saved_secret_owner_aware`] from the open vault; a locked one is an
+/// error.
+pub fn saved_secret_from_vault(user_id: Option<i64>, key: &str) -> Result<Option<String>, String> {
+    let store = crate::credential_store::CredentialStore::from_cache().ok_or_else(|| {
+        "The credential vault is locked, so this profile's saved password cannot be read"
+            .to_string()
+    })?;
+    resolve_saved_secret_owner_aware(&store, user_id, key)
+}
+
 /// A saved secret of the account a connect was captured for: `Some(uid)`
 /// reads that account's partition (the shared vault only for the legacy
 /// owner), `None` the active account's under the same rule, so two accounts
