@@ -116,17 +116,25 @@ pub(crate) async fn publish_from_private_dir(staged: &Path, target: &Path) -> st
     #[cfg(target_os = "macos")]
     {
         let (staged, target) = (staged.to_path_buf(), target.to_path_buf());
-        let given = tokio::task::spawn_blocking(move || {
-            let inherited = crate::macos_acl::inherited_by_a_new_file(&target)?;
-            crate::macos_acl::restore(&File::open(&staged)?, inherited)
-        })
-        .await
-        .map_err(std::io::Error::other)?;
-        if let Err(e) = given {
-            tracing::warn!("a download does not get its folder's access list: {e}");
-        }
+        tokio::task::spawn_blocking(move || give_a_new_file_s_list(&staged, &target))
+            .await
+            .map_err(std::io::Error::other)?;
     }
     super::seen_local::publish_off_runtime(staged, target).await
+}
+
+/// Give `staged` the access list of a new file beside `target`. An entry of it
+/// can keep somebody out: without the list the file stays its owner's alone.
+#[cfg(target_os = "macos")]
+fn give_a_new_file_s_list(staged: &Path, target: &Path) {
+    let given = crate::macos_acl::inherited_by_a_new_file(target)
+        .and_then(|inherited| crate::macos_acl::restore(&File::open(staged)?, inherited));
+    if let Err(e) = given {
+        tracing::warn!("a download stays its owner's, without its folder's access list: {e}");
+        if let Err(e) = File::open(staged).and_then(|file| set_mode(&file, OWNER_ONLY)) {
+            tracing::warn!("{} keeps its permissions: {e}", staged.display());
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -159,10 +167,11 @@ fn give_a_new_file_s_mode(file: &File, temp: &Path) -> std::io::Result<()> {
         .write(true)
         .create_new(true)
         .open(&probe)?;
-    set_mode(file, mode_of(&plain)?)?;
+    // The list first: an entry of it can keep somebody out, and a file that does
+    // not get it stays its owner's alone.
     #[cfg(target_os = "macos")]
     crate::macos_acl::restore(file, crate::macos_acl::read(&plain)?)?;
-    Ok(())
+    set_mode(file, mode_of(&plain)?)
 }
 
 /// The permissions each temporary had when it was opened up, so that a test
@@ -517,6 +526,36 @@ mod tests {
         TAKES_NO_ACL.set(false);
         CLEAR_FAILS.set(false);
         assert!(!temp.exists() && !folder.exists(), "left behind");
+    }
+
+    /// CodeRabbit on #1852: an entry can keep a user out. A finished file that
+    /// does not get the list of its folder is not opened to the others either.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_macos_download_without_its_folder_s_list_stays_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let denied = std::process::Command::new("/bin/chmod")
+            .args(["+a", "user:nobody deny read,file_inherit"])
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        assert!(denied.status.success(), "{denied:?}");
+        let target = dir.path().join("f.bin");
+        let plain = dir.path().join("plain");
+        std::fs::write(&plain, b"").unwrap();
+        for (fails, expected) in [(true, 0o600), (false, mode(&plain))] {
+            crate::macos_acl::RESTORE_FAILS.set(fails);
+            let temp = dir.path().join(format!("temp-{fails}"));
+            let file = super::create(&temp).unwrap();
+            super::open_up(&file, &temp);
+            assert_eq!(mode(&temp), expected, "opened up, fails: {fails}");
+
+            let folder = crate::util::scratch::private_dir("p-", dir.path()).unwrap();
+            let staged = folder.path().join("staged");
+            file_with(&staged, b"new", mode(&plain));
+            super::give_a_new_file_s_list(&staged, &target);
+            assert_eq!(mode(&staged), expected, "an external tool, fails: {fails}");
+        }
     }
 
     /// A disk that refuses a change of permissions resumes its parts as before:

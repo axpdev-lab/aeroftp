@@ -6117,8 +6117,8 @@ pub struct AeroRemoteMeta {
 /// `v3` on remote (the encryption badge only needs the first 12 bytes).
 const AERO_REMOTE_HEADER_BYTES: u64 = 256 * 1024;
 
-/// The start of a remote file, in a file the detectors can read and no other
-/// user can.
+/// The start of a remote file, in a file the detectors can read and, on Unix,
+/// no other user can. On Windows it has the access of the temporary folder.
 fn stage_remote_header(bytes: &[u8]) -> std::io::Result<crate::util::scratch::PrivateTemp> {
     let staged = crate::util::scratch::PrivateTemp::new("header.bin")?;
     std::fs::write(staged.path(), bytes)?;

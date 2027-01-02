@@ -8,20 +8,36 @@ import { parse } from 'yaml';
 
 const SOURCES = 'src-tauri/src';
 
-/** The tests of a Rust source that only a Mac compiles, by their full name. */
+/** An attribute that leaves what follows it to a Mac alone. */
+const MACOS_ONLY = /^#\[cfg\((?:target_os = "macos"|all\((?:\w+(?: = "\w+")?, )*target_os = "macos"(?:, \w+(?: = "\w+")?)*\))\)\]$/;
+
+/**
+ * The tests of a Rust source that only a Mac compiles, by their full name: the
+ * modules around a test are those of less indentation above it, and a condition
+ * on one of them is on the test too.
+ */
 const macosOnlyTests = (path: string, source: string): string[] => {
-    const module = path.replace(/\.rs$/, '').split(/[\\/]/).filter((part) => part !== 'mod' && part !== 'lib');
+    const file = path.replace(/\.rs$/, '').split(/[\\/]/).filter((part) => part !== 'mod' && part !== 'lib');
     const lines = source.split(/\r?\n/);
-    return lines.flatMap((line, at) => {
-        const name = /^\s*(?:pub(?:\([a-z]+\))? )?(?:async )?fn (\w+)\(\)/.exec(line)?.[1];
-        if (!name) return [];
+    const attributesOf = (at: number) => {
         let first = at;
         while (first > 0 && /^\s*(?:#\[|\/\/|$)/.test(lines[first - 1])) first -= 1;
-        const attributes = lines.slice(first, at).map((attribute) => attribute.trim());
-        const isTest = attributes.some((attribute) => /^#\[(?:tokio::)?test\b/.test(attribute));
-        return isTest && attributes.includes('#[cfg(target_os = "macos")]')
-            ? [[...module, 'tests', name].join('::')]
-            : [];
+        return lines.slice(first, at).map((attribute) => attribute.trim());
+    };
+    return lines.flatMap((line, at) => {
+        const name = /^\s*(?:pub(?:\([a-z]+\))? )?(?:async )?fn (\w+)\(\)/.exec(line)?.[1];
+        const attributes = name ? attributesOf(at) : [];
+        if (!name || !attributes.some((attribute) => /^#\[(?:tokio::)?test\b/.test(attribute))) return [];
+        const modules: string[] = [];
+        let indent = line.search(/\S/);
+        for (let above = at - 1; above >= 0 && indent > 0; above -= 1) {
+            const around = /^(\s*)(?:pub(?:\([a-z]+\))? )?mod (\w+) \{$/.exec(lines[above]);
+            if (!around || around[1].length >= indent) continue;
+            indent = around[1].length;
+            modules.unshift(around[2]);
+            attributes.push(...attributesOf(above));
+        }
+        return attributes.some((attribute) => MACOS_ONLY.test(attribute)) ? [[...file, ...modules, name].join('::')] : [];
     });
 };
 
@@ -50,7 +66,19 @@ const macosFilters = (workflow: string): string[] =>
 describe('tests that only a Mac compiles', () => {
     it('are found past a blank line', () => {
         const source = '#[cfg(target_os = "macos")]\n\n#[test]\nfn blank_between() {}\n}\n\n#[test]\nfn everywhere() {}';
-        expect(macosOnlyTests('a/mod.rs', source)).toEqual(['a::tests::blank_between']);
+        expect(macosOnlyTests('a/mod.rs', source)).toEqual(['a::blank_between']);
+    });
+
+    it('are named by the modules around them, whose condition is theirs', () => {
+        const inModule = (condition: string, module: string, own = '') =>
+            `${condition}\nmod ${module} {\n    fn helper() {}\n\n    #[test]\n${own}    fn checked() {}\n}\n`;
+        const source = [
+            inModule('#[cfg(all(test, target_os = "macos"))]', 'acl_tests'),
+            inModule('#[cfg(test)]', 'copy_tests', '    #[cfg(target_os = "macos")]\n'),
+            inModule('#[cfg(all(test, unix))]', 'unix_tests'),
+            inModule('#[cfg(not(target_os = "macos"))]', 'elsewhere'),
+        ].join('\n');
+        expect(macosOnlyTests('lib.rs', source)).toEqual(['acl_tests::checked', 'copy_tests::checked']);
     });
 
     it('count as run only by a command of a step that every build runs on a Mac', () => {

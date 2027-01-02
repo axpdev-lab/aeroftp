@@ -12706,6 +12706,9 @@ mod macos_acl {
         /// [`clear`] cannot remove the entries it finds.
         pub(crate) static CLEAR_FAILS: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
+        /// [`restore`] gives no entry back.
+        pub(crate) static RESTORE_FAILS: std::cell::Cell<bool> =
+            const { std::cell::Cell::new(false) };
         /// Every disk answers as one that takes no ACL ([`created`]).
         pub(crate) static TAKES_NO_ACL: std::cell::Cell<bool> =
             const { std::cell::Cell::new(false) };
@@ -12739,6 +12742,10 @@ mod macos_acl {
         let Some(inherited) = inherited else {
             return Ok(());
         };
+        #[cfg(test)]
+        if RESTORE_FAILS.with(std::cell::Cell::get) {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
         // SAFETY: `file` owns the descriptor; `inherited` is a live ACL.
         if unsafe { acl_set_fd_np(file.as_raw_fd(), inherited.0, ACL_TYPE_EXTENDED) } == 0 {
             Ok(())

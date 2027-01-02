@@ -112489,7 +112489,8 @@ mod tests {
         edit_commit_remote(&mut session, "/f.txt", staged)
             .await
             .unwrap();
-        assert!(!kept(&path), "a saved edit leaves nothing");
+        let folder = path.parent().unwrap();
+        assert!(!folder.exists(), "a saved edit leaves nothing");
 
         let (staged, path) = edited();
         let mut session = stalling_tui_session(StallingProvider {

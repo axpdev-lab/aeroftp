@@ -470,6 +470,7 @@ jobs:
           cargo test --locked --lib a_moved_file_keeps_the_access_of_the_bytes_it_holds
           cargo test --locked --lib a_macos_temporary_inherits_no_access
           cargo test --locked --lib what_is_private_on_macos_is_so_from_its_creation
+          cargo test --locked --lib a_macos_download_without_its_folder_s_list_stays_private
           cargo test --locked --lib a_macos_stage_holds_no_inherited_access
           cargo test --locked --lib a_copy_gets_no_inherited_acl
           cargo test --locked --lib audit425_macos_destination_folds
