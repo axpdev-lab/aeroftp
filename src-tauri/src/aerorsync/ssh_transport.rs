@@ -35,7 +35,7 @@ use std::io::Write;
 
 use crate::aerorsync::frame_io::{read_length_prefixed_frame, write_length_prefixed_frame};
 use crate::aerorsync::transport::{
-    BidirectionalByteStream, CancelHandle, RawByteStream, RawRemoteShellTransport,
+    BidirectionalByteStream, CancelHandle, CommandOutcome, RawByteStream, RawRemoteShellTransport,
     RemoteCommandOutput, RemoteExecRequest, RemoteShellTransport, TransportProbe,
 };
 use crate::aerorsync::types::{AerorsyncError, AerorsyncErrorKind, ProtocolVersion};
@@ -278,6 +278,14 @@ impl SshTransportConfig {
     /// non-batch transfers. Probe and single-shot upload/download share
     /// this predicate so leg selection is consistent across the call
     /// sites in `delta_transport_impl.rs`.
+    ///
+    /// On the libssh2 leg a command that ended with status 0 cannot be told
+    /// from one whose status never came. An upload is then a success only when
+    /// the server confirms the file: on a server that refuses to be asked for
+    /// confirmations every single upload ends as
+    /// [`TransferError::Unconfirmed`](crate::aerorsync::types::TransferError::Unconfirmed),
+    /// also when the file arrived. Use the batch, which always runs on russh,
+    /// or any login other than a key file, for such a server.
     pub fn prefers_russh_leg(&self) -> bool {
         self.usable_password().is_some()
             || self.auth_agent
@@ -900,6 +908,10 @@ enum RawWorkerCommand {
     Write(Vec<u8>, oneshot::Sender<Result<(), RawWorkerError>>),
     Read(usize, oneshot::Sender<Result<Vec<u8>, RawWorkerError>>),
     Shutdown(oneshot::Sender<Result<(), RawWorkerError>>),
+    /// Wait this long for the command to end.
+    End(Duration, oneshot::Sender<CommandOutcome>),
+    /// See [`RawByteStream::set_stderr_aside`].
+    SetStderrAside(oneshot::Sender<()>),
     #[allow(dead_code)] // reserved hard-stop path for worker teardown
     Terminate,
 }
@@ -1040,6 +1052,28 @@ impl RawByteStream for SshRawStream {
             .map_err(|_| AerorsyncError::transport("ssh raw worker dropped shutdown reply"))?;
         outcome.map_err(|e| self.map_worker_error(e))
     }
+    async fn wait_end(&mut self, limit: Duration) -> Result<CommandOutcome, AerorsyncError> {
+        let (tx, rx) = oneshot::channel();
+        // A worker that is gone has nothing more to say about the command.
+        let outcome = match self.sender.send(RawWorkerCommand::End(limit, tx)) {
+            Ok(()) => rx.await.unwrap_or_default(),
+            Err(_) => CommandOutcome::default(),
+        };
+        self.check_cancel("wait_end")?;
+        Ok(outcome)
+    }
+
+    async fn set_stderr_aside(&mut self) {
+        let (tx, rx) = oneshot::channel();
+        // A worker that is gone has nothing to keep.
+        if self
+            .sender
+            .send(RawWorkerCommand::SetStderrAside(tx))
+            .is_ok()
+        {
+            let _ = rx.await;
+        }
+    }
 }
 
 #[async_trait]
@@ -1137,6 +1171,10 @@ fn spawn_raw_worker(
         let mut channel = channel;
         let _tcp_guard = tcp_for_worker;
         let _raw_cleanup = cleanup_guard;
+        // How the command ended, once a read has seen it.
+        let mut ended: Option<CommandOutcome> = None;
+        // What is known of the command before that.
+        let mut so_far = CommandOutcome::default();
         loop {
             if cancel_flag.load(Ordering::SeqCst) {
                 let _ = channel.close();
@@ -1144,6 +1182,34 @@ fn spawn_raw_worker(
                 break;
             }
             match receiver.recv_timeout(idle_poll) {
+                Ok(RawWorkerCommand::End(limit, reply)) => {
+                    let outcome = ended
+                        .get_or_insert_with(|| {
+                            wait_command_end(
+                                &session,
+                                &mut channel,
+                                so_far.clone(),
+                                limit,
+                                &cancel_flag,
+                            )
+                        })
+                        .clone();
+                    let _ = reply.send(outcome);
+                }
+                Ok(RawWorkerCommand::SetStderrAside(reply)) => {
+                    // libssh2 queues it until somebody reads it.
+                    let mut buf = [0u8; 16 * 1024];
+                    session.set_blocking(false);
+                    for _ in 0..READS_WITHOUT_WAITING {
+                        match channel.stderr().read(&mut buf) {
+                            Ok(n) if n > 0 => so_far.add_stderr(&buf[..n]),
+                            _ => break,
+                        }
+                    }
+                    session.set_blocking(true);
+                    so_far.set_stderr_aside();
+                    let _ = reply.send(());
+                }
                 Ok(RawWorkerCommand::Write(bytes, reply)) => {
                     // Do NOT call `channel.flush()` after write.
                     //
@@ -1178,22 +1244,31 @@ fn spawn_raw_worker(
                 }
                 Ok(RawWorkerCommand::Read(max, reply)) => {
                     let mut buf = vec![0u8; max];
-                    let mut eof = false;
                     let result = match channel.read(&mut buf) {
                         Ok(n) => {
                             buf.truncate(n);
                             if n == 0 {
-                                eof = true;
-                                let mut stderr = Vec::new();
-                                let _ = channel.stderr().read_to_end(&mut stderr);
+                                // Read to its end, and only its end is kept.
+                                let mut last = CommandOutcome::default();
+                                let mut piece = [0u8; 16 * 1024];
+                                let mut outcome = so_far.clone();
+                                while let Ok(n @ 1..) = channel.stderr().read(&mut piece) {
+                                    last.add_stderr(&piece[..n]);
+                                    outcome.add_stderr(&piece[..n]);
+                                }
                                 let close_error = channel.wait_close().err().map(|e| e.to_string());
                                 let status = channel.exit_status().unwrap_or(-1);
                                 let signal = channel.exit_signal().ok().and_then(|s| s.exit_signal);
+                                if close_error.is_none() && signal.is_none() {
+                                    outcome.status = told_status(&channel);
+                                }
+                                outcome.signal = signal.clone();
+                                ended = Some(outcome);
                                 Err(classify_remote_close(
                                     close_error.as_deref(),
                                     signal.as_deref(),
                                     status,
-                                    &String::from_utf8_lossy(&stderr),
+                                    &last.stderr_text(),
                                 ))
                             } else {
                                 wire_dump_raw_append("raw_server_to_client.bin", &buf);
@@ -1203,9 +1278,6 @@ fn spawn_raw_worker(
                         Err(e) => Err(RawWorkerError::Other(format!("read_bytes: {e}"))),
                     };
                     let _ = reply.send(result);
-                    if eof {
-                        break;
-                    }
                 }
                 Ok(RawWorkerCommand::Shutdown(reply)) => {
                     let result = channel
@@ -1233,6 +1305,65 @@ fn spawn_raw_worker(
         }
     });
     Ok(())
+}
+
+/// The status the server sent for a command that has closed, as far as it can be
+/// known: libssh2 also answers 0 when none came, and `ssh2` does not say which
+/// it was.
+fn told_status(channel: &ssh2::Channel) -> Option<u32> {
+    let status = channel.exit_status().ok()?;
+    (status != 0).then_some(status as u32)
+}
+
+/// How often what has already come is read before the clock is looked at. The
+/// count is for a command that never stops writing.
+const READS_WITHOUT_WAITING: usize = 256;
+
+/// Discard what the command still writes, keep the end of its stderr, and wait
+/// until it has ended or `limit` is over. What has come by now is read also
+/// when there is no time to wait.
+fn wait_command_end(
+    session: &ssh2::Session,
+    channel: &mut ssh2::Channel,
+    mut outcome: CommandOutcome,
+    limit: Duration,
+    cancel_flag: &AtomicBool,
+) -> CommandOutcome {
+    const PAUSE: Duration = Duration::from_millis(2);
+    let until = Instant::now() + limit;
+    let mut buf = [0u8; 16 * 1024];
+    let mut closing = false;
+    let mut reads = 0;
+    session.set_blocking(false);
+    while !cancel_flag.load(Ordering::SeqCst) {
+        let mut moved = false;
+        if let Ok(n) = channel.stderr().read(&mut buf) {
+            outcome.add_stderr(&buf[..n]);
+            moved |= n > 0;
+        }
+        moved |= matches!(channel.read(&mut buf), Ok(n) if n > 0);
+        reads += 1;
+        if moved && (reads < READS_WITHOUT_WAITING || Instant::now() < until) {
+            continue;
+        }
+        if channel.eof() {
+            // The server sends the status before its close.
+            closing = closing || channel.close().is_ok();
+            if closing && channel.wait_close().is_ok() {
+                outcome.signal = channel.exit_signal().ok().and_then(|s| s.exit_signal);
+                if outcome.signal.is_none() {
+                    outcome.status = told_status(channel);
+                }
+                break;
+            }
+        }
+        if Instant::now() >= until {
+            break;
+        }
+        thread::sleep(PAUSE);
+    }
+    session.set_blocking(true);
+    outcome
 }
 
 /// Parse the protocol version from `rsync --version` output.
@@ -2023,6 +2154,266 @@ mod host_key_decision_tests {
             .expect("connect_timeout_ms == 0 must connect without explicit timeout");
         drop(s3);
         let _ = accept_handle.join();
+    }
+
+    /// A server that answers every command with `ok`, writes `words` on stderr
+    /// and `done` on stdout when it is sent something, and keeps the channel open.
+    /// With `mute` it never answers, and says there that it was sent something.
+    /// With `ends` the command is over after its answer, with that status or
+    /// without any.
+    #[derive(Default)]
+    struct AnswersAndStays {
+        mute: Option<std::sync::Arc<tokio::sync::Notify>>,
+        ends: Option<Option<u32>>,
+    }
+
+    impl russh::server::Handler for AnswersAndStays {
+        type Error = russh::Error;
+
+        async fn auth_publickey_offered(
+            &mut self,
+            _user: &str,
+            _key: russh::server::PublicKeyOffer<'_>,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Accept)
+        }
+
+        async fn auth_publickey(
+            &mut self,
+            _user: &str,
+            _key: russh::server::VerifiedPublicKey<'_>,
+        ) -> Result<russh::server::Auth, Self::Error> {
+            Ok(russh::server::Auth::Accept)
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _channel: russh::Channel<russh::server::Msg>,
+            reply: russh::server::ChannelOpenHandle,
+            _session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn exec_request(
+            &mut self,
+            channel: russh::ChannelId,
+            _command: &[u8],
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            session.channel_success(channel)?;
+            if self.mute.is_some() {
+                return Ok(());
+            }
+            session.extended_data(channel, 1, b"noise\n".to_vec())?;
+            session.data(channel, b"ok".to_vec())?;
+            if let Some(status) = self.ends {
+                if let Some(status) = status {
+                    session.exit_status_request(channel, status)?;
+                }
+                session.eof(channel)?;
+                session.close(channel)?;
+            }
+            Ok(())
+        }
+
+        async fn data(
+            &mut self,
+            channel: russh::ChannelId,
+            _data: &[u8],
+            session: &mut russh::server::Session,
+        ) -> Result<(), Self::Error> {
+            if let Some(sent) = &self.mute {
+                sent.notify_one();
+                return Ok(());
+            }
+            session.extended_data(channel, 1, b"words\n".to_vec())?;
+            session.data(channel, b"done".to_vec())
+        }
+    }
+
+    /// A login with a key file on [`AnswersAndStays`], and what ends when its
+    /// connection does.
+    async fn answers_and_stays(
+        dir: &std::path::Path,
+        server: AnswersAndStays,
+    ) -> (super::SshTransportConfig, tokio::task::JoinHandle<()>) {
+        use super::SshTransportConfig;
+        use russh::keys::{Algorithm, PrivateKey};
+        use std::sync::Arc;
+        let key = || PrivateKey::random(&mut rand_010::rng(), Algorithm::Ed25519).unwrap();
+        let key_path = dir.join("id_ed25519");
+        let pem = key().to_openssh(russh::keys::ssh_key::LineEnding::LF);
+        std::fs::write(&key_path, pem.unwrap().as_bytes()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let mut config = russh::server::Config::default();
+        config.keys = vec![key()];
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connection = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let session = russh::server::run_stream(Arc::new(config), stream, server);
+            let _ = session.await.expect("ssh session").await;
+        });
+        let mut login = SshTransportConfig::localhost_test(key_path, 1 << 20);
+        login.port = port;
+        assert!(!login.prefers_russh_leg(), "setup: this is for libssh2");
+        (login, connection)
+    }
+
+    /// A confirmed upload does not wait for the command to end, and asks what it
+    /// said so far: with no time to wait, libssh2 never looked at what had come.
+    #[tokio::test]
+    async fn what_has_come_is_read_without_waiting() {
+        use crate::aerorsync::transport::{
+            RawByteStream, RawRemoteShellTransport, RemoteShellTransport,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (login, _connection) = answers_and_stays(dir.path(), AnswersAndStays::default()).await;
+        let transport = super::SshRemoteShellTransport::new(login);
+        let request = crate::aerorsync::transport::RemoteExecRequest {
+            program: "rsync".into(),
+            args: Vec::new(),
+            environment: Vec::new(),
+        };
+        let mut stream = transport.open_raw_stream(request).await.expect("a stream");
+        assert_eq!(stream.read_bytes(16).await.unwrap(), b"ok");
+        stream.set_stderr_aside().await;
+        stream.write_bytes(b"go on").await.unwrap();
+        assert_eq!(stream.read_bytes(16).await.unwrap(), b"done");
+        let asked = std::time::Instant::now();
+        let end = stream.wait_end(std::time::Duration::ZERO).await.unwrap();
+        assert!(asked.elapsed() < std::time::Duration::from_secs(5));
+        assert!(!end.is_known(), "{end:?}");
+        assert_eq!(end.stderr_text(), "words");
+        transport.cancel_handle().cancel();
+    }
+
+    /// A command that is over says how it ended only where libssh2 knows it, no
+    /// matter whether a read came to its end first or the end was waited for. A
+    /// status 0 may as well be one that never came.
+    #[tokio::test]
+    async fn an_end_without_a_status_is_not_known() {
+        use crate::aerorsync::transport::{
+            RawByteStream, RawRemoteShellTransport, RemoteExecRequest,
+        };
+        for (sent, known) in [(None, None), (Some(0), None), (Some(23), Some(23))] {
+            for reads_first in [true, false] {
+                let dir = tempfile::tempdir().unwrap();
+                let server = AnswersAndStays {
+                    ends: Some(sent),
+                    ..Default::default()
+                };
+                let (login, _connection) = answers_and_stays(dir.path(), server).await;
+                let transport = super::SshRemoteShellTransport::new(login);
+                let request = RemoteExecRequest {
+                    program: "rsync".into(),
+                    args: Vec::new(),
+                    environment: Vec::new(),
+                };
+                let mut stream = transport.open_raw_stream(request).await.expect("a stream");
+                assert_eq!(stream.read_bytes(16).await.unwrap(), b"ok");
+                if reads_first {
+                    assert!(stream.read_bytes(16).await.is_err(), "{sent:?}");
+                }
+                let limit = std::time::Duration::from_secs(10);
+                let end = stream.wait_end(limit).await.unwrap();
+                assert_eq!(end.status, known, "{sent:?} {reads_first}");
+                assert_eq!(end.is_known(), known.is_some(), "{sent:?} {reads_first}");
+                assert_eq!(end.stderr_text(), "noise", "{sent:?} {reads_first}");
+            }
+        }
+    }
+
+    /// The greeting was sent, and the client has had the time to start reading.
+    async fn waits_for_an_answer(sent: &tokio::sync::Notify) {
+        sent.notified().await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    }
+
+    /// A file of a batch that is dropped in mid transfer leaves a session nobody
+    /// can go on with: the batch is closed, also when its owner keeps it.
+    #[tokio::test]
+    async fn a_dropped_batch_file_closes_the_batch() {
+        use crate::aerorsync::delta_transport_impl::AerorsyncDeltaTransport;
+        use crate::aerorsync::types::TransferError;
+        for upload in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let sent = std::sync::Arc::new(tokio::sync::Notify::new());
+            let server = AnswersAndStays {
+                mute: Some(sent.clone()),
+                ..Default::default()
+            };
+            let (login, connection) = answers_and_stays(dir.path(), server).await;
+            let local = dir.path().join("f.bin");
+            std::fs::write(&local, vec![7u8; 4096]).unwrap();
+            let batch = AerorsyncDeltaTransport::new(login, 1).open_batch().await;
+            let batch = batch.expect("a batch");
+            let transfer = || async {
+                if upload {
+                    batch.upload_file(&local, "/f.bin").await
+                } else {
+                    batch.download_file("/f.bin", &local).await
+                }
+            };
+            tokio::select! {
+                ended = transfer() => panic!("upload {upload}: {ended:?}"),
+                () = waits_for_an_answer(&sent) => {}
+            }
+            tokio::time::timeout(std::time::Duration::from_secs(10), connection)
+                .await
+                .unwrap_or_else(|_| panic!("upload {upload}: the connection stayed"))
+                .unwrap();
+            let next = transfer().await;
+            assert!(
+                matches!(&next, Err(TransferError::Native { error, .. })
+                    if error.kind == AerorsyncErrorKind::Cancelled),
+                "upload {upload}: {next:?}"
+            );
+        }
+    }
+
+    /// A single transfer that is dropped while its worker waits for the server
+    /// ends the connection, and the command on the server with it.
+    #[tokio::test]
+    async fn a_dropped_single_transfer_ends_its_connection() {
+        use crate::aerorsync::delta_transport_impl::AerorsyncDeltaTransport;
+        for upload in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let sent = std::sync::Arc::new(tokio::sync::Notify::new());
+            let server = AnswersAndStays {
+                mute: Some(sent.clone()),
+                ..Default::default()
+            };
+            let (mut login, connection) = answers_and_stays(dir.path(), server).await;
+            // libssh2 gives up on a read after the first of these.
+            login.connect_timeout_ms = 60_000;
+            login.io_timeout_ms = 60_000;
+            let local = dir.path().join("f.bin");
+            std::fs::write(&local, vec![7u8; 4096]).unwrap();
+            let transport = AerorsyncDeltaTransport::new(login, 1);
+            let transfer = async {
+                if upload {
+                    transport.upload_inner(&local, "/f.bin", None).await
+                } else {
+                    transport.download_inner("/f.bin", &local, None).await
+                }
+            };
+            tokio::select! {
+                ended = transfer => panic!("upload {upload}: {ended:?}"),
+                () = waits_for_an_answer(&sent) => {}
+            }
+            assert!(!connection.is_finished(), "upload {upload}: setup");
+            tokio::time::timeout(std::time::Duration::from_secs(10), connection)
+                .await
+                .unwrap_or_else(|_| panic!("upload {upload}: the connection stayed"))
+                .unwrap();
+        }
     }
 
     struct StallsChannelOpen {

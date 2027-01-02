@@ -710,6 +710,13 @@ pub struct DeltaTransferStats {
     /// didn't compute one (tiny or empty transfer): the directory-wide
     /// average in [`DeltaSavingsSummary`] is recomputed independently.
     pub speedup: f64,
+    /// How it is known that an upload arrived
+    /// ([`crate::rsync_over_ssh::RsyncStats::upload_proof`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upload_proof: Option<String>,
+    /// What went wrong without failing the transfer, ready to be shown.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Aggregate savings across a single sync run. `None` (never initialised)
@@ -758,6 +765,8 @@ impl DeltaTransferStats {
             bytes_received: stats.bytes_received,
             total_size: stats.total_size,
             speedup: stats.speedup,
+            upload_proof: stats.upload_proof.map(str::to_string),
+            warnings: crate::delta_sync_rsync::shown_warnings(stats),
         }
     }
 
@@ -938,6 +947,12 @@ struct SyncFileMeta<'a> {
     mtime: Option<&'a str>,
     hash: Option<&'a str>,
 }
+
+/// The sync engine has no stop signal of its own: its caller, the MCP server,
+/// drops the whole run when the client cancels the call, and a delta transfer
+/// in flight ends with it.
+const STOP_BY_DROP: crate::delta_sync_rsync::DeltaStop<'static> =
+    crate::delta_sync_rsync::DeltaStop::OnDrop;
 
 #[derive(Clone, Copy)]
 pub(crate) struct SyncTransferSpec<'a> {
@@ -2683,6 +2698,7 @@ pub(crate) async fn perform_upload(
                 batch,
                 &local_path_buf,
                 &remote_path,
+                STOP_BY_DROP,
             )
             .await;
             if result.used_delta {
@@ -2738,6 +2754,7 @@ pub(crate) async fn perform_upload(
             crate::delta_sync_rsync::SyncDirection::Upload,
             &local_path_buf,
             &remote_path,
+            STOP_BY_DROP,
         )
         .await
         {
@@ -2958,11 +2975,12 @@ pub(crate) async fn perform_download(
         if let Some(batch) = delta_batch.as_deref_mut() {
             authorize_sync_io!(transfer.local_access, local_root, transfer.rel);
             let local_path_buf = std::path::PathBuf::from(&local_path);
-            let result = crate::delta_sync_rsync::try_delta_transfer_with_batch(
+            let result = crate::delta_sync_rsync::try_delta_download_with_batch(
+                &mut **provider,
                 batch,
-                crate::delta_sync_rsync::SyncDirection::Download,
                 &local_path_buf,
                 &remote_path,
+                STOP_BY_DROP,
             )
             .await;
             if result.used_delta {
@@ -3011,6 +3029,7 @@ pub(crate) async fn perform_download(
             crate::delta_sync_rsync::SyncDirection::Download,
             &local_path_buf,
             &remote_path,
+            STOP_BY_DROP,
         )
         .await
         {
@@ -3080,7 +3099,9 @@ pub(crate) async fn perform_download(
                         Ok(()) => {
                             authorize_sync_io!(transfer.local_access, local_root, transfer.rel);
                             if let Some(stage) = stage {
-                                if let Err(error) = commit_sync_stage(stage, &remote_path).await {
+                                if let Err(error) =
+                                    commit_sync_stage(&mut **provider, stage, &remote_path).await
+                                {
                                     return FileOutcome::Failed { error };
                                 }
                             }
@@ -3131,7 +3152,7 @@ pub(crate) async fn perform_download(
         Ok(()) => {
             authorize_sync_io!(transfer.local_access, local_root, transfer.rel);
             if let Some(stage) = stage {
-                if let Err(error) = commit_sync_stage(stage, &remote_path).await {
+                if let Err(error) = commit_sync_stage(&mut **provider, stage, &remote_path).await {
                     return FileOutcome::Failed { error };
                 }
             }
@@ -3190,10 +3211,12 @@ fn stage_write_path(
 /// refused delta login (`delta_login_refusal` in `transfer_dag_sync`): no
 /// later transfer, rename or delete runs on a server that refused the login.
 pub(crate) async fn commit_sync_stage(
+    provider: &mut dyn StorageProvider,
     stage: crate::delta_sync_rsync::ClassicFallbackStage,
     remote_path: &str,
 ) -> Result<(), String> {
-    let warnings = stage.commit(remote_path).await.map_err(|e| {
+    let path = crate::delta_sync_rsync::delta_path(provider, remote_path);
+    let warnings = stage.commit(&path).await.map_err(|e| {
         if crate::rsync_over_ssh::is_login_refusal(&e) {
             format!("delta hard rejection: {e}")
         } else {
@@ -8106,7 +8129,8 @@ pub fn classify_sync_error(raw: &str, file_path: Option<&str>) -> SyncErrorInfo 
         // message goes to logs and over IPC (`classify_transfer_error`), so
         // credentials a provider echoed into its error are masked first.
         message: crate::debug_tests::redact(raw),
-        retryable,
+        // The server may already have the file: nothing sends it again on its own.
+        retryable: retryable && !crate::providers::is_applied_unconfirmed_text(raw),
         file_path: file_path.map(|s| s.to_string()),
     }
 }
@@ -12614,6 +12638,8 @@ mod tests {
                 bytes_received: 0,
                 total_size: total,
                 speedup,
+                upload_proof: None,
+                warnings: vec![],
             }),
             fallback_reason: None,
             ec_status: None,
@@ -12628,6 +12654,8 @@ mod tests {
                 bytes_received,
                 total_size: total,
                 speedup,
+                upload_proof: None,
+                warnings: vec![],
             }),
             fallback_reason: None,
             ec_status: None,
@@ -13127,6 +13155,29 @@ mod tests {
         let status = compare_file_pair(Some(&local), None, &options);
 
         assert_eq!(status, SyncStatus::LocalOnly);
+    }
+
+    /// An upload the server may already have is not sent again on its own, also
+    /// behind the words of who reports it. Its kind stays what its text says, and
+    /// a file named after the marker changes nothing.
+    #[test]
+    fn an_unconfirmed_upload_is_not_retried() {
+        let marker = crate::providers::APPLIED_UNCONFIRMED;
+        let lost = "the connection was closed: connection reset by peer";
+        let plain = classify_sync_error(lost, None);
+        assert!(plain.retryable, "setup: {plain:?}");
+        for raw in [
+            format!("{marker} {lost}"),
+            format!("Transfer failed: {marker} {lost}"),
+            format!("delta hard rejection: {marker} {lost}"),
+            format!("delta batch hard rejection: {marker} {lost}"),
+        ] {
+            let info = classify_sync_error(&raw, Some("a.bin"));
+            assert!(!info.retryable, "{raw}");
+            assert_eq!(info.kind, plain.kind, "{raw}");
+        }
+        let named = format!("connection reset while uploading /{marker} a.bin");
+        assert!(classify_sync_error(&named, None).retryable, "{named}");
     }
 
     /// The refusal of a changed target is final for the session, whatever

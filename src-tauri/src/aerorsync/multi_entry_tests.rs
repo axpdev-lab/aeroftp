@@ -3580,6 +3580,7 @@ mod b3_2_reactive {
         ServerPreamble, NDX_DEL_STATS, NDX_DONE,
     };
     use crate::aerorsync::remote_command::RemoteCommandSpec;
+    use crate::aerorsync::transport::CommandOutcome;
     use crate::aerorsync::transport::{
         BidirectionalByteStream, CancelHandle, RawByteStream, RawRemoteShellTransport,
         RemoteCommandOutput, RemoteExecRequest, RemoteShellTransport, TransportProbe,
@@ -4159,6 +4160,7 @@ mod b3_2_reactive {
         pending: VecDeque<u8>,
         outbound: SharedOutbound,
         closed: SharedClosed,
+        end: CommandOutcome,
     }
 
     /// Whether the driver shut its stream down.
@@ -4198,6 +4200,13 @@ mod b3_2_reactive {
             self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
+        async fn wait_end(
+            &mut self,
+            _limit: std::time::Duration,
+        ) -> Result<CommandOutcome, AerorsyncError> {
+            Ok(self.end.clone())
+        }
+        async fn set_stderr_aside(&mut self) {}
     }
 
     struct DummyStream;
@@ -4218,6 +4227,8 @@ mod b3_2_reactive {
         rx: Arc<Mutex<Option<tokio::sync::mpsc::Receiver<Vec<u8>>>>>,
         outbound: SharedOutbound,
         closed: SharedClosed,
+        /// How the remote command ends.
+        end: CommandOutcome,
     }
 
     #[async_trait]
@@ -4263,6 +4274,7 @@ mod b3_2_reactive {
                 pending: VecDeque::new(),
                 outbound: self.outbound.clone(),
                 closed: self.closed.clone(),
+                end: self.end.clone(),
             })
         }
     }
@@ -4768,6 +4780,7 @@ mod b3_2_reactive {
             rx: Arc::new(Mutex::new(Some(rx))),
             outbound: outbound.clone(),
             closed: SharedClosed::default(),
+            end: CommandOutcome::exited(0),
         };
         let mut d = AerorsyncDriver::new(transport, CancelHandle::inert());
         d.open_raw_stream_internal(&RemoteCommandSpec::capture_download("/remote/target"))
@@ -5190,6 +5203,8 @@ mod b3_2_reactive {
             /// Run the public `drive_download_tree`, which opens and
             /// negotiates the session itself.
             public_entry: bool,
+            /// How the remote command ends, with status 0 when `None`.
+            end: Option<CommandOutcome>,
         }
 
         /// [`run_session_at`] with `meta` negotiated and applied.
@@ -5214,6 +5229,7 @@ mod b3_2_reactive {
                 rx: Arc::new(Mutex::new(Some(rx))),
                 outbound: outbound.clone(),
                 closed: closed.clone(),
+                end: meta.end.unwrap_or(CommandOutcome::exited(0)),
             };
             let mut d = AerorsyncDriver::new(transport, CancelHandle::inert());
             let spec = RemoteCommandSpec::capture_download("/remote/target");
@@ -5493,6 +5509,42 @@ mod b3_2_reactive {
             }
         }
 
+        /// A tree that came whole over the protocol says when the remote
+        /// command did not end well, or never said: its entries stay what
+        /// they are, and nothing is said about a good end.
+        #[tokio::test]
+        async fn the_public_tree_download_reports_how_the_command_ended() {
+            let content = b"some bytes".to_vec();
+            let entries = vec![file_entry("a.bin", &content)];
+            let mut refused = CommandOutcome::exited(23);
+            refused.add_stderr(b"rsync: send_files failed to open: Permission denied (13)\n");
+            for (end, told) in [
+                (CommandOutcome::exited(0), None),
+                (refused, Some("code 23: rsync: send_files failed to open")),
+                (CommandOutcome::default(), Some("exit status")),
+            ] {
+                let body = content.clone();
+                let events = noinc_walk_events(&entries, |_| true, move |_| body.clone());
+                let dest = tempfile::tempdir().unwrap();
+                let root = dest.path().to_path_buf();
+                let meta = SessionMeta {
+                    public_entry: true,
+                    end: Some(end.clone()),
+                    ..Default::default()
+                };
+                let s = run_session_meta(false, events, 3, dest, &root, "none", meta).await;
+                assert!(s.closed, "{end:?}");
+                let outcome = s.outcome.expect("the session completes");
+                let ndx = noinc_ndx(&entries)[b"a.bin".as_slice()];
+                assert_eq!(row(&outcome, ndx), EntryResult::Committed, "{end:?}");
+                let said = outcome.remote_end.map(|error| error.detail);
+                assert_eq!(said.is_some(), told.is_some(), "{end:?}: {said:?}");
+                if let (Some(said), Some(told)) = (said, told) {
+                    assert!(said.contains(told), "{said}");
+                }
+            }
+        }
+
         /// The public call ends the session it opened, however it goes: a
         /// caller that keeps the driver keeps no channel open with it.
         #[tokio::test]
@@ -5526,6 +5578,7 @@ mod b3_2_reactive {
                 rx: Arc::new(Mutex::new(None)),
                 outbound: Arc::new(Mutex::new(Vec::new())),
                 closed: SharedClosed::default(),
+                end: CommandOutcome::exited(0),
             };
             let mut d = AerorsyncDriver::new(transport, CancelHandle::inert());
             let dest = tempfile::tempdir().unwrap();
@@ -5783,6 +5836,7 @@ mod b3_2_reactive {
                 negotiated_acls: true,
                 opts,
                 public_entry: false,
+                end: None,
             };
             run_session_meta(false, events, 3, dest, &root, "none", meta).await
         }

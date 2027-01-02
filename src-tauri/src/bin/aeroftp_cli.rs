@@ -6546,6 +6546,10 @@ struct CliSyncResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ec_sidecar_delete_failed: Option<u32>,
     errors: Vec<String>,
+    /// Files that arrived although something went wrong: a problem the server
+    /// reported, or metadata not read or set. Emitted only when there is one.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    warnings: Vec<String>,
     elapsed_secs: f64,
     /// Per-file execution plan. Populated in `--dry-run` so agents can pilot
     /// sync without having to parse the text-verbose output. Empty on real
@@ -7962,19 +7966,45 @@ fn redacting_errors() -> bool {
     REDACT_ERRORS.load(Ordering::Relaxed) > 0
 }
 
-fn print_error(format: OutputFormat, msg: &str, code: i32) {
-    let redacted;
-    let msg = if redacting_errors() {
-        redacted = community_benchmark::benchmark_redact_text(msg);
-        redacted.as_str()
+/// What to try when the server refused an upload sent by delta: rsync needs to
+/// create a file beside the destination, an ordinary upload does not.
+fn without_delta_hint(delta_refused: bool) -> &'static str {
+    if delta_refused {
+        " (an upload without --delta may go through)"
     } else {
-        msg
-    };
+        ""
+    }
+}
+
+/// Say on stderr, in every output format, what went wrong without failing the
+/// command.
+fn print_warnings(warnings: &[String]) {
+    for warning in warnings {
+        eprintln!("Warning: {}", terminal_text(warning));
+    }
+}
+
+/// `msg` without what a command that redacts its errors keeps to itself.
+fn redacted(msg: &str) -> String {
+    if redacting_errors() {
+        community_benchmark::benchmark_redact_text(msg)
+    } else {
+        msg.to_string()
+    }
+}
+
+/// [`redacted`] for the terminal: the server chooses some of these words, and
+/// they must not move the cursor or change the colors.
+fn terminal_text(msg: &str) -> String {
+    sanitize_filename(&redacted(msg))
+}
+
+fn print_error(format: OutputFormat, msg: &str, code: i32) {
     match format {
-        OutputFormat::Text => eprintln!("Error: {}", sanitize_filename(msg)),
+        OutputFormat::Text => eprintln!("Error: {}", terminal_text(msg)),
         OutputFormat::Json => {
             // JSON errors go to stderr so stdout remains clean for piping
-            eprintln!("{}", cli_error_json(msg, code));
+            eprintln!("{}", cli_error_json(&redacted(msg), code));
         }
     }
 }
@@ -8187,6 +8217,15 @@ fn left_incomplete_refusal(target: &str) -> String {
     format!(
         "{UPLOAD_REFUSED_PREFIX}{} is what a failed upload of this command left behind: not skipped as already there",
         target
+    )
+}
+
+/// The refusal of a file whose upload by delta failed on an earlier attempt of
+/// this command: the server may already have it, and another attempt could take
+/// the ordinary way, which writes over it.
+fn delta_failed_refusal(target: &str) -> String {
+    format!(
+        "{UPLOAD_REFUSED_PREFIX}{target} is not sent again: its upload by delta failed on an earlier attempt of this command"
     )
 }
 
@@ -11820,28 +11859,6 @@ impl TuiDownloadParts {
     }
 }
 
-/// Run a `--delta` attempt until it ends or Ctrl-C stops it (`None`). The
-/// delta writer keeps its `<target>.aerotmp` when it is dropped (its
-/// abandon paths remove it by hand), and a temporary left there makes the
-/// next plain download of the file fail on it: an interrupted attempt
-/// removes the one it created, and never one that was there before it (the
-/// part a `--partial` download keeps for its resume).
-async fn delta_until_interrupted<T>(
-    cancelled: &AtomicBool,
-    local_path: &str,
-    attempt: impl std::future::Future<Output = T>,
-) -> Option<T> {
-    let temp = ftp_client_gui_lib::providers::multi_thread::aerotmp_path_for(Path::new(local_path));
-    let temp_was_there = temp.exists();
-    let outcome = run_until_interrupted(cancelled, attempt).await;
-    if outcome.is_none() && !temp_was_there {
-        // The writer is gone with the attempt; a download that has claimed the
-        // name since keeps it.
-        let _ = ftp_client_gui_lib::providers::atomic_write::remove_temp_unless_live(&temp);
-    }
-    outcome
-}
-
 /// The engine `--transfer-engine` forces, if any.
 fn cli_transfer_engine_override(cli: &Cli) -> ftp_client_gui_lib::transfer_router::Override {
     match cli.transfer_engine.as_str() {
@@ -12220,8 +12237,9 @@ async fn download_staged_on(
             "refused: {refused}"
         )));
     }
+    let path = ftp_client_gui_lib::delta_sync_rsync::delta_path(provider, &remote_path);
     let (warnings, carried) = stage
-        .commit_counted_until(&remote_path, || cancelled.load(Ordering::Relaxed))
+        .commit_counted_until(&path, || cancelled.load(Ordering::Relaxed))
         .await
         .map_err(TransferOnError::bind_failed)?;
     // The classic download counted what it read for --max-transfer; the
@@ -35258,6 +35276,12 @@ thread_local! {
     static TEST_PROVIDER_FACTORY: std::cell::RefCell<
         Option<std::rc::Rc<dyn Fn() -> Box<dyn StorageProvider>>>,
     > = const { std::cell::RefCell::new(None) };
+    /// Makes the delta session of each `put --delta` and of each attempt of a
+    /// `sync --delta` on this thread, which only a real SFTP login gives.
+    #[allow(clippy::type_complexity)]
+    static TEST_DELTA_BATCH: std::cell::RefCell<
+        Option<std::rc::Rc<dyn Fn() -> Box<dyn ftp_client_gui_lib::delta_transport::DeltaBatch>>>,
+    > = const { std::cell::RefCell::new(None) };
     /// The directory the upload-resume store uses, so a test never writes
     /// the real data root. Unset means no store, which plans a whole upload
     /// without a ticket. Test builds only.
@@ -40119,23 +40143,23 @@ async fn cmd_get(
     // the classic download the remote xattrs and ACL (`fallback_metadata`).
     let mut owed_metadata = None;
     if delta {
-        let attempt = delta_until_interrupted(
-            &cancelled,
-            local_path,
-            ftp_client_gui_lib::delta_sync_rsync::try_delta_transfer(
-                &mut *provider,
-                ftp_client_gui_lib::delta_sync_rsync::SyncDirection::Download,
-                Path::new(local_path),
-                remote,
-            ),
+        let delta_outcome = ftp_client_gui_lib::delta_sync_rsync::try_delta_transfer(
+            &mut *provider,
+            ftp_client_gui_lib::delta_sync_rsync::SyncDirection::Download,
+            Path::new(local_path),
+            remote,
+            ftp_client_gui_lib::delta_sync_rsync::DeltaStop::Flag(&cancelled),
         )
         .await;
-        let Some(delta_outcome) = attempt else {
+        if delta_outcome
+            .as_ref()
+            .is_some_and(|result| result.cancelled)
+        {
             if let Some(pb) = pb {
                 pb.finish_and_clear();
             }
             return interrupted_exit(Some(&mut *provider), format, NOT_FINISHED).await;
-        };
+        }
         if let Some(result) = delta_outcome {
             if let Some(hard) = result.hard_error {
                 print_error(format, &format!("delta download hard error: {hard}"), 4);
@@ -40155,6 +40179,8 @@ async fn cmd_get(
                     .map(|s| s.bytes_sent + s.bytes_received)
                     .unwrap_or(0);
                 let speedup = result.stats.as_ref().map(|s| s.speedup).unwrap_or(0.0);
+                let warnings = result.warnings();
+                print_warnings(&warnings);
                 match format {
                     OutputFormat::Text => {
                         if !cli.quiet {
@@ -40170,7 +40196,7 @@ async fn cmd_get(
                         }
                     }
                     OutputFormat::Json => {
-                        print_json(&serde_json::json!({
+                        let mut done = serde_json::json!({
                             "status": "ok",
                             "operation": "download",
                             "path": remote,
@@ -40179,7 +40205,11 @@ async fn cmd_get(
                             "delta": true,
                             "delta_speedup": speedup,
                             "elapsed_secs": elapsed.as_secs_f64(),
-                        }));
+                        });
+                        if !warnings.is_empty() {
+                            done["warnings"] = warnings.into();
+                        }
+                        print_json(&done);
                     }
                 }
                 let _ = provider.disconnect().await;
@@ -40293,8 +40323,10 @@ async fn cmd_get(
             // does during the classic download.
             let committed = match stage {
                 Some(stage) => {
+                    let path =
+                        ftp_client_gui_lib::delta_sync_rsync::delta_path(&mut *provider, remote);
                     stage
-                        .commit_until(remote, || cancelled.load(Ordering::Relaxed))
+                        .commit_until(&path, || cancelled.load(Ordering::Relaxed))
                         .await
                 }
                 None => Ok(Vec::new()),
@@ -42044,6 +42076,7 @@ async fn cmd_get_recursive(
                 ec_sidecar_deleted: None,
                 ec_sidecar_delete_failed: None,
                 errors,
+                warnings: vec![],
                 elapsed_secs: elapsed.as_secs_f64(),
                 plan: Vec::new(),
                 skipped_links: Vec::new(),
@@ -42455,6 +42488,7 @@ async fn cmd_get_glob(
                 ec_sidecar_deleted: None,
                 ec_sidecar_delete_failed: None,
                 errors,
+                warnings: vec![],
                 elapsed_secs: elapsed.as_secs_f64(),
                 plan: Vec::new(),
                 skipped_links: Vec::new(),
@@ -42574,14 +42608,17 @@ async fn get_with_retries(
 
 /// What one `put` or `sync` command learns across its attempts (the text
 /// mode's `--retries` reruns it): the remote paths an upload reached and then
-/// failed on, which may hold its partial, and whether an upload was refused
-/// for a reason another attempt cannot change. `put_with_retries` and
+/// failed on, which may hold its partial, those an upload by delta failed on,
+/// which are not sent again, and whether an upload was refused for a reason
+/// another attempt cannot change. `put_with_retries` and
 /// `sync_with_retries` scope it to the command; outside that scope (`sync
 /// --watch`, whose cycles are separate runs, and the tests of the pieces)
 /// nothing is kept.
 #[derive(Default)]
 struct PutRun {
     left_incomplete: std::sync::Mutex<std::collections::HashSet<String>>,
+    /// Their upload by delta ended in an error that no other upload may follow.
+    delta_failed: std::sync::Mutex<std::collections::HashSet<String>>,
     /// This attempt refused an upload for a reason the next would meet again.
     refused: AtomicBool,
     /// This attempt failed some other way, which the next may not meet.
@@ -42615,6 +42652,30 @@ fn put_run_left_incomplete(remote: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// The upload by delta of `remote` ended in an error that no other upload may
+/// follow (`DeltaSyncResult::hard_error`).
+#[cfg(feature = "aerorsync")]
+fn put_run_note_delta_failed(remote: &str) {
+    let _ = PUT_RUN.try_with(|run| {
+        run.delta_failed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(remote.to_string());
+    });
+}
+
+/// An earlier attempt of this command failed to upload `remote` by delta.
+fn put_run_delta_failed(remote: &str) -> bool {
+    PUT_RUN
+        .try_with(|run| {
+            run.delta_failed
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .contains(remote)
+        })
+        .unwrap_or(false)
+}
+
 /// An upload was refused for a reason another attempt cannot change.
 fn put_run_note_refused() {
     let _ = PUT_RUN.try_with(|run| run.refused.store(true, Ordering::Relaxed));
@@ -42634,8 +42695,9 @@ fn put_run_note_failures(errors: &[String]) {
 /// `put` with the text mode's retries. An attempt that exits with a
 /// retryable code runs again, unless every failure in it was a refusal the
 /// next attempt would meet again (a remote file of another size under
-/// `--immutable`, a partial an earlier attempt left, a rejected filename):
-/// repeating those would only print them again. An attempt that also failed some other way (a
+/// `--immutable`, a partial an earlier attempt left, a rejected filename) or an
+/// upload by delta that the server may already have: repeating those would only
+/// print them again, or write over that file. An attempt that also failed some other way (a
 /// 503, a lost connection) runs again, and its refusals are reported again.
 /// Ctrl-C ends the retries as in [`retry_transfer_command`].
 #[allow(clippy::too_many_arguments)]
@@ -42876,28 +42938,48 @@ async fn cmd_put(
     // classic planned path below. A `Some(DeltaSyncResult { hard_error })`
     // is propagated up immediately and MUST NOT trigger a classic retry: it
     // signals a security-relevant fault (host-key mismatch, etc.) that the
-    // operator must see.
+    // operator must see, or a file that the server may already have. Nor does
+    // `--retries` run it again.
     let not_finished = format!("the upload did not finish, {remote_path} may be incomplete");
     if delta && !(no_clobber && !cli.immutable && provider.supports_upload_if_absent()) {
-        let attempt = run_until_interrupted(
-            &cancelled,
-            ftp_client_gui_lib::delta_sync_rsync::try_delta_transfer(
-                &mut *provider,
-                ftp_client_gui_lib::delta_sync_rsync::SyncDirection::Upload,
-                Path::new(local),
-                remote_path,
-            ),
+        let delta_outcome = ftp_client_gui_lib::delta_sync_rsync::try_delta_transfer(
+            &mut *provider,
+            ftp_client_gui_lib::delta_sync_rsync::SyncDirection::Upload,
+            Path::new(local),
+            remote_path,
+            ftp_client_gui_lib::delta_sync_rsync::DeltaStop::Flag(&cancelled),
         )
         .await;
-        let Some(delta_outcome) = attempt else {
+        #[cfg(test)]
+        let test_batch = TEST_DELTA_BATCH.with(|slot| slot.borrow().as_ref().map(|opens| opens()));
+        #[cfg(test)]
+        let delta_outcome = match test_batch {
+            Some(mut batch) => Some(
+                ftp_client_gui_lib::delta_sync_rsync::try_delta_upload_with_batch(
+                    &mut *provider,
+                    batch.as_mut(),
+                    Path::new(local),
+                    remote_path,
+                    ftp_client_gui_lib::delta_sync_rsync::DeltaStop::Flag(&cancelled),
+                )
+                .await,
+            ),
+            None => delta_outcome,
+        };
+        if delta_outcome
+            .as_ref()
+            .is_some_and(|result| result.cancelled)
+        {
             if let Some(pb) = pb {
                 pb.finish_and_clear();
             }
             return interrupted_exit(Some(&mut *provider), format, &not_finished).await;
-        };
+        }
         if let Some(result) = delta_outcome {
             if let Some(hard) = result.hard_error {
-                print_error(format, &format!("delta upload hard error: {hard}"), 4);
+                put_run_note_refused();
+                let hint = without_delta_hint(result.delta_refused);
+                print_error(format, &format!("delta upload hard error: {hard}{hint}"), 4);
                 let _ = provider.disconnect().await;
                 return 4;
             }
@@ -42913,6 +42995,8 @@ async fn cmd_put(
                     .map(|s| s.bytes_sent + s.bytes_received)
                     .unwrap_or(0);
                 let speedup = result.stats.as_ref().map(|s| s.speedup).unwrap_or(0.0);
+                let warnings = result.warnings();
+                print_warnings(&warnings);
                 match format {
                     OutputFormat::Text => {
                         if !cli.quiet {
@@ -42929,7 +43013,7 @@ async fn cmd_put(
                         }
                     }
                     OutputFormat::Json => {
-                        print_json(&serde_json::json!({
+                        let mut done = serde_json::json!({
                             "status": "ok",
                             "operation": "upload",
                             "path": remote_path,
@@ -42939,7 +43023,14 @@ async fn cmd_put(
                             "delta_speedup": speedup,
                             "elapsed_secs": elapsed.as_secs_f64(),
                             "suggested_next_command": suggest_stat_followup(cli, remote_path),
-                        }));
+                        });
+                        if let Some(proof) = result.stats.as_ref().and_then(|s| s.upload_proof) {
+                            done["upload_proof"] = proof.into();
+                        }
+                        if !warnings.is_empty() {
+                            done["warnings"] = warnings.into();
+                        }
+                        print_json(&done);
                     }
                 }
                 apply_remote_access(provider.as_mut(), remote_path, false, access, cli).await;
@@ -43620,6 +43711,7 @@ async fn cmd_put_recursive(
                 ec_sidecar_deleted: None,
                 ec_sidecar_delete_failed: None,
                 errors,
+                warnings: vec![],
                 elapsed_secs: elapsed.as_secs_f64(),
                 plan: Vec::new(),
                 skipped_links: Vec::new(),
@@ -65125,6 +65217,7 @@ async fn cmd_sync(
                         0,
                     ),
                     errors: immutable_refusals.clone(),
+                    warnings: vec![],
                     elapsed_secs: start.elapsed().as_secs_f64(),
                     plan,
                     skipped_links: reported_links.clone(),
@@ -65198,6 +65291,12 @@ async fn cmd_sync(
                 return code.into();
             }
         }
+        #[cfg(test)]
+        if let Some(batch) =
+            TEST_DELTA_BATCH.with(|slot| slot.borrow().as_ref().map(|opens| opens()))
+        {
+            preflight_batch = Some(Some(batch));
+        }
     }
 
     // Execute --copy-dest local copies first
@@ -65217,6 +65316,11 @@ async fn cmd_sync(
     let mut downloaded: u32 = 0;
     let mut deleted: u32 = 0;
     let mut errors: Vec<String> = immutable_refusals;
+    // Those of `errors` about an upload by delta that is not sent again.
+    let mut delta_failed: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Files that arrived although something went wrong (`CliSyncResult`).
+    #[cfg_attr(not(feature = "aerorsync"), allow(unused_mut))]
+    let mut warnings: Vec<String> = Vec::new();
     errors.append(&mut kept_since_first);
     // What each download left on disk, read when it completed (relative
     // path): the bisync snapshot records that, not the file as it is when
@@ -65239,6 +65343,15 @@ async fn cmd_sync(
             (relative, local_path, remote_path, size)
         })
         .collect();
+    upload_jobs.retain(|(_, _, remote_path, _)| {
+        let failed = put_run_delta_failed(remote_path);
+        if failed {
+            let refusal = delta_failed_refusal(remote_path);
+            delta_failed.insert(refusal.clone());
+            errors.push(refusal);
+        }
+        !failed
+    });
 
     let mut upload_dirs: Vec<String> = upload_jobs
         .iter()
@@ -65328,7 +65441,9 @@ async fn cmd_sync(
     let mut leftover_upload_jobs: Vec<(String, String, String, u64)> = upload_jobs.clone();
     #[cfg(feature = "aerorsync")]
     if use_aerorsync_batch && !error_correction_enabled && !leftover_upload_jobs.is_empty() {
-        use ftp_client_gui_lib::delta_sync_rsync::{open_delta_batch, try_delta_upload_with_batch};
+        use ftp_client_gui_lib::delta_sync_rsync::{
+            open_delta_batch, try_delta_upload_with_batch, DeltaStop,
+        };
         let opened = match preflight_batch.take() {
             Some(batch) => Ok(batch),
             None => open_delta_batch(provider.as_mut()).await,
@@ -65357,15 +65472,27 @@ async fn cmd_sync(
                         batch.as_mut(),
                         local_path,
                         &remote_path,
+                        DeltaStop::Flag(&cancelled),
                     )
                     .await;
-                    if res.used_delta {
+                    if res.cancelled {
+                        // The batch is closed, and the flag ends the loop's
+                        // remaining files above.
+                        errors.push(format!("upload {rel}: cancelled"));
+                    } else if res.used_delta {
                         uploaded += 1;
+                        let told = res.warnings().into_iter();
+                        warnings.extend(told.map(|warning| format!("upload {rel}: {warning}")));
                     } else if let Some(hard) = res.hard_error.as_ref() {
-                        errors.push(format!("upload {}: hard rejection: {}", rel, hard));
+                        let hint = without_delta_hint(res.delta_refused);
+                        let error = format!("upload {rel}: hard rejection: {hard}{hint}");
                         if ftp_client_gui_lib::rsync_over_ssh::is_login_refusal(hard) {
                             login_refused = Some(hard.clone());
+                        } else {
+                            put_run_note_delta_failed(&remote_path);
+                            delta_failed.insert(error.clone());
                         }
+                        errors.push(error);
                     } else {
                         // Soft fallback (TooSmall, NoopBatch, etc.):
                         // re-queue for the classic stream below so the
@@ -65719,7 +65846,7 @@ async fn cmd_sync(
 
     // G91: mirror of the upload batch above, for the download leg. The delta
     // engine has always routed both directions
-    // (`try_delta_transfer_with_batch` dispatches `SyncDirection::Download` to
+    // (`try_delta_download_with_batch` goes to
     // `DeltaBatch::download`, which `AerorsyncBatch` implements with the same
     // retry budget as its upload twin), but only the upload phase ever called
     // it: `sync --delta --direction download` therefore moved whole files
@@ -65744,10 +65871,14 @@ async fn cmd_sync(
         std::sync::Arc<dyn ftp_client_gui_lib::delta_transport::ClassicFallbackMetadata>,
     > = HashMap::new();
     #[cfg(feature = "aerorsync")]
-    if use_aerorsync_batch && !error_correction_enabled && !leftover_download_jobs.is_empty() {
+    if use_aerorsync_batch
+        && !error_correction_enabled
+        && !leftover_download_jobs.is_empty()
+        && !cancelled.load(Ordering::Relaxed)
+    {
         use ftp_client_gui_lib::delta_sync_rsync::{
             download_metadata_policy, open_delta_batch, owed_without_delta,
-            try_delta_transfer_with_batch, with_download_policy, SyncDirection as DeltaDir,
+            try_delta_download_with_batch, with_download_policy, DeltaStop,
         };
         let policy = download_metadata_policy(provider.as_mut());
         let needs_base = policy.is_none();
@@ -65826,17 +65957,23 @@ async fn cmd_sync(
                             continue;
                         }
                         let res = with_download_policy(
-                            try_delta_transfer_with_batch(
+                            try_delta_download_with_batch(
+                                provider.as_mut(),
                                 batch.as_mut(),
-                                DeltaDir::Download,
                                 local_path,
                                 &remote_path,
+                                DeltaStop::Flag(&cancelled),
                             )
                             .await,
                             policy.as_ref(),
                         );
-                        if res.used_delta {
+                        if res.cancelled {
+                            errors.push(format!("download {rel}: cancelled"));
+                        } else if res.used_delta {
                             downloaded += 1;
+                            let told = res.warnings().into_iter();
+                            warnings
+                                .extend(told.map(|warning| format!("download {rel}: {warning}")));
                             if let Some(state) = sync_local_state(&local_path_s) {
                                 landed.insert(rel.clone(), state);
                             }
@@ -66511,6 +66648,7 @@ async fn cmd_sync(
     // source is what let the two answers drift apart at the boundary.
     let hit_max_transfer = session_transfer_exceeded(resolve_max_transfer(cli)) || over_budget > 0;
 
+    print_warnings(&warnings);
     match format {
         OutputFormat::Text => {
             if !cli.quiet {
@@ -66577,6 +66715,7 @@ async fn cmd_sync(
                     ec_counters.sidecar_delete_failed,
                 ),
                 errors: errors.clone(),
+                warnings,
                 elapsed_secs: elapsed.as_secs_f64(),
                 plan: Vec::new(),
                 skipped_links: reported_links.clone(),
@@ -66640,14 +66779,14 @@ async fn cmd_sync(
             for path in &deleted_paths {
                 known.remove(*path);
             }
-            let only_kept = !scan_incomplete
-                && !errors.is_empty()
-                && errors
-                    .iter()
-                    .all(|error| error.contains(seen_local::CHANGED));
-            run.only_kept.store(only_kept, Ordering::Relaxed);
         });
     }
+    let settled = !scan_incomplete
+        && !errors.is_empty()
+        && errors
+            .iter()
+            .all(|error| error.contains(seen_local::CHANGED) || delta_failed.contains(error));
+    let _ = SYNC_RUN.try_with(|run| run.settled.store(settled, Ordering::Relaxed));
 
     SyncCycleStats {
         exit_code,
@@ -75659,6 +75798,7 @@ async fn cmd_put_glob(
                 ec_sidecar_deleted: None,
                 ec_sidecar_delete_failed: None,
                 errors,
+                warnings: vec![],
                 elapsed_secs: elapsed.as_secs_f64(),
                 plan: Vec::new(),
                 skipped_links: Vec::new(),
@@ -91601,7 +91741,8 @@ async fn main() {
 /// while the next one is awaited, ends the command with 130 rather than
 /// connecting again. It also stops when `settled` says the failed attempt's
 /// outcome is final: every failure was one the next attempt would meet again
-/// (`put`: a refused upload; `get` and `sync`: a local file that was kept).
+/// (`put`: a refused upload; `get` and `sync`: a local file that was kept), or
+/// an upload by delta that must not be sent again.
 async fn retry_transfer_command<Attempt, Run>(
     cli: &Cli,
     max_attempts: u32,
@@ -91690,8 +91831,9 @@ struct SyncRun {
     /// The local files as the first attempt that failed had compared them, then
     /// as this command left them. `None`: no attempt has failed yet.
     known: std::sync::Mutex<Option<HashMap<String, SeenLocal>>>,
-    /// Every failure of the last attempt was a file it kept.
-    only_kept: AtomicBool,
+    /// Every failure of the last attempt was a file it kept, or an upload by
+    /// delta that is not sent again (`PutRun::delta_failed`).
+    settled: AtomicBool,
 }
 
 tokio::task_local! {
@@ -91724,8 +91866,9 @@ fn saved_since_the_first_attempt(path: &str, found: Option<(u64, Option<&str>)>)
 
 /// Runs a `sync` command, and again while it fails with a retryable exit, as
 /// [`retry_transfer_command`] does. What the first attempt saw stays valid for
-/// the others ([`SyncRun`]), and an attempt that only kept saved files is the
-/// last: the next one would keep them again.
+/// the others ([`SyncRun`]), and an attempt whose failures the next one would
+/// only report again is the last: the saved files it kept, and the uploads by
+/// delta that the server may already have.
 async fn sync_with_retries<Attempt, Run>(
     cli: &Cli,
     max_attempts: u32,
@@ -91746,11 +91889,11 @@ where
             resolve_max_transfer(cli),
             cancelled,
             || {
-                run.only_kept.store(false, Ordering::Relaxed);
+                run.settled.store(false, Ordering::Relaxed);
                 let attempt = attempt_once();
                 async move { attempt.await.exit_code }
             },
-            || run.only_kept.load(Ordering::Relaxed),
+            || run.settled.load(Ordering::Relaxed),
         ),
     );
     // The attempts share what each upload learned: a file one of them failed on
@@ -92258,7 +92401,14 @@ mod tests {
 
     #[test]
     fn benchmark_error_redaction_ends_with_the_command_368() {
+        // What a warning or an error shows, with a name the server chose in it.
+        let told = "a\x1b[2Jb\r.txt: refused by https://dav.example.net/SYNTHDIR/f";
+        let shown = || terminal_text(told);
         assert!(!redacting_errors());
+        assert_eq!(
+            shown(),
+            "ab.txt: refused by https://dav.example.net/SYNTHDIR/f"
+        );
         {
             let _outer = RedactErrorsGuard::new();
             {
@@ -92268,6 +92418,7 @@ mod tests {
                 assert!(redacting_errors());
             }
             assert!(redacting_errors());
+            assert!(shown().starts_with("ab.txt: refused by") && !shown().contains("SYNTHDIR"));
         }
         assert!(!redacting_errors());
     }
@@ -114084,38 +114235,6 @@ mod tests {
         }
     }
 
-    /// m2 (review of #951): a `--delta` attempt stopped by Ctrl-C removes
-    /// the `.aerotmp` its writer created (the writer keeps it when dropped,
-    /// and the next plain download of the file would fail on it), and never
-    /// one that was there before (a `--partial` download's part).
-    #[test]
-    fn an_interrupted_delta_attempt_removes_only_the_temporary_it_created() {
-        for temp_was_there in [false, true] {
-            let dir = tempfile::tempdir().unwrap();
-            let local = dir.path().join("f.bin").to_string_lossy().into_owned();
-            let temp = format!("{local}.aerotmp");
-            if temp_was_there {
-                std::fs::write(&temp, b"first part").unwrap();
-            }
-            let cancelled = AtomicBool::new(true);
-            let attempt = async {
-                std::fs::write(&temp, b"delta").unwrap();
-                std::future::pending::<()>().await
-            };
-            let outcome = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap()
-                .block_on(delta_until_interrupted(&cancelled, &local, attempt));
-            assert!(outcome.is_none());
-            assert_eq!(
-                Path::new(&temp).exists(),
-                temp_was_there,
-                "temporary there before: {temp_was_there}"
-            );
-        }
-    }
-
     /// m3 (review of #951): after a failed attempt, a Ctrl-C was followed by
     /// the `--retries-sleep` wait and a new connection before 130.
     #[test]
@@ -118236,6 +118355,179 @@ api_key = kNaQ0gIj57D0wb8CFzBMYQQMoWUZUopy0HOLAMHtu0uD
                 // Attempt 1 ran on the first connection, attempt 2 dialled
                 // one and refused; a refusal ends the retries, so no third.
                 assert_eq!(st.dials, 1, "{case}: two attempts, not three");
+            }
+        }
+    }
+
+    /// A delta session whose server never says that `f1.txt` arrived, and that
+    /// leaves the other files to the ordinary upload.
+    #[cfg(feature = "aerorsync")]
+    struct Unconfirmed {
+        /// The remote path of every upload by delta.
+        sent: Arc<Mutex<Vec<String>>>,
+        /// The ordinary upload of `f2.txt` fails on the first attempt alone.
+        server: Arc<Mutex<WorkerFakeState>>,
+    }
+
+    #[cfg(feature = "aerorsync")]
+    #[async_trait::async_trait]
+    impl ftp_client_gui_lib::delta_transport::DeltaBatch for Unconfirmed {
+        async fn upload(
+            &mut self,
+            _local: &Path,
+            remote: &str,
+        ) -> Result<
+            ftp_client_gui_lib::rsync_over_ssh::RsyncStats,
+            ftp_client_gui_lib::rsync_over_ssh::RsyncError,
+        > {
+            use ftp_client_gui_lib::rsync_over_ssh::RsyncError;
+            let mut sent = self.sent.lock().unwrap();
+            if remote.ends_with("/f2.txt") {
+                let mut server = self.server.lock().unwrap();
+                if sent.iter().any(|path| path == remote) {
+                    server.file_errors.remove(remote);
+                } else {
+                    server.file_errors.insert(remote.to_string());
+                }
+            }
+            sent.push(remote.to_string());
+            Err(if remote.ends_with("/f1.txt") {
+                RsyncError::RemoteEnded {
+                    message: "the connection was closed".to_string(),
+                    sent: true,
+                }
+            } else {
+                RsyncError::RemoteNotAvailable
+            })
+        }
+        async fn download(
+            &mut self,
+            _remote: &str,
+            _local: &Path,
+        ) -> Result<
+            ftp_client_gui_lib::rsync_over_ssh::RsyncStats,
+            ftp_client_gui_lib::rsync_over_ssh::RsyncError,
+        > {
+            Err(ftp_client_gui_lib::rsync_over_ssh::RsyncError::RemoteNotAvailable)
+        }
+        fn cancel(&self) {}
+        async fn finalize(
+            self: Box<Self>,
+        ) -> Result<
+            ftp_client_gui_lib::delta_transport::BatchStats,
+            ftp_client_gui_lib::rsync_over_ssh::RsyncError,
+        > {
+            Ok(Default::default())
+        }
+    }
+
+    /// `command` on the fake server, by delta through [`Unconfirmed`]. Returns
+    /// its exit code and the remote path of every upload by delta.
+    #[cfg(feature = "aerorsync")]
+    fn run_unconfirmed<F: std::future::Future<Output = i32>>(
+        state: &Arc<Mutex<WorkerFakeState>>,
+        command: impl FnOnce() -> F + Send,
+    ) -> (i32, Vec<String>) {
+        let sent: Arc<Mutex<Vec<String>>> = Arc::default();
+        let code = run_on_fake(state, || {
+            let (sent, server) = (sent.clone(), state.clone());
+            TEST_DELTA_BATCH.with(|slot| {
+                *slot.borrow_mut() = Some(std::rc::Rc::new(move || {
+                    Box::new(Unconfirmed {
+                        sent: sent.clone(),
+                        server: server.clone(),
+                    })
+                }));
+            });
+            command()
+        });
+        let sent = sent.lock().unwrap().clone();
+        (code, sent)
+    }
+
+    /// The server may already have a file it did not confirm. `put --delta` sent
+    /// it again up to `--retries` times, and an attempt that found no rsync any
+    /// more wrote over it the ordinary way.
+    #[cfg(feature = "aerorsync")]
+    #[test]
+    fn put_retries_do_not_send_an_unconfirmed_delta_upload_again() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (local_dir, mut cli) = local_batch(&dir, 1);
+        cli.retries = 3;
+        cli.retries_sleep = "0".to_string();
+        let local = format!("{local_dir}/f1.txt");
+        let state = WorkerFake::state();
+        let (code, sent) = run_unconfirmed(&state, || {
+            put_with_retries(
+                "memory://",
+                &local,
+                Some("/root/f1.txt"),
+                false,
+                false,
+                true,
+                None,
+                &cli,
+                OutputFormat::Text,
+                Arc::new(AtomicBool::new(false)),
+            )
+        });
+        assert_eq!(code, 4);
+        assert_eq!(sent, ["/root/f1.txt"], "sent once");
+        let st = state.lock().unwrap();
+        assert!(st.served.is_empty(), "no ordinary upload: {:?}", st.served);
+        assert_eq!(st.dials, 0, "one attempt");
+    }
+
+    /// The same for `sync --delta`, file by file: another file that failed is
+    /// tried again, without sending the unconfirmed one.
+    #[cfg(feature = "aerorsync")]
+    #[test]
+    fn sync_retries_do_not_send_an_unconfirmed_delta_upload_again() {
+        let _session = SESSION_TRANSFER_TEST_LOCK.blocking_lock();
+        for direction in ["upload", "both"] {
+            for other_fails in [false, true] {
+                let case = format!("{direction}, another file fails {other_fails}");
+                let dir = tempfile::tempdir().expect("temp dir");
+                let (local_dir, mut cli) = local_batch(&dir, 1);
+                if !other_fails {
+                    std::fs::remove_file(Path::new(&local_dir).join("f2.txt")).unwrap();
+                }
+                cli.retries = 3;
+                cli.retries_sleep = "0".to_string();
+                let state = WorkerFake::state();
+                let (code, sent) = run_unconfirmed(&state, || async {
+                    let parsed = Cli::try_parse_from([
+                        "aeroftp-cli",
+                        "sync",
+                        "memory://",
+                        local_dir.as_str(),
+                        "/root",
+                        "--delta",
+                        "--direction",
+                        direction,
+                    ])
+                    .expect("parses");
+                    dispatch_sync(
+                        &parsed.command,
+                        &cli,
+                        OutputFormat::Text,
+                        Arc::new(AtomicBool::new(false)),
+                    )
+                    .await
+                });
+                let times = |name: &str| sent.iter().filter(|path| path.ends_with(name)).count();
+                let st = state.lock().unwrap();
+                assert_eq!(code, 4, "{case}: it is reported to the end");
+                assert_eq!(times("/f1.txt"), 1, "{case}: sent once");
+                assert!(!st.files.contains_key("/root/f1.txt"), "{case}");
+                assert_eq!(st.files["/root/f3.txt"], b"file 3", "{case}");
+                if other_fails {
+                    assert_eq!(times("/f2.txt"), 2, "{case}: tried again, then settled");
+                    assert_eq!(st.files["/root/f2.txt"], b"file 2", "{case}");
+                } else {
+                    assert_eq!(times("/f3.txt"), 1, "{case}: one attempt");
+                }
             }
         }
     }

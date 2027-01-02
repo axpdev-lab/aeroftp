@@ -119,7 +119,7 @@ impl Drop for DeltaFixture {
 #[ignore = "live: needs the sftp-rsync fixture on :2225 in aeroftp-sftp-probe"]
 async fn a_delta_upload_leaves_a_link_in_its_place() {
     use ftp_client_gui_lib::delta_sync_rsync::{
-        open_delta_batch, try_delta_transfer, try_delta_upload_with_batch, SyncDirection,
+        open_delta_batch, try_delta_transfer, try_delta_upload_with_batch, DeltaStop, SyncDirection,
     };
 
     let mut p = fixture().await;
@@ -140,14 +140,26 @@ async fn a_delta_upload_leaves_a_link_in_its_place() {
             let result = if batched {
                 let batch = open_delta_batch(p.as_mut()).await.expect("batch login");
                 let mut batch = batch.expect("a session reusing batch");
-                let result =
-                    try_delta_upload_with_batch(p.as_mut(), batch.as_mut(), &local, &remote).await;
+                let result = try_delta_upload_with_batch(
+                    p.as_mut(),
+                    batch.as_mut(),
+                    &local,
+                    &remote,
+                    DeltaStop::OnDrop,
+                )
+                .await;
                 batch.finalize().await.expect("finalize");
                 result
             } else {
-                try_delta_transfer(p.as_mut(), SyncDirection::Upload, &local, &remote)
-                    .await
-                    .expect("delta is available")
+                try_delta_transfer(
+                    p.as_mut(),
+                    SyncDirection::Upload,
+                    &local,
+                    &remote,
+                    DeltaStop::OnDrop,
+                )
+                .await
+                .expect("delta is available")
             };
             let label = format!("{name} batched={batched}: {:?}", result.fallback_reason);
             assert_eq!(result.used_delta, goes_by_delta, "{label}");

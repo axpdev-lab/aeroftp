@@ -62,11 +62,11 @@ use crate::aerorsync::engine_adapter::{
 use crate::aerorsync::events::{AerorsyncEvent, EventSink};
 use crate::aerorsync::real_wire::{
     compress_zstd_literal_stream, decode_file_list_entry, decode_item_flags, decode_ndx,
-    decode_server_hello, decode_server_preamble, decode_server_preamble_with, decode_sum_block,
-    decode_sum_head, decode_summary_frame, decode_varint, delta_end_marker,
-    encode_client_negotiated_strings, encode_client_preamble, encode_delta_op_in,
-    encode_delta_stream_in, encode_file_list_terminator, encode_item_flags, encode_ndx,
-    encode_protocol_version, encode_sum_block, encode_sum_head, encode_summary_frame,
+    decode_protocol_version, decode_server_hello, decode_server_preamble,
+    decode_server_preamble_with, decode_sum_block, decode_sum_head, decode_summary_frame,
+    decode_varint, delta_end_marker, encode_client_negotiated_strings, encode_client_preamble,
+    encode_delta_op_in, encode_delta_stream_in, encode_file_list_terminator, encode_item_flags,
+    encode_ndx, encode_protocol_version, encode_sum_block, encode_sum_head, encode_summary_frame,
     encode_xattr_datum_section, encode_xattr_request_section, is_symlink_mode, max_literal_op_len,
     resolve_xattr_datum_section, try_encode_file_list_entry, ClientPreamble, DeflateLiteralDecoder,
     DeflateLiteralStreamEncoder, DeltaOp, DeltaStreamDecoder, DeltaStreamGrammar,
@@ -82,7 +82,9 @@ use crate::aerorsync::remote_command::{
 };
 use crate::aerorsync::transport::{CancelHandle, RawByteStream, RawRemoteShellTransport};
 use crate::aerorsync::tree_driver::signature_s2length;
-use crate::aerorsync::types::{AerorsyncError, AerorsyncErrorKind, SessionRole, SessionStats};
+use crate::aerorsync::types::{
+    AerorsyncError, AerorsyncErrorKind, SessionRole, SessionStats, UploadProof,
+};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncSeek, AsyncSeekExt, AsyncWrite, SeekFrom};
 use xxhash_rust::xxh3::{xxh3_128, xxh3_128_with_seed, xxh3_64, Xxh3Default};
 use xxhash_rust::xxh64::{xxh64, Xxh64};
@@ -288,6 +290,16 @@ const RAW_READ_CHUNK: usize = 64 * 1024;
 /// be the very thing that failed.
 const CLOSE_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// How long a channel that stays open may keep back the exit status of a
+/// command that has nothing left to do.
+const EXIT_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How long the exit status may follow the end of the command's output.
+const BROKEN_OFF_LIMIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long stderr may follow an error the server reported in the protocol.
+const REPORTED_LIMIT: std::time::Duration = std::time::Duration::from_millis(250);
+
 /// What the driver learned about the rsync behind an endpoint, keyed by
 /// `(host, port, user)` and read from the preamble of each session.
 ///
@@ -372,6 +384,34 @@ mod peer_dialect {
         });
     }
 
+    fn with_unconfirming<R>(f: impl FnOnce(&mut HashMap<Endpoint, Instant>) -> R) -> R {
+        static TABLE: OnceLock<Mutex<HashMap<Endpoint, Instant>>> = OnceLock::new();
+        let mut table = TABLE
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        f(&mut table)
+    }
+
+    /// Whether the endpoint lately refused to be asked for confirmations.
+    /// A stale entry costs the wait for the exit status, nothing else.
+    pub(super) fn refuses_confirmation(endpoint: &Endpoint) -> bool {
+        with_unconfirming(|table| {
+            table
+                .get(endpoint)
+                .is_some_and(|at| at.elapsed() < REFUSAL_TTL)
+        })
+    }
+
+    pub(super) fn record_confirmation_refused(endpoint: Endpoint) {
+        with_unconfirming(|table| {
+            if table.len() >= MAX_ENDPOINTS && !table.contains_key(&endpoint) {
+                table.clear();
+            }
+            table.insert(endpoint, Instant::now());
+        });
+    }
+
     fn insert(endpoint: Endpoint, dialect: Dialect) {
         with_table(|table| {
             if table.len() >= MAX_ENDPOINTS && !table.contains_key(&endpoint) {
@@ -402,6 +442,10 @@ fn failure_depends_on_argv(err: &AerorsyncError) -> bool {
 /// plain SFTP transfer without delta (the fallback on every platform once
 /// the native path is the delta transport).
 pub(crate) const MIN_PEER_PROTOCOL: u32 = 31;
+
+/// Above every protocol an rsync announces: four bytes that say more are not
+/// a greeting.
+const NEWEST_PEER_PROTOCOL: u32 = 99;
 
 /// P3-T01 W1.2: read-side chunking for the streaming source reader of
 /// `send_delta_phase_streaming`. 4 MiB matches the SFTP/HTTP range
@@ -577,6 +621,13 @@ impl StreamingLiteralEncoder {
                 .compress_literal(literal)
                 .map_err(|e| map_realwire_error(e, "deflate compress streaming literal")),
             Self::None => Ok(literal.to_vec()),
+        }
+    }
+
+    /// A copied block ends a run of literals.
+    fn end_run(&mut self) {
+        if let Self::Deflate(encoder) = self {
+            encoder.end_run();
         }
     }
 }
@@ -1381,6 +1432,24 @@ pub struct AerorsyncDriver<T: RawRemoteShellTransport> {
     /// Set by `perform_preamble_exchange` when the peer's protocol is below
     /// [`MIN_PEER_PROTOCOL`]; `open_and_negotiate` records the refusal.
     peer_protocol_refused: bool,
+    /// Whether the command of the last session was started, and whether it
+    /// answered as rsync does, which comes after it has read its options.
+    session_opened: bool,
+    peer_greeted: bool,
+    /// Whether any session of this driver was started.
+    any_session_opened: bool,
+    /// Whether the command asks for confirmations of installed files.
+    confirm_install: bool,
+    /// The confirmations that came, two at most, each with whether the file
+    /// had been sent by then.
+    confirmations: Vec<(Option<u32>, bool)>,
+    /// Whether this session uploads a link.
+    uploads_link: bool,
+    /// Whether the server closed the protocol to its last marker.
+    clean_goodbye: bool,
+    upload_proof: Option<UploadProof>,
+    /// What went wrong around an upload that arrived.
+    upload_remark: Option<String>,
     /// Whether the argv of the open session carries a compression list in
     /// the negotiated strings (from `preamble_compression_from_args`).
     preamble_compression: PreambleCompression,
@@ -1564,6 +1633,15 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             peer_negotiates_strings: None,
             legacy_peer_rejected_z: false,
             peer_protocol_refused: false,
+            session_opened: false,
+            any_session_opened: false,
+            peer_greeted: false,
+            confirm_install: false,
+            confirmations: Vec::new(),
+            uploads_link: false,
+            clean_goodbye: false,
+            upload_proof: None,
+            upload_remark: None,
             preamble_compression: PreambleCompression::Negotiated,
             argv_new_compress: false,
             checksum_seed: 0,
@@ -1819,6 +1897,13 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     pub fn committed(&self) -> bool {
         self.committed
     }
+
+    /// Whether the remote command was started at least once.
+    // Only the link path asks, and that is Unix.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn any_session_opened(&self) -> bool {
+        self.any_session_opened
+    }
     pub fn file_list(&self) -> &[FileListEntry] {
         &self.file_list
     }
@@ -1904,10 +1989,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                     "native summary/done phase not yet wired: call finish_session() explicitly",
                 ))
             }
-            Err(e) => {
-                self.phase = AerorsyncSessionPhase::Failed;
-                Err(e)
-            }
+            Err(e) => Err(self.failed(e).await),
         }
     }
 
@@ -1928,10 +2010,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                     "native summary/done phase not yet wired: call finish_session() explicitly",
                 ))
             }
-            Err(e) => {
-                self.phase = AerorsyncSessionPhase::Failed;
-                Err(e)
-            }
+            Err(e) => Err(self.failed(e).await),
         }
     }
 
@@ -1966,10 +2045,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             .await
         {
             Ok(()) => Ok(()),
-            Err(e) => {
-                self.phase = AerorsyncSessionPhase::Failed;
-                Err(e)
-            }
+            Err(e) => Err(self.failed(e).await),
         }
     }
 
@@ -2012,10 +2088,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             .await
         {
             Ok(()) => Ok(()),
-            Err(e) => {
-                self.phase = AerorsyncSessionPhase::Failed;
-                Err(e)
-            }
+            Err(e) => Err(self.failed(e).await),
         }
     }
 
@@ -2055,10 +2128,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             .await
         {
             Ok(()) => Ok(()),
-            Err(e) => {
-                self.phase = AerorsyncSessionPhase::Failed;
-                Err(e)
-            }
+            Err(e) => Err(self.failed(e).await),
         }
     }
 
@@ -2077,6 +2147,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         Self::reject_outgoing_xattr_reference(command_spec.preserve_xattrs, &source_entry)?;
         self.session_role = Some(SessionRole::Sender);
         self.remote_command_flavor = command_spec.flavor;
+        self.uploads_link = true;
         self.open_and_negotiate(&command_spec).await?;
         // No flist checksum for symlinks (proto >= 28, `flist.c` sends it
         // only for S_ISREG entries); the codec skips the field for
@@ -2105,10 +2176,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             .await
         {
             Ok(()) => Ok(()),
-            Err(e) => {
-                self.phase = AerorsyncSessionPhase::Failed;
-                Err(e)
-            }
+            Err(e) => Err(self.failed(e).await),
         }
     }
 
@@ -2151,10 +2219,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
             .await
         {
             Ok(()) => Ok(()),
-            Err(e) => {
-                self.phase = AerorsyncSessionPhase::Failed;
-                Err(e)
-            }
+            Err(e) => Err(self.failed(e).await),
         }
     }
 
@@ -2412,7 +2477,12 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
     /// A session that never opened (connection, handshake, authentication,
     /// channel) is not retried: the argv never reached the server, and on
     /// the libssh2 leg every open authenticates again, so a retry would only
-    /// double a refused login. Either way a call opens at most two sessions.
+    /// double a refused login.
+    ///
+    /// An upload also asks the server to confirm the file it installs. A
+    /// server that does not take that option ends before it greets: the
+    /// session is then retried once without it, and the endpoint is not asked
+    /// again for thirty minutes.
     pub(super) async fn open_and_negotiate(
         &mut self,
         command_spec: &RemoteCommandSpec,
@@ -2434,6 +2504,61 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 peer_dialect::REFUSAL_TTL.as_secs()
             )));
         }
+        let unconfirmed = command_spec.clone().with_install_confirmation(false);
+        if !command_spec.confirms_install()
+            || endpoint
+                .as_ref()
+                .is_some_and(peer_dialect::refuses_confirmation)
+        {
+            return self.negotiate(&unconfirmed, endpoint).await;
+        }
+        match self.negotiate(command_spec, endpoint.clone()).await {
+            Err(err) if self.options_may_be_refused(&err).await => {
+                tracing::debug!(
+                    "aerorsync: the server ended before its greeting ({err}); \
+                     retrying without asking it to confirm files"
+                );
+                self.close_stream().await;
+                self.negotiate(&unconfirmed, endpoint.clone()).await?;
+                if let Some(endpoint) = endpoint {
+                    peer_dialect::record_confirmation_refused(endpoint);
+                }
+                Ok(())
+            }
+            outcome => outcome,
+        }
+    }
+
+    /// Whether the failure of a session can come from an option the server
+    /// does not take: the command ran, and ended with an error before it
+    /// greeted, which rsync does after it has read its options. No byte of
+    /// the transfer may have left. This looks at what was sent and received,
+    /// never at the words of the server.
+    async fn options_may_be_refused(&mut self, err: &AerorsyncError) -> bool {
+        // What a shell says of a program that is not there or cannot run.
+        const NO_PROGRAM: [Option<u32>; 2] = [Some(126), Some(127)];
+        if !self.session_opened
+            || self.peer_greeted
+            || self.sent_data_bytes != 0
+            || self.committed
+            || !failure_depends_on_argv(err)
+        {
+            return false;
+        }
+        let Some(stream) = self.stream.as_mut() else {
+            return false;
+        };
+        let end = stream.wait_end(BROKEN_OFF_LIMIT).await;
+        end.is_ok_and(|end| end.failed() && !NO_PROGRAM.contains(&end.status))
+    }
+
+    /// One attempt of [`Self::open_and_negotiate`] with this argv, which opens
+    /// at most two sessions.
+    async fn negotiate(
+        &mut self,
+        command_spec: &RemoteCommandSpec,
+        endpoint: Option<peer_dialect::Endpoint>,
+    ) -> Result<(), AerorsyncError> {
         let mut new_compress_failure = None;
         if command_spec.compression == ArgvCompression::Negotiated
             && endpoint.as_ref().is_some_and(peer_dialect::is_known_legacy)
@@ -2508,7 +2633,13 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         // fails before its preamble would otherwise report them as its own.
         self.legacy_peer_rejected_z = false;
         self.peer_protocol_refused = false;
-        self.open_raw_stream_internal(command_spec).await
+        self.session_opened = false;
+        self.peer_greeted = false;
+        self.confirm_install = command_spec.confirms_install();
+        self.open_raw_stream_internal(command_spec).await?;
+        self.session_opened = true;
+        self.any_session_opened = true;
+        Ok(())
     }
 
     async fn exchange_preamble(&mut self) -> Result<(), AerorsyncError> {
@@ -2521,8 +2652,113 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
         let comp_algos = self.preamble_profile.compression_algos.clone();
         self.perform_preamble_exchange(31, &csum_algos, &comp_algos)
             .await?;
+        // rsync has answered twice by now, so what the login shell wrote before
+        // it has come too, even where stdout overtook it.
+        if let Some(stream) = self.stream.as_mut() {
+            stream.set_stderr_aside().await;
+        }
         self.session_used = true;
         Ok(())
+    }
+
+    /// The session broke off with `error`. When the remote command ended by
+    /// itself, its own status and words are the reason, and `error` is only
+    /// how it was noticed.
+    pub(super) async fn failed(&mut self, error: AerorsyncError) -> AerorsyncError {
+        self.phase = AerorsyncSessionPhase::Failed;
+        let limit = match error.kind {
+            AerorsyncErrorKind::TransportFailure => BROKEN_OFF_LIMIT,
+            // The server can be waiting for this side to go on.
+            AerorsyncErrorKind::RemoteError => REPORTED_LIMIT,
+            _ => return error,
+        };
+        let Some(stream) = self.stream.as_mut() else {
+            return error;
+        };
+        match stream.wait_end(limit).await {
+            Ok(outcome) if outcome.failed() => AerorsyncError::remote_command_failed(&outcome),
+            Ok(outcome) if error.kind == AerorsyncErrorKind::RemoteError => {
+                match outcome.stderr_text() {
+                    text if text.is_empty() => error,
+                    text => AerorsyncError {
+                        detail: format!("{}: {text}", error.detail),
+                        ..error
+                    },
+                }
+            }
+            Err(cancelled) if cancelled.kind == AerorsyncErrorKind::Cancelled => cancelled,
+            _ => error,
+        }
+    }
+
+    /// The protocol ran to its end: whether the remote command did too. rsync
+    /// closes the protocol in good order also when it could not write the
+    /// file, and only its exit status tells.
+    pub(super) async fn check_remote_end(&mut self) -> Result<(), AerorsyncError> {
+        let Some(stream) = self.stream.as_mut() else {
+            return Ok(());
+        };
+        let outcome = stream.wait_end(EXIT_LIMIT).await?;
+        if outcome.is_known() && !outcome.failed() {
+            return Ok(());
+        }
+        Err(AerorsyncError::remote_command_failed(&outcome))
+    }
+
+    /// Whether the server confirmed the one file of this upload: one message,
+    /// with the index of that file, after it was sent. Anything else that
+    /// came is no confirmation. A link is sent with the file list.
+    fn file_confirmed(&self) -> bool {
+        let [(Some(index), sent)] = self.confirmations[..] else {
+            return false;
+        };
+        self.confirm_install
+            && self.session_role == Some(SessionRole::Sender)
+            && i64::from(index) == i64::from(self.last_received_ndx)
+            && (sent || self.uploads_link)
+    }
+
+    /// An upload whose protocol ran to its end: whether the file arrived. A
+    /// confirmation is the proof and nothing is waited for; what the server
+    /// said against it so far is a remark. Without one, the command has to
+    /// end with status 0 and, where it was asked to confirm, without a word.
+    async fn check_upload_end(&mut self) -> Result<(), AerorsyncError> {
+        let confirmed = self.file_confirmed();
+        let Some(stream) = self.stream.as_mut() else {
+            return Ok(());
+        };
+        if confirmed {
+            self.upload_proof = Some(UploadProof::Confirmed);
+            let known = stream.wait_end(std::time::Duration::ZERO).await;
+            // The end was not waited for: that none is known says nothing.
+            self.upload_remark = known.ok().and_then(|end| match end.stderr_text() {
+                _ if end.failed() => Some(end.describe()),
+                text if text.is_empty() => None,
+                text => Some(format!("the server wrote: {text}")),
+            });
+            return Ok(());
+        }
+        let outcome = stream.wait_end(EXIT_LIMIT).await?;
+        let complaint =
+            self.confirm_install && !(self.clean_goodbye && outcome.stderr_text().is_empty());
+        if outcome.status != Some(0) || outcome.failed() || complaint {
+            return Err(AerorsyncError::remote_command_failed(&outcome));
+        }
+        if self.confirm_install {
+            tracing::warn!(
+                confirmations = self.confirmations.len(),
+                "aerorsync: the server took the option but did not confirm the file; \
+                 it ended with status 0, so the upload counts as done"
+            );
+        }
+        self.upload_proof = Some(UploadProof::ExitStatus);
+        Ok(())
+    }
+
+    /// What the success of this upload rests on, and what went wrong around
+    /// it all the same.
+    pub(super) fn upload_result(&mut self) -> (Option<UploadProof>, Option<String>) {
+        (self.upload_proof, self.upload_remark.take())
     }
 
     /// Close the stream of a session that failed, is about to be reopened, or
@@ -2594,6 +2830,10 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 Ok(hello) => break hello,
                 Err(RealWireError::TruncatedBuffer { .. }) => {
                     self.read_preamble_chunk(&mut scratch).await?;
+                    // Any other number is text, of a shell or of a forced
+                    // command.
+                    self.peer_greeted = decode_protocol_version(&scratch)
+                        .is_ok_and(|(version, _)| version <= NEWEST_PEER_PROTOCOL);
                 }
                 Err(other) => {
                     wire_dump_server_response(&scratch, "preamble-hard-fail");
@@ -3079,6 +3319,12 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                         // change between the two paths.
                         let no_send = match &event {
                             AerorsyncEvent::NoSend { flist_index } => Some(*flist_index),
+                            AerorsyncEvent::Success { flist_index } => {
+                                if self.confirmations.len() < 2 {
+                                    self.confirmations.push((*flist_index, self.committed));
+                                }
+                                None
+                            }
                             _ => None,
                         };
                         bridge.handle(event);
@@ -3168,6 +3414,13 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 // the first phase trigger, so the echo goes out now and the
                 // finish-side phase loop starts from phase 1.
                 self.upload_noop_transfer = true;
+                if self.uploads_link {
+                    // The same link was there. The server names no index, and
+                    // the list has one entry, which has the first: rsync
+                    // counts from 1 with incremental recursion.
+                    self.last_received_ndx =
+                        self.compat_flags & crate::aerorsync::tree_driver::CF_INC_RECURSE;
+                }
                 self.received_sum_head = None;
                 self.received_signatures.clear();
                 self.sender_phase_markers_seen = 1;
@@ -3175,7 +3428,8 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 self.phase = AerorsyncSessionPhase::DeltaSent;
                 return Ok(());
             }
-            SignatureHeader::Skipped { .. } => {
+            SignatureHeader::Skipped { ndx, .. } => {
+                self.last_received_ndx = ndx;
                 // The file is already up to date on the receiver. No
                 // sum_head, no delta; the phase triggers are still all
                 // ahead of us, so the finish-side loop starts from 0 and
@@ -3839,8 +4093,17 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 LiteralCompression::Zstd => compress_zstd_literal_stream(&pending_raw)
                     .map_err(|e| map_realwire_error(e, "zstd compress literal stream"))?,
                 LiteralCompression::Deflate => {
-                    crate::aerorsync::real_wire::compress_deflate_literal_stream(&pending_raw)
-                        .map_err(|e| map_realwire_error(e, "deflate compress literal stream"))?
+                    let mut encoder = StreamingLiteralEncoder::new(LiteralCompression::Deflate)?;
+                    let mut blobs = Vec::with_capacity(pending_raw.len());
+                    for op in &plan.ops {
+                        match op {
+                            EngineDeltaOp::Literal(raw) => {
+                                blobs.push(encoder.compress_literal(raw)?)
+                            }
+                            EngineDeltaOp::CopyBlock(_) => encoder.end_run(),
+                        }
+                    }
+                    blobs
                 }
                 LiteralCompression::None => pending_raw.iter().map(|p| p.to_vec()).collect(),
                 LiteralCompression::Unsupported(name) => {
@@ -4029,6 +4292,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                     }
                 }
                 EngineDeltaOp::CopyBlock(idx) => {
+                    encoder.end_run();
                     self.session_stats.copy_blocks =
                         self.session_stats.copy_blocks.saturating_add(1);
                     let wire_op = copy_block_op(idx, block_count)?;
@@ -4876,10 +5140,17 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 self.phase = AerorsyncSessionPhase::Complete;
                 Ok(())
             }
-            Err(e) => {
-                self.phase = AerorsyncSessionPhase::Failed;
-                Err(e)
+            // The file is in its place, whatever became of the session.
+            Err(e) if self.file_confirmed() => {
+                self.upload_proof = Some(UploadProof::Confirmed);
+                self.upload_remark.get_or_insert(e.detail);
+                self.session_stats.bytes_sent = self.sent_data_bytes;
+                self.session_stats.bytes_received = self.received_raw_bytes;
+                self.close_stream().await;
+                self.phase = AerorsyncSessionPhase::Complete;
+                Ok(())
             }
+            Err(e) => Err(self.failed(e).await),
         }
     }
 
@@ -4912,11 +5183,13 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 self.receive_summary_phase(bridge).await?;
                 self.emit_ndx_done_marker().await?;
                 self.read_trailing_ndx_done(bridge).await?;
+                self.check_remote_end().await?;
             }
             Some(SessionRole::Sender) => {
                 match self.remote_command_flavor {
                     RemoteCommandFlavor::WrapperParity => {
                         self.finish_stock_rsync_sender_tail(bridge).await?;
+                        self.check_upload_end().await?;
                     }
                     RemoteCommandFlavor::AerorsyncServe => {
                         // Dev helper compatibility: aerorsync_serve
@@ -5186,6 +5459,7 @@ impl<T: RawRemoteShellTransport> AerorsyncDriver<T> {
                 return Ok(());
             };
         }
+        self.clean_goodbye = true;
         Ok(())
     }
 
@@ -9524,7 +9798,7 @@ mod tests {
             ..entry
         };
 
-        let spec = RemoteCommandSpec::upload(&remote_path);
+        let spec = RemoteCommandSpec::upload(&remote_path).with_install_confirmation(true);
         let upload_res = driver
             .drive_upload_through_delta(spec, entry, &source_data, &adapter, &mut sink)
             .await;
@@ -9648,7 +9922,7 @@ mod tests {
         entry.size = source_len as i64;
         entry.mtime = SOURCE_MTIME;
         entry.mtime_nsec = Some(0);
-        let spec = RemoteCommandSpec::upload(&remote_path);
+        let spec = RemoteCommandSpec::upload(&remote_path).with_install_confirmation(true);
 
         let cursor = std::io::Cursor::new(source_data.clone());
         let transfer_result = async {
@@ -9755,7 +10029,7 @@ mod tests {
         let transfer_result = async {
             driver
                 .drive_upload_through_delta_streaming(
-                    RemoteCommandSpec::upload(&remote_path),
+                    RemoteCommandSpec::upload(&remote_path).with_install_confirmation(true),
                     entry,
                     source,
                     source_len,
@@ -13790,42 +14064,80 @@ mod tests {
 
     /// Source long enough to span multiple reads: incremental emission may
     /// introduce protocol-equivalent literal/codec/mux boundaries, so the
-    /// invariant is reconstructed plaintext + whole-file trailer, not byte
-    /// identity with the intentionally bulk legacy path.
+    /// invariant is what the receiver rebuilds + the whole-file trailer, not
+    /// byte identity with the intentionally bulk legacy path. Literals that
+    /// follow each other and literals after a copied block must both decode.
     #[tokio::test]
     async fn streaming_send_multi_chunk_round_trips_protocol_equivalent() {
+        for codec in ["zstd", "zlibx"] {
+            for streaming in [true, false] {
+                multi_chunk_send_round_trips(codec, streaming).await;
+            }
+        }
+    }
+
+    async fn multi_chunk_send_round_trips(codec: &str, streaming: bool) {
+        use crate::aerorsync::delta_engine::compute_signatures;
         use crate::aerorsync::engine_adapter::CurrentDeltaSyncBridge;
 
+        let label = format!("{codec}, streaming {streaming}");
+        // 5 MiB of pseudo-random bytes, more than one read, with the block the
+        // receiver has in the last MiB.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let source: Vec<u8> = (0..5 * 1024 * 1024)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 32) as u8
+            })
+            .collect();
+        let at = 4 * 1024 * 1024 + 300_000;
+        let block = &source[at..at + 1024];
+        let md5 = BlockStrongAlgo::Md5 {
+            seed: 0xDEAD_BEEF,
+            proper_seed_order: false,
+        };
         let head = SumHead {
             count: 1,
             block_length: 1024,
-            checksum_length: 2,
+            checksum_length: 16,
             remainder_length: 0,
         };
-        let blocks = vec![make_sig_block(0xAAAAAAAA, 0x11, 2)];
-        // 5 MiB pseudo-random source → 2 streaming reads of 4 MiB and
-        // 1 MiB respectively.
-        let len = 5 * 1024 * 1024;
-        let source: Vec<u8> = (0..len as u32)
-            .map(|i| (i.wrapping_mul(2654435761) >> 24) as u8)
-            .collect();
+        let blocks = vec![SumBlock {
+            rolling: compute_signatures(block, 1024).signatures[0].rolling,
+            strong: wire_block_strong_for(md5, 0, block),
+        }];
 
-        let inbound = build_streaming_parity_inbound(head, blocks);
+        let mut inbound = encode_server_preamble(&ServerPreamble {
+            protocol_version: 31,
+            compat_flags: 0x87,
+            checksum_algos: "md5".to_string(),
+            compression_algos: codec.to_string(),
+            checksum_seed: 0xDEAD_BEEF,
+            consumed: 0,
+        });
+        let signatures = build_sig_phase_payload(1, 0x8002, &head, &blocks);
+        inbound.extend_from_slice(&mux_frame(MuxTag::Data, &signatures));
         let transport = mock_transport_with_raw_inbound(inbound);
         let last = transport.last_raw_outbound.clone();
-        let mut driver = make_driver(transport);
+        let mut driver = make_driver(transport).with_preamble_profile(PreambleProfile::default());
         let mut sink = CollectingSink::default();
-        driver
-            .drive_upload_through_delta_streaming(
-                RemoteCommandSpec::capture_upload("/remote/target.bin"),
-                sample_file_list_entry("target.bin"),
-                std::io::Cursor::new(source.clone()),
-                source.len() as u64,
-                &CurrentDeltaSyncBridge::new(),
-                &mut sink,
-            )
-            .await
-            .expect("multi-slab streaming upload");
+        let spec = RemoteCommandSpec::capture_upload("/remote/target.bin");
+        let entry = sample_file_list_entry("target.bin");
+        let bridge = CurrentDeltaSyncBridge::new();
+        if streaming {
+            let reader = std::io::Cursor::new(source.clone());
+            let len = source.len() as u64;
+            driver
+                .drive_upload_through_delta_streaming(spec, entry, reader, len, &bridge, &mut sink)
+                .await
+        } else {
+            driver
+                .drive_upload_through_delta(spec, entry, &source, &bridge, &mut sink)
+                .await
+        }
+        .expect(&label);
 
         let outbound = {
             let guard = last.lock().unwrap();
@@ -13839,26 +14151,29 @@ mod tests {
         };
         let (_, report) =
             decode_upload_entry_and_delta_report(&outbound, 16, DeltaStreamGrammar::Compressed);
-        assert!(
-            report
-                .ops
-                .iter()
-                .all(|op| matches!(op, DeltaOp::Literal { .. })),
-            "synthetic disjoint baseline must reconstruct from literals only"
-        );
-        let compressed: Vec<&[u8]> = report
-            .ops
-            .iter()
-            .filter_map(|op| match op {
-                DeltaOp::Literal { compressed_payload } => Some(compressed_payload.as_slice()),
-                DeltaOp::CopyRun { .. } => None,
-            })
-            .collect();
-        let reconstructed =
-            crate::aerorsync::real_wire::decompress_zstd_literal_stream(&compressed)
-                .expect("streaming zstd literals decode");
-        assert_eq!(reconstructed, source);
         assert_eq!(report.file_checksum, FileChecksumKind::Md5.digest(&source));
+        // As rsync reads it: one decoder, told where a run of literals ends.
+        let mut decoder = DeltaReceiveDecoder::new(driver.literal_compression());
+        let mut ops = Vec::new();
+        for op in report.ops {
+            decoder.push(op).expect(&label);
+            ops.extend(drain_receive_decoder(&mut decoder));
+        }
+        decoder.finish();
+        ops.extend(drain_receive_decoder(&mut decoder));
+        let mut copies = 0;
+        let mut rebuilt = Vec::with_capacity(source.len());
+        for op in ops {
+            match op {
+                EngineDeltaOp::Literal(bytes) => rebuilt.extend(bytes),
+                EngineDeltaOp::CopyBlock(_) => {
+                    copies += 1;
+                    rebuilt.extend_from_slice(block);
+                }
+            }
+        }
+        assert_eq!(copies, 1, "{label}");
+        assert!(rebuilt == source, "{label}: {} bytes", rebuilt.len());
     }
 
     /// A slow uplink takes seconds per source slab, so the GUI sink must hear

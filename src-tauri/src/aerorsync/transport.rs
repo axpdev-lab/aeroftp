@@ -10,6 +10,7 @@
 use async_trait::async_trait;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::aerorsync::shell_escape::shell_escape_posix;
 use crate::aerorsync::types::{AerorsyncError, ProtocolVersion};
@@ -156,6 +157,107 @@ pub trait RawByteStream: Send {
     async fn read_bytes(&mut self, max: usize) -> Result<Vec<u8>, AerorsyncError>;
     async fn write_bytes(&mut self, bytes: &[u8]) -> Result<(), AerorsyncError>;
     async fn shutdown(&mut self) -> Result<(), AerorsyncError>;
+
+    /// Wait for the remote command to end, and say how it did. Whatever it
+    /// still writes is discarded, but for the end of its stderr. Returns as
+    /// soon as the channel closes, and after `limit` if it stays open. The
+    /// command is not told to stop: call this once it has nothing left to
+    /// wait for, and before [`Self::shutdown`]. Fails only when cancelled.
+    async fn wait_end(&mut self, limit: Duration) -> Result<CommandOutcome, AerorsyncError>;
+
+    /// Keep what came on stderr so far apart from what comes later. For the
+    /// moment rsync has answered: most often it is what the login shell
+    /// printed on the way, which is not about the transfer. It explains an end
+    /// only when nothing later does.
+    async fn set_stderr_aside(&mut self);
+}
+
+/// How much of a command's stderr is kept: its end, where the reason is. What
+/// was set aside makes room for what comes later.
+const STDERR_KEPT_BYTES: usize = 8 * 1024;
+
+/// How a remote command ended, as far as the server said.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CommandOutcome {
+    /// Exit status, `None` if the server sent none.
+    pub status: Option<u32>,
+    /// Name of the signal that ended it.
+    pub signal: Option<String>,
+    stderr: Vec<u8>,
+    /// What was on stderr at [`RawByteStream::set_stderr_aside`].
+    early_stderr: Vec<u8>,
+}
+
+impl CommandOutcome {
+    /// A command that ended with `status`.
+    pub fn exited(status: u32) -> Self {
+        Self {
+            status: Some(status),
+            ..Self::default()
+        }
+    }
+
+    /// Add what the command wrote to stderr. Only the last 8 KiB are kept.
+    pub fn add_stderr(&mut self, bytes: &[u8]) {
+        let bytes = &bytes[bytes.len().saturating_sub(STDERR_KEPT_BYTES)..];
+        let surplus = (self.stderr.len() + bytes.len()).saturating_sub(STDERR_KEPT_BYTES);
+        self.stderr.drain(..surplus);
+        self.stderr.extend_from_slice(bytes);
+        let room = STDERR_KEPT_BYTES - self.stderr.len();
+        let surplus = self.early_stderr.len().saturating_sub(room);
+        self.early_stderr.drain(..surplus);
+    }
+
+    /// See [`RawByteStream::set_stderr_aside`].
+    pub(crate) fn set_stderr_aside(&mut self) {
+        self.early_stderr = std::mem::take(&mut self.stderr);
+    }
+
+    /// How many bytes are kept of what was set aside and of what came later.
+    #[cfg(test)]
+    pub(crate) fn kept_stderr(&self) -> (usize, usize) {
+        (self.early_stderr.len(), self.stderr.len())
+    }
+
+    /// Whether the server said how the command ended.
+    pub fn is_known(&self) -> bool {
+        self.status.is_some() || self.signal.is_some()
+    }
+
+    /// Whether the server said that the command failed.
+    pub fn failed(&self) -> bool {
+        self.signal.is_some() || self.status.is_some_and(|status| status != 0)
+    }
+
+    /// The end of stderr on one line, without what was set aside. The server
+    /// chose this text: control characters are left out.
+    pub fn stderr_text(&self) -> String {
+        printable(&String::from_utf8_lossy(&self.stderr))
+    }
+
+    /// How the command ended, in words, with what it wrote to stderr. What was
+    /// set aside is told only when nothing came after it.
+    pub fn describe(&self) -> String {
+        let end = match (&self.signal, self.status) {
+            (Some(signal), _) => format!("was ended by signal {}", printable(signal)),
+            (None, Some(status)) => format!("exited with code {status}"),
+            (None, None) => "ended without an exit status".to_string(),
+        };
+        let early = printable(&String::from_utf8_lossy(&self.early_stderr));
+        match self.stderr_text() {
+            text if !text.is_empty() => format!("remote rsync {end}: {text}"),
+            _ if early.is_empty() => format!("remote rsync {end}"),
+            _ => format!("remote rsync {end} (the server wrote before rsync answered: {early})"),
+        }
+    }
+}
+
+fn printable(text: &str) -> String {
+    text.lines()
+        .map(|line| line.chars().filter(|c| !c.is_control()).collect::<String>())
+        .filter(|line| !line.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// Transport that can open a raw byte-stream session in addition to the

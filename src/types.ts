@@ -777,6 +777,8 @@ export interface DeltaTransferStats {
   bytes_received?: number; // carries the data on a download
   total_size: number;
   speedup: number;
+  upload_proof?: 'confirmed' | 'exit-status'; // how it is known that an upload arrived
+  warnings?: string[]; // what went wrong without failing the transfer
 }
 
 // Aggregated delta savings across a sync run, accumulated client-side

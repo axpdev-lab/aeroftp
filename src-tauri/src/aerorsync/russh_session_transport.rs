@@ -29,8 +29,8 @@ use tokio::sync::{watch, Mutex as AsyncMutex};
 
 use crate::aerorsync::ssh_transport::{parse_probe_protocol, SshHostKeyPolicy, SshTransportConfig};
 use crate::aerorsync::transport::{
-    CancelHandle, RawByteStream, RawRemoteShellTransport, RemoteCommandOutput, RemoteExecRequest,
-    RemoteShellTransport, TransportProbe,
+    CancelHandle, CommandOutcome, RawByteStream, RawRemoteShellTransport, RemoteCommandOutput,
+    RemoteExecRequest, RemoteShellTransport, TransportProbe,
 };
 use crate::aerorsync::types::{AerorsyncError, COMMANDS_UNAVAILABLE};
 
@@ -1048,6 +1048,8 @@ pub struct RusshRawStream {
     /// EOF packets from a misbehaving peer are ignored so they cannot grow
     /// `early` past the byte bound.
     early_eof: bool,
+    /// How the command ended, as far as the server has said so far.
+    outcome: CommandOutcome,
     /// True after `ChannelMsg::Eof` / `Close` / `None`. Subsequent
     /// `read_bytes` returns `Ok(vec![])` per [`RawByteStream`] contract.
     eof: bool,
@@ -1083,6 +1085,7 @@ impl RusshRawStream {
             early_bytes: 0,
             early_limit: EARLY_BYTES,
             early_eof: false,
+            outcome: CommandOutcome::default(),
             eof: false,
             channel: Some((incoming, outgoing, closed)),
             session,
@@ -1199,14 +1202,60 @@ impl RusshRawStream {
                             self.early.push_back(ChannelMsg::Eof);
                         }
                     }
-                    // Nothing the reader would use.
-                    Some(_) => {}
+                    Some(message) => note_end(&mut self.outcome, &message),
                 }
             }
         };
+        // What the server said last is still in the queue when the close was
+        // seen before it. A closed channel never makes this wait.
+        note_queued(&mut self.outcome, incoming).await;
         self.eof = true;
         self.channel = None;
         Err(error)
+    }
+}
+
+/// Long enough to take a message that is already there.
+const QUEUED: Duration = Duration::from_millis(1);
+
+/// For all of them: a server that goes on writing holds nobody.
+const QUEUE_LIMIT: Duration = Duration::from_secs(1);
+
+/// How long the command's output may stay open after its exit status: another
+/// process of the server can hold it.
+const OUTPUT_GRACE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+
+/// Where the messages of a channel come from: russh, or a test.
+trait Incoming {
+    fn next(&mut self) -> impl std::future::Future<Output = Option<ChannelMsg>> + Send;
+}
+
+impl Incoming for ChannelReadHalf {
+    fn next(&mut self) -> impl std::future::Future<Output = Option<ChannelMsg>> + Send {
+        self.wait()
+    }
+}
+
+/// Note what the messages already in `incoming` say about the end.
+async fn note_queued(outcome: &mut CommandOutcome, incoming: &mut impl Incoming) {
+    let until = tokio::time::Instant::now() + QUEUE_LIMIT;
+    while tokio::time::Instant::now() < until {
+        let Ok(Some(message)) = tokio::time::timeout(QUEUED, incoming.next()).await else {
+            return;
+        };
+        note_end(outcome, &message);
+    }
+}
+
+/// Keep what `message` says about the end of the command.
+fn note_end(outcome: &mut CommandOutcome, message: &ChannelMsg) {
+    match message {
+        ChannelMsg::ExtendedData { data, ext: 1 } => outcome.add_stderr(data),
+        ChannelMsg::ExitStatus { exit_status } => outcome.status = Some(*exit_status),
+        ChannelMsg::ExitSignal { signal_name, .. } => {
+            outcome.signal = Some(format!("{signal_name:?}"));
+        }
+        _ => {}
     }
 }
 
@@ -1340,21 +1389,9 @@ impl RawByteStream for RusshRawStream {
                     }
                     return Ok(bytes);
                 }
-                Some(ChannelMsg::ExtendedData { .. }) => {
-                    // Stderr: discarded at the raw-byte layer; the
-                    // driver-level event bridge surfaces stderr through
-                    // its own path. Continue draining.
-                    continue;
-                }
                 Some(ChannelMsg::Eof) => {
                     self.eof = true;
                     return Ok(Vec::new());
-                }
-                Some(ChannelMsg::ExitStatus { .. }) => {
-                    // Capture is upstream's job (drain_exec_channel).
-                    // Raw-stream consumers continue draining for
-                    // residual data after ExitStatus.
-                    continue;
                 }
                 Some(ChannelMsg::Close) | None => {
                     self.eof = true;
@@ -1367,7 +1404,7 @@ impl RawByteStream for RusshRawStream {
                     self.channel = None;
                     return Err(error);
                 }
-                Some(_) => continue,
+                Some(message) => note_end(&mut self.outcome, &message),
             }
         }
     }
@@ -1401,6 +1438,52 @@ impl RawByteStream for RusshRawStream {
         // surface the typed "channel closed" error.
         self.channel = None;
         Ok(())
+    }
+
+    async fn wait_end(&mut self, limit: Duration) -> Result<CommandOutcome, AerorsyncError> {
+        let mut until = tokio::time::Instant::now() + limit;
+        if self.outcome.is_known() {
+            until = until.min(tokio::time::Instant::now() + OUTPUT_GRACE);
+        }
+        // Stderr ends with the output, so the end of the output and a status
+        // are all there is to know. Without both, the close says it.
+        let mut output_ended = self.eof;
+        let mut early = std::mem::take(&mut self.early);
+        self.early_bytes = 0;
+        while let Some((incoming, _, _)) = self.channel.as_mut() {
+            if output_ended && self.outcome.is_known() {
+                break;
+            }
+            let message = match early.pop_front() {
+                Some(message) => Some(message),
+                None => {
+                    let wait = unless_cancelled(&self.cancel_flag, "wait_end", incoming.wait());
+                    match tokio::time::timeout_at(until, wait).await {
+                        Ok(message) => message?,
+                        Err(_) => break,
+                    }
+                }
+            };
+            match message {
+                Some(ChannelMsg::Eof) => output_ended = true,
+                Some(ChannelMsg::Close) | None => self.channel = None,
+                Some(message) => {
+                    let was_known = self.outcome.is_known();
+                    note_end(&mut self.outcome, &message);
+                    if !was_known && self.outcome.is_known() {
+                        until = until.min(tokio::time::Instant::now() + OUTPUT_GRACE);
+                    }
+                }
+            }
+        }
+        self.eof = true;
+        Ok(self.outcome.clone())
+    }
+
+    /// The messages of a channel come in order, and each one is noted when it
+    /// is read: all that came before the last byte read is here.
+    async fn set_stderr_aside(&mut self) {
+        self.outcome.set_stderr_aside();
     }
 }
 
@@ -3175,10 +3258,14 @@ mod tests {
         no_room: bool,
         /// How many lines a command that runs writes to stderr.
         complaints: usize,
+        /// What it writes to stderr after its output.
+        last_words: &'static str,
         /// How many small chunks a command that runs writes to stdout.
         stdout_burst: usize,
         /// A command that runs writes to stderr all the time, and never ends.
         mutters: bool,
+        /// How a command that runs ends.
+        ends: Ends,
         execs: Arc<AtomicU32>,
         closed: Arc<AtomicU32>,
     }
@@ -3245,7 +3332,22 @@ mod tests {
             } else {
                 session.data(channel, b"ok".to_vec())?;
             }
-            session.exit_status_request(channel, 0)?;
+            if !self.last_words.is_empty() {
+                session.extended_data(channel, 1, self.last_words.as_bytes().to_vec())?;
+            }
+            match self.ends {
+                Ends::Well => session.exit_status_request(channel, 0)?,
+                Ends::With(status) => session.exit_status_request(channel, status)?,
+                Ends::Killed => {
+                    session.exit_signal_request(channel, russh::Sig::KILL, false, "", "")?;
+                }
+                Ends::Silently => {}
+                Ends::Held(status) => {
+                    session.exit_status_request(channel, status)?;
+                    return Ok(());
+                }
+                Ends::Never => return Ok(()),
+            }
             session.eof(channel)?;
             session.close(channel)
         }
@@ -3258,6 +3360,242 @@ mod tests {
             self.closed.fetch_add(1, Ordering::SeqCst);
             Ok(())
         }
+    }
+
+    #[derive(Clone, Copy, Default)]
+    enum Ends {
+        #[default]
+        Well,
+        With(u32),
+        Killed,
+        /// Closes the channel and never says how the command ended.
+        Silently,
+        /// Says how the command ended and leaves its output open.
+        Held(u32),
+        /// Leaves the channel open.
+        Never,
+    }
+
+    /// What `wait_end` says about a command that ends like `ends`, after
+    /// `read` bytes were read from it, and how long it took.
+    async fn end_of(
+        ends: Ends,
+        complaints: usize,
+        read: bool,
+        limit: Duration,
+    ) -> (Result<CommandOutcome, AerorsyncError>, Duration) {
+        let server = RunsNoCommand {
+            recovers: true,
+            complaints,
+            ends,
+            ..Default::default()
+        };
+        let transport = server.connect().await;
+        let mut stream = transport
+            .open_raw_channel(dummy_config().probe_request)
+            .await
+            .expect("the channel opens");
+        if read {
+            while !stream.read_bytes(1024).await.expect("output").is_empty() {}
+        }
+        let started = std::time::Instant::now();
+        let outcome = stream.wait_end(limit).await;
+        let took = started.elapsed();
+        stream.shutdown().await.expect("shutdown after the end");
+        (outcome, took)
+    }
+
+    /// The status, the signal or the lack of both reach the caller, whether
+    /// the output was read before or not, and a closed channel costs no wait.
+    #[tokio::test]
+    async fn the_end_of_the_command_is_told_without_waiting_for_the_limit() {
+        for read in [false, true] {
+            for (ends, status, signal) in [
+                (Ends::Well, Some(0), None),
+                (Ends::With(23), Some(23), None),
+                (Ends::Killed, None, Some("KILL")),
+                (Ends::Silently, None, None),
+            ] {
+                let (outcome, took) = end_of(ends, 1, read, REFUSAL_LIMIT).await;
+                let outcome = outcome.expect("nobody cancelled");
+                assert_eq!(
+                    (outcome.status, outcome.signal.as_deref()),
+                    (status, signal),
+                    "read: {read}"
+                );
+                assert_eq!(outcome.stderr_text(), "no space left");
+                assert!(took < REFUSAL_LIMIT / 4, "{took:?}");
+            }
+        }
+    }
+
+    /// What came on stderr before the caller said so is kept apart from what
+    /// comes after it, and no more of it is kept.
+    #[tokio::test]
+    async fn stderr_from_before_the_answer_is_kept_apart() {
+        for (aside, text) in [(false, "no space left; still here"), (true, "still here")] {
+            let server = RunsNoCommand {
+                recovers: true,
+                complaints: 1,
+                last_words: "still here\n",
+                ends: Ends::With(23),
+                ..Default::default()
+            };
+            let transport = server.connect().await;
+            let mut stream = transport
+                .open_raw_channel(dummy_config().probe_request)
+                .await
+                .expect("the channel opens");
+            assert_eq!(stream.read_bytes(1024).await.expect("output"), b"ok");
+            if aside {
+                stream.set_stderr_aside().await;
+            }
+            let outcome = stream.wait_end(REFUSAL_LIMIT).await.expect("an end");
+            assert_eq!(outcome.status, Some(23));
+            assert_eq!(outcome.stderr_text(), text);
+        }
+
+        let server = RunsNoCommand {
+            recovers: true,
+            complaints: 80_000,
+            ends: Ends::With(23),
+            ..Default::default()
+        };
+        let transport = server.connect().await;
+        let mut stream = transport
+            .open_raw_channel(dummy_config().probe_request)
+            .await
+            .expect("the channel opens");
+        assert_eq!(stream.read_bytes(1024).await.expect("output"), b"ok");
+        stream.set_stderr_aside().await;
+        let outcome = stream.wait_end(REFUSAL_LIMIT).await.expect("an end");
+        assert_eq!(outcome.stderr_text(), "");
+        let told = outcome.describe();
+        assert!(told.ends_with("; no space left)"), "{told}");
+        assert!((4096..10_240).contains(&told.len()), "{}", told.len());
+    }
+
+    /// A megabyte of stderr neither stops the command nor is kept whole.
+    #[tokio::test]
+    async fn a_long_stderr_is_drained_and_its_end_kept() {
+        for read in [false, true] {
+            let (outcome, _) = end_of(Ends::With(11), 80_000, read, REFUSAL_LIMIT).await;
+            let outcome = outcome.expect("nobody cancelled");
+            assert_eq!(outcome.status, Some(11), "read: {read}");
+            let text = outcome.stderr_text();
+            assert!(text.ends_with("; no space left"), "{text}");
+            assert!((4096..10_240).contains(&text.len()), "{}", text.len());
+        }
+    }
+
+    /// A channel that stays open holds the caller for the limit, no longer.
+    #[tokio::test]
+    async fn a_channel_that_stays_open_is_left_at_the_limit() {
+        let limit = Duration::from_millis(300);
+        let (outcome, took) = end_of(Ends::Never, 1, false, limit).await;
+        assert!(!outcome.expect("nobody cancelled").is_known());
+        assert!(took >= limit && took < REFUSAL_LIMIT / 4, "{took:?}");
+    }
+
+    /// Another process of the server can hold the output of a command that has
+    /// ended: that is not waited for to the limit, also when the status came
+    /// before the wait began.
+    #[tokio::test]
+    async fn an_output_held_open_after_the_status_is_left_soon() {
+        for status_first in [false, true] {
+            let server = RunsNoCommand {
+                recovers: true,
+                ends: Ends::Held(23),
+                ..Default::default()
+            };
+            let transport = server.connect().await;
+            let mut stream = transport
+                .open_raw_channel(dummy_config().probe_request)
+                .await
+                .expect("the channel opens");
+            if status_first {
+                assert_eq!(stream.read_bytes(1024).await.expect("output"), b"ok");
+                let more = tokio::time::timeout(CANCEL_POLL * 3, stream.read_bytes(1024)).await;
+                more.expect_err("the output stays open");
+            }
+            let started = std::time::Instant::now();
+            let outcome = stream.wait_end(REFUSAL_LIMIT).await.expect("an end");
+            let took = started.elapsed();
+            assert_eq!(outcome.status, Some(23), "{status_first}");
+            assert!(took < REFUSAL_LIMIT / 4, "{status_first}: {took:?}");
+        }
+    }
+
+    /// What is in the queue is noted, and a server that never stops writing is
+    /// left all the same.
+    #[tokio::test]
+    async fn what_is_queued_is_noted_and_a_flood_is_left() {
+        struct Writes(std::collections::VecDeque<ChannelMsg>, std::time::Instant);
+        impl Incoming for Writes {
+            async fn next(&mut self) -> Option<ChannelMsg> {
+                tokio::task::yield_now().await;
+                let goes_on = || (std::time::Instant::now() < self.1).then_some(ChannelMsg::Eof);
+                self.0.pop_front().or_else(goes_on)
+            }
+        }
+        let now = std::time::Instant::now();
+        for flood in [Duration::ZERO, QUEUE_LIMIT * 4] {
+            let status = ChannelMsg::ExitStatus { exit_status: 11 };
+            let mut incoming = Writes([ChannelMsg::Eof, status].into(), now + flood);
+            let mut outcome = CommandOutcome::default();
+            note_queued(&mut outcome, &mut incoming).await;
+            assert_eq!(outcome.status, Some(11));
+        }
+        assert!(now.elapsed() < QUEUE_LIMIT * 3, "{:?}", now.elapsed());
+    }
+
+    #[tokio::test]
+    async fn a_cancel_ends_the_wait_for_the_command() {
+        let server = RunsNoCommand {
+            recovers: true,
+            ends: Ends::Never,
+            ..Default::default()
+        };
+        let transport = server.connect().await;
+        let mut stream = transport
+            .open_raw_channel(dummy_config().probe_request)
+            .await
+            .expect("the channel opens");
+        let flag = transport.cancel_flag.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(CANCEL_POLL).await;
+            flag.store(true, Ordering::SeqCst);
+        });
+        let error = tokio::time::timeout(REFUSAL_LIMIT / 4, stream.wait_end(REFUSAL_LIMIT))
+            .await
+            .expect("the cancel ends the wait")
+            .expect_err("cancelled");
+        assert_eq!(error.kind, AerorsyncErrorKind::Cancelled);
+    }
+
+    /// A server that fails while it is still being written to (a full disk):
+    /// the write reports the closed channel, and the reason is not lost.
+    #[tokio::test]
+    async fn a_write_the_command_did_not_wait_for_keeps_its_exit_status() {
+        let server = RunsNoCommand {
+            recovers: true,
+            no_room: true,
+            complaints: 1,
+            ends: Ends::With(11),
+            ..Default::default()
+        };
+        let transport = server.connect().await;
+        let mut stream = transport
+            .open_raw_channel(dummy_config().probe_request)
+            .await
+            .expect("the channel opens");
+        tokio::time::timeout(REFUSAL_LIMIT, stream.write_bytes(&[0u8; 4096]))
+            .await
+            .expect("the write ends with the command")
+            .expect_err("nobody took the bytes");
+        let outcome = stream.wait_end(REFUSAL_LIMIT).await.expect("not cancelled");
+        assert_eq!(outcome.status, Some(11));
+        assert_eq!(outcome.stderr_text(), "no space left");
     }
 
     impl RunsNoCommand {

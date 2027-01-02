@@ -4325,35 +4325,25 @@ mod tests {
         );
     }
 
-    /// F2 with the delta writer, which keeps its own copy of the rules: it
-    /// truncated a temporary another download was still writing, and an
-    /// atomic download removed the delta writer's.
+    /// The delta writer and an atomic download of the same file each write a
+    /// temporary of their own: with one name for both, the delta writer emptied
+    /// the other's, and an atomic download removed the delta writer's.
     #[cfg(all(target_os = "linux", feature = "aerorsync"))]
     #[tokio::test]
     async fn the_delta_writer_and_an_atomic_download_leave_each_other_alone() {
         use crate::aerorsync::streaming_writer::StreamingAtomicWriter;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("f.bin");
-        let atomic = AtomicFile::new(path.to_str().unwrap()).await.unwrap();
-        assert_eq!(
-            StreamingAtomicWriter::new(&path)
-                .await
-                .err()
-                .map(|e| e.kind()),
-            Some(std::io::ErrorKind::AlreadyExists),
-            "the delta writer truncated a live download's temporary"
-        );
-        drop(atomic);
-        let delta = StreamingAtomicWriter::new(&path).await.unwrap();
-        assert_eq!(
-            AtomicFile::new(path.to_str().unwrap())
-                .await
-                .err()
-                .map(|e| e.kind()),
-            Some(std::io::ErrorKind::AlreadyExists),
-            "an atomic download took the delta writer's temporary"
-        );
-        drop(delta);
+        let mut atomic = AtomicFile::new(path.to_str().unwrap()).await.unwrap();
+        atomic.write_all(b"atomic").await.unwrap();
+        let mut delta = StreamingAtomicWriter::new(&path).await.unwrap();
+        delta.write_all(b"delta").await.unwrap();
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        atomic.commit().await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"atomic");
+        delta.finalize(None, None, None, None, false).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"delta");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     /// Pre-existing Major (verification of round 2 of #951): the segmented

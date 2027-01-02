@@ -5897,9 +5897,30 @@ async fn upload_file_for_ipc<R: tauri::Runtime>(
                                 filename.clone(),
                                 "upload",
                             )),
+                            delta_sync_rsync::DeltaStop::Flag(&cancel_flag_upload),
                         )
                         .await
                         {
+                            if result.cancelled {
+                                let error = crate::sync::IpcError::Cancelled;
+                                crate::provider_commands::emit_runner_error_event(
+                                    "upload_file",
+                                    &app,
+                                    TransferEvent {
+                                        event_type: "error".to_string(),
+                                        transfer_id: transfer_id.clone(),
+                                        filename: filename.clone(),
+                                        direction: "upload".to_string(),
+                                        message: None,
+                                        progress: None,
+                                        path: None,
+                                        delta_stats: None,
+                                        fallback_reason: None,
+                                    },
+                                    &error,
+                                );
+                                return Err(error);
+                            }
                             if result.used_delta {
                                 let delta_stats = result
                                     .stats
@@ -22776,6 +22797,8 @@ async fn write_remote_file_from_editor(
                     crate::delta_sync_rsync::SyncDirection::Upload,
                     &temp_path,
                     &path,
+                    // The editor has no Stop for a save.
+                    crate::delta_sync_rsync::DeltaStop::OnDrop,
                 )
                 .await
             } else {

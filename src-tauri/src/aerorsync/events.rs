@@ -174,7 +174,9 @@ pub enum AerorsyncEvent {
 
     /// `MSG_SUCCESS` (tag 100): file-list-index success marker.
     /// `io.c:1601-1615`. Non-terminal state push.
-    Success { flist_index: u32 },
+    /// `None` when the payload is not exactly one index: such a frame
+    /// confirms nothing.
+    Success { flist_index: Option<u32> },
 
     /// `MSG_DELETED` (tag 101): `--delete` notification from generator.
     /// `log.c:863`. Filename UTF-8, optionally null-terminated for dirs.
@@ -423,7 +425,7 @@ pub fn classify_oob_frame(tag: MuxTag, payload: &[u8]) -> AerorsyncEvent {
             seconds: read_u32_le_or_zero(payload),
         },
         MuxTag::Success => AerorsyncEvent::Success {
-            flist_index: read_u32_le_or_zero(payload),
+            flist_index: payload.try_into().ok().map(u32::from_le_bytes),
         },
         MuxTag::NoSend => AerorsyncEvent::NoSend {
             flist_index: read_u32_le_or_zero(payload),
@@ -696,6 +698,24 @@ mod tests {
     fn classify_truncated_int_payload_yields_zero_no_panic() {
         let event = classify_oob_frame(MuxTag::Redo, &[0x01, 0x02]);
         assert_eq!(event, AerorsyncEvent::Redo { flist_index: 0 });
+    }
+
+    /// The index says which file the server confirmed: a payload of another
+    /// length names none, and is not read as file 0.
+    #[test]
+    fn a_confirmation_of_another_length_names_no_file() {
+        for (payload, flist_index) in [
+            (&[][..], None),
+            (&[1, 0, 0][..], None),
+            (&[1, 0, 0, 0][..], Some(1)),
+            (&[1, 0, 0, 0, 0][..], None),
+        ] {
+            assert_eq!(
+                classify_oob_frame(MuxTag::Success, payload),
+                AerorsyncEvent::Success { flist_index },
+                "{payload:?}"
+            );
+        }
     }
 
     #[test]
@@ -1086,7 +1106,9 @@ mod tests {
             AerorsyncEvent::Redo { flist_index: 7 },
             AerorsyncEvent::Stats { total_read: 4096 },
             AerorsyncEvent::Noop,
-            AerorsyncEvent::Success { flist_index: 5 },
+            AerorsyncEvent::Success {
+                flist_index: Some(5),
+            },
             AerorsyncEvent::NoSend { flist_index: 9 },
             AerorsyncEvent::Unknown {
                 tag: 77,
@@ -1150,7 +1172,9 @@ mod tests {
             AerorsyncEvent::Redo { flist_index: 0 },
             AerorsyncEvent::Stats { total_read: 0 },
             AerorsyncEvent::Noop,
-            AerorsyncEvent::Success { flist_index: 0 },
+            AerorsyncEvent::Success {
+                flist_index: Some(0),
+            },
             AerorsyncEvent::Deleted { path: "p".into() },
             AerorsyncEvent::NoSend { flist_index: 0 },
             AerorsyncEvent::Unknown {

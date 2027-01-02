@@ -222,6 +222,7 @@ impl LocalDeltaTransport {
             total_size,
             duration_ms,
             warnings: Vec::new(),
+            upload_proof: None,
         })
     }
 }

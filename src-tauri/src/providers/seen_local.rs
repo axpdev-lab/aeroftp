@@ -694,11 +694,70 @@ pub(crate) mod published_hook {
     }
 }
 
-/// [`Publication`] for the delta writers, which name no type of this module.
+/// [`Publication`] for the delta writers, which name no type of this module. It
+/// also asks the [`Recall`] of the download, just before the rename.
 #[cfg(feature = "aerorsync")]
 fn gate(written: &Path, path: &Path) -> crate::aerorsync::streaming_writer::Publish {
     let (written, publication) = (written.to_path_buf(), Publication::of(path));
-    Box::new(move |rename, close| publication.replace(&written, rename, close))
+    let recall = RECALL.try_with(Recall::clone).ok();
+    Box::new(move |rename, close| {
+        let rename = || match &recall {
+            Some(recall) => recall.publish(rename),
+            None => rename(),
+        };
+        publication.replace(&written, rename, close)
+    })
+}
+
+tokio::task_local! {
+    static RECALL: Recall;
+}
+
+/// Decides between the rename that ends a delta download and the Stop of the user.
+/// The rename runs on the blocking pool, also when its download is dropped: without
+/// this, a download reported as stopped could replace the file all the same.
+#[derive(Clone, Default)]
+pub(crate) struct Recall(std::sync::Arc<std::sync::atomic::AtomicU8>);
+
+impl Recall {
+    const OPEN: u8 = 0;
+    #[cfg(feature = "aerorsync")]
+    const PUBLISHED: u8 = 1;
+    const CALLED_BACK: u8 = 2;
+
+    /// Run `download`, which then publishes its file only while it is not called
+    /// back.
+    pub(crate) async fn scope<T>(&self, download: impl std::future::Future<Output = T>) -> T {
+        #[cfg(feature = "aerorsync")]
+        crate::aerorsync::streaming_writer::set_publish_gate(gate);
+        RECALL.scope(self.clone(), download).await
+    }
+
+    /// Whether the download can still be dropped: nothing is renamed from now on.
+    /// `false` when its rename has begun: its result counts.
+    pub(crate) fn call_back(&self) -> bool {
+        self.moves(Self::OPEN, Self::CALLED_BACK)
+    }
+
+    fn moves(&self, from: u8, to: u8) -> bool {
+        self.0
+            .compare_exchange(from, to, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    /// `rename`, unless the download was called back. One that failed leaves the
+    /// download as it was: what it does next can be stopped.
+    #[cfg(feature = "aerorsync")]
+    fn publish(&self, rename: impl FnOnce() -> std::io::Result<()>) -> std::io::Result<()> {
+        if !self.moves(Self::OPEN, Self::PUBLISHED) {
+            return Err(std::io::Error::other("the download was stopped"));
+        }
+        let renamed = rename();
+        if renamed.is_err() {
+            self.moves(Self::PUBLISHED, Self::OPEN);
+        }
+        renamed
+    }
 }
 
 /// Whether a statement on `path` still counts, for a [`Publication`] too.

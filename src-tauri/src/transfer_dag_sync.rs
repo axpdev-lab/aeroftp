@@ -3997,6 +3997,8 @@ mod tests {
                 bytes_received: 40,
                 total_size: 1_000,
                 speedup: 8.0,
+                upload_proof: None,
+                warnings: vec![],
             }),
             fallback_reason: None,
             ec_status: None,
@@ -4018,6 +4020,8 @@ mod tests {
                 bytes_received: 130,
                 total_size: 1_000,
                 speedup: 7.0,
+                upload_proof: None,
+                warnings: vec![],
             }),
             fallback_reason: None,
             ec_status: None,
@@ -4554,7 +4558,11 @@ mod tests {
                 .await
                 .expect("open the stage");
             std::fs::write(stage.path(), b"new").expect("the classic download");
-            let error = crate::sync::commit_sync_stage(stage, "/root/photo.jpg")
+            let mut provider = crate::sync_core::scan::tests::WalkTreeProvider::new(
+                std::collections::HashMap::new(),
+                false,
+            );
+            let error = crate::sync::commit_sync_stage(&mut provider, stage, "/root/photo.jpg")
                 .await
                 .expect_err("a refused bind publishes nothing");
             let refusal = delta_login_refusal(&FileOutcome::Failed {
@@ -5072,6 +5080,7 @@ mod tests {
                     speedup: 1.0,
                     duration_ms: 1,
                     copy_blocks: 0,
+                    upload_proof: None,
                     warnings: vec![],
                 })
             }

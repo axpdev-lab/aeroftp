@@ -1443,7 +1443,10 @@ export function useTransferEvents(options: UseTransferEventsOptions) {
           || resolveTransferDisplayPath(data, optRef.current.currentLocalPath, optRef.current.currentRemotePath);
         const successKey = data.direction === 'upload' ? 'activity.upload_success' : 'activity.download_success';
         const details = size && time ? t('activity.transfer_details', { size, time }) : size ? `(${size})` : '';
-        const formattedMessage = t(successKey, { filename: displayName, location: loc, details });
+        const formattedMessage = [
+          t(successKey, { filename: displayName, location: loc, details }),
+          ...(data.delta_stats?.warnings ?? []),
+        ].join('; ');
 
         const logId = transferIdToLogId.current.get(data.transfer_id);
         if (logId) {

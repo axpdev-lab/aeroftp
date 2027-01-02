@@ -6640,6 +6640,11 @@ fn deflate_final_block_error() -> RealWireError {
 
 /// Same stream, but keeping one output `Vec` per input payload.
 ///
+/// A payload is a whole run of literals: its records joined as they came, up to
+/// the next copied block or the end of the file. Only the last record of a run
+/// lacks its sync-flush tail, and each payload gets one back here, so records of
+/// one run handed over apart would be completed twice.
+///
 /// The delta path needs this: it maps literal *runs* back onto the wire
 /// ops that produced them, and a single concatenated blob loses that.
 pub fn decompress_deflate_literal_stream_boundaries(
@@ -6654,15 +6659,19 @@ pub fn decompress_deflate_literal_stream_boundaries(
         .collect()
 }
 
-/// Deflate a sequence of literal payloads through one file-wide
-/// raw-deflate stream, mirroring `send_deflated_token`.
+/// Deflates the literals of one file through one raw-deflate stream, as rsync
+/// does.
 ///
-/// Returns one record per non-empty input payload, each already stripped
-/// of its `Z_SYNC_FLUSH` tail exactly as rsync puts it on the wire.
+/// Each record loses its `Z_SYNC_FLUSH` tail. The receiver puts one tail back,
+/// at the end of a run of literals, so a record that follows another in the
+/// same run starts with the tail the one before it lost. [`Self::end_run`]
+/// says that the run is over.
 ///
 /// Available only when the `aerorsync` feature is enabled.
 pub struct DeflateLiteralStreamEncoder {
     deflater: flate2::Compress,
+    /// The tail of the last record is missing, and the run goes on.
+    tail_owed: bool,
     staging: Vec<u8>,
 }
 
@@ -6677,8 +6686,14 @@ impl DeflateLiteralStreamEncoder {
                 false,
                 15,
             ),
+            tail_owed: false,
             staging: vec![0u8; 32 * 1024],
         }
+    }
+
+    /// A copied block comes next: the receiver completes the last record.
+    pub fn end_run(&mut self) {
+        self.tail_owed = false;
     }
 
     /// Compress one logical literal while retaining the file-wide deflate
@@ -6691,6 +6706,9 @@ impl DeflateLiteralStreamEncoder {
             return Ok(Vec::new());
         }
         let mut produced: Vec<u8> = Vec::new();
+        if std::mem::take(&mut self.tail_owed) {
+            produced.extend_from_slice(&DEFLATE_SYNC_FLUSH_TAIL);
+        }
         let mut consumed_total = 0usize;
 
         loop {
@@ -6723,6 +6741,7 @@ impl DeflateLiteralStreamEncoder {
         // Strip the sync-flush tail: the receiver appends it back.
         if produced.ends_with(&DEFLATE_SYNC_FLUSH_TAIL) {
             produced.truncate(produced.len() - DEFLATE_SYNC_FLUSH_TAIL.len());
+            self.tail_owed = true;
         }
         Ok(produced)
     }
@@ -6734,6 +6753,7 @@ impl Default for DeflateLiteralStreamEncoder {
     }
 }
 
+/// Each payload as a run of its own, one record per payload that is not empty.
 pub fn compress_deflate_literal_stream(payloads: &[&[u8]]) -> Result<Vec<Vec<u8>>, RealWireError> {
     let mut encoder = DeflateLiteralStreamEncoder::new();
     let mut out: Vec<Vec<u8>> = Vec::new();
@@ -6743,6 +6763,7 @@ pub fn compress_deflate_literal_stream(payloads: &[&[u8]]) -> Result<Vec<Vec<u8>
             continue;
         }
         out.push(encoder.compress_literal(payload)?);
+        encoder.end_run();
     }
     Ok(out)
 }
@@ -10002,6 +10023,28 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert_eq!(out[0], a, "first record must rebuild exactly");
         assert_eq!(out[1], b, "second record must rebuild exactly");
+    }
+
+    /// The receiver adds the missing tail only where a run of literals ends.
+    /// Literals that follow each other must inflate without one in between.
+    #[test]
+    fn deflate_records_of_one_run_need_one_tail() {
+        let pieces = [vec![b'a'; 5000], vec![b'b'; 70_000], b"end".to_vec()];
+        let mut encoder = DeflateLiteralStreamEncoder::new();
+        let mut inflater = flate2::Decompress::new(false);
+        for run in 0..2 {
+            let mut wire = Vec::new();
+            for piece in &pieces {
+                wire.extend(encoder.compress_literal(piece).unwrap());
+            }
+            encoder.end_run();
+            wire.extend(DEFLATE_SYNC_FLUSH_TAIL);
+            let mut out = Vec::with_capacity(100_000);
+            inflater
+                .decompress_vec(&wire, &mut out, flate2::FlushDecompress::Sync)
+                .unwrap_or_else(|e| panic!("run {run}: {e}"));
+            assert!(out == pieces.concat(), "run {run}: {} bytes", out.len());
+        }
     }
 
     /// rsync strips the four-byte `Z_SYNC_FLUSH` tail before putting a
