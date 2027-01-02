@@ -137,7 +137,7 @@ fn share_link_flags_match_the_methods_each_provider_defines() {
 }
 
 /// Names whose value is a share link or can hold one.
-const LINK_VALUES: [&str; 17] = [
+const LINK_VALUES: [&str; 19] = [
     "url",
     "share_url",
     "link_url",
@@ -153,12 +153,14 @@ const LINK_VALUES: [&str; 17] = [
     "body",
     "resp_body",
     "resp_text",
+    "answer",
+    "shared",
     "parsed",
     "result",
 ];
 
-/// The share-link methods of `code`, from their signature to the closing
-/// brace at impl indentation.
+/// The share-link functions of `code`, in an impl or at the top level, from
+/// their signature to the closing brace at their own indentation.
 fn share_link_methods(code: &str) -> Vec<&str> {
     let mut found = Vec::new();
     for (at, _) in code.match_indices("fn ") {
@@ -170,9 +172,12 @@ fn share_link_methods(code: &str) -> Vec<&str> {
         {
             continue;
         }
+        let line = code[..at].rfind('\n').map_or(0, |newline| newline + 1);
+        let line = &code[line..];
+        let indent = &line[..line.len() - line.trim_start_matches(' ').len()];
         let end = rest
-            .find("\n    }\n")
-            .or_else(|| rest.find("\r\n    }\r\n"));
+            .find(&format!("\n{indent}}}\n"))
+            .or_else(|| rest.find(&format!("\r\n{indent}}}\r\n")));
         found.push(&rest[..end.unwrap_or(rest.len())]);
     }
     found
@@ -193,7 +198,14 @@ fn log_statements(body: &str) -> Vec<&str> {
     ] {
         for (at, _) in body.match_indices(call) {
             let rest = &body[at..];
-            found.push(&rest[..rest.find(");").unwrap_or(rest.len())]);
+            // Not one inside a string of the statement.
+            let (mut quoted, mut escaped) = (false, false);
+            let end = rest.char_indices().find(|&(i, c)| {
+                quoted ^= c == '"' && !escaped;
+                escaped = c == '\\' && !escaped;
+                !quoted && rest[i..].starts_with(");")
+            });
+            found.push(&rest[..end.map_or(rest.len(), |(i, _)| i)]);
         }
     }
     found
@@ -239,6 +251,14 @@ fn no_share_link_method_logs_the_link() {
     ] {
         assert_eq!(link_values_named(line), named, "{line}");
     }
+
+    let quoted = r#"info!("made \"it\" (ready); {}", share_url); done(url);"#;
+    assert_eq!(link_values_named(log_statements(quoted)[0]), ["share_url"]);
+
+    // A command at the top level is read past the brace of its first check.
+    let command = "pub async fn create_share_link() {\n    if off {\n        return;\n    }\n    info!(\"made {}\", result.url);\n}\n";
+    let methods = share_link_methods(command);
+    assert_eq!(log_statements(methods[0]).len(), 1, "{methods:?}");
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();

@@ -3268,7 +3268,7 @@ impl ShareLinkOptions {
         if self.expires_in_secs.is_some() && !capabilities.supports_expiration {
             return refused("an expiry");
         }
-        if self.password.is_some() && !capabilities.supports_password {
+        if self.sent_password().is_some() && !capabilities.supports_password {
             return refused("a password");
         }
         if let Some(access) = self
@@ -3294,7 +3294,8 @@ impl ShareLinkOptions {
 
 /// The instant, in whole seconds, a link asked to live `secs` seconds from
 /// `now` ends; an error when no date holds it (`secs` past `i64`, or a
-/// timestamp past chrono's range), never "no expiry".
+/// timestamp past chrono's range), never "no expiry". Two days are kept free
+/// before the last date: a time zone or a tolerance added to it would panic.
 pub(crate) fn share_link_deadline(
     now: chrono::DateTime<chrono::Utc>,
     secs: u64,
@@ -3303,6 +3304,7 @@ pub(crate) fn share_link_deadline(
         .ok()
         .and_then(|secs| now.timestamp().checked_add(secs))
         .and_then(|at| chrono::DateTime::from_timestamp(at, 0))
+        .filter(|at| chrono::DateTime::<chrono::Utc>::MAX_UTC - at >= chrono::Duration::days(2))
         .ok_or_else(|| {
             ProviderError::InvalidConfig(format!(
                 "A share link cannot expire {secs} seconds from now: no date holds that"
@@ -3434,6 +3436,25 @@ pub(crate) fn share_link_refused(
     ProviderError::ServerError(format!(
         "{service} made the share link without {lacking}; {removed}"
     ))
+}
+
+/// [`share_link_refused`], on a service that keeps one link per file and
+/// answers a request with the one there. A link somebody else made since our
+/// look at the file cannot be told from ours, so the error says that it may
+/// be the one removed.
+pub(crate) fn shared_file_link_refused(
+    service: &str,
+    lacking: &str,
+    removed: Result<(), ProviderError>,
+) -> ProviderError {
+    let was_removed = removed.is_ok();
+    match share_link_refused(service, lacking, removed) {
+        ProviderError::ServerError(refused) if was_removed => ProviderError::ServerError(format!(
+            "{refused}. If someone else made a link to this file at the same moment, theirs was \
+             removed and has to be made again"
+        )),
+        refused => refused,
+    }
 }
 
 /// A refusal of a share link request as an error may show it: a service can
@@ -8040,8 +8061,12 @@ mod tests {
     /// second it ends on.
     #[test]
     fn a_share_expiry_no_date_holds_is_refused() {
-        let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
-        for secs in [u64::MAX, i64::MAX as u64, 300_000_000_000_000] {
+        // `checked` counts from the clock.
+        let now = chrono::Utc::now();
+        // The last one has a date, and none an hour later.
+        let last = chrono::DateTime::<chrono::Utc>::MAX_UTC - now;
+        let last = last.num_seconds() as u64 - 3_600;
+        for secs in [u64::MAX, i64::MAX as u64, 300_000_000_000_000, last] {
             assert!(
                 matches!(
                     share_link_deadline(now, secs),
@@ -8056,11 +8081,18 @@ mod tests {
             .checked(&all_options())
             .is_err());
         }
+        let now = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
         assert_eq!(
             share_link_deadline(now, 3600).unwrap().timestamp(),
             1_800_003_600
         );
         assert!(ShareLinkOptions::default().checked(&all_options()).is_ok());
+        // An empty password is none, also where there are no passwords.
+        let empty = ShareLinkOptions {
+            password: Some(String::new()),
+            ..Default::default()
+        };
+        assert!(empty.checked(&ShareLinkCapabilities::default()).is_ok());
     }
 
     fn all_options() -> ShareLinkCapabilities {

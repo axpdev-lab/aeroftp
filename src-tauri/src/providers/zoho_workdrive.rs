@@ -870,17 +870,25 @@ fn zoho_clock(at: chrono::NaiveDateTime) -> String {
     at.format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
-/// The role of a link that edits. Live, 2027-01-01: 6 and 34 view, and a
-/// link of type `download` has 35 whatever role was sent.
+/// The role of a link that edits.
 const ZOHO_LINK_EDIT_ROLE: i64 = 5;
+
+/// The roles of a link that only views. Live, 2027-01-01: 6 and 34, and a
+/// link of type `download` has 35 whatever role was sent.
+const ZOHO_LINK_VIEW_ROLES: [i64; 3] = [6, 34, 35];
 
 impl ZohoShareLinkAttributes {
     fn stated(&self) -> super::StatedShareLink {
         super::StatedShareLink {
-            edit: self.role_id.as_ref().map(|role| {
-                role.as_i64() == Some(ZOHO_LINK_EDIT_ROLE)
-                    || role.as_str() == Some(&ZOHO_LINK_EDIT_ROLE.to_string())
-            }),
+            // A role that is none of these confirms neither.
+            edit: self
+                .role_id
+                .as_ref()
+                .and_then(|role| role.as_i64().or_else(|| role.as_str()?.parse().ok()))
+                .and_then(|role| match role {
+                    ZOHO_LINK_EDIT_ROLE => Some(true),
+                    role => ZOHO_LINK_VIEW_ROLES.contains(&role).then_some(false),
+                }),
             password: self.is_password_protected == Some(true),
             expires_at: self
                 .expiration_date_in_millis
@@ -5236,6 +5244,7 @@ impl StorageProvider for ZohoWorkdriveProvider {
 
         // Move the expiry by what the time zone made of it. Twice: the two
         // instants can lie on either side of a change to summer time.
+        let mut known = true;
         for _ in 0..2 {
             let (Some(deadline), Some(sent), Some(at)) =
                 (asked.deadline, clock, link.attributes.stated().expires_at)
@@ -5246,7 +5255,10 @@ impl StorageProvider for ZohoWorkdriveProvider {
             if off.num_seconds().abs() <= 60 || !super::is_link_id(&link.id) {
                 break;
             }
-            let moved = sent + off;
+            // An instant no clock can be moved by is refused below.
+            let Some(moved) = sent.checked_add_signed(off) else {
+                break;
+            };
             clock = Some(moved);
             let attrs = serde_json::json!({ "expiration_date": zoho_clock(moved) });
             let url = format!("{url}/{}", link.id);
@@ -5255,14 +5267,23 @@ impl StorageProvider for ZohoWorkdriveProvider {
                 .await;
             match sent.map(|(status, answer)| (status.is_success(), read(&answer))) {
                 Ok((true, Ok(changed))) => link = changed,
-                _ => break,
+                // Refused: the link is as it was.
+                Ok((false, _)) => break,
+                // It can have been moved, and `link` is from before.
+                _ => {
+                    known = false;
+                    break;
+                }
             }
         }
 
         // The link exists: it is handed out only as Zoho states it, with all
         // that was asked.
         let stated = link.attributes.stated();
-        match (link.attributes.link, stated.lacks(&asked)) {
+        let lacking = stated
+            .lacks(&asked)
+            .or((!known).then_some("an expiry it states"));
+        match (link.attributes.link, lacking) {
             (Some(url), None) => {
                 info!("Zoho WorkDrive share link created for resource {}", file.id);
                 Ok(ShareLinkResult {
@@ -6880,7 +6901,13 @@ mod tests {
         #[tokio::test]
         async fn a_link_without_what_was_asked_is_removed_and_refused() {
             type Case = (Option<&'static str>, fn(&mut Value), &'static str);
-            let cases: [Case; 7] = [
+            let cases: [Case; 10] = [
+                // So far back that the clock cannot be moved by the difference.
+                (
+                    None,
+                    |link| link["expiration_date_in_millis"] = (-8_334_601_228_800_000_i64).into(),
+                    "the expiry",
+                ),
                 (
                     None,
                     |link| link["is_password_protected"] = false.into(),
@@ -6907,6 +6934,13 @@ mod tests {
                     |link| link["role_id"] = Value::Null,
                     "view-only access",
                 ),
+                // Neither names a role known to view.
+                (None, |link| link["role_id"] = 99.into(), "view-only access"),
+                (
+                    None,
+                    |link| link["role_id"] = true.into(),
+                    "view-only access",
+                ),
                 (None, |link| link["link"] = Value::Null, "an address"),
             ];
             for (access, strays, lacking) in cases {
@@ -6922,6 +6956,27 @@ mod tests {
                     assert_eq!(count(&calls, &format!("DELETE {LINKS}/L1")), 1, "{lacking}");
                 }
             }
+        }
+
+        /// The expiry from before the change was shown as the one the link has.
+        #[tokio::test]
+        async fn a_link_whose_moved_expiry_is_not_answered_is_refused() {
+            // No computer has this time zone, so the expiry is always moved.
+            let (mut zoho, calls) = workdrive(
+                347,
+                |link| {
+                    if link["moved"] == false {
+                        link["cut"] = true.into();
+                    }
+                    link["moved"] = false.into();
+                },
+                false,
+            )
+            .await;
+            let outcome = zoho.create_share_link("/f.txt", restricted(None)).await;
+            refused_for(outcome, "an expiry it states");
+            assert_eq!(count(&calls, &format!("PATCH {LINKS}/L1")), 1);
+            assert_eq!(count(&calls, &format!("DELETE {LINKS}/L1")), 1);
         }
 
         /// The link can be there and open, and the error did not say so.

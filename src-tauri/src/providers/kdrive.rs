@@ -75,6 +75,12 @@ fn api_failure(context: &str, status: Option<reqwest::StatusCode>, body: &str) -
     ))
 }
 
+/// Whether `body` is an error of kDrive's, which can come with a 2xx too.
+fn says_error(body: &str) -> bool {
+    serde_json::from_str::<ApiResponse<serde_json::Value>>(body)
+        .is_ok_and(|a| a.error.is_some() || a.result.as_deref() == Some("error"))
+}
+
 /// kDrive's error code when it is a short token of letters, digits and
 /// underscores. Anything else, a description included, stays out of errors
 /// and logs: a refusal can echo the session URL, and the token is in that path.
@@ -176,8 +182,10 @@ struct UploadResponse {
 #[derive(Debug, Deserialize)]
 struct ShareLinkData {
     url: Option<String>,
-    /// Unix seconds.
+    /// Unix seconds; 0 is none.
     valid_until: Option<i64>,
+    /// kDrive keeps the link and opens it to nobody.
+    access_blocked: Option<bool>,
     /// `public`, `password` or `inherit`.
     right: Option<String>,
     capabilities: Option<ShareLinkRights>,
@@ -196,6 +204,7 @@ impl ShareLinkData {
             password: self.right.as_deref() == Some("password"),
             expires_at: self
                 .valid_until
+                .filter(|at| *at > 0)
                 .and_then(|at| chrono::DateTime::from_timestamp(at, 0)),
         }
     }
@@ -949,14 +958,19 @@ impl KDriveProvider {
         if status.as_u16() == 404 {
             return Ok(None);
         }
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
+        let body = resp.text().await.map_http_err(|e| {
+            ProviderError::ServerError(format!(
+                "Read share link response failed: {}",
+                e.without_url()
+            ))
+        })?;
+        if !status.is_success() || says_error(&body) {
             return Err(api_failure("Read share link failed", Some(status), &body));
         }
-        let answer: ApiResponse<ShareLinkData> = resp.json().await.map_http_err(|e| {
+        let answer: ApiResponse<ShareLinkData> = serde_json::from_str(&body).map_err(|e| {
             ProviderError::ServerError(format!(
                 "Parse share link response failed: {}",
-                e.without_url()
+                super::json_parse_error(&e)
             ))
         })?;
         Ok(answer.data)
@@ -2302,6 +2316,12 @@ impl StorageProvider for KDriveProvider {
         let asked = super::AskedShareLink::of(&options)?;
         // kDrive keeps one link per file and refuses a second.
         if let Some(link) = self.current_share_link(file_id).await? {
+            if link.access_blocked == Some(true) {
+                return Err(super::share_link_in_the_way(
+                    "kDrive",
+                    "a share link that kDrive has blocked",
+                ));
+            }
             let stated = link.stated();
             if let Some(refusal) = stated.cannot_serve(&asked, "kDrive") {
                 return Err(refusal);
@@ -2333,9 +2353,10 @@ impl StorageProvider for KDriveProvider {
             .post_with_retry(&url, "application/json", body_bytes)
             .await?;
 
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
+        // A refusal made no link, and one there by now is somebody else's.
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        if !status.is_success() || says_error(&body) {
             return Err(api_failure(
                 "Create share link failed",
                 Some(status),
@@ -2345,9 +2366,7 @@ impl StorageProvider for KDriveProvider {
 
         // kDrive said yes: from here the link exists, and it is handed out
         // only as kDrive states it, with all that was asked.
-        let link = resp
-            .json::<ApiResponse<ShareLinkData>>()
-            .await
+        let link = serde_json::from_str::<ApiResponse<ShareLinkData>>(&body)
             .ok()
             .and_then(|answer| answer.data);
         let stated = link.as_ref().map(ShareLinkData::stated).unwrap_or_default();
@@ -4179,6 +4198,7 @@ mod tests {
                 }
                 match (method, &held) {
                     ("GET", None) => error(404, "object_not_found", "Object not found"),
+                    ("GET", Some(link)) if link["unread"] == true => error(200, "busy", "busy"),
                     ("GET", Some(link)) => ok(link),
                     ("POST", Some(_)) => error(400, "file_share_link_already_exists", "exists"),
                     ("POST", None) => {
@@ -4188,6 +4208,10 @@ mod tests {
                             sent["can_edit"].as_bool().unwrap(),
                         );
                         strays(&mut made);
+                        if made["rival"] == true {
+                            held = Some(link("public", Value::Null, false));
+                            return error(200, "file_share_link_already_exists", "exists");
+                        }
                         if made["refused"] == true {
                             let text = format!("no plan for {}", sent["password"]);
                             return error(403, "forbidden", &text);
@@ -4290,7 +4314,10 @@ mod tests {
                 password: None,
                 ..restricted(None)
             };
+            let mut blocked = link("public", Value::Null, false);
+            blocked["access_blocked"] = true.into();
             let refusals = [
+                (blocked, plain(), "has blocked"),
                 (
                     link("public", Value::Null, false),
                     restricted(None),
@@ -4321,6 +4348,7 @@ mod tests {
             ];
             let answers = [
                 (link("public", Value::Null, false), plain()),
+                (link("public", 0.into(), false), plain()),
                 (link("public", soon.into(), false), week()),
                 (link("password", soon.into(), false), week()),
                 (link("public", Value::Null, true), edit()),
@@ -4336,7 +4364,7 @@ mod tests {
                 untouched(&calls);
             }
             for (held, asked) in answers {
-                let ends = held["valid_until"].as_i64();
+                let ends = held["valid_until"].as_i64().filter(|at| *at > 0);
                 let (mut kdrive, calls) = kdrive(Some(held), |_| {}, false).await;
                 let same = kdrive.create_share_link("/a.txt", asked).await;
                 let same = same.expect("the link there is");
@@ -4361,6 +4389,26 @@ mod tests {
                 Some("2099-01-01T00:00:00Z")
             );
             assert_eq!(listed[0].permissions.as_deref(), Some("edit"));
+        }
+
+        /// An error that came with a 200 was read as no link there, and as a
+        /// link made without what was asked, to remove: with it went the one
+        /// somebody else had just made.
+        #[tokio::test]
+        async fn an_error_in_a_200_removes_no_link() {
+            let mut unread = link("public", Value::Null, false);
+            unread["unread"] = true.into();
+            let rival: fn(&mut Value) = |link| link["rival"] = true.into();
+            for (held, strays, why, posts) in [
+                (Some(unread), (|_| {}) as fn(&mut Value), "busy", 0),
+                (None, rival, "exists", 1),
+            ] {
+                let (mut kdrive, calls) = kdrive(held, strays, false).await;
+                let outcome = kdrive.create_share_link("/a.txt", restricted(None)).await;
+                refused_for(outcome, why);
+                assert_eq!(count(&calls, &format!("POST {LINK}")), posts, "{why}");
+                assert_eq!(count(&calls, &format!("DELETE {LINK}")), 0, "{why}");
+            }
         }
 
         #[tokio::test]

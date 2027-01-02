@@ -946,7 +946,8 @@ impl PCloudProvider {
     }
 
     /// Those of `links` that are on the item at `resolved`. The list names an
-    /// item by its id and gives no path, so the id is read from `stat`.
+    /// item by its id and gives no path, so the id is read from `stat`, or from
+    /// `listfolder` for a folder that `stat` does not know.
     async fn links_on(
         &self,
         mut links: Vec<PCloudPubLinkEntry>,
@@ -961,13 +962,16 @@ impl PCloudProvider {
             self.api_base(),
             urlencoding::encode(resolved)
         );
-        let item: PCloudResponse = self
+        let mut item: PCloudResponse = self
             .get_with_retry(&url, &auth)
             .await?
             .json()
             .await
             .map_http_err(|e| ProviderError::ParseError(sanitize_api_error(&e.to_string())))?;
-        Self::check_response(&item)?;
+        match Self::check_response(&item) {
+            Err(ProviderError::NotFound(_)) => item = self.folder_answer(resolved, &auth).await?,
+            checked => checked?,
+        }
         let (fileid, folderid) = item
             .metadata
             .map_or((None, None), |item| (item.fileid, item.folderid));
@@ -981,6 +985,28 @@ impl PCloudProvider {
                 || (folderid.is_some() && meta.and_then(|m| m.folderid) == folderid)
         });
         Ok(links)
+    }
+
+    /// What `listfolder` answers for the folder at `resolved`, without what is
+    /// in it.
+    async fn folder_answer(
+        &self,
+        resolved: &str,
+        auth: &str,
+    ) -> Result<PCloudResponse, ProviderError> {
+        let url = format!(
+            "{}/listfolder?path={}&nofiles=1",
+            self.api_base(),
+            urlencoding::encode(resolved)
+        );
+        let answer: PCloudResponse = self
+            .get_with_retry(&url, auth)
+            .await?
+            .json()
+            .await
+            .map_http_err(|e| ProviderError::ParseError(sanitize_api_error(&e.to_string())))?;
+        Self::check_response(&answer)?;
+        Ok(answer)
     }
 
     /// Check pCloud API response for errors (PA-014: sanitized messages)
@@ -1925,22 +1951,9 @@ impl StorageProvider for PCloudProvider {
             Self::check_response(&resp)?;
         }
         if resp.result != 0 {
-            let url = format!(
-                "{}/listfolder?path={}&nofiles=1",
-                self.api_base(),
-                urlencoding::encode(&resolved)
-            );
-
-            let folder_resp: PCloudResponse = self
-                .get_with_retry(&url, &auth)
+            let meta = self
+                .folder_answer(&resolved, &auth)
                 .await?
-                .json()
-                .await
-                .map_http_err(|e| ProviderError::ParseError(sanitize_api_error(&e.to_string())))?;
-
-            Self::check_response(&folder_resp)?;
-
-            let meta = folder_resp
                 .metadata
                 .ok_or_else(|| ProviderError::ParseError("No metadata".to_string()))?;
 
@@ -2112,16 +2125,22 @@ impl StorageProvider for PCloudProvider {
         }
 
         let mut stated = stated_link(resp.haspassword, resp.expires.as_deref());
-        if asked.is_plain() {
-            // It may be a link the file already had.
-            if let Some(refusal) = stated.in_the_way(&asked, "pCloud") {
-                return Err(refusal);
-            }
-        } else if resp.link.is_some() && stated.lacks(&asked).is_some() {
+        let unsaid = if asked.is_plain() {
+            stated.expires_at.is_none()
+        } else {
+            stated.lacks(&asked).is_some()
+        };
+        if resp.link.is_some() && unsaid {
             // The expiry is documented for the list, not for this answer.
             let listed = self.public_links().await.unwrap_or_default();
             if let Some(link) = listed.iter().find(|link| Some(link.linkid) == resp.linkid) {
                 stated = stated_link(link.haspassword, link.expires.as_deref());
+            }
+        }
+        if asked.is_plain() {
+            // It may be a link the file already had.
+            if let Some(refusal) = stated.in_the_way(&asked, "pCloud") {
+                return Err(refusal);
             }
         }
         // A link the file had and the check above did not find.
@@ -2145,7 +2164,7 @@ impl StorageProvider for PCloudProvider {
                     Some(link_id) => self.delete_publink(link_id).await,
                     None => Err(ProviderError::NotFound("no new link id".to_string())),
                 };
-                Err(super::share_link_refused("pCloud", lacking, removed))
+                Err(super::shared_file_link_refused("pCloud", lacking, removed))
             }
         }
     }
@@ -4212,18 +4231,33 @@ mod tests {
         ) -> (PCloudProvider, Calls) {
             let mut links = vec![link(1, 99, false, Value::Null)];
             links.extend(held);
+            // A `late` link is made right after the first look at the list.
+            let mut looked = false;
             let (base, calls) = serve(move |_, asked, _| {
                 let ok = |mut body: Value| {
                     body["result"] = 0.into();
                     (200, body.to_string())
                 };
                 match asked.split('?').next().unwrap() {
+                    "/stat" if param(asked, "path").unwrap() == "/docs" => (
+                        200,
+                        json!({ "result": 2009, "error": "File not found." }).to_string(),
+                    ),
+                    "/listfolder" if param(asked, "path").unwrap() == "/docs" => ok(
+                        json!({ "metadata": { "name": "docs", "folderid": 5, "isfolder": true } }),
+                    ),
                     "/stat" => {
                         let other = param(asked, "path").unwrap() == "/other/a.txt";
                         let id = if other { 99 } else { 7 };
                         ok(json!({ "metadata": { "name": "a.txt", "fileid": id } }))
                     }
-                    "/listpublinks" => ok(json!({ "publinks": links })),
+                    "/listpublinks" => {
+                        let there = |link: &&Value| looked || link["late"].is_null();
+                        let listed: Vec<_> = links.iter().filter(there).collect();
+                        let listed = json!({ "publinks": listed });
+                        looked = true;
+                        ok(listed)
+                    }
                     "/getfilepublink" => {
                         // Also a link the list names no file for.
                         let on_file = |link: &&Value| {
@@ -4231,7 +4265,11 @@ mod tests {
                             *id == 7 || id.is_null()
                         };
                         if let Some(there) = links.iter().find(on_file) {
-                            return ok(there.clone());
+                            let mut there = there.clone();
+                            if let Some(field) = unstated {
+                                there.as_object_mut().unwrap().remove(field);
+                            }
+                            return ok(there);
                         }
                         let expires = param(asked, "expire").map(|at| {
                             let at = chrono::DateTime::parse_from_str(&at, "%Y-%m-%dT%H:%M:%S%z");
@@ -4338,6 +4376,21 @@ mod tests {
                 refused_for(pcloud.create_share_link("/a.txt", asked).await, why);
                 assert_eq!(count(&calls, "GET /deletepublink"), 0, "{why}");
             }
+            // The same when only the list states its expiry, and one that
+            // still runs comes with the day it ends.
+            for (days, works) in [(-2, false), (2, true)] {
+                let at = chrono::Utc::now() + chrono::Duration::days(days);
+                let held = link(3, 7, false, json!(at.to_rfc2822()));
+                let (mut pcloud, calls) = pcloud(Some(held), |_| {}, Some("expires"), false).await;
+                let plain = ShareLinkOptions::default();
+                let outcome = pcloud.create_share_link("/a.txt", plain).await;
+                if works {
+                    assert!(outcome.expect("the link there is").expires_at.is_some());
+                } else {
+                    refused_for(outcome, "has expired");
+                }
+                assert_eq!(count(&calls, "GET /deletepublink"), 0);
+            }
             // One that already ends in time is the answer.
             let soon = chrono::Utc::now() + chrono::Duration::days(2);
             let held = link(3, 7, false, json!(soon.to_rfc2822()));
@@ -4349,6 +4402,19 @@ mod tests {
             let same = pcloud.create_share_link("/a.txt", week).await;
             assert!(same.expect("the link there is").url.ends_with("SecretKey3"));
             assert_eq!(count(&calls, "GET /getfilepublink"), 0);
+        }
+
+        /// pCloud answers with a link somebody else made since the look at
+        /// the list, and nothing tells it from ours: whoever reads the error
+        /// learns that theirs may be gone.
+        #[tokio::test]
+        async fn the_removal_of_a_link_made_at_the_same_moment_is_said() {
+            let mut rival = link(3, 7, false, Value::Null);
+            rival["late"] = true.into();
+            let (mut pcloud, calls) = pcloud(Some(rival), |_| {}, None, false).await;
+            let outcome = pcloud.create_share_link("/a.txt", restricted(None)).await;
+            refused_for(outcome, "someone else made a link");
+            assert_eq!(count(&calls, "GET /deletepublink"), 1);
         }
 
         /// The password is in the URL of the request, and the link can be
@@ -4427,6 +4493,22 @@ mod tests {
             let other = pcloud.list_share_links("/other/a.txt").await;
             let other = other.expect("listed");
             assert_eq!((other.len(), other[0].id.as_str()), (1, "1"));
+        }
+
+        /// `stat` answers for files: the link of a folder it does not know,
+        /// made in pCloud, could be neither listed nor removed.
+        #[tokio::test]
+        async fn a_folders_link_is_listed_and_removed_by_its_id() {
+            let mut held = link(3, 7, false, Value::Null);
+            held["metadata"] = json!({ "folderid": 5, "name": "docs", "isfolder": true });
+            let (mut pcloud, _) = pcloud(Some(held), |_| {}, None, false).await;
+            let listed = pcloud.list_share_links("/docs").await.expect("listed");
+            assert_eq!((listed.len(), listed[0].id.as_str()), (1, "3"));
+            pcloud.remove_share_link("/docs").await.expect("removed");
+            let left = pcloud.list_share_links("/docs").await.expect("listed");
+            assert!(left.is_empty());
+            let other = pcloud.list_share_links("/other/a.txt").await;
+            assert_eq!(other.expect("listed").len(), 1);
         }
     }
 
