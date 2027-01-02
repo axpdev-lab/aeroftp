@@ -140,7 +140,7 @@ fn s3_host_map() -> &'static [(S3HostEntry, Vec<regex::Regex>)] {
 /// after another vendor stays with the host's vendor and a lookalike matches
 /// nothing (#1506 Requested 173). The trailing dot of a fully qualified name
 /// is not part of the host.
-fn s3_provider_for_host(host: &str) -> Option<&'static str> {
+pub(crate) fn s3_provider_for_host(host: &str) -> Option<&'static str> {
     let host = host.trim_end_matches('.');
     s3_host_map().iter().find_map(|(entry, patterns)| {
         let by_domain = entry.domains.iter().any(|domain| {
@@ -2104,7 +2104,7 @@ pub fn is_telnyx_s3_profile(
 }
 
 /// The `endpoint` option of a saved or imported profile.
-fn endpoint_option(options: Option<&serde_json::Value>) -> Option<&str> {
+pub(crate) fn endpoint_option(options: Option<&serde_json::Value>) -> Option<&str> {
     options?.get("endpoint")?.as_str()
 }
 

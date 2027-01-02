@@ -327,6 +327,24 @@ pub fn is_s3_preset(provider_id: Option<&str>) -> bool {
     )
 }
 
+/// The preset a Custom S3 profile (or one with no preset id) belongs to by the
+/// host it connects to, the endpoint option before the server field: one
+/// access key on one service is one account, whichever form saved the profile.
+/// `None` for a host outside the shared table, for a preset that is itself
+/// keyed by its host, and without an access key, when nothing says that two
+/// profiles are one account. Mirrors the TS `s3PresetOfAddress`.
+fn s3_preset_of_address(profile: &ProfileView<'_>) -> Option<&'static str> {
+    if profile.username.trim().is_empty() {
+        return None;
+    }
+    let address = crate::bridge_shared::endpoint_option(profile.options)
+        .filter(|endpoint| !endpoint.trim().is_empty())
+        .unwrap_or(profile.host);
+    let authority = normalize_host(address);
+    let host = authority.split(':').next().unwrap_or_default();
+    crate::bridge_shared::s3_provider_for_host(host).filter(|id| is_s3_preset(Some(id)))
+}
+
 /// Cross-protocol provider families. Koofr exposes WebDAV + REST that map to
 /// the same physical disk; OpenDrive does the same; pCloud has WebDAV + OAuth;
 /// Yandex Disk has WebDAV + OAuth + Object Storage. When a profile belongs to
@@ -760,7 +778,10 @@ fn hosted_preset_has_regional_servers(provider_id: &str) -> bool {
 /// Revision 4: a WebDAV host written with a scheme and no port in its
 /// authority connects to the port field (#1826 Requested #304), so its key
 /// names that port.
-pub const DEDUP_KEY_REVISION: &str = "4";
+/// Revision 5: an S3 profile without a preset whose host belongs to one
+/// (`s3_preset_of_address`) keys like that preset, so a Custom S3 profile and
+/// an import of the same account are one storage (#1854).
+pub const DEDUP_KEY_REVISION: &str = "5";
 
 pub fn dedup_key(profile: &ProfileView<'_>) -> String {
     // A stored alias (`fastly-object-storage`) keys like its preset, or one
@@ -769,6 +790,14 @@ pub fn dedup_key(profile: &ProfileView<'_>) -> String {
         provider_id: profile
             .provider_id
             .map(crate::connection_manifest::canonical_preset_id),
+        ..profile.clone()
+    };
+    // An S3 profile without a preset on a preset's host is that account.
+    let profile = &ProfileView {
+        provider_id: Some(profile)
+            .filter(|p| p.protocol == "s3" && !is_s3_preset(p.provider_id))
+            .and_then(s3_preset_of_address)
+            .or(profile.provider_id),
         ..profile.clone()
     };
     // A generic Nextcloud profile on a hosted preset's domain (murena.io,
@@ -2309,6 +2338,104 @@ mod tests {
             assert_eq!(summary.unique_count, 1, "{alias}");
             assert_eq!(summary.total_used, 1_000_000_000, "{alias}");
         }
+    }
+
+    /// Mirrors the TS `keys an S3 profile without a preset like the preset its
+    /// host belongs to`, over the same host cases.
+    #[test]
+    fn an_s3_profile_without_a_preset_keys_like_the_preset_of_its_host() {
+        let map: serde_json::Value =
+            serde_json::from_str(include_str!("../../src/shared/s3-host-map.json")).unwrap();
+        let key = |provider: Option<&str>, host: &str, endpoint: Option<&str>, username: &str| {
+            let options = endpoint.map(|endpoint| serde_json::json!({ "endpoint": endpoint }));
+            dedup_key(&ProfileView {
+                id: "p",
+                protocol: "s3",
+                provider_id: provider,
+                host,
+                port: 443,
+                username,
+                used: None,
+                total: None,
+                options: options.as_ref(),
+            })
+        };
+        let access = "KEYEXAMPLE0001";
+        let mut joined = 0;
+        for case in map["cases"].as_array().unwrap() {
+            let host = case["host"].as_str().unwrap();
+            let preset = case["providerId"].as_str();
+            for id in [None, Some(""), Some("custom-s3"), Some("amazon-s3")] {
+                if !is_s3_preset(preset) {
+                    let own = key(id, host, None, access);
+                    assert!(own.starts_with("s3-host:"), "{id:?} {host}: {own}");
+                    continue;
+                }
+                joined += 1;
+                let expected = key(preset, host, None, access);
+                let url = format!("https://{host}:443/");
+                for (server, endpoint) in [
+                    (host, None),
+                    (url.as_str(), None),
+                    ("", Some(url.as_str())),
+                    // The endpoint is the address used: the host beside it
+                    // does not decide.
+                    ("s3.example.com", Some(host)),
+                    (host, Some(" ")),
+                ] {
+                    assert_eq!(
+                        key(id, server, endpoint, access),
+                        expected,
+                        "{id:?} {server} {endpoint:?}"
+                    );
+                }
+                // Telnyx is read from either address, to keep its key out.
+                if preset != Some("telnyx") {
+                    let other = key(id, host, Some("https://s3.example.com"), access);
+                    assert!(other.starts_with("s3-host:"), "{id:?} {host}: {other}");
+                }
+            }
+        }
+        assert!(joined > 100, "{joined}");
+        // Two access keys are two accounts, and without one nothing says the
+        // account is the same.
+        let custom = Some("custom-s3");
+        let frankfurt = "de-fra-1.linodeobjects.com";
+        assert_ne!(
+            key(custom, frankfurt, None, "KEYEXAMPLE0002"),
+            key(custom, frankfurt, None, access)
+        );
+        assert_ne!(
+            key(custom, frankfurt, None, " "),
+            key(custom, "us-ord-1.linodeobjects.com", None, " ")
+        );
+    }
+
+    #[test]
+    fn a_custom_s3_profile_and_an_import_of_one_akamai_account_count_once() {
+        let options = serde_json::json!({ "endpoint": "https://de-fra-1.linodeobjects.com" });
+        let quota = |id, provider, host, options| ProfileView {
+            id,
+            protocol: "s3",
+            provider_id: Some(provider),
+            host,
+            port: 443,
+            username: "KEYEXAMPLE0001",
+            used: Some(1_000_000_000),
+            total: Some(5_000_000_000),
+            options,
+        };
+        let summary = aggregate(&[
+            quota("custom", "custom-s3", "", Some(&options)),
+            quota(
+                "import",
+                "linode-object-storage",
+                "de-fra-1.linodeobjects.com",
+                None,
+            ),
+        ]);
+        assert_eq!(summary.unique_count, 1);
+        assert_eq!(summary.total_total, 5_000_000_000);
     }
 
     #[test]

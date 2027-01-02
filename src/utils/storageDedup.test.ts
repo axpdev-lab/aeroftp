@@ -12,6 +12,7 @@ import { describe, expect, it } from 'vitest';
 import { s3ProviderForEndpoint, s3ProviderForHost } from '../providers/s3HostMap';
 import { ServerProfile, telnyxProfileLabel } from '../types';
 import hostedNextcloudDedupCases from '../shared/hosted-nextcloud-dedup-cases.json';
+import s3HostMap from '../shared/s3-host-map.json';
 import {
     aggregateByDedupKey,
     getStorageDedupKey,
@@ -1183,6 +1184,54 @@ describe('storageDedup', () => {
             // The cached quota counts once, not twice.
             expect(summary.totalUsed, alias).toBe(1_000_000_000);
         }
+    });
+
+    // Mirrors the Rust `an_s3_profile_without_a_preset_keys_like_the_preset_of_its_host`.
+    it('keys an S3 profile without a preset like the preset its host belongs to', () => {
+        const s3 = (providerId: string | undefined, host: string, endpoint?: string, username = 'KEYEXAMPLE0001') =>
+            getStorageDedupKey(make({
+                id: `${providerId}-${host}-${endpoint}`, protocol: 's3', providerId, host, port: 443, username,
+                options: endpoint === undefined ? undefined : { endpoint },
+            }));
+        // The presets whose profiles key by the account, not by the host.
+        const keyedByAccount = (id: string) => !s3(id, 'one.example.com').startsWith('s3-host:');
+        let joined = 0;
+        for (const { host, providerId } of s3HostMap.cases) {
+            for (const id of [undefined, '', 'custom-s3', 'amazon-s3']) {
+                if (providerId && keyedByAccount(providerId)) {
+                    joined++;
+                    const preset = s3(providerId, host);
+                    expect(s3(id, host), `${id} ${host}`).toBe(preset);
+                    expect(s3(id, `https://${host}:443/`), `${id} ${host} as a URL`).toBe(preset);
+                    expect(s3(id, '', `https://${host}`), `${id} ${host} as endpoint`).toBe(preset);
+                    // The endpoint is the address used: the host beside it does not decide.
+                    expect(s3(id, 's3.example.com', host), `${id} ${host} over the host`).toBe(preset);
+                    // Telnyx is read from either address, to keep its key out.
+                    if (providerId !== 'telnyx') {
+                        expect(s3(id, host, 'https://s3.example.com'), `${id} ${host} under another endpoint`).toMatch(/^s3-host:/);
+                    }
+                    expect(s3(id, host, ' '), `${id} ${host} with a blank endpoint`).toBe(preset);
+                } else {
+                    expect(s3(id, host), `${id} ${host}`).toMatch(/^s3-host:/);
+                }
+            }
+        }
+        expect(joined).toBeGreaterThan(100);
+        const one = s3('custom-s3', 'de-fra-1.linodeobjects.com');
+        // Two access keys are two accounts, and without one nothing says the account is the same.
+        expect(s3('custom-s3', 'de-fra-1.linodeobjects.com', undefined, 'KEYEXAMPLE0002')).not.toBe(one);
+        expect(s3('custom-s3', 'de-fra-1.linodeobjects.com', undefined, ' '))
+            .not.toBe(s3('custom-s3', 'us-ord-1.linodeobjects.com', undefined, ' '));
+    });
+
+    it('counts an Akamai account once when a Custom S3 profile and an rclone import name it', () => {
+        const quota = { protocol: 's3' as const, username: 'KEYEXAMPLE0001', used: 1_000_000_000, total: 5_000_000_000 };
+        const summary = aggregateByDedupKey([
+            make({ ...quota, id: 'custom', providerId: 'custom-s3', options: { endpoint: 'https://de-fra-1.linodeobjects.com' } }),
+            make({ ...quota, id: 'import', providerId: 'linode-object-storage', host: 'de-fra-1.linodeobjects.com' }),
+        ]);
+        expect(summary.uniqueCount).toBe(1);
+        expect(summary.totalTotal).toBe(5_000_000_000);
     });
 
     it('case 5: OAuth keyed by email, not by display name', () => {

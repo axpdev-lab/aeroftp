@@ -26,7 +26,7 @@ import {
     isTelnyxS3Profile,
 } from '../types';
 import { canonicalPresetId, getConnectionPreset } from '../providers/connectionManifest';
-import { withoutTrailingDots } from '../providers/s3HostMap';
+import { s3ProviderForHost, withoutTrailingDots } from '../providers/s3HostMap';
 import { connectTlsMode, isRelaxedValue, presetOwnsProfileAddress } from './profileSecurity';
 import { quotaView } from './quotaView';
 import { asciiLower, rustTrim } from './rustText';
@@ -826,11 +826,28 @@ export const withDosyaWorkspace = (options: ServerProfile['options'], workspace:
     return { ...options, workspace_id: value || undefined, workspace: undefined, bucket: value };
 };
 
+/**
+ * The preset a Custom S3 profile (or one with no preset id) belongs to by the
+ * host it connects to, the endpoint option before the server field: one access
+ * key on one service is one account, whichever form saved the profile.
+ * Undefined for a host outside the shared table, for a preset that is itself
+ * keyed by its host, and without an access key, when nothing says that two
+ * profiles are one account. Mirrors the Rust `s3_preset_of_address`.
+ */
+const s3PresetOfAddress = (server: ServerProfile): string | undefined => {
+    if (!rustTrim(server.username ?? '')) return undefined;
+    const endpoint = server.options?.endpoint;
+    const address = typeof endpoint === 'string' && rustTrim(endpoint) ? endpoint : server.host;
+    const preset = s3ProviderForHost(normalizeHost(address).split(':')[0]);
+    return isS3Preset(preset) ? preset : undefined;
+};
+
 export const getStorageDedupKey = (server: ServerProfile): string => {
     const proto = (server.protocol || 'ftp') as ProviderType;
     // A stored alias (`fastly-object-storage`) keys like its preset, or one
     // account counts twice, once per spelling. Mirrors the Rust `dedup_key`.
-    const canonical = canonicalPresetId(server.providerId) ?? undefined;
+    const saved = canonicalPresetId(server.providerId) ?? undefined;
+    const canonical = proto === 's3' && !isS3Preset(saved) ? s3PresetOfAddress(server) ?? saved : saved;
     // A generic Nextcloud profile on a hosted preset's domain is that preset's
     // drive: it keys like the preset, as in the Rust `dedup_key`, or the profile
     // saved before the preset existed and the one an rclone import names after
