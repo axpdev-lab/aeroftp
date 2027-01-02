@@ -45515,6 +45515,7 @@ pub fn run() {
             speedtest::speedtest_history_record,
             speedtest::speedtest_history_summary,
             // AeroImage
+            image_edit::image_source_format,
             image_edit::process_image,
             // InfiniCloud REST API
             infinicloud::infinicloud_discover,

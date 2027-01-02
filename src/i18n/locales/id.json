@@ -4520,6 +4520,7 @@
                     "saveAsCopy": "Simpan Salinan",
                     "saveReplace": "Ganti Asli",
                     "saveReplaceConfirm": "Ini akan menimpa file asli",
+                    "replaceFormatNote": "Yang asli hanya dapat diganti dalam formatnya sendiri. Simpan salinan untuk menggunakan format ini.",
                     "saveSaving": "Menyimpan...",
                     "saveSaved": "Gambar berhasil disimpan",
                     "saveFailed": "Gagal menyimpan gambar",
@@ -4530,7 +4531,9 @@
                     "formatLosslessNote": "Format tanpa kehilangan: piksel disimpan persis. Penyuntingan dengan kehilangan di atas tetap mengubah gambar.",
                     "formatLossyNote": "Format dengan kehilangan: pengodean ulang membuang sebagian data gambar, termasuk penyuntingan tanpa kehilangan.",
                     "reencodeWarnTitle": "Konversi lossy ke lossy",
-                    "reencodeWarnNote": "Mengonversi satu format lossy ke format lossy lain akan menyandikan ulang gambar dan menambahkan generasi kehilangan kualitas kedua yang permanen. Mempertahankan format asli menghindarinya.",
+                    "reencodeWarnNote": "Mengonversi satu format lossy ke format lossy lain akan menyandikan ulang gambar dan menambahkan generasi kehilangan kualitas kedua yang permanen. Menyimpan dalam format tanpa kehilangan, seperti PNG, menghindarinya.",
+                    "oneFrameNote": "Berkas ini memiliki beberapa bingkai atau halaman. Hanya yang pertama yang disimpan.",
+                    "oneFrameAck": "Tetap ganti yang asli dan kehilangan bingkai atau halaman lainnya",
                     "reencodeAck": "Saya mengerti dan tetap ingin menyandikan ulang",
                     "undo": "Urungkan",
                     "redo": "Ulangi",
@@ -4541,7 +4544,8 @@
                     "cropRatioFree": "Bebas",
                     "cropRatioOriginal": "Asli",
                     "rotateCcw90Short": "90° ke kiri",
-                    "rotateCw90Short": "90° ke kanan"
+                    "rotateCw90Short": "90° ke kanan",
+                    "webpLimit": "WebP dengan kehilangan mendukung hingga 16.383 piksel per sisi. Pilih Tanpa kehilangan atau ubah ukuran gambar."
                 },
                 "toggleTransparencyBg": "Latar transparansi (ganti)"
             },

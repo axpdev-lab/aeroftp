@@ -4520,6 +4520,7 @@
                     "saveAsCopy": "Lưu bản sao",
                     "saveReplace": "Thay thế bản gốc",
                     "saveReplaceConfirm": "Thao tác này sẽ ghi đè lên tệp gốc",
+                    "replaceFormatNote": "Bản gốc chỉ có thể được thay thế bằng chính định dạng của nó. Hãy lưu một bản sao để dùng định dạng này.",
                     "saveSaving": "Đang lưu...",
                     "saveSaved": "Đã lưu ảnh thành công",
                     "saveFailed": "Không thể lưu ảnh",
@@ -4530,7 +4531,9 @@
                     "formatLosslessNote": "Định dạng không mất dữ liệu: pixel được lưu chính xác. Các chỉnh sửa mất dữ liệu ở trên vẫn thay đổi hình ảnh.",
                     "formatLossyNote": "Định dạng mất dữ liệu: việc mã hóa lại loại bỏ một số dữ liệu hình ảnh, kể cả các chỉnh sửa không mất dữ liệu.",
                     "reencodeWarnTitle": "Chuyển đổi từ định dạng mất dữ liệu sang mất dữ liệu",
-                    "reencodeWarnNote": "Chuyển một định dạng mất dữ liệu sang định dạng khác sẽ mã hóa lại ảnh và thêm một thế hệ giảm chất lượng thứ hai vĩnh viễn. Giữ nguyên định dạng gốc sẽ tránh được điều này.",
+                    "reencodeWarnNote": "Chuyển một định dạng mất dữ liệu sang một định dạng mất dữ liệu khác sẽ mã hóa lại ảnh và thêm một thế hệ giảm chất lượng thứ hai vĩnh viễn. Lưu ở định dạng không mất dữ liệu, như PNG, sẽ tránh được điều này.",
+                    "oneFrameNote": "Tệp này có nhiều khung hình hoặc trang. Chỉ khung hình hoặc trang đầu tiên được lưu.",
+                    "oneFrameAck": "Vẫn thay thế bản gốc và mất các khung hình hoặc trang còn lại",
                     "reencodeAck": "Tôi hiểu và vẫn muốn mã hóa lại",
                     "undo": "Hoàn tác",
                     "redo": "Làm lại",
@@ -4541,7 +4544,8 @@
                     "cropRatioFree": "Tự do",
                     "cropRatioOriginal": "Bản gốc",
                     "rotateCcw90Short": "90° sang trái",
-                    "rotateCw90Short": "90° sang phải"
+                    "rotateCw90Short": "90° sang phải",
+                    "webpLimit": "WebP mất dữ liệu hỗ trợ tối đa 16.383 pixel mỗi cạnh. Chọn Không mất dữ liệu hoặc thay đổi kích thước ảnh."
                 },
                 "toggleTransparencyBg": "Nền trong suốt (xoay vòng)"
             },

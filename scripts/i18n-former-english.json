@@ -6,7 +6,7 @@
         "enHash is the SHA-256 of the flattened current en.json. Change English and run --write in the same commit.",
         "A value listed here fails the gate when a locale still equals it and the current English does not."
     ],
-    "enHash": "faecf1d732eca12a3897f47a08f45965bcc4a349f1efebb11360a63696fda480",
+    "enHash": "50519de1fc126fda1eee7c959e3bc8da379eed91c44a916b70b5f6cddd69df8e",
     "former": {
         "about.aiCredits": [
             "AI: Claude Opus 4.5 + support models"
@@ -470,6 +470,9 @@
         ],
         "portable.banner.legacyWarning": [
             "We detected leftover data from a previous shared install at %LOCALAPPDATA%\\com.aeroftp.AeroFTP\\. It is no longer used by this portable installation. You can remove it manually if you do not need it."
+        ],
+        "preview.image.edit.reencodeWarnNote": [
+            "Converting one lossy format to another re-encodes the image and adds a second, permanent generation of loss. Keeping the original format avoids it."
         ],
         "preview.text.stats": [
             "{lines} line(s) • {chars} chars"

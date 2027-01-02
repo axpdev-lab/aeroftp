@@ -4520,6 +4520,7 @@
                     "saveAsCopy": "Salvare copie",
                     "saveReplace": "Înlocuire original",
                     "saveReplaceConfirm": "Aceasta va suprascrie fișierul original",
+                    "replaceFormatNote": "Originalul poate fi înlocuit doar în propriul format. Salvați o copie pentru a-l folosi pe acesta.",
                     "saveSaving": "Se salvează...",
                     "saveSaved": "Imaginea a fost salvată cu succes",
                     "saveFailed": "Salvarea imaginii a eșuat",
@@ -4530,7 +4531,9 @@
                     "formatLosslessNote": "Format fără pierderi: pixelii sunt stocați exact. Editările cu pierderi de mai sus modifică totuși imaginea.",
                     "formatLossyNote": "Format cu pierderi: recodificarea elimină unele date din imagine, inclusiv editările fără pierderi.",
                     "reencodeWarnTitle": "Conversie dintr-un format cu pierderi în altul cu pierderi",
-                    "reencodeWarnNote": "Convertirea unui format cu pierderi în altul recodifică imaginea și adaugă o a doua generație permanentă de pierdere a calității. Păstrarea formatului original o evită.",
+                    "reencodeWarnNote": "Convertirea unui format cu pierderi în altul recodifică imaginea și adaugă o a doua generație permanentă de pierdere a calității. Salvarea într-un format fără pierderi, precum PNG, o evită.",
+                    "oneFrameNote": "Acest fișier are mai multe cadre sau pagini. Se salvează doar primul.",
+                    "oneFrameAck": "Înlocuiește totuși originalul și pierde celelalte cadre sau pagini",
                     "reencodeAck": "Înțeleg și vreau să recodific oricum",
                     "undo": "Anulare",
                     "redo": "Refacere",
@@ -4541,7 +4544,8 @@
                     "cropRatioFree": "Liber",
                     "cropRatioOriginal": "Original",
                     "rotateCcw90Short": "90° antiorar",
-                    "rotateCw90Short": "90° orar"
+                    "rotateCw90Short": "90° orar",
+                    "webpLimit": "WebP cu pierderi acceptă până la 16.383 pixeli pe latură. Alegeți Fără pierderi sau redimensionați imaginea."
                 },
                 "toggleTransparencyBg": "Fundal de transparență (comută)"
             },

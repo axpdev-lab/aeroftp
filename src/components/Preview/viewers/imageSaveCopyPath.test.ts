@@ -32,4 +32,14 @@ describe('copyOutputPath', () => {
         expect(copyNameInput('..\\x')).toBe('..x');
         expect(copyNameInput('plain name')).toBe('plain name');
     });
+
+    it('never gives the copy the path of the original', () => {
+        const copy = (original: string, name: string, format = 'gif') => copyOutputPath('/pics', name, 'x', format, original);
+        expect(copy('/pics/anim_edited.gif', 'anim')).toBe('/pics/anim_edited_edited.gif');
+        // One file on a disk that ignores the letter case or the Unicode form.
+        expect(copy('/pics/Anim_Edited.GIF', 'anim')).toBe('/pics/anim_edited_edited.gif');
+        expect(copy('/pics/caffe\u0301_edited.gif', 'caff\u00e9')).toBe('/pics/caff\u00e9_edited_edited.gif');
+        expect(copy('/pics/anim_edited.gif', 'anim', 'png')).toBe('/pics/anim_edited.png');
+        expect(copy('/pics/anim.gif', 'anim')).toBe('/pics/anim_edited.gif');
+    });
 });

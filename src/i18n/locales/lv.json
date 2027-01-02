@@ -4520,6 +4520,7 @@
                     "saveAsCopy": "Saglabāt kopiju",
                     "saveReplace": "Aizstāt oriģinālu",
                     "saveReplaceConfirm": "Tas pārrakstīs oriģinālo failu",
+                    "replaceFormatNote": "Oriģinālu var aizstāt tikai tā paša formātā. Saglabājiet kopiju, lai izmantotu šo formātu.",
                     "saveSaving": "Saglabā...",
                     "saveSaved": "Attēls veiksmīgi saglabāts",
                     "saveFailed": "Neizdevās saglabāt attēlu",
@@ -4530,7 +4531,9 @@
                     "formatLosslessNote": "Formāts bez zudumiem: pikseļi tiek saglabāti precīzi. Augstāk veiktas izmaiņas ar zudumiem tomēr maina attēlu.",
                     "formatLossyNote": "Formāts ar zudumiem: pārkodēšana atmet daļu attēla datu, arī izmaiņas bez zudumiem.",
                     "reencodeWarnTitle": "Pārveidošana no zudumiem pakļauta uz zudumiem pakļautu formātu",
-                    "reencodeWarnNote": "Viena zudumiem pakļauta formāta pārveidošana par citu atkārtoti kodē attēlu un pievieno otru, pastāvīgu kvalitātes zuduma paaudzi. Sākotnējā formāta saglabāšana no tā izvairās.",
+                    "reencodeWarnNote": "Viena zudumiem pakļauta formāta pārveidošana par citu atkārtoti kodē attēlu un pievieno otru, pastāvīgu kvalitātes zuduma paaudzi. Saglabāšana formātā bez zudumiem, piemēram, PNG, no tā izvairās.",
+                    "oneFrameNote": "Šajā failā ir vairāki kadri vai lapas. Tiek saglabāts tikai pirmais.",
+                    "oneFrameAck": "Tomēr aizstāt oriģinālu un zaudēt pārējos kadrus vai lapas",
                     "reencodeAck": "Es saprotu un tomēr vēlos kodēt atkārtoti",
                     "undo": "Atsaukt",
                     "redo": "Atkārtot",
@@ -4541,7 +4544,8 @@
                     "cropRatioFree": "Brīvs",
                     "cropRatioOriginal": "Oriģināls",
                     "rotateCcw90Short": "90° pretēji pulksteņrādītājam",
-                    "rotateCw90Short": "90° pulksteņrādītāja virzienā"
+                    "rotateCw90Short": "90° pulksteņrādītāja virzienā",
+                    "webpLimit": "WebP ar zudumiem atbalsta līdz 16 383 pikseļiem katrā pusē. Izvēlieties Bez zudumiem vai mainiet attēla izmēru."
                 },
                 "toggleTransparencyBg": "Caurspīdīguma fons (pārslēgt)"
             },

@@ -648,6 +648,7 @@ describe('ImageSaveDialog (Discussion #1527)', () => {
         brightness: 0, contrast: 0, hue: 0, blur: 0, sharpen: 0, grayscale: false, invert: false,
     };
     const open = async (onClose: () => void) => {
+        mocks.handlers.image_source_format = () => Promise.resolve({ format: 'png', multiFrame: false });
         await render(<ImageSaveDialog isOpen filePath="/sentinel/img/sentinel.png" fileName="sentinel.png" editState={editState}
             originalDimensions={{ width: 4, height: 2 }} onSaved={() => undefined} onClose={onClose} />);
     };
