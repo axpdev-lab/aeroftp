@@ -1557,7 +1557,15 @@
             "conflictsCount": "Konflikter som kräver åtgärd: {count}",
             "updateOnlyHint": "Envägsuppdatering behåller nyare målfiler. När additiv säkerhetskopiering är avstängd tas bara oförändrade filer som enbart finns på målet och har ett verifierat AeroCloud-överföringskvitto bort. Andra filer ligger kvar för granskning i AeroSync. Konfliktpolicyn ignoreras; okända datum förblir olösta.",
             "untrackedDestinationFiles": "{count} målfiler behölls för granskning: deras överföringshistorik är inte verifierad eller så har de ändrats sedan den senaste AeroCloud-överföringen. Granska dem i AeroSync innan du beslutar om borttagning.",
-            "remoteFolderNotPlain": "Fjärrmappen innehåller ett \".\"- eller \"..\"-steg eller ett dubbelt snedstreck. AeroCloud använder mappen som den är skriven och löser inte upp dem. Välj en undermapp utan dem, eller ta bort dem från serverprofilens startmapp eller överlagringsmapp."
+            "remoteFolderNotPlain": "Fjärrmappen innehåller ett \".\"- eller \"..\"-steg eller ett dubbelt snedstreck. AeroCloud använder mappen som den är skriven och löser inte upp dem. Välj en undermapp utan dem, eller ta bort dem från serverprofilens startmapp eller överlagringsmapp.",
+            "versionsCleanupAge": "Versioner äldre än {days} dagar i {folder}: {count}, {size}.",
+            "versionsCleanupCopies": "Versioner utöver de {copies} nyaste av varje fil i {folder}: {count}, {size}.",
+            "versionsCleanupStaggered": "Versioner i {folder} utöver en per timme under ett dygn, en per dag under 30 dagar och en per vecka: {count}, {size}.",
+            "versionsCleanupAsk": "Vill du ta bort dem permanent? Därefter tar AeroFTP automatiskt bort gamla versioner i den här mappen enligt den här regeln.",
+            "versionsCleanupDelete": "Ta bort permanent",
+            "versionsCleanupNotNow": "Inte nu",
+            "versionsCleanupChanged": "Versionerna ändrades under tiden, så inget togs bort. Kontrollera det nya antalet.",
+            "versionsCleanupFailed": "Alla gamla versioner togs inte bort: {error}"
         },
         "statusBar": {
             "connected": "Ansluten",

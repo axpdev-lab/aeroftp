@@ -1557,7 +1557,15 @@
             "conflictsCount": "Tähelepanu vajavad konfliktid: {count}",
             "updateOnlyHint": "Ühesuunaline uuendamine säilitab uuemad sihtfailid. Kui lisav varundamine on välja lülitatud, kustutatakse ainult muutmata failid, mis asuvad üksnes sihtkohas ja millel on kinnitatud AeroCloudi edastuskviitung. Muud failid jäävad AeroSyncis ülevaatamiseks. Konfliktireeglit eiratakse; tundmatud kuupäevad jäävad lahendamata.",
             "untrackedDestinationFiles": "{count} sihtfaili säilitati ülevaatamiseks: nende edastusajalugu on kinnitamata või on neid pärast viimast AeroCloudi edastust muudetud. Vaata need AeroSyncis üle, enne kui otsustad kustutamise üle.",
-            "remoteFolderNotPlain": "Kaugkaust sisaldab sammu \".\" või \"..\" või topeltkaldkriipsu. AeroCloud kasutab kausta nii, nagu see on kirjutatud, ega lahenda neid. Valige alamkaust ilma nendeta või eemaldage need serveriprofiili algkaustast või kattekaustast."
+            "remoteFolderNotPlain": "Kaugkaust sisaldab sammu \".\" või \"..\" või topeltkaldkriipsu. AeroCloud kasutab kausta nii, nagu see on kirjutatud, ega lahenda neid. Valige alamkaust ilma nendeta või eemaldage need serveriprofiili algkaustast või kattekaustast.",
+            "versionsCleanupAge": "Üle {days} päeva vanused versioonid kaustas {folder}: {count}, {size}.",
+            "versionsCleanupCopies": "Versioonid peale iga faili {copies} uusima kaustas {folder}: {count}, {size}.",
+            "versionsCleanupStaggered": "Versioonid kaustas {folder}, mis ületavad piiri üks tunnis ühe päeva jooksul, üks päevas 30 päeva jooksul ja üks nädalas: {count}, {size}.",
+            "versionsCleanupAsk": "Kas kustutada need jäädavalt? Edaspidi kustutab AeroFTP selles kaustas vanad versioonid selle reegli järgi automaatselt.",
+            "versionsCleanupDelete": "Kustuta jäädavalt",
+            "versionsCleanupNotNow": "Mitte praegu",
+            "versionsCleanupChanged": "Versioonid vahepeal muutusid, seega midagi ei kustutatud. Kontrollige uut arvu.",
+            "versionsCleanupFailed": "Kõiki vanu versioone ei kustutatud: {error}"
         },
         "statusBar": {
             "connected": "Ühendatud",

@@ -1557,7 +1557,15 @@
             "conflictsCount": "Huomiota vaativat ristiriidat: {count}",
             "updateOnlyHint": "Yksisuuntainen päivitys säilyttää uudemmat kohdetiedostot. Kun lisäävä varmuuskopiointi on pois käytöstä, vain muuttumattomat, pelkästään kohteessa olevat tiedostot, joilla on vahvistettu AeroCloud-siirtokuitti, poistetaan. Muut tiedostot jäävät tarkistettaviksi AeroSyncissä. Ristiriitakäytäntö ohitetaan; tuntemattomat päivämäärät jäävät ratkaisematta.",
             "untrackedDestinationFiles": "{count} kohdetiedostoa säilytettiin tarkistettaviksi: niiden siirtohistoriaa ei ole vahvistettu tai niitä on muutettu viimeisimmän AeroCloud-siirron jälkeen. Tarkista ne AeroSyncissä ennen kuin päätät poistamisesta.",
-            "remoteFolderNotPlain": "Etäkansio sisältää vaiheen \".\" tai \"..\" tai kaksoiskauttaviivan. AeroCloud käyttää kansiota sellaisenaan eikä tulkitse niitä. Valitse alikansio ilman niitä tai poista ne palvelinprofiilin aloituskansiosta tai peitekansiosta."
+            "remoteFolderNotPlain": "Etäkansio sisältää vaiheen \".\" tai \"..\" tai kaksoiskauttaviivan. AeroCloud käyttää kansiota sellaisenaan eikä tulkitse niitä. Valitse alikansio ilman niitä tai poista ne palvelinprofiilin aloituskansiosta tai peitekansiosta.",
+            "versionsCleanupAge": "Yli {days} päivää vanhat versiot kansiossa {folder}: {count}, {size}.",
+            "versionsCleanupCopies": "Versiot kunkin tiedoston {copies} uusimman lisäksi kansiossa {folder}: {count}, {size}.",
+            "versionsCleanupStaggered": "Versiot kansiossa {folder}, jotka ylittävät rajan yksi tunnissa vuorokauden ajan, yksi päivässä 30 päivän ajan ja yksi viikossa: {count}, {size}.",
+            "versionsCleanupAsk": "Poistetaanko ne pysyvästi? Tämän jälkeen AeroFTP poistaa tämän kansion vanhat versiot automaattisesti tällä säännöllä.",
+            "versionsCleanupDelete": "Poista pysyvästi",
+            "versionsCleanupNotNow": "Ei nyt",
+            "versionsCleanupChanged": "Versiot muuttuivat sillä välin, joten mitään ei poistettu. Tarkista uusi määrä.",
+            "versionsCleanupFailed": "Kaikkia vanhoja versioita ei poistettu: {error}"
         },
         "statusBar": {
             "connected": "Yhdistetty",

@@ -1557,7 +1557,15 @@
             "conflictsCount": "Konfliktai, kuriems reikia dėmesio: {count}",
             "updateOnlyHint": "Vienkryptis atnaujinimas išsaugo naujesnius paskirties failus. Kai papildomasis atsarginis kopijavimas išjungtas, pašalinami tik nepakeisti failai, esantys vien paskirties vietoje ir turintys patikrintą AeroCloud perdavimo patvirtinimą. Kiti failai lieka peržiūrai programoje AeroSync. Konfliktų politika nepaisoma; nežinomos datos lieka neišspręstos.",
             "untrackedDestinationFiles": "{count} paskirties failų išsaugota peržiūrai: jų perdavimo istorija nepatvirtinta arba jie pakeisti po paskutinio AeroCloud perdavimo. Prieš nuspręsdami dėl pašalinimo, peržiūrėkite juos programoje AeroSync.",
-            "remoteFolderNotPlain": "Nuotoliniame aplanke yra žingsnis \".\" arba \"..\" arba dvigubas pasvirasis brūkšnys. AeroCloud naudoja aplanką tiksliai taip, kaip jis parašytas, ir jų neišskleidžia. Pasirinkite poaplankį be jų arba pašalinkite juos iš serverio profilio pradinio aplanko ar sluoksnio aplanko."
+            "remoteFolderNotPlain": "Nuotoliniame aplanke yra žingsnis \".\" arba \"..\" arba dvigubas pasvirasis brūkšnys. AeroCloud naudoja aplanką tiksliai taip, kaip jis parašytas, ir jų neišskleidžia. Pasirinkite poaplankį be jų arba pašalinkite juos iš serverio profilio pradinio aplanko ar sluoksnio aplanko.",
+            "versionsCleanupAge": "Senesnės nei {days} dienų versijos aplanke {folder}: {count}, {size}.",
+            "versionsCleanupCopies": "Versijos, neskaitant {copies} naujausių kiekvieno failo versijų, aplanke {folder}: {count}, {size}.",
+            "versionsCleanupStaggered": "Versijos aplanke {folder}, viršijančios vieną per valandą vieną dieną, vieną per dieną 30 dienų ir vieną per savaitę: {count}, {size}.",
+            "versionsCleanupAsk": "Ištrinti jas visam laikui? Nuo tada AeroFTP automatiškai trins senas versijas šiame aplanke pagal šią taisyklę.",
+            "versionsCleanupDelete": "Ištrinti visam laikui",
+            "versionsCleanupNotNow": "Ne dabar",
+            "versionsCleanupChanged": "Versijos tuo metu pasikeitė, todėl niekas nebuvo ištrinta. Patikrinkite naują skaičių.",
+            "versionsCleanupFailed": "Ne visos senos versijos buvo ištrintos: {error}"
         },
         "statusBar": {
             "connected": "Prisijungta",

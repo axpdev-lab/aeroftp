@@ -313,8 +313,10 @@ where
     // bytes, and a save that would fail cannot fail a no-op.
     if before.is_none() || serde_json::to_value(&config).ok() != before {
         save_cloud_pairs_config_unlocked_at(&config, path)?;
+        let saved = setups(&config);
+        crate::cloud_versions_cleanup::forget_changed(&stored, &saved);
         if forget {
-            crate::cloud_open_items::forget_ended(&stored, &setups(&config));
+            crate::cloud_open_items::forget_ended(&stored, &saved);
         }
     }
     Ok((out, config))

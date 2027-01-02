@@ -5352,6 +5352,11 @@ impl CloudService {
             all_compared && plan.inventory_complete,
         )
         .await;
+        // Within the cycle, so that it saves no version meanwhile.
+        let _ = tokio::task::spawn_blocking(move || {
+            crate::cloud_versions_cleanup::after_cycle(&config)
+        })
+        .await;
 
         Ok(result)
     }
@@ -22820,6 +22825,49 @@ pub(crate) mod baseline_tests {
                     b"sent"
                 };
                 assert_eq!(std::fs::read(&here).unwrap(), holds, "Store: {packaged}");
+            }
+        });
+    }
+
+    /// A full cycle deletes old versions only where the user confirmed it: the
+    /// first one finds them and leaves them, and records that they wait. So it
+    /// does with those that appear once the panel has found the folder empty, as
+    /// it is while its disk is away. Where there are none, it records that there
+    /// is nothing to ask about.
+    #[test]
+    fn a_full_cycle_deletes_old_versions_only_after_a_yes() {
+        use crate::cloud_versions_cleanup::{confirm, state};
+        with_isolated_index(async {
+            for case in ["none", "found", "appeared", "confirmed"] {
+                let local = tempfile::tempdir().unwrap();
+                let config = setup_config(local.path(), Some("one"));
+                let made = Utc::now() - chrono::Duration::days(60);
+                let versions = local.path().join(".aeroversions");
+                let old = versions.join(format!("note~{}.txt", made.format("%Y%m%d-%H%M%S")));
+                let save = || {
+                    std::fs::create_dir_all(&versions).unwrap();
+                    std::fs::write(&old, b"old").unwrap();
+                };
+                if case == "appeared" {
+                    assert!(state(&config).unwrap().automatic);
+                }
+                if case != "none" {
+                    save();
+                }
+                if case == "confirmed" {
+                    let shown = state(&config).unwrap().waiting.unwrap();
+                    confirm(&config, &shown).unwrap();
+                    save();
+                }
+
+                let mut provider = MemoryProvider::default();
+                synced_in_setup(&mut provider, local.path(), Some("one"), &["note.txt"]).await;
+                let asked = case == "found" || case == "appeared";
+                assert_eq!(old.exists(), asked, "{case}");
+                let state = state(&config).unwrap();
+                assert_eq!(state.automatic, !asked, "{case}");
+                let waiting = state.waiting.map(|waiting| waiting.count);
+                assert_eq!(waiting, asked.then_some(1), "{case}");
             }
         });
     }

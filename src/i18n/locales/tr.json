@@ -1557,7 +1557,15 @@
             "conflictsCount": "{count} çakışma müdahale gerektiriyor",
             "updateOnlyHint": "Tek Yönlü Güncelleme daha yeni hedef dosyaları korur. Eklemeli yedekleme kapalıyken yalnızca hedefte bulunan, değişmemiş ve doğrulanmış bir AeroCloud aktarım makbuzu olan dosyalar silinir. Diğer dosyalar AeroSync içinde incelenmek üzere kalır. Çakışma ilkesi yok sayılır; bilinmeyen tarihler çözümsüz kalır.",
             "untrackedDestinationFiles": "{count} hedef dosya inceleme için korundu: aktarım geçmişleri doğrulanmamış veya son AeroCloud aktarımından sonra değişmişler. Silmeye karar vermeden önce bunları AeroSync içinde inceleyin.",
-            "remoteFolderNotPlain": "Uzak klasör bir \".\" veya \"..\" adımı ya da çift eğik çizgi içeriyor. AeroCloud klasörü yazıldığı gibi kullanır ve bunları çözümlemez. Bunları içermeyen bir alt klasör seçin veya sunucu profilinin başlangıç klasöründen ya da katman klasöründen kaldırın."
+            "remoteFolderNotPlain": "Uzak klasör bir \".\" veya \"..\" adımı ya da çift eğik çizgi içeriyor. AeroCloud klasörü yazıldığı gibi kullanır ve bunları çözümlemez. Bunları içermeyen bir alt klasör seçin veya sunucu profilinin başlangıç klasöründen ya da katman klasöründen kaldırın.",
+            "versionsCleanupAge": "{folder} içinde {days} günden eski sürümler: {count}, {size}.",
+            "versionsCleanupCopies": "{folder} içinde her dosyanın en yeni {copies} sürümü dışındaki sürümler: {count}, {size}.",
+            "versionsCleanupStaggered": "{folder} içinde bir gün boyunca saatte bir, 30 gün boyunca günde bir ve haftada bir sürümün dışında kalan sürümler: {count}, {size}.",
+            "versionsCleanupAsk": "Kalıcı olarak silinsin mi? Bundan sonra AeroFTP bu klasördeki eski sürümleri bu kurala göre otomatik olarak siler.",
+            "versionsCleanupDelete": "Kalıcı olarak sil",
+            "versionsCleanupNotNow": "Şimdi değil",
+            "versionsCleanupChanged": "Sürümler bu arada değişti, bu nedenle hiçbir şey silinmedi. Yeni sayıyı kontrol edin.",
+            "versionsCleanupFailed": "Eski sürümlerin tümü silinemedi: {error}"
         },
         "statusBar": {
             "connected": "Bağlı",

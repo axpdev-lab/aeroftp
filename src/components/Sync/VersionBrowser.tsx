@@ -7,17 +7,13 @@ import { History, RotateCcw, Trash2, HardDrive, Loader2, X } from 'lucide-react'
 import { useTranslation } from '../../i18n';
 import { useGuardedClose } from '../../hooks/useGuardedClose';
 import { GuardedCloseConfirm } from '../GuardedCloseConfirm';
+import { type CleanupStats, notDeleted, VersionsCleanupQuestion } from './VersionsCleanupQuestion';
 
 interface VersionEntry {
     archive_path: string;
     original_relative: string;
     archived_at: string;
     size: number;
-}
-
-interface CleanupStats {
-    deleted_count: number;
-    freed_bytes: number;
 }
 
 interface VersionBrowserProps {
@@ -39,6 +35,7 @@ export const VersionBrowser: React.FC<VersionBrowserProps> = ({ filePath, onClos
     const [loading, setLoading] = useState(false);
     const [diskUsage, setDiskUsage] = useState<number>(0);
     const [cleanupResult, setCleanupResult] = useState<CleanupStats | null>(null);
+    const [cleanupError, setCleanupError] = useState<string | null>(null);
     // Why the last restore of each file failed: the file is still the one that was there.
     const [restoreErrors, setRestoreErrors] = useState<ReadonlyMap<string, string>>(new Map());
     // Restores and cleanups can overlap: the guard counts every pending
@@ -46,6 +43,8 @@ export const VersionBrowser: React.FC<VersionBrowserProps> = ({ filePath, onClos
     const [pendingOps, setPendingOps] = useState(0);
     // A cleanup or restore already sent goes on after a close: in modal mode the backdrop is inert while it runs (Discussion #1527).
     const guarded = useGuardedClose({ guard: pendingOps > 0 ? 'busy' : null, onClose: onClose ?? (() => {}) });
+
+    const countPending = useCallback((change: 1 | -1) => setPendingOps(c => c + change), []);
 
     const loadVersions = useCallback(async () => {
         setLoading(true);
@@ -105,17 +104,28 @@ export const VersionBrowser: React.FC<VersionBrowserProps> = ({ filePath, onClos
 
     const handleCleanup = async () => {
         setPendingOps(c => c + 1);
+        setCleanupError(null);
         try {
             const stats = await invoke<CleanupStats>('cleanup_versions');
             setCleanupResult(stats);
+            setCleanupError(notDeleted(stats));
             loadDiskUsage();
             loadVersions();
         } catch (e) {
-            console.error('Failed to cleanup versions:', e);
+            setCleanupError(e instanceof Error ? e.message : String(e));
         } finally {
             setPendingOps(c => c - 1);
         }
     };
+
+    // The cleanup that waits for a yes is of whole folders, not of one file.
+    const question = !filePath && (
+        <VersionsCleanupQuestion
+            refreshKey={cleanupResult}
+            onPending={countPending}
+            onDeleted={() => { loadDiskUsage(); loadVersions(); }}
+        />
+    );
 
     if (onClose) {
         return (
@@ -123,7 +133,7 @@ export const VersionBrowser: React.FC<VersionBrowserProps> = ({ filePath, onClos
                 <div className="absolute inset-0 bg-black/50" onClick={guarded.requestBackdropClose} />
                 <div className="relative bg-white dark:bg-gray-800 rounded-lg shadow-2xl w-full max-w-lg max-h-[80vh] overflow-y-auto p-4">
                     <button onClick={guarded.requestClose} className="absolute top-3 right-3 text-gray-400 hover:text-gray-200"><X size={16} /></button>
-                    <VersionBrowserContent filePath={filePath} diskUsage={diskUsage} versions={versions} loading={loading} cleanupResult={cleanupResult} restoreErrors={restoreErrors} onRestore={handleRestore} onCleanup={handleCleanup} loadVersions={loadVersions} />
+                    <VersionBrowserContent question={question} filePath={filePath} diskUsage={diskUsage} versions={versions} loading={loading} cleanupResult={cleanupResult} cleanupError={cleanupError} restoreErrors={restoreErrors} onRestore={handleRestore} onCleanup={handleCleanup} loadVersions={loadVersions} />
                 </div>
                 {guarded.confirmOpen && guarded.confirmKind && (
                   <GuardedCloseConfirm kind={guarded.confirmKind} canAbort={guarded.canAbort} onKeep={guarded.cancelConfirm} onConfirm={guarded.confirmAndClose} />
@@ -133,13 +143,13 @@ export const VersionBrowser: React.FC<VersionBrowserProps> = ({ filePath, onClos
     }
 
     return (
-        <VersionBrowserContent filePath={filePath} diskUsage={diskUsage} versions={versions} loading={loading} cleanupResult={cleanupResult} restoreErrors={restoreErrors} onRestore={handleRestore} onCleanup={handleCleanup} loadVersions={loadVersions} />
+        <VersionBrowserContent question={question} filePath={filePath} diskUsage={diskUsage} versions={versions} loading={loading} cleanupResult={cleanupResult} cleanupError={cleanupError} restoreErrors={restoreErrors} onRestore={handleRestore} onCleanup={handleCleanup} loadVersions={loadVersions} />
     );
 };
 
-function VersionBrowserContent({ filePath, diskUsage, versions, loading, cleanupResult, restoreErrors, onRestore, onCleanup, loadVersions }: {
-    filePath?: string; diskUsage: number; versions: VersionEntry[]; loading: boolean;
-    cleanupResult: CleanupStats | null; restoreErrors: ReadonlyMap<string, string>; onRestore: (v: VersionEntry) => void; onCleanup: () => void; loadVersions: () => void;
+function VersionBrowserContent({ question, filePath, diskUsage, versions, loading, cleanupResult, cleanupError, restoreErrors, onRestore, onCleanup, loadVersions }: {
+    question: React.ReactNode; filePath?: string; diskUsage: number; versions: VersionEntry[]; loading: boolean;
+    cleanupResult: CleanupStats | null; cleanupError: string | null; restoreErrors: ReadonlyMap<string, string>; onRestore: (v: VersionEntry) => void; onCleanup: () => void; loadVersions: () => void;
 }) {
     const t = useTranslation();
     return (
@@ -160,6 +170,8 @@ function VersionBrowserContent({ filePath, diskUsage, versions, loading, cleanup
                     {filePath}
                 </div>
             )}
+
+            {question}
 
             {loading ? (
                 <div className="flex items-center justify-center py-4 text-gray-400">
@@ -213,6 +225,9 @@ function VersionBrowserContent({ filePath, diskUsage, versions, loading, cleanup
                 <div className="text-xs text-green-400 bg-green-500/10 px-2 py-1 rounded">
                     {t('cloud.cleanupDone')}: {t('cloud.cleanupSummary', { count: cleanupResult.deleted_count, size: formatSize(cleanupResult.freed_bytes) })}
                 </div>
+            )}
+            {cleanupError && (
+                <p role="alert" className="text-xs text-red-600 dark:text-red-400 break-words">{t('cloud.versionsCleanupFailed', { error: cleanupError })}</p>
             )}
         </div>
     );

@@ -1127,11 +1127,18 @@ fn save_cloud_config_unlocked_at_force(
     let content = serde_json::to_string_pretty(config)
         .map_err(|e| format!("Failed to serialize config: {}", e))?;
 
+    let before = fs::read(config_path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<CloudConfig>(&bytes).ok());
+
     // Atomic write: temp file + rename to prevent corruption on crash
     let tmp_path = config_path.with_extension("tmp");
     fs::write(&tmp_path, content).map_err(|e| format!("Failed to write temp config: {}", e))?;
     fs::rename(&tmp_path, config_path)
         .map_err(|e| format!("Failed to rename temp config: {}", e))?;
+    if let Some(before) = before {
+        crate::cloud_versions_cleanup::forget_changed(&[before], std::slice::from_ref(config));
+    }
 
     tracing::info!("Cloud config saved to {:?}", config_path);
     Ok(())

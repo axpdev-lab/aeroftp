@@ -1557,7 +1557,15 @@
             "conflictsCount": "{count} 件の競合に対応が必要",
             "updateOnlyHint": "一方向更新ではコピー先の新しいファイルを保持します。追加バックアップがオフの場合、コピー先にのみ存在し、変更されておらず、検証済みのAeroCloud転送証明があるファイルだけを削除します。その他のファイルはAeroSyncで確認できるよう保持します。競合ポリシーは無視され、日時が不明な場合は未解決のままになります。",
             "untrackedDestinationFiles": "コピー先の{count}個のファイルを確認用に保持しました。転送履歴が未確認か、最後のAeroCloud転送後に変更されています。削除を決める前に、AeroSyncで確認してください。",
-            "remoteFolderNotPlain": "リモートフォルダーに \".\" や \"..\" の階層、または二重スラッシュが含まれています。AeroCloud はフォルダーを記述どおりに使用し、これらを解決しません。これらを含まないサブフォルダーを選択するか、サーバープロファイルの開始フォルダーまたはオーバーレイフォルダーから削除してください。"
+            "remoteFolderNotPlain": "リモートフォルダーに \".\" や \"..\" の階層、または二重スラッシュが含まれています。AeroCloud はフォルダーを記述どおりに使用し、これらを解決しません。これらを含まないサブフォルダーを選択するか、サーバープロファイルの開始フォルダーまたはオーバーレイフォルダーから削除してください。",
+            "versionsCleanupAge": "{folder} 内の {days} 日より古いバージョン: {count}、{size}。",
+            "versionsCleanupCopies": "{folder} 内の各ファイルの最新 {copies} 個を除くバージョン: {count}、{size}。",
+            "versionsCleanupStaggered": "{folder} 内で、1 日間は 1 時間に 1 個、30 日間は 1 日に 1 個、以降は 1 週間に 1 個を超えるバージョン: {count}、{size}。",
+            "versionsCleanupAsk": "完全に削除しますか？以後、AeroFTP はこのルールに従って、このフォルダーの古いバージョンを自動的に削除します。",
+            "versionsCleanupDelete": "完全に削除",
+            "versionsCleanupNotNow": "後で",
+            "versionsCleanupChanged": "その間にバージョンが変更されたため、何も削除されませんでした。新しい件数を確認してください。",
+            "versionsCleanupFailed": "一部の古いバージョンを削除できませんでした: {error}"
         },
         "statusBar": {
             "connected": "接続済み",

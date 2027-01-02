@@ -1557,7 +1557,15 @@
             "conflictsCount": "{count} konflik memerlukan perhatian",
             "updateOnlyHint": "Kemas Kini Sehala mengekalkan fail destinasi yang lebih baharu. Apabila sandaran aditif dimatikan, hanya fail yang tidak berubah, ada di destinasi sahaja dan mempunyai resit pemindahan AeroCloud yang disahkan akan dipadam. Fail lain kekal untuk semakan dalam AeroSync. Dasar konflik diabaikan; tarikh yang tidak diketahui kekal belum diselesaikan.",
             "untrackedDestinationFiles": "{count} fail destinasi dikekalkan untuk semakan: sejarah pemindahannya belum disahkan atau fail telah berubah selepas pemindahan AeroCloud terakhir. Semak fail tersebut dalam AeroSync sebelum memutuskan untuk memadamnya.",
-            "remoteFolderNotPlain": "Folder jauh mengandungi langkah \".\" atau \"..\" atau garis condong berganda. AeroCloud menggunakan folder seperti yang ditulis dan tidak menyelesaikannya. Pilih subfolder tanpanya, atau buangnya daripada folder permulaan atau folder tindanan profil pelayan."
+            "remoteFolderNotPlain": "Folder jauh mengandungi langkah \".\" atau \"..\" atau garis condong berganda. AeroCloud menggunakan folder seperti yang ditulis dan tidak menyelesaikannya. Pilih subfolder tanpanya, atau buangnya daripada folder permulaan atau folder tindanan profil pelayan.",
+            "versionsCleanupAge": "Versi yang lebih lama daripada {days} hari dalam {folder}: {count}, {size}.",
+            "versionsCleanupCopies": "Versi selain {copies} yang terbaharu bagi setiap fail dalam {folder}: {count}, {size}.",
+            "versionsCleanupStaggered": "Versi dalam {folder} yang melebihi satu sejam selama sehari, satu sehari selama 30 hari dan satu seminggu: {count}, {size}.",
+            "versionsCleanupAsk": "Padamkan secara kekal? Selepas itu, AeroFTP akan memadamkan versi lama dalam folder ini secara automatik dengan peraturan ini.",
+            "versionsCleanupDelete": "Padam secara kekal",
+            "versionsCleanupNotNow": "Bukan sekarang",
+            "versionsCleanupChanged": "Versi telah berubah sementara itu, jadi tiada apa-apa yang dipadamkan. Semak jumlah baharu.",
+            "versionsCleanupFailed": "Tidak semua versi lama dipadamkan: {error}"
         },
         "statusBar": {
             "connected": "Disambung",

@@ -1557,7 +1557,15 @@
             "conflictsCount": "Konflikty wymagające uwagi: {count}",
             "updateOnlyHint": "Aktualizacja jednokierunkowa zachowuje nowsze pliki docelowe. Gdy kopia zapasowa z dodawaniem jest wyłączona, usuwane są tylko niezmienione pliki istniejące wyłącznie w miejscu docelowym ze zweryfikowanym potwierdzeniem transferu AeroCloud. Pozostałe pliki pozostają do sprawdzenia w AeroSync. Zasady konfliktów są ignorowane; nieznane daty pozostają nierozstrzygnięte.",
             "untrackedDestinationFiles": "{count} plików docelowych zachowano do sprawdzenia: ich historia transferów nie została zweryfikowana lub zmieniły się od ostatniego transferu AeroCloud. Sprawdź je w AeroSync przed podjęciem decyzji o usunięciu.",
-            "remoteFolderNotPlain": "Folder zdalny zawiera krok \".\" lub \"..\" albo podwójny ukośnik. AeroCloud używa folderu dokładnie tak, jak został zapisany, i ich nie rozwiązuje. Wybierz podfolder bez nich lub usuń je z folderu początkowego albo folderu nakładki w profilu serwera."
+            "remoteFolderNotPlain": "Folder zdalny zawiera krok \".\" lub \"..\" albo podwójny ukośnik. AeroCloud używa folderu dokładnie tak, jak został zapisany, i ich nie rozwiązuje. Wybierz podfolder bez nich lub usuń je z folderu początkowego albo folderu nakładki w profilu serwera.",
+            "versionsCleanupAge": "Wersje starsze niż {days} dni w {folder}: {count}, {size}.",
+            "versionsCleanupCopies": "Wersje poza {copies} najnowszymi każdego pliku w {folder}: {count}, {size}.",
+            "versionsCleanupStaggered": "Wersje w {folder} ponad jedną na godzinę przez jeden dzień, jedną dziennie przez 30 dni i jedną tygodniowo: {count}, {size}.",
+            "versionsCleanupAsk": "Usunąć je trwale? Od tej chwili AeroFTP będzie automatycznie usuwać stare wersje w tym folderze według tej reguły.",
+            "versionsCleanupDelete": "Usuń trwale",
+            "versionsCleanupNotNow": "Nie teraz",
+            "versionsCleanupChanged": "Wersje zmieniły się w międzyczasie, więc nic nie zostało usunięte. Sprawdź nową liczbę.",
+            "versionsCleanupFailed": "Nie wszystkie stare wersje zostały usunięte: {error}"
         },
         "statusBar": {
             "connected": "Połączono",

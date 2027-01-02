@@ -1557,7 +1557,15 @@
             "conflictsCount": "Arreta behar duten gatazkak: {count}",
             "updateOnlyHint": "Noranzko bakarreko eguneratzeak helmugako fitxategi berriagoak mantentzen ditu. Babeskopia gehigarria desaktibatuta dagoenean, helmugan soilik dauden aldatu gabeko fitxategiak bakarrik ezabatzen dira, egiaztatutako AeroCloud transferentzia-agiria badute. Beste fitxategiak AeroSync-en berrikusteko geratzen dira. Gatazka-politika ez da kontuan hartzen; data ezezagunak ebatzi gabe geratzen dira.",
             "untrackedDestinationFiles": "Helmugako {count} fitxategi berrikusteko mantendu dira: haien transferentzia-historia ez dago egiaztatuta edo azken AeroCloud transferentziaren ondoren aldatu dira. Berrikusi AeroSync-en, ezabatzea erabaki aurretik.",
-            "remoteFolderNotPlain": "Urruneko karpetak \".\" edo \"..\" urrats bat edo barra bikoitz bat du. AeroCloud-ek karpeta idatzita dagoen bezala erabiltzen du eta ez ditu ebazten. Aukeratu horiek ez dituen azpikarpeta bat, edo kendu itzazu zerbitzari-profilaren hasierako karpetatik edo gainjartze-karpetatik."
+            "remoteFolderNotPlain": "Urruneko karpetak \".\" edo \"..\" urrats bat edo barra bikoitz bat du. AeroCloud-ek karpeta idatzita dagoen bezala erabiltzen du eta ez ditu ebazten. Aukeratu horiek ez dituen azpikarpeta bat, edo kendu itzazu zerbitzari-profilaren hasierako karpetatik edo gainjartze-karpetatik.",
+            "versionsCleanupAge": "{days} egun baino zaharragoak diren bertsioak {folder} karpetan: {count}, {size}.",
+            "versionsCleanupCopies": "Fitxategi bakoitzaren {copies} berrienetatik kanpoko bertsioak {folder} karpetan: {count}, {size}.",
+            "versionsCleanupStaggered": "{folder} karpetako bertsioak, egun batez orduko bat, 30 egunez eguneko bat eta asteko bat kenduta: {count}, {size}.",
+            "versionsCleanupAsk": "Betiko ezabatu nahi dituzu? Hortik aurrera, AeroFTPk automatikoki ezabatuko ditu karpeta honetako bertsio zaharrak, arau honen arabera.",
+            "versionsCleanupDelete": "Ezabatu betiko",
+            "versionsCleanupNotNow": "Orain ez",
+            "versionsCleanupChanged": "Bertsioak aldatu egin dira bitartean, eta ez da ezer ezabatu. Egiaztatu kopuru berria.",
+            "versionsCleanupFailed": "Ez dira bertsio zahar guztiak ezabatu: {error}"
         },
         "statusBar": {
             "connected": "Konektatuta",

@@ -1557,7 +1557,15 @@
             "conflictsCount": "Konflikti, kam nepieciešama uzmanība: {count}",
             "updateOnlyHint": "Vienvirziena atjaunināšana saglabā jaunākus mērķa failus. Ja papildinošā dublēšana ir izslēgta, tiek dzēsti tikai nemainīti faili, kas atrodas vienīgi mērķī un kuriem ir pārbaudīta AeroCloud pārsūtīšanas kvīts. Pārējie faili paliek pārskatīšanai AeroSync. Konfliktu politika tiek ignorēta; nezināmi datumi paliek neatrisināti.",
             "untrackedDestinationFiles": "{count} mērķa faili tika saglabāti pārskatīšanai: to pārsūtīšanas vēsture nav pārbaudīta vai tie ir mainīti pēc pēdējās AeroCloud pārsūtīšanas. Pārskatiet tos AeroSync, pirms izlemjat par dzēšanu.",
-            "remoteFolderNotPlain": "Attālajā mapē ir solis \".\" vai \"..\" vai dubulta slīpsvītra. AeroCloud izmanto mapi tieši tā, kā tā ir uzrakstīta, un tos neatrisina. Izvēlieties apakšmapi bez tiem vai noņemiet tos no servera profila sākuma mapes vai pārklājuma mapes."
+            "remoteFolderNotPlain": "Attālajā mapē ir solis \".\" vai \"..\" vai dubulta slīpsvītra. AeroCloud izmanto mapi tieši tā, kā tā ir uzrakstīta, un tos neatrisina. Izvēlieties apakšmapi bez tiem vai noņemiet tos no servera profila sākuma mapes vai pārklājuma mapes.",
+            "versionsCleanupAge": "Versijas, kas vecākas par {days} dienām, mapē {folder}: {count}, {size}.",
+            "versionsCleanupCopies": "Versijas ārpus katra faila {copies} jaunākajām mapē {folder}: {count}, {size}.",
+            "versionsCleanupStaggered": "Versijas mapē {folder}, kas pārsniedz vienu stundā vienas dienas laikā, vienu dienā 30 dienu laikā un vienu nedēļā: {count}, {size}.",
+            "versionsCleanupAsk": "Vai neatgriezeniski izdzēst tās? Turpmāk AeroFTP automātiski dzēsīs vecās versijas šajā mapē pēc šī noteikuma.",
+            "versionsCleanupDelete": "Neatgriezeniski izdzēst",
+            "versionsCleanupNotNow": "Ne tagad",
+            "versionsCleanupChanged": "Versijas pa šo laiku mainījās, tāpēc nekas netika izdzēsts. Pārbaudiet jauno skaitu.",
+            "versionsCleanupFailed": "Ne visas vecās versijas tika izdzēstas: {error}"
         },
         "statusBar": {
             "connected": "Savienots",

@@ -277,6 +277,9 @@ pub struct VersionEntry {
 pub struct CleanupStats {
     pub deleted_count: u32,
     pub freed_bytes: u64,
+    /// Versions that could not be deleted, and why the first one could not.
+    pub failed_count: u32,
+    pub error: Option<String>,
 }
 
 /// A copy in `.aeroversions`, as a cleanup sees it.
@@ -284,6 +287,12 @@ pub(crate) struct SavedCopy {
     made: Made,
     path: PathBuf,
     pub(crate) size: u64,
+}
+
+impl SavedCopy {
+    pub(crate) fn made_at(&self) -> DateTime<Utc> {
+        self.made.0
+    }
 }
 
 /// The stretch of time of which [`VersioningStrategy::Staggered`] keeps the
@@ -633,18 +642,31 @@ impl SyncVersioning {
         let mut stats = CleanupStats {
             deleted_count: 0,
             freed_bytes: 0,
+            failed_count: 0,
+            error: None,
         };
         if !self.is_enabled() {
             return Ok(stats);
         }
         self.remove_stopped_restores();
         for copy in copies {
-            if std::fs::remove_file(&copy.path).is_ok() {
-                stats.deleted_count += 1;
-                stats.freed_bytes += copy.size;
+            match std::fs::remove_file(&copy.path) {
+                Ok(()) => {
+                    stats.deleted_count += 1;
+                    stats.freed_bytes += copy.size;
+                }
+                // Gone meanwhile.
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) => {
+                    stats.failed_count += 1;
+                    stats.error.get_or_insert_with(|| e.to_string());
+                }
             }
         }
-        self.cleanup_empty_dirs()?;
+        // What was deleted is said even if an empty folder stays.
+        if let Err(e) = self.cleanup_empty_dirs() {
+            tracing::warn!("[Versioning] The empty folders were not all removed: {e}");
+        }
         Ok(stats)
     }
 

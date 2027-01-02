@@ -22,6 +22,7 @@ import { SyncScheduler } from './SyncScheduler';
 import { WatcherStatus } from './WatcherStatus';
 import { SelectiveSyncTree } from './Sync/SelectiveSyncTree';
 import { VersionBrowser } from './Sync/VersionBrowser';
+import { VersionsCleanupQuestion } from './Sync/VersionsCleanupQuestion';
 import { CloudPairsEditor } from './CloudPairsEditor';
 import type { CloudPathPair } from '../types';
 import { CloudReviewNotice, type CloudSkippedEntry } from './CloudReviewNotice';
@@ -1309,6 +1310,7 @@ export const CloudPanel: React.FC<CloudPanelProps> = ({ isOpen, onClose, onOpenS
                     </div>
                 )}
                 <CloudReviewNotice entries={reviewFiles} errors={cycleErrors} />
+                <VersionsCleanupQuestion onShowVersions={() => setShowVersionBrowser(true)} refreshKey={`${config.last_sync} ${showVersionBrowser}`} />
                 <CloudDashboard
                     config={config}
                     status={shownStatus}

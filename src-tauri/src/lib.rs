@@ -120,6 +120,7 @@ pub mod cloud_pairs;
 pub mod cloud_provider_factory;
 mod cloud_scan_schedule;
 pub mod cloud_service;
+pub mod cloud_versions_cleanup;
 mod coding_checkpoints;
 mod coding_checks;
 mod coding_context;
@@ -29120,9 +29121,70 @@ async fn cleanup_versions() -> Result<sync_versioning::CleanupStats, String> {
 
 /// The body of `cleanup_versions`, kept synchronous and run on the blocking pool.
 fn cleanup_versions_blocking() -> Result<sync_versioning::CleanupStats, String> {
-    let config = cloud_config::load_cloud_config();
-    let v = sync_versioning::SyncVersioning::new(&config.local_folder, config.versioning_strategy);
-    v.cleanup()
+    cloud_versions_cleanup::clean_now(&cloud_config::load_cloud_config())
+}
+
+/// The config of each pair of this account that is on.
+fn cloud_configs_of_this_account() -> Vec<cloud_config::CloudConfig> {
+    let Some(store) = credential_store::CredentialStore::from_cache() else {
+        return Vec::new();
+    };
+    let mut configs = enabled_cloud_configs();
+    configs.retain(|config| !cloud_account::waits(&store, config));
+    configs
+}
+
+/// The pair that `scope` names, as it is now.
+fn cloud_config_in_scope(scope: &str) -> Result<cloud_config::CloudConfig, String> {
+    cloud_configs_of_this_account()
+        .into_iter()
+        .find(|config| cloud_service::CloudService::review_scope(config) == scope)
+        .ok_or_else(|| "This AeroCloud folder is not configured any more".to_string())
+}
+
+/// Where the automatic cleanup of old versions stands, for each pair of this
+/// account that is on. A folder that cannot be read is left out: nothing is
+/// asked about it, and nothing is deleted.
+#[tauri::command]
+async fn get_versions_cleanup() -> Result<Vec<cloud_versions_cleanup::CleanupState>, String> {
+    tokio::task::spawn_blocking(|| {
+        cloud_configs_of_this_account()
+            .iter()
+            .filter_map(|config| {
+                cloud_versions_cleanup::state(config)
+                    .inspect_err(|e| warn!("AeroCloud: old versions were not counted: {e}"))
+                    .ok()
+            })
+            .collect()
+    })
+    .await
+    .map_err(|err| format!("get_versions_cleanup task failed: {err}"))
+}
+
+/// Delete the old versions the user was shown, and let the cleanup of that pair
+/// run by itself from now on.
+#[tauri::command]
+async fn confirm_versions_cleanup(
+    scope: String,
+    shown: cloud_versions_cleanup::Waiting,
+) -> Result<cloud_versions_cleanup::Confirmed, String> {
+    tokio::task::spawn_blocking(move || {
+        cloud_versions_cleanup::confirm(&cloud_config_in_scope(&scope)?, &shown)
+    })
+    .await
+    .unwrap_or_else(|err| Err(format!("confirm_versions_cleanup task failed: {err}")))
+}
+
+/// "Not now": nothing is deleted, and only the versions window goes on asking.
+#[tauri::command]
+async fn postpone_versions_cleanup(
+    scope: String,
+) -> Result<cloud_versions_cleanup::CleanupState, String> {
+    tokio::task::spawn_blocking(move || {
+        cloud_versions_cleanup::not_now(&cloud_config_in_scope(&scope)?)
+    })
+    .await
+    .unwrap_or_else(|err| Err(format!("postpone_versions_cleanup task failed: {err}")))
 }
 
 #[tauri::command]
@@ -44773,6 +44835,9 @@ pub fn run() {
             list_all_file_versions,
             restore_file_version,
             cleanup_versions,
+            get_versions_cleanup,
+            confirm_versions_cleanup,
+            postpone_versions_cleanup,
             versions_disk_usage,
             sync_backup_validate,
             sync_backup_run_stamp,

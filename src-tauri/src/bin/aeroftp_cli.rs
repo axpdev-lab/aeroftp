@@ -4422,10 +4422,44 @@ enum AeroCloudCommands {
         #[arg(long)]
         dry_run: bool,
     },
+    /// The automatic cleanup of old versions: where it stands, and the
+    /// confirmation it waits for before it deletes any.
+    #[command(subcommand)]
+    Versions(VersionsCommands),
     /// Subcommands for multiple AeroCloud pairs (cloud_pairs.json store).
     /// Each pair is independent (own profile, direction, excludes).
     #[command(subcommand)]
     Pair(PairCommands),
+}
+
+/// Subcommands under `aeroftp aerocloud versions`
+#[derive(Subcommand, Clone)]
+enum VersionsCommands {
+    /// Say, for each folder, whether old versions are cleaned up automatically
+    /// or how many wait for a confirmation. Deletes nothing.
+    Status {
+        /// Only this pair (from `pair list`)
+        #[arg(long, value_name = "ID")]
+        pair: Option<String>,
+    },
+    /// Permanently delete the versions that `status` counted, and clean up
+    /// automatically from now on. Nothing is deleted if they changed meanwhile.
+    /// Exits with 4 if some could not be deleted.
+    Confirm {
+        /// How many versions `status` said, so that no other number is deleted
+        #[arg(value_name = "COUNT")]
+        count: u64,
+        /// The pair (from `pair list`). Needed when there is more than one.
+        #[arg(long, value_name = "ID")]
+        pair: Option<String>,
+    },
+    /// Delete nothing and hide the question from the AeroCloud panel. It stays
+    /// in the versions window and in `status`.
+    NotNow {
+        /// The pair (from `pair list`). Needed when there is more than one.
+        #[arg(long, value_name = "ID")]
+        pair: Option<String>,
+    },
 }
 
 /// Subcommands under `aeroftp aerocloud pair`
@@ -17581,7 +17615,130 @@ async fn cmd_aerocloud(cli: &Cli, command: &AeroCloudCommands, format: OutputFor
             }
         }
         AeroCloudCommands::Sync { dry_run } => cmd_aerocloud_sync(cli, *dry_run, format).await,
+        AeroCloudCommands::Versions(command) => {
+            match aerocloud_versions(command, matches!(format, OutputFormat::Json)) {
+                Ok((text, code)) => {
+                    println!("{text}");
+                    code
+                }
+                Err((e, code)) => {
+                    print_error(format, &e, code);
+                    code
+                }
+            }
+        }
         AeroCloudCommands::Pair(pair_cmd) => cmd_aerocloud_pair(cli, pair_cmd, format).await,
+    }
+}
+
+/// `aerocloud versions ...`: what to print, or the error, and the exit code.
+fn aerocloud_versions(
+    command: &VersionsCommands,
+    json: bool,
+) -> Result<(String, i32), (String, i32)> {
+    use ftp_client_gui_lib::{cloud_config, cloud_pairs, cloud_versions_cleanup as cleanup};
+
+    let failed = |e: String| (e, 11);
+    let usage = |e: String| (e, 5);
+    let mut folders: Vec<(Option<String>, cloud_config::CloudConfig)> =
+        cloud_pairs::load_cloud_pairs_config_strict()
+            .map_err(failed)?
+            .pairs
+            .iter()
+            .map(|pair| (Some(pair.id.clone()), pair.to_cloud_config()))
+            .collect();
+    if folders.is_empty() {
+        let config = cloud_config::load_cloud_config_strict().map_err(failed)?;
+        // Never set up: its folder is only the one AeroFTP would propose.
+        if !config.enabled && config.server_profile.is_empty() {
+            return Err(usage(
+                "AeroCloud is not configured. Configure it with `aeroftp aerocloud set ...` then `aeroftp aerocloud enable`."
+                    .to_string(),
+            ));
+        }
+        folders.push((None, config));
+    }
+    let (VersionsCommands::Status { pair }
+    | VersionsCommands::Confirm { pair, .. }
+    | VersionsCommands::NotNow { pair }) = command;
+    if let Some(wanted) = pair {
+        folders.retain(|(id, _)| id.as_ref() == Some(wanted));
+        if folders.is_empty() {
+            return Err(usage(format!("no AeroCloud pair has the id {wanted}")));
+        }
+    }
+    let only_one = || match folders.as_slice() {
+        [(_, config)] => Ok(config),
+        _ => Err(usage(
+            "there is more than one AeroCloud pair: pass --pair <ID>".to_string(),
+        )),
+    };
+    let line = |state: &cleanup::CleanupState| {
+        let folder = state.folder.display();
+        match &state.waiting {
+            Some(waiting) => format!(
+                "{folder}: old versions waiting for a confirmation: {} ({} bytes)",
+                waiting.count, waiting.bytes
+            ),
+            None if state.automatic => {
+                format!("{folder}: old versions are cleaned up automatically")
+            }
+            None => format!("{folder}: no old version to delete"),
+        }
+    };
+    let print =
+        |value: serde_json::Value, text: String| if json { value.to_string() } else { text };
+
+    match command {
+        VersionsCommands::Status { .. } => {
+            let mut values = Vec::new();
+            let mut lines = Vec::new();
+            let mut code = 0;
+            for (id, config) in &folders {
+                // One on a disk that is away does not hide the others.
+                let mut value = match cleanup::state(config) {
+                    Ok(state) => {
+                        lines.push(line(&state));
+                        serde_json::json!(state)
+                    }
+                    Err(e) => {
+                        code = 11;
+                        lines.push(format!("{}: {e}", config.local_folder.display()));
+                        serde_json::json!({ "folder": config.local_folder, "error": e })
+                    }
+                };
+                value["pair"] = serde_json::json!(id);
+                values.push(value);
+            }
+            let values = serde_json::json!({ "folders": values });
+            Ok((print(values, lines.join("\n")), code))
+        }
+        VersionsCommands::Confirm { count, .. } => {
+            let config = only_one()?;
+            let state = cleanup::state(config).map_err(failed)?;
+            let Some(shown) = state.waiting.as_ref().filter(|w| w.count == *count) else {
+                return Err(usage(format!("nothing was deleted. {}", line(&state))));
+            };
+            let done = cleanup::confirm(config, shown).map_err(failed)?;
+            let Some(stats) = &done.deleted else {
+                return Err(usage(format!("nothing was deleted. {}", line(&done.state))));
+            };
+            let (failed, code) = match &stats.error {
+                Some(e) => (format!(", not deleted: {} ({e})", stats.failed_count), 4),
+                None => (String::new(), 0),
+            };
+            let text = format!(
+                "Versions deleted: {} ({} bytes){failed}. {}",
+                stats.deleted_count,
+                stats.freed_bytes,
+                line(&done.state)
+            );
+            Ok((print(serde_json::json!(done), text), code))
+        }
+        VersionsCommands::NotNow { .. } => {
+            let state = cleanup::not_now(only_one()?).map_err(failed)?;
+            Ok((print(serde_json::json!(state), line(&state)), 0))
+        }
     }
 }
 
