@@ -155,10 +155,11 @@ it('reports ready only once both listeners are registered and the screen is clea
 });
 
 it('asks Rust for the password of a saved profile and sends none', async () => {
-    const sshConnection = { host: 'example.test', port: 22, username: 'user', savedProfileId: 'srv-1' };
+    const profileTarget = { protocol: 'sftp', providerId: null, host: 'example.test', port: 22, username: 'user', endpoint: null };
+    const sshConnection = { host: 'example.test', port: 22, username: 'user', savedProfileId: 'srv-1', profileTarget };
     await act(async () => root.render(h(SSHTerminal, { sshConnection })));
     await click('button:has(svg.lucide-globe)');
-    expect(backend.logins).toEqual([expect.objectContaining({ profileId: 'srv-1', useSavedCredential: true, password: null })]);
+    expect(backend.logins).toEqual([expect.objectContaining({ profileId: 'srv-1', useSavedCredential: true, password: null, profileTarget })]);
 });
 
 it('sends a typed password as it is and asks for no saved one', async () => {

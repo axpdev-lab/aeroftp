@@ -677,6 +677,17 @@ export interface ProviderOptions {
   infinicloudIntroduceCode?: string; // Referral code (set by discovery)
 }
 
+/** Where a saved profile points, as its fields are saved: nothing is filled in,
+ *  because Rust compares them with the same fields of the profile as it is now. */
+export interface SavedProfileTarget {
+  protocol: string | null;
+  providerId: string | null;
+  host: string | null;
+  port: number | null;
+  username: string | null;
+  endpoint: string | null;
+}
+
 export interface ConnectionParams {
   server: string;
   username: string;
@@ -694,6 +705,7 @@ export interface ConnectionParams {
   hasStoredSessionToken?: boolean; // the saved profile keeps an S3 session token in the vault, which Rust adds to the connect
   sendsSessionToken?: boolean; // whether this S3 connection sends a session token, where the fields above and the options do not say it: a launch link's AWS credentials, or a live login AeroCloud reuses. Never the token
   useSavedCredential?: boolean; // the password is the saved profile's (savedServerId) and stays in Rust: provider_connect reads it from the vault, so `password` is empty here and nothing keeps it in the page
+  profileTarget?: SavedProfileTarget; // where that profile pointed when this connection was made: Rust gives its saved password only while it still points there. Set with `useSavedCredential` (`savedCredentialOf`)
 }
 
 export interface DownloadParams {

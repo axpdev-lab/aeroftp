@@ -64,7 +64,7 @@ import type { ProviderConfig } from '../providers/types';
 import { BACKEND_SWAP_WAIT_MS, latestSettledBackendSwapToken, swapBackend, useOAuth2, type BackendSwapDetail } from '../hooks/useOAuth2';
 import { connectStartFolder } from '../utils/usernameTemplate';
 import { savedAccountStamp } from '../utils/savedAccountStamps';
-import { savedPasswordStaysInRust } from '../utils/savedCredentialConnect';
+import { savedCredentialOf, savedPasswordStaysInRust } from '../utils/savedCredentialConnect';
 import { IntroHub } from './IntroHub/IntroHub';
 import { fixture, local, LOCAL } from './appTransfers.testkit';
 import PROVIDER_COMMANDS_RS from '../../src-tauri/src/provider_commands.rs?raw';
@@ -1844,7 +1844,7 @@ describe('An AeroCloud open after an abandoned sign-in', () => {
             resolveProfileS3Location: () => ({ endpoint: null, signingRegion: undefined }),
             cloudConfig: { remote_folder: '/sync' },
             cloudPassword: 'dummy-password',
-            cloudFilenApiKey: null, cloudPasswordStaysInRust: false,
+            cloudFilenApiKey: null, cloudPasswordStaysInRust: false, savedCredentialOf,
             runConnect,
             scpFallbackConnectParam: () => ({}),
             loadedCertificateCheck: () => true,
@@ -3613,7 +3613,7 @@ describe('Reviewed ownership of a connect', () => {
             quotaConnectionRef: { current: 0 },
             AEROCLOUD_OPEN_SUPERSEDED: 'AEROCLOUD_OPEN_SUPERSEDED', CONNECT_CANCELLED_MARKER: 'CONNECT_CANCELLED',
             cloudServer: { id: 'cloud', providerId: null, host: 'nas.example.test', port: 22, username: 'u', options: {} },
-            cloudServerString: 'ftp.example.test:21', cloudConfig: { remote_folder: '/sync' }, cloudPassword: 'p', cloudFilenApiKey: null, cloudPasswordStaysInRust: false,
+            cloudServerString: 'ftp.example.test:21', cloudConfig: { remote_folder: '/sync' }, cloudPassword: 'p', cloudFilenApiKey: null, cloudPasswordStaysInRust: false, savedCredentialOf,
             resolveProfileS3Location: () => ({ endpoint: null, signingRegion: undefined }), scpFallbackConnectParam: () => ({}),
             loadedCertificateCheck: () => true, loadedOption: () => undefined, loadedOptionOn: () => false,
             isSshProtocol: (protocol: string) => protocol === 'sftp', checkSftpHostKey: async () => { await fake.hostKey(); return true; },
@@ -4138,7 +4138,7 @@ describe('Reviewed ownership of a connect', () => {
             isConnectCancelledError: () => false, isListingCancelled: () => false,
             loadSavedServerProfiles: async () => [{ id: 'cloud', name: 'nas', protocol: 'webdav', providerId: 'infinicloud', host: 'dav.example.test', port: 443, username: 'u', options: {} }],
             selectAeroCloudProfile: (servers: { id: string }[]) => servers[0],
-            usesProviderApi: () => true, connectionViaLabel: () => 'WebDAV', isSshProtocol: () => false, savedPasswordStaysInRust,
+            usesProviderApi: () => true, connectionViaLabel: () => 'WebDAV', isSshProtocol: () => false, savedPasswordStaysInRust, savedCredentialOf,
             // The tab live at A's click is the cloud's own server: the same-server branch.
             isConnected: true, liveConnectionParams: {}, isSameConnection: () => true, normalizeProviderConnectionParams: (params: unknown) => params,
             activeSessionId: 'old-tab', setActiveSessionId: (id: string | null) => { ui.activeSessionId = id; },

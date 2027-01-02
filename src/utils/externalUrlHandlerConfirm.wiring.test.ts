@@ -3,6 +3,7 @@
 
 import { transformWithOxc } from 'vite';
 import { describe, expect, it, vi } from 'vitest';
+import { savedCredentialOf } from './savedCredentialConnect';
 import app from '../App.tsx?raw';
 import { launchConnectFolder, launchEntryToOpen, launchFolderToOpen, launchLinkOptions, launchProfileEndpoint, launchS3Location, launchStartFolder, openSessionMatchesLaunch, savedProfileMatchesLaunch, splitInlineHostPort } from './launchUrlProfile';
 import { connectStartFolder, hasUnresolvedUsernameTemplate, USERNAME_TEMPLATE_UNRESOLVED } from './usernameTemplate';
@@ -64,7 +65,7 @@ const baseContext = (overrides: Record<string, unknown> = {}) => {
     sessions: [] as Array<{ id: string; connectionParams: object }>,
     manifestDefaultPort: () => 22, remoteConnectPhaseVersionRef: { current: 1 },
     loadSavedServerProfiles: async () => [], savedProfileMatchesLaunch, openSessionMatchesLaunch,
-    savedPasswordStaysInRust: () => false, getCredentialWithRetry: vi.fn(async () => ''),
+    savedCredentialOf, savedPasswordStaysInRust: () => false, getCredentialWithRetry: vi.fn(async () => ''),
     switchSession: vi.fn(async () => true), launchFolderToOpen, launchEntryToOpen, navigateAfterLaunch: vi.fn(),
     armLaunchEntry: vi.fn(async () => {}),
     connectToFtp: vi.fn(async () => {}), launchStartFolder: (path?: string) => path || '/',
@@ -166,7 +167,7 @@ describe('openRemoteUrlSession confirms OS url-handler links first', () => {
         const armLaunchEntry = vi.fn(async (entry: string, ..._rest: unknown[]) => { calls.push(`arm ${entry}`); });
         const connectToFtp = vi.fn(async (_params: unknown, opts?: { onLanded?: (folder: string, phase: number) => void }) => { calls.push('connect'); opts?.onLanded?.('/usr/local/nagios', 1); });
         const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
-            sessions: [tab], loadSavedServerProfiles: async () => [profile], savedPasswordStaysInRust: () => true,
+            sessions: [tab], loadSavedServerProfiles: async () => [profile], savedCredentialOf, savedPasswordStaysInRust: () => true,
             enqueueExternalUrlConfirm: async () => confirmed, navigateAfterLaunch, armLaunchEntry, connectToFtp,
         }));
         await open(link);
@@ -183,7 +184,7 @@ describe('openRemoteUrlSession confirms OS url-handler links first', () => {
         // on the folder the connect reported, in the connect's phase.
         calls.length = 0;
         const fresh = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
-            sessions: [], loadSavedServerProfiles: async () => [profile], savedPasswordStaysInRust: () => true,
+            sessions: [], loadSavedServerProfiles: async () => [profile], savedCredentialOf, savedPasswordStaysInRust: () => true,
             enqueueExternalUrlConfirm: async () => confirmed, navigateAfterLaunch, armLaunchEntry, connectToFtp,
         }));
         await fresh(link);
@@ -199,7 +200,7 @@ describe('openRemoteUrlSession confirms OS url-handler links first', () => {
         // A trusted launch (the command line) reads the entry from the link.
         calls.length = 0;
         const trusted = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
-            sessions: [tab], loadSavedServerProfiles: async () => [profile], savedPasswordStaysInRust: () => true,
+            sessions: [tab], loadSavedServerProfiles: async () => [profile], savedCredentialOf, savedPasswordStaysInRust: () => true,
             navigateAfterLaunch, armLaunchEntry, connectToFtp,
         }));
         await trusted({ ...link, origin: 'commandLine' });
@@ -223,7 +224,7 @@ describe('openRemoteUrlSession confirms OS url-handler links first', () => {
         const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
             sessions: [tab], launchStartFolder,
             loadSavedServerProfiles: async () => [profile],
-            savedPasswordStaysInRust: () => true,
+            savedCredentialOf, savedPasswordStaysInRust: () => true,
             enqueueExternalUrlConfirm: async () => answer({ profileId: 'p1', profileStart: '/srv/start', folder: '/srv/start' }),
             switchSession, navigateAfterLaunch, connectToFtp,
         }));
@@ -236,7 +237,7 @@ describe('openRemoteUrlSession confirms OS url-handler links first', () => {
         const trusted = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
             sessions: [tab], launchStartFolder,
             loadSavedServerProfiles: async () => [profile],
-            savedPasswordStaysInRust: () => true,
+            savedCredentialOf, savedPasswordStaysInRust: () => true,
             switchSession, navigateAfterLaunch, connectToFtp,
         }));
         navigateAfterLaunch.mockClear();
@@ -354,7 +355,7 @@ describe('only the profile id confirmed in the dialog is reused', () => {
             const connectToFtp = vi.fn(async (..._args: unknown[]) => {});
             const armLaunchEntry = vi.fn(async (..._args: unknown[]) => {});
             const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
-                launchStartFolder, launchS3Location, savedPasswordStaysInRust: () => true,
+                launchStartFolder, launchS3Location, savedCredentialOf, savedPasswordStaysInRust: () => true,
                 loadSavedServerProfiles: async () => [profile], sessions,
                 enqueueExternalUrlConfirm: async () => answer({ profileId: 'p1', username: 'AKID', folder: '/docs', entry: 'report.txt', s3SigningRegion: launchS3Location(link, profile as never).signingRegion }),
                 switchSession, connectToFtp, navigateAfterLaunch: async () => '/docs', armLaunchEntry,
@@ -387,7 +388,7 @@ describe('only the profile id confirmed in the dialog is reused', () => {
         const navigateAfterLaunch = vi.fn(async () => '/docs');
         const armLaunchEntry = vi.fn(async (..._args: unknown[]) => {});
         const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
-            launchStartFolder, launchS3Location, savedPasswordStaysInRust: () => true,
+            launchStartFolder, launchS3Location, savedCredentialOf, savedPasswordStaysInRust: () => true,
             loadSavedServerProfiles: async () => [profile],
             sessions: [{ id: 'cached', connectionParams: { protocol: 's3', server: profile.host, port: 443, username: 'AKID', options: { bucket: 'b1' }, savedServerId: 'p1' } }],
             enqueueExternalUrlConfirm: async () => answer({ profileId: 'p1', username: 'AKID', folder: '/docs', entry: 'report.txt', s3SigningRegion: launchS3Location(link, profile as never).signingRegion }),
@@ -416,7 +417,7 @@ describe('only the profile id confirmed in the dialog is reused', () => {
         const connectToFtp = vi.fn(async (_params: Record<string, unknown>, opts?: { onLanded?: (folder: string, phase: number) => void }) => { opts?.onLanded?.('/docs', 1); });
         const profile = { id: 'p1', name: 'Docs', protocol: 's3', host: 's3.example.com', port: 443, username: 'AKID', options: { bucket: 'b1' } };
         const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
-            launchStartFolder, launchS3Location, savedPasswordStaysInRust: () => true,
+            launchStartFolder, launchS3Location, savedCredentialOf, savedPasswordStaysInRust: () => true,
             loadSavedServerProfiles: async () => [profile], connectToFtp, armLaunchEntry,
         }));
         await open({ kind: 'remoteUrl', origin: 'commandLine', protocol: 's3', server: 's3.example.com', port: 443, username: 'AKID', initialPath: '/docs', name: 'report.txt', isDir: false } as OpenRequest);
@@ -431,7 +432,7 @@ describe('only the profile id confirmed in the dialog is reused', () => {
         const s3Profile = (endpoint: string) => ({ id: 'p1', name: 'Alpha', protocol: 's3', host: 'alpha', port: 443, username: 'KEY', options: { bucket: 'b1', endpoint } });
         const run = async (endpoint: string) => {
             const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
-                launchStartFolder, launchS3Location, savedPasswordStaysInRust: () => true,
+                launchStartFolder, launchS3Location, savedCredentialOf, savedPasswordStaysInRust: () => true,
                 enqueueExternalUrlConfirm: async () => answer({
                     profileId: 'p1', username: 'KEY', profileEndpoint: 'https://beta.example.com',
                     s3SigningRegion: launchS3Location(s3Link, s3Profile(endpoint) as never).signingRegion,
@@ -453,7 +454,7 @@ describe('only the profile id confirmed in the dialog is reused', () => {
         const shown = launchProfileEndpoint(blank, s3Profile('https://beta.example.com') as never);
         expect(shown).toBe('https://beta.example.com');
         const openBlank = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
-            launchStartFolder, launchS3Location, savedPasswordStaysInRust: () => true,
+            launchStartFolder, launchS3Location, savedCredentialOf, savedPasswordStaysInRust: () => true,
             enqueueExternalUrlConfirm: async () => answer({
                 profileId: 'p1', username: 'KEY', profileEndpoint: shown,
                 s3SigningRegion: launchS3Location(blank, s3Profile('https://beta.example.com') as never).signingRegion,
@@ -476,7 +477,7 @@ describe('only the profile id confirmed in the dialog is reused', () => {
             const switchSession = vi.fn(async () => true);
             const connectToFtp = vi.fn(async (_params: Record<string, unknown>, _opts?: unknown) => undefined);
             const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
-                sessions: [tab], launchStartFolder, launchS3Location, savedPasswordStaysInRust: () => true,
+                sessions: [tab], launchStartFolder, launchS3Location, savedCredentialOf, savedPasswordStaysInRust: () => true,
                 loadSavedServerProfiles: async () => [profile],
                 enqueueExternalUrlConfirm: async () => answer({
                     profileId: 'p1', username: 'KEY', folder: '/', profileEndpoint: 'https://beta.example.com',
@@ -521,7 +522,7 @@ describe('only the profile id confirmed in the dialog is reused', () => {
         // parameters resolve the same region.
         const connectToFtp = vi.fn(async (_params: Record<string, unknown>, _opts?: unknown) => undefined);
         const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
-            launchStartFolder, launchS3Location, savedPasswordStaysInRust: () => true,
+            launchStartFolder, launchS3Location, savedCredentialOf, savedPasswordStaysInRust: () => true,
             loadSavedServerProfiles: async () => [wasabi],
             enqueueExternalUrlConfirm: async () => answer({
                 profileId: 'pw', username: 'KEY', folder: '/', profileEndpoint: shown.matchedProfileEndpoint, s3SigningRegion: shown.s3SigningRegion,
@@ -602,13 +603,14 @@ describe('only the profile id confirmed in the dialog is reused', () => {
         const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
             enqueueExternalUrlConfirm: async () => answer({ profileId: 'p1' }),
             loadSavedServerProfiles: async () => [profile],
-            savedPasswordStaysInRust: () => true,
+            savedCredentialOf, savedPasswordStaysInRust: () => true,
             getCredentialWithRetry, connectToFtp,
         }));
         await open(req());
         expect(getCredentialWithRetry).not.toHaveBeenCalled();
         const params = connectToFtp.mock.calls[0][0] as Record<string, unknown>;
         expect(params.useSavedCredential).toBe(true);
+        expect(params.profileTarget).toEqual(savedCredentialOf(profile as never, true).profileTarget);
         expect(params.password).toBe('');
         expect(params.savedServerId).toBe('p1');
     });
@@ -808,7 +810,7 @@ describe('an OS link opens the folder and region its dialog showed', () => {
             enqueueExternalUrlConfirm: async () => context.answer,
             loadSavedServerProfiles: async () => context.profiles,
             savedProfileMatchesLaunch, openSessionMatchesLaunch, launchStartFolder, launchFolderToOpen, launchEntryToOpen, launchS3Location, launchProfileEndpoint,
-            savedPasswordStaysInRust: () => true, getCredentialWithRetry: vi.fn(),
+            savedCredentialOf, savedPasswordStaysInRust: () => true, getCredentialWithRetry: vi.fn(),
             switchSession, navigateAfterLaunch, connectToFtp,
             launchConnectPhaseRef: { current: null }, openRequestScopesRef: { current: new Set() }, latestActiveSessionId: () => null,
             openRequestScope: () => new ConnectScope(),
@@ -1133,7 +1135,7 @@ describe('a lock stops an OS link between its consent and its connection', () =>
                 return path;
             });
             const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
-                sessions: [tab], loadSavedServerProfiles: async () => [profile], savedPasswordStaysInRust: () => true,
+                sessions: [tab], loadSavedServerProfiles: async () => [profile], savedCredentialOf, savedPasswordStaysInRust: () => true,
                 enqueueExternalUrlConfirm: async () => answer({ profileId: 'p1', folder: '/usr/local/nagios', entry: 'etc' }),
                 latestOpenRequestsReady: () => ready.value, launchReadiness: lock.launchReadiness,
                 remoteConnectPhaseVersionRef: kit.remoteConnectPhaseVersionRef, navigateAfterLaunch, armLaunchEntry,
@@ -1355,7 +1357,7 @@ describe('an OS link reuses only a tab of the profile its dialog confirmed', () 
             const switchSession = vi.fn(async () => true);
             const connectToFtp = vi.fn(async () => undefined);
             const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
-                sessions: [tab], loadSavedServerProfiles: async () => [profileA], savedPasswordStaysInRust: () => true,
+                sessions: [tab], loadSavedServerProfiles: async () => [profileA], savedCredentialOf, savedPasswordStaysInRust: () => true,
                 enqueueExternalUrlConfirm: async () => answer({ profileId: 'pA' }),
                 switchSession, connectToFtp,
             }));
@@ -1384,7 +1386,7 @@ describe('a saved relative start opens where a fresh connection opens it', () =>
             const navigateAfterLaunch = vi.fn(async () => undefined);
             const connectToFtp = vi.fn(async (_params: unknown, _opts?: unknown) => undefined);
             const open = await load<(r: OpenRequest) => Promise<void>>('openRemoteUrlSession', baseContext({
-                sessions, loadSavedServerProfiles: async () => [profile], savedPasswordStaysInRust: () => true,
+                sessions, loadSavedServerProfiles: async () => [profile], savedCredentialOf, savedPasswordStaysInRust: () => true,
                 launchStartFolder,
                 // The link names no folder: the dialog showed the profile's start.
                 enqueueExternalUrlConfirm: async () => answer({ profileId: 'p1', profileStart: start, folder: start }),

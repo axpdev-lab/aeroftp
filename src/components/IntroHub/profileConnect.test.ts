@@ -176,6 +176,9 @@ it('connects a saved S3 profile without reading its password, leaving it to Rust
     await act(async () => { await connector('fixture', new ConnectScope()); });
     expect(connect).toHaveBeenCalledOnce();
     expect(connect.mock.calls[0][0]).toMatchObject({ password: '', useSavedCredential: true, savedServerId: 'fixture' });
+    // As saved, before the connect fills anything in.
+    const { protocol, host, username } = state.profiles[0] as unknown as ServerProfile;
+    expect(connect.mock.calls[0][0]).toMatchObject({ profileTarget: { protocol, host, username } });
     expect(state.invoke.mock.calls.map(([name]) => name)).not.toContain('get_credential');
 });
 it('still reads and sends the saved password of an InfiniCloud profile', async () => {

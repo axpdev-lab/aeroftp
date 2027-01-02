@@ -3,6 +3,7 @@
 
 import { transformWithOxc } from 'vite';
 import { describe, expect, it, vi } from 'vitest';
+import { savedCredentialOf } from './savedCredentialConnect';
 import app from '../App.tsx?raw';
 import { launchConnectFolder, launchEntryStep, launchEntryToOpen, launchFolderToOpen, openSessionMatchesLaunch, sameLaunchFolder, savedProfileMatchesLaunch } from './launchUrlProfile';
 import { hasUnresolvedUsernameTemplate, USERNAME_TEMPLATE_UNRESOLVED } from './usernameTemplate';
@@ -365,7 +366,7 @@ describe('a link path without a trailing slash, its last segment', () => {
             const profile = { id: 'p1', name: 'A', protocol: 'sftp', host: 'host-a.example', port: 22, username: 'alice', options: {} };
             const open = await load<(req: object) => Promise<void>>('openRemoteUrlSession', {
                 ...panels, sessions: [], manifestDefaultPort: () => 22, openSessionMatchesLaunch, savedProfileMatchesLaunch,
-                savedPasswordStaysInRust: () => true, loadSavedServerProfiles: async () => [profile],
+                savedCredentialOf, savedPasswordStaysInRust: () => true, loadSavedServerProfiles: async () => [profile],
                 remoteConnectPhaseVersionRef: phaseRef, launchStartFolder: (p?: string) => p || '/',
                 launchFolderToOpen, launchEntryToOpen, navigateAfterLaunch: vi.fn(), connectToFtp, armLaunchEntry: arm,
                 launchConnectPhaseRef: { current: null },
@@ -503,7 +504,7 @@ describe('a launch navigates only on the tab it made active', () => {
         const open = await load<(req: object) => Promise<void>>('openRemoteUrlSession', {
             ...panels, sessions: [tab], manifestDefaultPort: () => 443, remoteConnectPhaseVersionRef,
             openSessionMatchesLaunch, savedProfileMatchesLaunch, loadSavedServerProfiles: async () => [profile],
-            savedPasswordStaysInRust: () => false, getCredentialWithRetry,
+            savedCredentialOf, savedPasswordStaysInRust: () => false, getCredentialWithRetry,
             switchSession, launchFolderToOpen, launchEntryToOpen, navigateAfterLaunch,
         });
 
@@ -532,7 +533,7 @@ describe('a launch navigates only on the tab it made active', () => {
         const open = await load<(req: object) => Promise<void>>('openRemoteUrlSession', {
             ...panels, sessions: [tab], manifestDefaultPort: () => 443, remoteConnectPhaseVersionRef,
             openSessionMatchesLaunch, savedProfileMatchesLaunch, loadSavedServerProfiles: () => pendingProfiles,
-            savedPasswordStaysInRust: () => false, getCredentialWithRetry,
+            savedCredentialOf, savedPasswordStaysInRust: () => false, getCredentialWithRetry,
             switchSession, launchFolderToOpen, launchEntryToOpen, navigateAfterLaunch,
         });
 

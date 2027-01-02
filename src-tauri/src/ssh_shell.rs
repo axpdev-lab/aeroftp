@@ -239,6 +239,7 @@ pub(crate) async fn connect_guarded<H: Handler<Error = russh::Error> + Send + 's
 /// `opening_id` is the caller's own: [`ssh_shell_close`] with it ends the
 /// opening before there is a session id. With `use_saved_credential` the
 /// password of the saved profile `profile_id` is read here: the page has none.
+/// `profile_target` is where that profile pointed when the session connected.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn ssh_shell_open(
@@ -253,18 +254,16 @@ pub async fn ssh_shell_open(
     key_passphrase: Option<String>,
     profile_id: Option<String>,
     use_saved_credential: Option<bool>,
+    profile_target: Option<serde_json::Value>,
 ) -> Result<String, String> {
     let open = async move {
         let profile = profile_id.as_deref();
         let (username, password, unread) = crate::credential_store::off_async_worker(|| {
-            saved_login(
-                username,
-                password,
-                use_saved_credential,
-                profile,
-                read_for_account,
-            )
-        });
+            saved_login(username, password, use_saved_credential, profile, |key| {
+                let target = profile_target.as_ref();
+                read_for_account(key, profile.unwrap_or_default(), target)
+            })
+        })?;
         let config = login_config(
             host,
             port,
@@ -324,35 +323,45 @@ pub async fn ssh_shell_open(
 
 /// A saved secret of the account in use, which must still be in use after it is
 /// read: another account can have a profile of the same id.
-fn read_for_account(key: &str) -> Result<Option<String>, String> {
+fn read_for_account(
+    key: &str,
+    profile_id: &str,
+    target: Option<&serde_json::Value>,
+) -> Result<Option<String>, String> {
     let owner = crate::sync_owner::GuiOwnerContext::capture()?;
-    let secret = crate::profile_loader::saved_secret_from_vault(owner.user(), key)?;
+    let secret =
+        crate::profile_loader::saved_secret_for_target(owner.user(), key, profile_id, target)?;
     owner.validate()?;
     Ok(secret)
 }
 
+/// The user and the password of a login, and why a saved one is missing.
+type TerminalLogin = (String, Option<String>, Option<String>);
+
 /// The user and password a terminal logs in with: those it is given, or the
 /// saved ones of its profile, as `provider_connect` takes them. The third value
-/// is why a saved password could not be read.
+/// is why a saved password could not be read. A profile that now points to
+/// another server is an error.
 fn saved_login(
     username: String,
     password: Option<String>,
     use_saved_credential: Option<bool>,
     profile_id: Option<&str>,
     read: impl FnOnce(&str) -> Result<Option<String>, String>,
-) -> (String, Option<String>, Option<String>) {
+) -> Result<TerminalLogin, String> {
     let Some(profile_id) = crate::profile_loader::saved_credential_profile(
         password.as_deref().unwrap_or_default(),
         None,
         use_saved_credential,
         profile_id,
     ) else {
-        return (username, password, None);
+        return Ok((username, password, None));
     };
-    match crate::profile_loader::saved_ssh_credential(profile_id, &username, read) {
+    let login = crate::profile_loader::saved_ssh_credential(profile_id, &username, read)?;
+    Ok(match login {
         (Some((username, secret)), _) => (username, Some(secret), None),
         (None, unread) => (username, None, unread),
-    }
+    })
 }
 
 /// The login of a terminal: the profile's own, as SFTP uses it. A host key
@@ -784,11 +793,13 @@ mod tests {
         key_given: bool,
     }
 
-    /// Who may log in; with a credential, only the user `u`.
+    /// Who may log in; with a credential, only the user `u` or the one named.
     #[derive(Clone, Copy)]
     enum Accepts {
         Anyone,
         Password(&'static str),
+        /// This user, with this password.
+        Login(&'static str, &'static str),
         /// The public half of an Ed25519 key.
         Key([u8; 32]),
         /// That key, and then this password on the same connection.
@@ -845,14 +856,14 @@ mod tests {
             user: &str,
             password: &str,
         ) -> Result<russh::server::Auth, Self::Error> {
-            Ok(allow(
-                user == "u"
-                    && match self.accepts {
-                        Accepts::Password(right) => right == password,
-                        Accepts::KeyThenPassword(_, right) => self.key_given && right == password,
-                        _ => false,
-                    },
-            ))
+            Ok(allow(match self.accepts {
+                Accepts::Password(right) => user == "u" && right == password,
+                Accepts::Login(name, right) => user == name && right == password,
+                Accepts::KeyThenPassword(_, right) => {
+                    user == "u" && self.key_given && right == password
+                }
+                _ => false,
+            }))
         }
 
         async fn auth_publickey(
@@ -1458,11 +1469,23 @@ mod tests {
         password: Option<&str>,
         key: Option<(&std::path::Path, Option<&str>)>,
     ) -> Result<(), String> {
-        open_terminal_without(accepts, saved, password, key, None).await
+        open_terminal_as("u", accepts, saved, password, key, None).await
     }
 
     /// [`open_terminal`] when the saved password could not be read, and why.
     async fn open_terminal_without(
+        accepts: Accepts,
+        saved: Saved,
+        password: Option<&str>,
+        key: Option<(&std::path::Path, Option<&str>)>,
+        unread: Option<&str>,
+    ) -> Result<(), String> {
+        open_terminal_as("u", accepts, saved, password, key, unread).await
+    }
+
+    /// [`open_terminal_without`] for `user`.
+    async fn open_terminal_as(
+        user: &str,
         accepts: Accepts,
         saved: Saved,
         password: Option<&str>,
@@ -1499,7 +1522,7 @@ mod tests {
         let config = login_config(
             "127.0.0.1".into(),
             address.port(),
-            "u".into(),
+            user.into(),
             password.map(String::from),
             key.map(|(path, _)| path.to_str().unwrap().to_string()),
             key.and_then(|(_, phrase)| phrase).map(String::from),
@@ -1531,18 +1554,47 @@ mod tests {
             Ok(Some(r#"{"username":"bob","password":"right"}"#.to_string()))
         };
         let (user, password, unread) =
-            saved_login("u".into(), None, Some(true), Some("srv_1"), read);
-        assert_eq!((user.as_str(), unread), ("bob", None));
-        let accepts = Accepts::Password("right");
-        let opened = open_terminal(accepts, Saved::ItsOwn, password.as_deref(), None).await;
+            saved_login("u".into(), None, Some(true), Some("srv_1"), read).unwrap();
+        assert_eq!(unread, None);
+        let accepts = Accepts::Login("bob", "right");
+        let secret = password.as_deref();
+        let opened = open_terminal_as(&user, accepts, Saved::ItsOwn, secret, None, None).await;
         assert_eq!(opened, Ok(()));
 
         let none = |_: &str| -> Result<Option<String>, String> { panic!("nothing to read") };
         let typed = Some("typed".to_string());
         let login = saved_login("u".into(), typed.clone(), Some(true), Some("srv_1"), none);
-        assert_eq!(login, ("u".into(), typed, None));
+        assert_eq!(login, Ok(("u".into(), typed, None)));
         let login = saved_login("u".into(), None, Some(false), Some("srv_1"), none);
-        assert_eq!(login, ("u".into(), None, None));
+        assert_eq!(login, Ok(("u".into(), None, None)));
+    }
+
+    /// The session's profile was moved to another server, or deleted, since it
+    /// connected: the terminal does not open, not even with a key. A profile
+    /// with no password saved has none to send and goes on.
+    #[test]
+    fn the_terminal_refuses_the_password_of_a_profile_that_was_moved() {
+        use crate::profile_loader::{secret_for_target, PROFILE_MOVED};
+        let profile = |host: &str| {
+            serde_json::json!({
+                "id": "srv_1", "protocol": "sftp", "host": host, "port": 22, "username": "u",
+            })
+        };
+        let sent = profile("a.example");
+        let login = |saved: Option<&str>, profiles: Vec<serde_json::Value>| {
+            let read = |_: &str| {
+                let secret = saved.map(String::from);
+                secret_for_target("srv_1", Some(&sent), || Ok(secret), || Ok(profiles))
+            };
+            saved_login("u".into(), None, Some(true), Some("srv_1"), read)
+        };
+        let given = Ok(("u".into(), Some("right".into()), None));
+        assert_eq!(login(Some("right"), vec![profile("a.example")]), given);
+        let moved = || Err(PROFILE_MOVED.to_string());
+        assert_eq!(login(Some("right"), vec![profile("b.example")]), moved());
+        assert_eq!(login(Some("right"), vec![]), moved());
+        let without = Ok(("u".into(), None, None));
+        assert_eq!(login(None, vec![profile("b.example")]), without);
     }
 
     /// With the vault locked a key still opens the terminal; only a server that
@@ -1551,7 +1603,7 @@ mod tests {
     async fn the_terminal_goes_on_without_a_saved_password_it_cannot_read() {
         let locked = |_: &str| Err("the vault is locked".to_string());
         let (_, password, unread) =
-            saved_login("u".into(), None, Some(true), Some("srv_1"), locked);
+            saved_login("u".into(), None, Some(true), Some("srv_1"), locked).unwrap();
         assert_eq!(password, None);
         let unread = unread.as_deref();
         assert_eq!(unread, Some("the vault is locked"));

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
+import type { SavedProfileTarget } from '../../types';
+
 export interface TerminalRequest {
     command: string;
     /** Only a note about a command that already ran: nothing is executed. */
@@ -40,6 +42,8 @@ export interface ShellTarget {
     privateKeyPath?: string;
     /** The saved profile whose password Rust reads, when the page has none. */
     savedProfileId?: string;
+    /** Where that profile pointed when the session connected. */
+    profileTarget?: SavedProfileTarget;
 }
 
 let openShell: ((target: ShellTarget) => void) | null = null;

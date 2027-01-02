@@ -3,7 +3,7 @@ import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { invoke } from '@tauri-apps/api/core';
 import { countedOAuthLogin, oauthLoginKey } from '../../utils/oauthLogins';
-import { savedPasswordStaysInRust } from '../../utils/savedCredentialConnect';
+import { savedCredentialOf, savedPasswordStaysInRust } from '../../utils/savedCredentialConnect';
 import { Plus, Server as ServerIcon, Play, Edit2, Copy, Trash2, Activity, Star, PencilLine, ArrowUpRight, ArrowDownLeft, Globe, Cloud, Camera, Code, Gauge, HardDrive, LogOut, Scissors, Folder, FolderPlus, Check, UserPlus, FileKey, Download } from 'lucide-react';
 import { Bucket } from '../connectionMethodIcons';
 import { AeroCryptRecoveryKitModal } from '../AeroCryptRecoveryKitModal';
@@ -1351,7 +1351,7 @@ export function MyServersPanel({
                 options: server.options,
                 providerId: server.providerId,
                 savedServerId: server.id,
-                useSavedCredential: passwordStaysInRust,
+                ...savedCredentialOf(server, passwordStaysInRust),
                 hasStoredSessionToken: server.hasStoredSessionToken,
             }, server.initialPath, server.localInitialPath, undefined, connectScope));
 

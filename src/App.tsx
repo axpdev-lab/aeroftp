@@ -616,7 +616,7 @@ import { QueuedTargetChangedError, type QueuedTarget } from './utils/queuedTarge
 import { quickConnectServer, type QuickConnectServer } from './utils/quickConnectServer';
 import { countedOAuthLogin, oauthLoginCount, oauthLoginKey } from './utils/oauthLogins';
 import { noteSavedAccountStamp, savedAccountStamp } from './utils/savedAccountStamps';
-import { savedPasswordStaysInRust } from './utils/savedCredentialConnect';
+import { savedCredentialOf, savedPasswordStaysInRust } from './utils/savedCredentialConnect';
 import { remoteFolderSizes, type RemoteFolderSizes, type RemoteSizeProgress } from './utils/remoteFolderSizes';
 import { probeAliveArgs, reusesOpenTab } from './utils/probeAliveArgs';
 import { canPasteOnRemote } from './utils/remotePaste';
@@ -5719,6 +5719,7 @@ const App: React.FC = () => {
     username: liveConnectionParams.username,
     privateKeyPath: liveConnectionParams.options?.private_key_path,
     savedProfileId: liveConnectionParams.useSavedCredential ? liveConnectionParams.savedServerId : undefined,
+    profileTarget: liveConnectionParams.useSavedCredential ? liveConnectionParams.profileTarget : undefined,
   } : null, [canOpenSshShell, liveConnectionParams]);
   const openSshShell = useCallback(() => {
     if (!sshLogin) return;
@@ -8997,6 +8998,7 @@ const App: React.FC = () => {
       password: effectiveParams.password,
       launch_secret: effectiveParams.options?.launchSecret || null,
       use_saved_credential: effectiveParams.useSavedCredential === true,
+      profile_target: effectiveParams.profileTarget ?? null,
       initial_path: initialPath,
       bucket: effectiveParams.options?.bucket,
       region: s3Location.signingRegion,
@@ -10432,6 +10434,8 @@ const App: React.FC = () => {
           sendsSessionToken: effectiveParams.sendsSessionToken,
           // Kept with the tab: a switch back logs in again and asks Rust anew.
           useSavedCredential: effectiveParams.useSavedCredential,
+          // Where the profile pointed then: it may be moved while the tab is open.
+          profileTarget: effectiveParams.profileTarget,
         };
         if (await createSession(
           providerName,
@@ -11892,6 +11896,7 @@ const App: React.FC = () => {
             username: cloudServer.username || '',
             password: cloudPasswordStaysInRust ? '' : cloudPassword,
             use_saved_credential: cloudPasswordStaysInRust,
+            profile_target: savedCredentialOf(cloudServer, cloudPasswordStaysInRust).profileTarget ?? null,
             initial_path: cloudConfig.remote_folder || null,
             bucket: protocol === 'dosya' ? dosyaWorkspace(cloudServer.options) : cloudServer.options?.bucket,
             region: cloudS3Location.signingRegion,
@@ -12039,7 +12044,7 @@ const App: React.FC = () => {
         server: cloudServerString,
         username: cloudServer.username || '',
         password: cloudPasswordStaysInRust ? '' : cloudPassword,
-        useSavedCredential: cloudPasswordStaysInRust,
+        ...savedCredentialOf(cloudServer, cloudPasswordStaysInRust),
         hasStoredSessionToken: cloudServer.hasStoredSessionToken,
         protocol,
         port: cloudServer.port,
@@ -14692,7 +14697,7 @@ const App: React.FC = () => {
         providerId: profile.providerId,
         savedServerId: profile.id,
         profileStart: profile.initialPath ?? '',
-        useSavedCredential: passwordStaysInRust,
+        ...savedCredentialOf(profile, passwordStaysInRust),
         hasStoredSessionToken: profile.hasStoredSessionToken,
       });
       return waitForLiveProfile(profile.id, requireOverlay);
@@ -22083,7 +22088,7 @@ const App: React.FC = () => {
         // for it (`use_saved_credential`): the page reads nothing then.
         if (savedPasswordStaysInRust(targetProtocol, match.providerId)) {
           params.password = '';
-          params.useSavedCredential = true;
+          Object.assign(params, savedCredentialOf(match, true));
         } else {
           needsSavedPassword = true;
         }

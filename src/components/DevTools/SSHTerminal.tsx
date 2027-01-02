@@ -472,7 +472,8 @@ export interface SshConnectionInfo extends ShellTarget {
 const sameLogin = (a: ShellTarget | null | undefined, b: ShellTarget | null | undefined): boolean => !!a && !!b
     && a.host === b.host && a.port === b.port && a.username === b.username
     && (a.privateKeyPath ?? '') === (b.privateKeyPath ?? '')
-    && a.savedProfileId === b.savedProfileId;
+    && a.savedProfileId === b.savedProfileId
+    && JSON.stringify(a.profileTarget) === JSON.stringify(b.profileTarget);
 
 interface SSHTerminalProps {
     className?: string;
@@ -991,6 +992,7 @@ export const SSHTerminal: React.FC<SSHTerminalProps> = ({
                         keyPassphrase: connection.keyPassphrase || null,
                         profileId: connection.savedProfileId || null,
                         useSavedCredential: !!connection.savedProfileId,
+                        profileTarget: connection.profileTarget ?? null,
                     });
                     const match = result.match(/\[session:([^\]]+)\]/);
                     sessionId = match ? match[1] : undefined;

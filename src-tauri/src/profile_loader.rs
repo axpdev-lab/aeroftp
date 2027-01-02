@@ -921,22 +921,112 @@ pub fn account_stamp(
         .collect()
 }
 
+/// An SSH credential and why it could not be read.
+type SshCredential = (Option<(String, String)>, Option<String>);
+
 /// [`saved_profile_credential`] for an SSH login, which can do without a
 /// password: a key, or the server itself, may let the user in. So a read that
 /// fails does not stop the login: its error is the second value, for
-/// [`with_unread_password`] when the server refuses.
+/// [`with_unread_password`] when the server refuses. Only a profile that
+/// points to another server ([`PROFILE_MOVED`]) stops it.
 pub fn saved_ssh_credential<F>(
     profile_id: &str,
     profile_username: &str,
     read: F,
-) -> (Option<(String, String)>, Option<String>)
+) -> Result<SshCredential, String>
 where
     F: FnOnce(&str) -> Result<Option<String>, String>,
 {
     match saved_profile_credential(profile_id, profile_username, read) {
-        Ok(credential) => (credential, None),
-        Err(unread) => (None, Some(unread)),
+        Ok(credential) => Ok((credential, None)),
+        Err(moved) if moved == PROFILE_MOVED => Err(moved),
+        Err(unread) => Ok((None, Some(unread))),
     }
+}
+
+/// The refusal of a saved secret whose profile no longer names the server the
+/// connection was made for. It names neither the new server nor the secret.
+pub const PROFILE_MOVED: &str = "This saved profile now points to another server or no longer exists, so its saved password was not used. Connect again from My Servers.";
+
+/// A field of a profile's target as text. Missing, null, empty and port 0 are
+/// one value.
+fn target_field(field: Option<&serde_json::Value>) -> String {
+    match field {
+        Some(serde_json::Value::String(text)) => text.clone(),
+        Some(serde_json::Value::Number(number)) if number.as_u64() != Some(0) => number.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// Whether the saved profile `profile_id` still points where it did when the
+/// connection was made. `sent` holds the profile's fields as the page read
+/// them then (`savedProfileTarget` in the page), before it filled in a default
+/// port or a preset's host: only fields of the same form are compared. Its
+/// name, its folder and its password may change.
+fn still_points_to(
+    profiles: &[serde_json::Value],
+    profile_id: &str,
+    sent: Option<&serde_json::Value>,
+) -> bool {
+    let (Some(sent), Some(now)) = (
+        sent.filter(|sent| sent.is_object()),
+        profiles
+            .iter()
+            .find(|profile| profile.get("id").and_then(|id| id.as_str()) == Some(profile_id)),
+    ) else {
+        return false;
+    };
+    let endpoint = now
+        .get("options")
+        .and_then(|options| options.get("endpoint"));
+    target_field(sent.get("endpoint")) == target_field(endpoint)
+        && ["protocol", "providerId", "host", "port", "username"]
+            .iter()
+            .all(|key| target_field(sent.get(key)) == target_field(now.get(key)))
+}
+
+/// A saved secret read by `read`, given only while its profile still points to
+/// the server the connection was made for ([`PROFILE_MOVED`] otherwise). The
+/// profiles are read after the secret, so one saved for a new server before
+/// this read is not given. With no secret there is nothing to check.
+pub fn secret_for_target(
+    profile_id: &str,
+    sent: Option<&serde_json::Value>,
+    read: impl FnOnce() -> Result<Option<String>, String>,
+    profiles: impl FnOnce() -> Result<Vec<serde_json::Value>, String>,
+) -> Result<Option<String>, String> {
+    let secret = read()?.filter(|secret| !secret.is_empty());
+    if secret.is_some() && !still_points_to(&profiles()?, profile_id, sent) {
+        return Err(PROFILE_MOVED.to_string());
+    }
+    Ok(secret)
+}
+
+/// The saved profiles of the account a connect was captured for; `None` reads
+/// the active account's.
+pub fn saved_profiles_of(
+    store: &crate::credential_store::CredentialStore,
+    user_id: Option<i64>,
+) -> Result<Vec<serde_json::Value>, String> {
+    match user_id {
+        Some(uid) => crate::user_partitions::cli_list_server_profiles_for_user(store, uid),
+        None => crate::user_partitions::mcp_list_active_server_profiles(store),
+    }
+}
+
+/// [`secret_for_target`] from the open vault.
+pub fn saved_secret_for_target(
+    user_id: Option<i64>,
+    key: &str,
+    profile_id: &str,
+    sent: Option<&serde_json::Value>,
+) -> Result<Option<String>, String> {
+    secret_for_target(
+        profile_id,
+        sent,
+        || saved_secret_from_vault(user_id, key),
+        || saved_profiles_of(&open_vault()?, user_id),
+    )
 }
 
 /// The refusal of an SSH login that went on without the saved password, which
@@ -953,11 +1043,14 @@ pub fn with_unread_password(refusal: String, unread: Option<&str>) -> String {
 /// [`resolve_saved_secret_owner_aware`] from the open vault; a locked one is an
 /// error.
 pub fn saved_secret_from_vault(user_id: Option<i64>, key: &str) -> Result<Option<String>, String> {
-    let store = crate::credential_store::CredentialStore::from_cache().ok_or_else(|| {
+    resolve_saved_secret_owner_aware(&open_vault()?, user_id, key)
+}
+
+fn open_vault() -> Result<crate::credential_store::CredentialStore, String> {
+    crate::credential_store::CredentialStore::from_cache().ok_or_else(|| {
         "The credential vault is locked, so this profile's saved password cannot be read"
             .to_string()
-    })?;
-    resolve_saved_secret_owner_aware(&store, user_id, key)
+    })
 }
 
 /// A saved secret of the account a connect was captured for: `Some(uid)`
@@ -1348,6 +1441,68 @@ pub fn apply_s3_profile_defaults(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A saved secret goes only where its profile points: every field of the
+    /// target refuses it, and so do a deleted profile and a caller that does
+    /// not say where it connects. The name, the folder, other options and the
+    /// password itself may change.
+    #[test]
+    fn a_saved_secret_is_given_only_for_the_target_its_profile_has_now() {
+        let sent = serde_json::json!({
+            "protocol": "s3", "providerId": null, "host": "a.example", "port": 0,
+            "username": "u", "endpoint": "https://a.example",
+        });
+        let saved = serde_json::json!({
+            "id": "srv_1", "name": "Nas", "protocol": "s3", "host": "a.example",
+            "username": "u", "options": { "endpoint": "https://a.example" },
+        });
+        let give = |sent: Option<&serde_json::Value>, profiles: Vec<serde_json::Value>| {
+            let secret = || Ok(Some("pw".to_string()));
+            secret_for_target("srv_1", sent, secret, || Ok(profiles))
+        };
+        let given = Ok(Some("pw".to_string()));
+        let moved = Err(PROFILE_MOVED.to_string());
+        assert_eq!(give(Some(&sent), vec![saved.clone()]), given);
+
+        let mut renamed = saved.clone();
+        renamed["name"] = "Other".into();
+        renamed["initialPath"] = "/photos".into();
+        renamed["port"] = 0.into();
+        renamed["providerId"] = "".into();
+        renamed["options"]["bucket"] = "b".into();
+        assert_eq!(give(Some(&sent), vec![renamed]), given);
+
+        for (key, value) in [
+            ("protocol", serde_json::json!("webdav")),
+            ("providerId", serde_json::json!("backblaze")),
+            ("host", serde_json::json!("b.example")),
+            ("port", serde_json::json!(8443)),
+            ("username", serde_json::json!("other")),
+            (
+                "options",
+                serde_json::json!({ "endpoint": "https://b.example" }),
+            ),
+            ("options", serde_json::json!({})),
+            ("id", serde_json::json!("srv_2")),
+        ] {
+            let mut edited = saved.clone();
+            edited[key] = value;
+            assert_eq!(give(Some(&sent), vec![edited]), moved, "{key}");
+        }
+        assert_eq!(give(Some(&sent), vec![]), moved, "deleted");
+        assert_eq!(give(None, vec![saved.clone()]), moved, "no target sent");
+        let null = serde_json::Value::Null;
+        assert_eq!(give(Some(&null), vec![saved.clone()]), moved);
+
+        for empty in [None, Some(String::new())] {
+            let none = secret_for_target("srv_1", None, || Ok(empty), || panic!("not read"));
+            assert_eq!(none, Ok(None), "no secret, nothing to check");
+        }
+        let locked = || Err("the list is locked".to_string());
+        let unread = secret_for_target("srv_1", Some(&sent), || Ok(Some("pw".into())), locked);
+        assert_eq!(unread, Err("the list is locked".to_string()));
+        assert!(!PROFILE_MOVED.contains("example"));
+    }
 
     /// The vault is asked for a saved password only when the connect asks
     /// for it and holds nothing itself.
