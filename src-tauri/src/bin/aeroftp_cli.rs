@@ -22021,7 +22021,8 @@ async fn edit_fetch_remote(
 }
 
 /// Edit step 2: re-upload the edited temp file to the (already-resolved) remote
-/// path, then remove the temp regardless of outcome.
+/// path, then remove it. When the upload fails it is the only copy of what the
+/// user wrote, so it stays and the error says where.
 async fn edit_commit_remote(
     session: &mut cli_tui::session::TuiSession,
     remote_path: &str,
@@ -22031,8 +22032,8 @@ async fn edit_commit_remote(
     provider
         .upload(&staged.path(), remote_path, None)
         .await
-        .map(|_| ())
-        .map_err(|err| format!("upload failed: {}", err))
+        .map(|()| staged.saved())
+        .map_err(|err| staged.failure(&format!("upload failed: {}", err)))
 }
 
 /// Re-dials the live TUI session after a user-initiated transfer cancel.
@@ -22934,7 +22935,7 @@ async fn run_cli_tui_worker(
                         let _ = event_tx.send(WorkerEvent::Failed {
                             operation: TuiWorkerOperation::Edit,
                             identity,
-                            message: "no active TUI session".to_string(),
+                            message: staged.failure("no active TUI session"),
                         });
                     }
                 }
@@ -22981,7 +22982,12 @@ fn run_tui_with_cli_worker(
             let _closing = Closing(&closing);
             cli_tui::run_tui_with_worker(context, worker_client)
         };
-        if worker_thread.join().is_err() && result.is_ok() {
+        let worker_panicked = worker_thread.join().is_err();
+        // The screen is gone, and with it what the status line said.
+        for path in cli_tui::worker::take_kept_edits() {
+            eprintln!("An edit that was not saved is kept in {}", path.display());
+        }
+        if worker_panicked && result.is_ok() {
             return Err(std::io::Error::other("TUI worker thread panicked"));
         }
         result
@@ -111935,6 +111941,8 @@ mod tests {
         deny_version_listing: bool,
         /// Versions returned by `list_versions` when listing is allowed.
         listed_versions: Vec<FileVersion>,
+        /// Fails an upload instead of stalling.
+        refuse_upload: bool,
         /// Completes an upload instead of stalling.
         finish_upload: bool,
         /// The remote paths `stat`, an upload and the version calls were
@@ -112107,6 +112115,9 @@ mod tests {
             _progress: Option<Box<dyn Fn(u64, u64) + Send>>,
         ) -> Result<(), ProviderError> {
             self.asked.lock().unwrap().push(remote_path.to_string());
+            if self.refuse_upload {
+                return Err(ProviderError::TransferFailed("disk quota".to_string()));
+            }
             if self.finish_upload {
                 return Ok(());
             }
@@ -112449,6 +112460,76 @@ mod tests {
             let _ = std::fs::remove_file(&path);
             assert!(!left, "failed download: {fails}: {path} was left");
         }
+    }
+
+    /// An edit that does not reach the server was lost with its staged file: it
+    /// stays, and the message says where. A saved one leaves nothing.
+    #[tokio::test]
+    async fn an_edit_that_is_not_saved_is_kept_and_the_message_says_where() {
+        use cli_tui::worker::{StagedEdit, WorkerCommand, WorkerEvent};
+        let edited = || {
+            let staged = StagedEdit::new("f.txt").unwrap();
+            let path = std::path::PathBuf::from(staged.path());
+            std::fs::write(&path, b"what the user wrote").unwrap();
+            staged.opened();
+            (staged, path)
+        };
+        let kept = |path: &std::path::Path| {
+            let body = std::fs::read(path).unwrap_or_default();
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+            body == b"what the user wrote"
+        };
+
+        let (staged, path) = edited();
+        let mut session = stalling_tui_session(StallingProvider {
+            finish_upload: true,
+            ..Default::default()
+        });
+        edit_commit_remote(&mut session, "/f.txt", staged)
+            .await
+            .unwrap();
+        assert!(!kept(&path), "a saved edit leaves nothing");
+
+        let (staged, path) = edited();
+        let mut session = stalling_tui_session(StallingProvider {
+            refuse_upload: true,
+            ..Default::default()
+        });
+        let error = edit_commit_remote(&mut session, "/f.txt", staged)
+            .await
+            .unwrap_err();
+        assert!(kept(&path), "the edit was lost: {error}");
+        assert!(error.contains(path.to_str().unwrap()), "{error}");
+        assert!(error.contains("disk quota"), "{error}");
+
+        // The connection went while the editor was open.
+        let (staged, path) = edited();
+        let (mut client, commands, events) = cli_tui::worker::worker_channels();
+        let commit = WorkerCommand::EditCommit {
+            remote_path: "/f.txt".to_string(),
+            staged,
+        };
+        client.commands.send(commit).unwrap();
+        let (sender, _) = tokio::sync::mpsc::unbounded_channel();
+        client.commands = sender;
+        let closing = Arc::new(AtomicBool::new(false));
+        run_cli_tui_worker(
+            &mut quiet_cli(),
+            OutputFormat::Text,
+            commands,
+            events,
+            closing,
+        )
+        .await;
+        let mut said = None;
+        while let Ok(event) = client.events.try_recv() {
+            if let WorkerEvent::Failed { message, .. } = event {
+                said = Some(message);
+            }
+        }
+        let said = said.expect("the failure is reported");
+        assert!(kept(&path), "the edit was lost: {said}");
+        assert!(said.contains(path.to_str().unwrap()), "{said}");
     }
 
     #[test]

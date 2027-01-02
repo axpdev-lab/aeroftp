@@ -5873,8 +5873,7 @@ async fn create_sftp_readahead_temp(
     }
 
     let temp_path = super::atomic_write::readahead_temp_path_for(final_path);
-    let file = tokio::fs::OpenOptions::from(super::private_temp::options())
-        .open(&temp_path)
+    let file = super::private_temp::create_off_runtime(&temp_path)
         .await
         .map_err(|e| {
             ProviderError::TransferFailed(format!(

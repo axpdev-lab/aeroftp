@@ -24,6 +24,24 @@ pub fn staging_dir(bytes: u64) -> Result<PathBuf, String> {
     Ok(dir)
 }
 
+/// A new folder in `parent` that only its owner can enter, removed when it is
+/// dropped. `tempfile` makes one with the permissions of any new folder.
+pub(crate) fn private_dir(prefix: &str, parent: &Path) -> std::io::Result<tempfile::TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(prefix);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let dir = builder.tempdir_in(parent)?;
+    // The entries a macOS folder inherits are asked before its permissions, and
+    // what is made in it would inherit them in turn.
+    #[cfg(target_os = "macos")]
+    crate::macos_acl::clear(&std::fs::File::open(dir.path())?)?;
+    Ok(dir)
+}
+
 /// One file staged in the system's temporary folder between a download and
 /// what reads it next, in a folder of its own that no other user can enter.
 ///
@@ -38,16 +56,20 @@ pub struct PrivateTemp {
 }
 
 impl PrivateTemp {
-    /// A path named `name`, a file name, where nothing exists yet.
+    /// A path named `name`, a file name, where nothing exists yet. A name that
+    /// is not one component could leave the folder and is refused.
     pub fn new(name: &str) -> std::io::Result<Self> {
-        let mut builder = tempfile::Builder::new();
-        builder.prefix("aeroftp-staged-");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        let mut parts = Path::new(name).components();
+        match (parts.next(), parts.next()) {
+            (Some(std::path::Component::Normal(one)), None) if one == name => {}
+            _ => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("not a file name: {name:?}"),
+                ))
+            }
         }
-        let dir = builder.tempdir()?;
+        let dir = private_dir("aeroftp-staged-", &std::env::temp_dir())?;
         Ok(Self {
             path: dir.path().join(name),
             dir,
@@ -521,6 +543,19 @@ mod tests {
             let path = seen.lock().unwrap().clone().expect("it was staged");
             assert!(!path.parent().unwrap().exists(), "{ends}: left behind");
         }
+    }
+
+    #[test]
+    fn a_private_temp_refuses_a_name_that_is_not_one_component() {
+        for name in ["", ".", "..", "../x", "a/b", "a/", "/x"] {
+            let refused = PrivateTemp::new(name).expect_err(name);
+            assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput, "{name}");
+        }
+        #[cfg(windows)]
+        for name in ["..\\x", "a\\b", "C:x"] {
+            assert!(PrivateTemp::new(name).is_err(), "{name}");
+        }
+        assert!(PrivateTemp::new("a name.txt").is_ok());
     }
 
     #[test]

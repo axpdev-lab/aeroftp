@@ -180,9 +180,7 @@ async fn write_part_record(
         provenance: provenance.cloned(),
     })
     .map_err(std::io::Error::other)?;
-    let mut file = fs::OpenOptions::from(private_temp::options())
-        .open(record)
-        .await?;
+    let mut file = private_temp::create_off_runtime(record).await?;
     file.write_all(&body).await?;
     file.flush().await
 }
@@ -886,7 +884,7 @@ fn read_record_bytes(record: &Path) -> std::io::Result<Vec<u8>> {
 /// before the caller lets the claim on its pair go.
 fn create_record(record: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let mut file = private_temp::options().open(record)?;
+    let mut file = private_temp::create(record)?;
     #[cfg(test)]
     let written = if hand_over_hook::record_write_fails() {
         Err(std::io::Error::other(
@@ -1459,7 +1457,7 @@ pub(crate) mod temp_claim {
         };
         let mut probed = false;
         loop {
-            match private_temp::options().open(temp) {
+            match private_temp::create(temp) {
                 Ok(file) => {
                     // A lock this filesystem cannot take keeps the file: the
                     // file this call made is never left behind by a failed

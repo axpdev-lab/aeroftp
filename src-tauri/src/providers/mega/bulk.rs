@@ -742,9 +742,7 @@ impl MegaCmdProvider {
             .map_err(ProviderError::IoError)?;
         // The prefix is one `is_download_staging_dir_name` knows, so scans and
         // watchers never take staged files for content.
-        let staging = tempfile::Builder::new()
-            .prefix(".aeroftp-mega-bulk-")
-            .tempdir_in(&local_folder)
+        let staging = crate::util::scratch::private_dir(".aeroftp-mega-bulk-", &local_folder)
             .map_err(ProviderError::IoError)?;
         let staged_folder = staging.path().join(folder_name);
         let folder = staged_folder.to_string_lossy().into_owned();
@@ -819,8 +817,10 @@ impl MegaCmdProvider {
                 Some(&"COMPLETED") => match tokio::fs::symlink_metadata(&staged).await {
                     Ok(meta) if meta.is_file() && Some(meta.len()) == size => {
                         let local_path = std::path::Path::new(&item.local_path);
-                        match crate::providers::seen_local::publish_off_runtime(&staged, local_path)
-                            .await
+                        match crate::providers::private_temp::publish_from_private_dir(
+                            &staged, local_path,
+                        )
+                        .await
                         {
                             Ok(()) => {
                                 if let Some(cb) = &progress {

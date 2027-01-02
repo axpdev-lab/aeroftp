@@ -6,7 +6,7 @@
 //!
 //! A temporary created with the default permissions could be read by the other
 //! users of the computer for the whole transfer. It is created 0600 instead
-//! ([`options`]), a part an earlier version left is restricted when it is
+//! ([`create`]), a part an earlier version left is restricted when it is
 //! resumed ([`restrict`]), and just before the rename the finished file gets
 //! what it always had ([`open_up`]): the permissions of a new file in that
 //! folder, also when it replaces one with others.
@@ -16,6 +16,11 @@
 //! and the umask can only be read by changing it for the whole process. The
 //! probe is a file of its own, so that whoever opens it holds nothing of the
 //! download.
+//!
+//! On macOS an entry of the access list a file inherits from its folder is asked
+//! before the permissions, so 0600 does not stop it. A temporary loses those
+//! entries before its first byte, and the finished file gets the ones a new file
+//! there inherits, with the permissions.
 //!
 //! A disk that keeps no Unix permissions (FAT, exFAT, many CIFS mounts) gives
 //! every file the same ones, and may refuse to change them. Nothing here fails
@@ -28,13 +33,34 @@ use std::path::Path;
 #[cfg(unix)]
 const OWNER_ONLY: u32 = 0o600;
 
-/// The options that create a temporary: new, to write, and its owner's alone.
-pub(crate) fn options() -> OpenOptions {
+/// Create a temporary at `path`: new, to write, and its owner's alone.
+pub(crate) fn create(path: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, OWNER_ONLY);
-    options
+    let file = options.open(path)?;
+    withhold_inherited_access(&file);
+    Ok(file)
+}
+
+/// [`create`] off the async runtime.
+pub(crate) async fn create_off_runtime(path: &Path) -> std::io::Result<tokio::fs::File> {
+    let path = path.to_path_buf();
+    tokio::task::spawn_blocking(move || create(&path))
+        .await
+        .map_err(std::io::Error::other)?
+        .map(tokio::fs::File::from_std)
+}
+
+/// Take away the access a file has from its folder's access list (macOS).
+fn withhold_inherited_access(file: &File) {
+    #[cfg(target_os = "macos")]
+    if let Err(e) = crate::macos_acl::clear(file) {
+        tracing::warn!("a download's temporary keeps its folder's access list: {e}");
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = file;
 }
 
 /// Take the access of other users away from a temporary found on the disk.
@@ -43,8 +69,7 @@ pub(crate) fn restrict(file: &File) {
     if let Err(e) = set_mode(file, OWNER_ONLY) {
         tracing::debug!("a download's temporary keeps its permissions: {e}");
     }
-    #[cfg(not(unix))]
-    let _ = file;
+    withhold_inherited_access(file);
 }
 
 /// Give the finished temporary `file`, at `temp`, the permissions of a new file
@@ -81,6 +106,27 @@ pub(crate) async fn open_up_closed(temp: &Path) {
     let _ = temp;
 }
 
+/// The last step of a file an external tool wrote, with permissions of its own,
+/// in a [`crate::util::scratch::private_dir`]: on macOS it inherited nothing
+/// there, and gets what a new file beside `target` inherits. Then it takes the
+/// name.
+pub(crate) async fn publish_from_private_dir(staged: &Path, target: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        let (staged, target) = (staged.to_path_buf(), target.to_path_buf());
+        let given = tokio::task::spawn_blocking(move || {
+            let inherited = crate::macos_acl::inherited_by_a_new_file(&target)?;
+            crate::macos_acl::restore(&File::open(&staged)?, inherited)
+        })
+        .await
+        .map_err(std::io::Error::other)?;
+        if let Err(e) = given {
+            tracing::warn!("a download does not get its folder's access list: {e}");
+        }
+    }
+    super::seen_local::publish_off_runtime(staged, target).await
+}
+
 #[cfg(unix)]
 fn mode_of(file: &File) -> std::io::Result<u32> {
     use std::os::unix::fs::PermissionsExt;
@@ -111,7 +157,10 @@ fn give_a_new_file_s_mode(file: &File, temp: &Path) -> std::io::Result<()> {
         .write(true)
         .create_new(true)
         .open(&probe)?;
-    set_mode(file, mode_of(&plain)?)
+    set_mode(file, mode_of(&plain)?)?;
+    #[cfg(target_os = "macos")]
+    crate::macos_acl::restore(file, crate::macos_acl::read(&plain)?)?;
+    Ok(())
 }
 
 /// The permissions each temporary had when it was opened up, so that a test
@@ -338,6 +387,73 @@ mod tests {
                 }
             },
         );
+    }
+
+    /// Greptile on #1852: an entry a temporary inherits from its folder's access
+    /// list gave another user its content, whatever its permissions were.
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn a_macos_temporary_inherits_no_access_and_the_finished_file_does() {
+        let dir = tempfile::tempdir().unwrap();
+        let granted = std::process::Command::new("/bin/chmod")
+            .args([
+                "+a",
+                "user:nobody allow read,list,file_inherit,directory_inherit",
+            ])
+            .arg(dir.path())
+            .output()
+            .unwrap();
+        assert!(granted.status.success(), "{granted:?}");
+        let access = |path: &Path| {
+            let file = std::fs::File::open(path).unwrap();
+            let list = crate::macos_acl::read(&file).unwrap();
+            list.map(|list| crate::macos_acl::text(&list).unwrap())
+        };
+        let plain = dir.path().join("plain");
+        std::fs::write(&plain, b"").unwrap();
+        let inherited = access(&plain);
+        assert!(inherited.as_ref().unwrap().contains("nobody"), "setup");
+
+        let target = dir.path().join("atomic");
+        let mut file = AtomicFile::new_in(target.to_str().unwrap(), false)
+            .await
+            .unwrap();
+        file.write_all(b"new").await.unwrap();
+        assert_eq!(access(&aerotmp_path_for(&target)), None, "AtomicFile");
+        file.commit().await.unwrap();
+        assert_eq!(access(&target), inherited, "AtomicFile");
+
+        // A part as an earlier version left it.
+        let target = dir.path().join("resumed");
+        let temp = aerotmp_path_for(&target);
+        std::fs::write(&temp, b"n").unwrap();
+        assert_eq!(access(&temp), inherited, "setup");
+        let mut file = ResumableFile::open_resume(target.to_str().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(access(&temp), None, "ResumableFile");
+        file.write_all(b"ew").await.unwrap();
+        file.commit().await.unwrap();
+        assert_eq!(access(&target), inherited, "ResumableFile");
+
+        let target = dir.path().join("closed");
+        let temp = dir.path().join("temp");
+        drop(super::create(&temp).unwrap());
+        assert_eq!(access(&temp), None, "a closed writer");
+        super::open_up_closed(&temp).await;
+        std::fs::rename(&temp, &target).unwrap();
+        assert_eq!(access(&target), inherited, "a closed writer");
+
+        // What an external tool writes in a folder of its own.
+        let staging = crate::util::scratch::private_dir("staging-", dir.path()).unwrap();
+        assert_eq!(access(staging.path()), None, "a private folder");
+        let (staged, target) = (staging.path().join("f"), dir.path().join("external"));
+        std::fs::write(&staged, b"new").unwrap();
+        assert_eq!(access(&staged), None, "an external tool");
+        super::publish_from_private_dir(&staged, &target)
+            .await
+            .unwrap();
+        assert_eq!(access(&target), inherited, "an external tool");
     }
 
     /// A disk that refuses a change of permissions resumes its parts as before:

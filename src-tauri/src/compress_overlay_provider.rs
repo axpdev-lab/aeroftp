@@ -527,9 +527,7 @@ impl StorageProvider for CompressOverlayProvider {
         // An upload that was cut shows only at the end of what can be decoded: the
         // file that is there goes when the new one is whole.
         let staged = crate::util::temp_name::unshared_beside(target).map_err(create)?;
-        let mut out = crate::providers::private_temp::options()
-            .open(&staged)
-            .map_err(create)?;
+        let mut out = crate::providers::private_temp::create(&staged).map_err(create)?;
         write_plain(plan, &prefix, wire, &mut out)?;
         out.sync_all().map_err(create)?;
         // Windows does not rename an open file.

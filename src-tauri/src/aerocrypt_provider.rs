@@ -309,29 +309,24 @@ pub async fn aerocrypt_provider_migrate_legacy_marker(
             let current_text = read_marker_text(provider, &current_path).await?;
             validate_marker_for_migration(&current_text, &password, keyfile_digest).await?;
         } else {
-            let temp = std::env::temp_dir().join(format!(
-                "aeroftp_aerocrypt_marker_{}_{}.tsv",
-                chrono::Utc::now().timestamp_millis(),
-                uuid::Uuid::new_v4()
-            ));
-            // Asked before ANY temporary exists, local or remote (G119). The
-            // remote half is the contract, "the marker is unchanged"; the local
-            // half is why this sits above the `write` and not below it, because
-            // the `?` here returns before the `remove_file` further down and
-            // would leave the staging file in the temp directory.
+            // Asked before ANY temporary exists, local or remote (G119): the
+            // contract is "the marker is unchanged", and a refusal here has
+            // nothing to clean up on either side.
             let publish =
                 crate::providers::ensure_marker_replace(provider, &current_path, false, None)
                     .await
                     .map_err(|e| e.to_string())?;
-            tokio::fs::write(&temp, rebuilt_marker.as_bytes())
+            let temp = crate::util::scratch::PrivateTemp::new("marker")
+                .map_err(|e| format!("Failed to stage AeroCrypt marker: {e}"))?;
+            tokio::fs::write(temp.path(), rebuilt_marker.as_bytes())
                 .await
                 .map_err(|e| format!("Failed to stage AeroCrypt marker: {e}"))?;
             let remote_tmp = format!("{current_path}.aerotmp-{}", uuid::Uuid::new_v4());
             let upload = provider
-                .upload(&temp.to_string_lossy(), &remote_tmp, None)
+                .upload(&temp.path().to_string_lossy(), &remote_tmp, None)
                 .await
                 .map_err(|e| format!("Failed to upload staged AeroCrypt marker: {e}"));
-            let _ = tokio::fs::remove_file(&temp).await;
+            drop(temp);
             upload?;
 
             let staged = match provider.download_to_bytes(&remote_tmp).await {
@@ -752,28 +747,24 @@ async fn publish_headed_marker(
     allow_non_atomic: bool,
 ) -> Result<(), String> {
     let current_path = join_remote_path(cwd, overlay::CRYPT_CONFIG_WRITE_NAME);
-    let temp = std::env::temp_dir().join(format!(
-        "aeroftp_aerocrypt_keyslot_{}_{}.json",
-        chrono::Utc::now().timestamp_millis(),
-        uuid::Uuid::new_v4()
-    ));
-    // Above the `write` for the same reason as its sibling in
-    // `restore_headerless_marker`: the remote contract is "the marker is
-    // unchanged", and asking here also keeps the `?` from returning past the
-    // `remove_file` below and stranding the local staging file (G119).
+    // Above the staging for the same reason as its sibling in
+    // `aerocrypt_provider_migrate_legacy_marker`: the remote contract is "the
+    // marker is unchanged" (G119).
     let publish =
         crate::providers::ensure_marker_replace(provider, &current_path, allow_non_atomic, None)
             .await
             .map_err(|e| e.to_string())?;
-    tokio::fs::write(&temp, marker_text.as_bytes())
+    let temp = crate::util::scratch::PrivateTemp::new("marker")
+        .map_err(|e| format!("Failed to stage AeroCrypt marker: {e}"))?;
+    tokio::fs::write(temp.path(), marker_text.as_bytes())
         .await
         .map_err(|e| format!("Failed to stage AeroCrypt marker: {e}"))?;
     let remote_tmp = format!("{current_path}.aerotmp-{}", uuid::Uuid::new_v4());
     let upload = provider
-        .upload(&temp.to_string_lossy(), &remote_tmp, None)
+        .upload(&temp.path().to_string_lossy(), &remote_tmp, None)
         .await
         .map_err(|e| format!("Failed to upload staged AeroCrypt marker: {e}"));
-    let _ = tokio::fs::remove_file(&temp).await;
+    drop(temp);
     upload?;
 
     let staged = match provider.download_to_bytes(&remote_tmp).await {
@@ -1756,6 +1747,28 @@ mod tests {
                 root.trim_end_matches('/')
             );
         }
+    }
+
+    /// The marker on its way to the server waits in the temporary folder where
+    /// no other user can read it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn no_other_user_can_read_the_marker_a_publish_stages() {
+        let salt = overlay::random_salt_v3();
+        let master = overlay::derive_master_key(&OverlayConfig::v3_bootstrap(salt), "pw").unwrap();
+        let marker = overlay::init_config_v3(&salt, &master).unwrap();
+        let mut p = crate::providers::edit_replace_tests::EditFake::new(true, false);
+
+        publish_headed_marker(&mut p, "/", &marker, "pw", None, false)
+            .await
+            .expect("published");
+
+        assert_eq!(p.uploads.len(), 1, "{:?}", p.uploads);
+        assert!(
+            p.exposed.is_empty(),
+            "another user could read {:?}",
+            p.exposed
+        );
     }
 
     /// A backend that cannot put one marker over another refuses the slot

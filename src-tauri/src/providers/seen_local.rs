@@ -886,9 +886,10 @@ mod tests {
     /// is lost again.
     #[test]
     fn every_rename_of_a_download_asks_first() {
-        const ASKS: [&str; 7] = [
+        const ASKS: [&str; 8] = [
             "seen_local::publish(",
             "seen_local::publish_off_runtime(",
+            "private_temp::publish_from_private_dir(",
             "seen_local::InPlace::create(",
             "publication.publish(",
             "publication.publish_and_close(",
@@ -977,7 +978,10 @@ mod tests {
             let lines: Vec<&str> = source.lines().collect();
             let end = lines
                 .windows(2)
-                .position(|pair| pair[0] == "#[cfg(test)]" && pair[1].contains("mod tests"))
+                .position(|pair| {
+                    (pair[0] == "#[cfg(test)]" || pair[0].starts_with("#[cfg(all(test,"))
+                        && pair[1].contains("mod tests")
+                })
                 .unwrap_or(lines.len());
             for (at, line) in lines[..end].iter().enumerate() {
                 if line.trim_start().starts_with("//") {

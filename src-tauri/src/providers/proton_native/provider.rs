@@ -1209,9 +1209,7 @@ impl StorageProvider for ProtonNativeProvider {
         };
         let mut partial = partial;
         let path = partial.path().to_path_buf();
-        let mut file = tokio::fs::OpenOptions::from(crate::providers::private_temp::options())
-            .open(&path)
-            .await?;
+        let mut file = crate::providers::private_temp::create_off_runtime(&path).await?;
         drive
             .download(&info.link_id, &mut file, &mut report)
             .await

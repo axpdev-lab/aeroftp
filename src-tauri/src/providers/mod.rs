@@ -9263,6 +9263,9 @@ pub(crate) mod edit_replace_tests {
         pub(crate) lists_files: bool,
         /// Paths whose `delete` fails with PermissionDenied.
         pub(crate) undeletable: Vec<String>,
+        /// Local files handed to `upload` that another user could read.
+        #[cfg(unix)]
+        pub(crate) exposed: Vec<String>,
     }
 
     impl EditFake {
@@ -9282,6 +9285,8 @@ pub(crate) mod edit_replace_tests {
                 appears_on_upload: None,
                 lists_files: false,
                 undeletable: Vec::new(),
+                #[cfg(unix)]
+                exposed: Vec::new(),
             }
         }
     }
@@ -9351,6 +9356,10 @@ pub(crate) mod edit_replace_tests {
             _progress: Option<Box<dyn Fn(u64, u64) + Send>>,
         ) -> Result<(), ProviderError> {
             let data = std::fs::read(local_path).map_err(ProviderError::IoError)?;
+            #[cfg(unix)]
+            if crate::util::scratch::others_can_read(std::path::Path::new(local_path)) {
+                self.exposed.push(local_path.to_string());
+            }
             self.uploads.push(remote_path.to_string());
             self.modes.entry(remote_path.to_string()).or_insert(0o644);
             self.files.insert(remote_path.to_string(), data);

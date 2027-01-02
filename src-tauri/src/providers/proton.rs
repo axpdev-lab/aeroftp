@@ -427,9 +427,7 @@ impl ProtonCliProvider {
                 .await
                 .map_err(ProviderError::IoError)?;
             Some(
-                tempfile::Builder::new()
-                    .prefix(".aeroftp-proton-bulk-")
-                    .tempdir_in(&parent)
+                crate::util::scratch::private_dir(".aeroftp-proton-bulk-", Path::new(&parent))
                     .map_err(ProviderError::IoError)?,
             )
         };
@@ -550,7 +548,7 @@ impl ProtonCliProvider {
                     }
                     Ok(metadata) if metadata.is_file() => {
                         let local_path = Path::new(&items[index].local_path);
-                        super::seen_local::publish_off_runtime(&staged, local_path).await
+                        super::private_temp::publish_from_private_dir(&staged, local_path).await
                     }
                     Ok(_) => Err(std::io::Error::other(
                         "The native CLI wrote something other than a regular file",
@@ -1952,17 +1950,10 @@ impl StorageProvider for ProtonCliProvider {
             .get(&remote)
             .filter(|(_, listed)| listed.elapsed() < BULK_CLAIMED_SIZE_TTL)
             .map(|(size, _)| *size);
-        let temp_dir = anchor.join(format!(".aeroftp-proton-dl-{}", uuid::Uuid::new_v4()));
-        tokio::fs::create_dir_all(&temp_dir)
-            .await
+        // The CLI chooses the permissions of the file it writes there.
+        let temp_dir = crate::util::scratch::private_dir(".aeroftp-proton-dl-", &anchor)
             .map_err(ProviderError::IoError)?;
-        let temp_dir_s = match literal_local_path_for_cli(&temp_dir.to_string_lossy()) {
-            Ok(path) => path,
-            Err(error) => {
-                let _ = tokio::fs::remove_dir_all(&temp_dir).await;
-                return Err(error);
-            }
-        };
+        let temp_dir_s = literal_local_path_for_cli(&temp_dir.path().to_string_lossy())?;
         let result = async {
             self.run_cli(
                 &[
@@ -1984,7 +1975,7 @@ impl StorageProvider for ProtonCliProvider {
             .map_err(|e| ProviderError::TransferFailed(format!("Download failed: {e}")))?;
             // proton-drive writes the file under a name safe on every
             // platform, `"` or `?` turned into `_` on Linux too.
-            let downloaded = temp_dir.join(cli_local_name(&remote_name));
+            let downloaded = temp_dir.path().join(cli_local_name(&remote_name));
             if let Some(parent) = final_path.parent() {
                 if !parent.as_os_str().is_empty() {
                     tokio::fs::create_dir_all(parent)
@@ -2005,13 +1996,13 @@ impl StorageProvider for ProtonCliProvider {
                     )));
                 }
             }
-            super::seen_local::publish_off_runtime(&downloaded, &final_path)
+            super::private_temp::publish_from_private_dir(&downloaded, &final_path)
                 .await
                 .map_err(ProviderError::IoError)?;
             Ok::<(), ProviderError>(())
         }
         .await;
-        let _ = tokio::fs::remove_dir_all(&temp_dir).await;
+        drop(temp_dir);
         result?;
         // Published: the bulk's expectation for this file is spent.
         self.bulk_claimed_sizes.remove(&remote);
@@ -2624,7 +2615,7 @@ mod tests {
             "#!/bin/sh\n\
              for last; do :; done\n\
              printf secret > \"$last/f.txt\"\n\
-             ls -ld \"$(dirname \"$last\")\" > \"$(dirname \"$0\")/folder.log\"\n",
+             ls -ld \"$last\" \"$(dirname \"$last\")\" > \"$(dirname \"$0\")/folder.log\"\n",
         );
         let mut provider = ProtonCliProvider::new(ProtonConfig {
             display_name: "t".into(),
@@ -2635,8 +2626,27 @@ mod tests {
         });
         let bytes = provider.download_to_bytes("/my-files/f.txt").await.unwrap();
         assert_eq!(bytes, b"secret");
-        let folder = std::fs::read_to_string(dir.path().join("folder.log")).unwrap();
-        assert!(folder.starts_with("drwx------"), "{folder}");
+        let open = || {
+            let seen = std::fs::read_to_string(dir.path().join("folder.log")).unwrap();
+            let open = |line: &&str| !line.starts_with("drwx------");
+            assert_eq!(seen.lines().count(), 2, "{seen}");
+            seen.lines().filter(open).count()
+        };
+        assert_eq!(open(), 0, "the folder of the read and the CLI's own");
+
+        // Beside a destination in a folder everybody can enter.
+        let everybody = dir.path().join("everybody");
+        std::fs::create_dir(&everybody).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+        std::fs::set_permissions(&everybody, mode).unwrap();
+        let target = everybody.join("f.txt");
+        provider
+            .download("/my-files/f.txt", target.to_str().unwrap(), None)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"secret");
+        assert_eq!(open(), 1, "the destination alone");
+        assert_eq!(std::fs::read_dir(&everybody).unwrap().count(), 1);
     }
 
     #[cfg(unix)]

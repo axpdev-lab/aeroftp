@@ -28,7 +28,7 @@ use self::{
     overlay::TuiOverlay,
     panes::transfers::{TransferItem, TransferStatus},
     theme::TuiTheme,
-    worker::{TuiWorkerClient, TuiWorkerOperation, WorkerCommand, WorkerEvent},
+    worker::{StagedEdit, TuiWorkerClient, TuiWorkerOperation, WorkerCommand, WorkerEvent},
 };
 
 pub mod app;
@@ -198,7 +198,7 @@ fn drain_worker_events(
                         remote_path: remote_path.clone(),
                         staged: staged.clone(),
                     });
-                    match run_external_editor(terminal, &staged.path()) {
+                    match run_external_editor(terminal, &staged) {
                         Ok(()) => follow_up.push(WorkerCommand::EditCommit {
                             remote_path,
                             staged,
@@ -207,7 +207,7 @@ fn drain_worker_events(
                             app.apply_worker_event(WorkerEvent::Failed {
                                 operation: TuiWorkerOperation::Edit,
                                 identity: None,
-                                message: format!("editor failed: {}", err),
+                                message: staged.failure(&format!("editor failed: {}", err)),
                             });
                         }
                     }
@@ -229,11 +229,11 @@ fn drain_worker_events(
     dispatch_commands(app, worker, follow_up);
 }
 
-/// Suspend the TUI, open `$EDITOR` (then `$VISUAL`, then `vi`) on `path`, and
+/// Suspend the TUI, open `$EDITOR` (then `$VISUAL`, then `vi`) on `staged`, and
 /// resume. Leaves raw/alt-screen/mouse-capture for the editor to own the
 /// terminal, then restores all three and forces a repaint. The editor's exit
 /// code is ignored (a non-zero exit still commits whatever was saved).
-fn run_external_editor(terminal: &mut CliTuiTerminal, path: &str) -> io::Result<()> {
+fn run_external_editor(terminal: &mut CliTuiTerminal, staged: &StagedEdit) -> io::Result<()> {
     // If we cannot cleanly hand the terminal to the editor, do not spawn it; get
     // back to a usable TUI state and surface the error (the caller then drops the
     // staged file, which removes it).
@@ -249,8 +249,12 @@ fn run_external_editor(terminal: &mut CliTuiTerminal, path: &str) -> io::Result<
     let program = parts.next().unwrap_or("vi");
     let spawn_result = std::process::Command::new(program)
         .args(parts)
-        .arg(path)
-        .status();
+        .arg(staged.path())
+        .spawn()
+        .and_then(|mut editor| {
+            staged.opened();
+            editor.wait()
+        });
     // Always restore the TUI, even if the editor failed to spawn.
     let reenter_result = reenter_terminal(terminal);
     spawn_result?;
@@ -274,20 +278,33 @@ fn dispatch_commands(
     worker: &mut Option<TuiWorkerClient>,
     commands: Vec<WorkerCommand>,
 ) {
-    if commands.is_empty() {
-        return;
-    }
-    let Some(client) = worker.as_ref() else {
-        return;
-    };
+    let client = worker.as_ref();
+    let mut lost = Vec::new();
     for command in commands {
-        if client.commands.send(command).is_err() {
+        match client {
+            Some(client) if lost.is_empty() => {
+                if let Err(refused) = client.commands.send(command) {
+                    lost.push(refused.0);
+                }
+            }
+            _ => lost.push(command),
+        }
+    }
+    if client.is_some() && !lost.is_empty() {
+        app.apply_worker_event(WorkerEvent::Failed {
+            operation: TuiWorkerOperation::Connect,
+            identity: None,
+            message: "worker channel closed".to_string(),
+        });
+    }
+    // Last, so that the status line says where the user's text is.
+    for command in lost {
+        if let WorkerCommand::EditCommit { staged, .. } = command {
             app.apply_worker_event(WorkerEvent::Failed {
-                operation: TuiWorkerOperation::Connect,
+                operation: TuiWorkerOperation::Edit,
                 identity: None,
-                message: "worker channel closed".to_string(),
+                message: staged.failure("worker stopped"),
             });
-            break;
         }
     }
 }

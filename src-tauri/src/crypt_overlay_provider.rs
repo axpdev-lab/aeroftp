@@ -1448,9 +1448,7 @@ async fn write_plaintext_atomic(output_path: &str, plaintext: &[u8]) -> Result<(
     // created new, which refuses a link (deep-scan 36).
     let target = std::path::Path::new(output_path);
     let tmp = crate::util::temp_name::unshared_beside(target)?;
-    let mut file = tokio::fs::OpenOptions::from(crate::providers::private_temp::options())
-        .open(&tmp)
-        .await?;
+    let mut file = crate::providers::private_temp::create_off_runtime(&tmp).await?;
     tokio::io::AsyncWriteExt::write_all(&mut file, plaintext).await?;
     file.sync_all().await?;
     // Windows does not rename an open file.
