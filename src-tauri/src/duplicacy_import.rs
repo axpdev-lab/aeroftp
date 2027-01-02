@@ -516,6 +516,10 @@ fn duplicacy_storage_for(
             // spells path-style as minio:// (HTTP) or minios:// (HTTPS). No
             // endpoint of its own: AWS, `amazon.com` in Duplicacy's syntax.
             let (scheme, host) = match &endpoint {
+                // Duplicacy reads the bucket right after the host.
+                Some(ep) if !ep.path.is_empty() => {
+                    return Err("Duplicacy cannot preserve an S3 endpoint base path".to_string())
+                }
                 Some(ep) if ep.s3_path_style => {
                     (if ep.is_tls() { "minios" } else { "minio" }, ep.authority())
                 }
