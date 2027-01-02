@@ -579,7 +579,9 @@ mod tests {
             "tempfile_in(",
         ];
         /// The functions checked in files that stage much else.
-        const PARTS: [(&str, &[&str]); 2] = [
+        const PARTS: [(&str, &[&str]); 4] = [
+            ("ai_core/remote_tools.rs", &["dedupe"]),
+            ("bin/aeroftp_cli.rs", &["cmd_dedupe"]),
             (
                 "sync.rs",
                 &["download_sync_ec_sidecar", "upload_sync_ec_sidecar"],
@@ -594,7 +596,17 @@ mod tests {
             ),
         ];
         /// One line each, with the reason no other user can read a download there.
-        const ALLOWED: [(&str, &str, &str); 8] = [
+        const ALLOWED: [(&str, &str, &str); 10] = [
+            (
+                "ai_core/remote_tools.rs",
+                "scratch::private_dir(\"aeroftp-dedupe-\", &std::env::temp_dir())",
+                "the folder is made by this module",
+            ),
+            (
+                "bin/aeroftp_cli.rs",
+                "scratch::private_dir(\"aeroftp-dedupe-\", &std::env::temp_dir())",
+                "the folder is made by this module",
+            ),
             (
                 "sync.rs",
                 "let mut tmp = tempfile::NamedTempFile::new()",
@@ -659,6 +671,8 @@ mod tests {
         }
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files: Vec<PathBuf> = [
+            "ai_core/remote_tools.rs",
+            "bin/aeroftp_cli.rs",
             "copy_fallback.rs",
             "cross_profile_transfer.rs",
             "transfer_dag_single_file.rs",
