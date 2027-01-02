@@ -1225,6 +1225,8 @@ export interface CompareReport {
   modify_window: ModifyWindow;
   /** Links and unreadable paths no row covers; absent when there are none. */
   left_out?: string[];
+  /** Folders of versions AeroCloud saved (`.aeroversions`) on either side, which no sync copies; absent when there are none. */
+  saved_versions?: string[];
 }
 
 export type ConflictStrategy =
@@ -1703,6 +1705,8 @@ export interface SyncJournal {
   local_dirs?: string[];
   /** What the comparison left out (`CompareResult.leftOut`), for the result of a resumed run. Absent in older journals. */
   left_out?: string[];
+  /** The folders of saved versions the comparison named (`CompareResult.savedVersions`), for the same result. Absent in older journals. */
+  saved_versions?: string[];
   direction: SyncDirection;
   retry_policy: RetryPolicy;
   verify_policy: VerifyPolicy;

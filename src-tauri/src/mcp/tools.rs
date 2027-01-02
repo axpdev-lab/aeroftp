@@ -2195,6 +2195,12 @@ fn sync_boundaries_json(
         &report.unseen_paths,
         counters_only,
     );
+    insert_capped_list(
+        &mut keys,
+        "saved_versions_skipped",
+        &report.saved_versions,
+        counters_only,
+    );
     keys
 }
 
@@ -4473,6 +4479,153 @@ mod tests {
                 result.to_string().contains("invalid exclude pattern 'a[b'"),
                 "{tool}: {result}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp_tree_compare_and_download_never_touch_saved_versions() {
+        use crate::providers::{probe_fake::ProbeFake, StorageProvider};
+        use crate::sync_core::{
+            compare_trees, scan_local_tree_checked, scan_remote_tree_checked, sync_tree_core,
+            NoopProgressSink, ScanOptions, SyncDirection, SyncOptions,
+        };
+
+        let local = tempfile::tempdir().unwrap();
+        for (name, bytes) in [
+            (".aeroversions/a~20270101-100000.txt", &b"root"[..]),
+            (
+                "cloud/.aeroversions/docs/b~20270101-100000.txt",
+                &b"nested"[..],
+            ),
+            ("keep.txt", &b"keep"[..]),
+            ("orphan.txt", &b"old"[..]),
+        ] {
+            let path = local.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        let fake = ProbeFake::new()
+            .with_file("/remote/keep.txt", 4)
+            .with_file("/remote/.aeroversions/old.txt", 5)
+            .listing_folders();
+        let mut provider: Box<dyn StorageProvider> = Box::new(fake);
+        // The server shows the folder and the version in it: only the rule
+        // keeps a scan out of them.
+        let root = provider.list("/remote").await.unwrap();
+        assert!(root.iter().any(|e| e.is_dir && e.name == ".aeroversions"));
+        let held = provider.list("/remote/.aeroversions").await.unwrap();
+        assert_eq!(held[0].path, "/remote/.aeroversions/old.txt");
+        let scan = ScanOptions::default();
+
+        let (locals, local_scan, _) =
+            scan_local_tree_checked(local.path().to_str().unwrap(), &scan);
+        let (remotes, remote_scan, _) =
+            scan_remote_tree_checked(&mut provider, "/remote", &scan).await;
+        let diff = compare_trees(&locals, &remotes, false);
+
+        assert!(local_scan.is_complete());
+        assert!(remote_scan.is_complete());
+        assert!(diff
+            .matches
+            .iter()
+            .chain(diff.differ.iter())
+            .chain(diff.missing_local.iter())
+            .chain(diff.missing_remote.iter())
+            .all(|entry| !entry.rel_path.contains(".aeroversions")));
+
+        let options = SyncOptions {
+            direction: SyncDirection::Download,
+            delete_orphans: true,
+            ..SyncOptions::default()
+        };
+        let report = sync_tree_core(
+            &mut provider,
+            local.path().to_str().unwrap(),
+            "/remote",
+            &options,
+            &mut NoopProgressSink,
+        )
+        .await;
+
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!((report.downloaded, report.deleted), (0, 1));
+        assert!(!local.path().join(".aeroversions/old.txt").exists());
+        assert_eq!(
+            std::fs::read(local.path().join(".aeroversions/a~20270101-100000.txt")).unwrap(),
+            b"root"
+        );
+        assert_eq!(
+            std::fs::read(
+                local
+                    .path()
+                    .join("cloud/.aeroversions/docs/b~20270101-100000.txt")
+            )
+            .unwrap(),
+            b"nested"
+        );
+        assert!(!local.path().join("orphan.txt").exists());
+    }
+
+    /// The result names the folders of saved versions it did not copy: those of
+    /// the side it reads from, in a preview too, and none the caller excluded.
+    #[tokio::test]
+    async fn sync_tree_names_the_saved_versions_it_does_not_copy() {
+        use crate::providers::{probe_fake::ProbeFake, StorageProvider};
+        use crate::sync_core::{
+            sync_tree_core, NoopProgressSink, ScanOptions, SyncDirection, SyncOptions,
+        };
+
+        let here = "cloud/.aeroversions";
+        let there = ".aeroversions";
+        for dry_run in [true, false] {
+            for (direction, excluded, expected) in [
+                (SyncDirection::Upload, "", vec![here]),
+                (SyncDirection::Download, "", vec![there]),
+                (SyncDirection::Both, "", vec![there, here]),
+                (SyncDirection::Both, "cloud", vec![there]),
+                (SyncDirection::Both, ".aeroversions", vec![]),
+            ] {
+                let local = tempfile::tempdir().unwrap();
+                std::fs::create_dir_all(local.path().join(here)).unwrap();
+                std::fs::write(local.path().join(here).join("b.txt"), b"saved").unwrap();
+                std::fs::write(local.path().join("keep.txt"), b"keep").unwrap();
+                let mut provider: Box<dyn StorageProvider> = Box::new(
+                    ProbeFake::new()
+                        .with_file("/remote/keep.txt", 4)
+                        .with_file("/remote/.aeroversions/old.txt", 5)
+                        .listing_folders(),
+                );
+                let options = SyncOptions {
+                    direction,
+                    dry_run,
+                    scan: ScanOptions {
+                        exclude_patterns: vec![excluded.to_string()],
+                        ..ScanOptions::default()
+                    },
+                    ..SyncOptions::default()
+                };
+
+                let report = sync_tree_core(
+                    &mut provider,
+                    local.path().to_str().unwrap(),
+                    "/remote",
+                    &options,
+                    &mut NoopProgressSink,
+                )
+                .await;
+
+                let case = format!("{direction:?}, dry run {dry_run}, exclude {excluded:?}");
+                assert!(report.errors.is_empty(), "{case}: {:?}", report.errors);
+                assert_eq!(report.saved_versions, expected, "{case}");
+                let keys = super::sync_boundaries_json(&report, false);
+                assert_eq!(
+                    keys.get("saved_versions_skipped"),
+                    (!expected.is_empty())
+                        .then(|| serde_json::json!(expected))
+                        .as_ref(),
+                    "{case}"
+                );
+            }
         }
     }
 

@@ -95,6 +95,9 @@ export interface CompareResult {
     /** Paths the scan left out on both sides (links, unreadable ones): no
      *  bucket holds them, and with one here the sides are not known to match. */
     leftOut?: string[];
+    /** Folders of versions AeroCloud saved, on either side: no sync copies
+     *  them. Unlike `leftOut` the comparison is complete without them. */
+    savedVersions?: string[];
     /** Echo of the options actually applied (after defaults). */
     appliedOptions: Required<CompareOptions>;
 }

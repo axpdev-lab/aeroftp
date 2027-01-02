@@ -30,7 +30,7 @@ import {
 } from '../../utils/compareExport';
 import { formatBytes } from '../../utils/formatters';
 import { CompareScanState } from './CompareScanState';
-import { LeftOutNotice } from '../LeftOutNotice';
+import { LeftOutNotice, SavedVersionsNotice } from '../LeftOutNotice';
 import { useTranslation } from '../../i18n';
 import {
     bucketDescriptionLabel,
@@ -348,6 +348,7 @@ export const CompareTabContent: React.FC<CompareTabContentProps> = ({
     return (
         <div className="flex flex-col">
             <LeftOutNotice paths={result.leftOut} className="mx-4 mt-3" />
+            <SavedVersionsNotice paths={result.savedVersions} className="mx-4 mt-3" />
             {narrowed && (
                 <p className="border-b border-gray-200 px-4 py-2 text-[11px] text-gray-500 dark:border-gray-700 dark:text-gray-400">
                     {t('aerosync.narrowedNote') || 'Filtered with new exclusions without a rescan. The identical count is still the one from the scan.'}

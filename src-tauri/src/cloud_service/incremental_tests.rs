@@ -2145,6 +2145,121 @@ async fn update_watcher_with_only_excluded_entries_cannot_delete() {
 }
 
 #[tokio::test]
+async fn an_incremental_pass_never_touches_saved_versions() {
+    let key = ".aeroversions/a~20270101-100000.txt";
+    for presence in ["local only", "remote only"] {
+        let root = tempfile::tempdir().unwrap();
+        let config = CloudConfig {
+            preserve_remote_deletes: false,
+            exclude_patterns: Vec::new(),
+            ..pair(root.path())
+        };
+        let mut remote = MemRemote::new();
+        let mut index = empty_index(&config);
+        synced(&mut index, &remote, root.path(), key, b"saved");
+        if presence == "local only" {
+            remote.state().files.remove(&format!("/remote/{key}"));
+        } else {
+            std::fs::remove_file(root.path().join(key)).unwrap();
+        }
+
+        // Alone it is settled with nothing to do and no full scan asked for.
+        // Beside an ordinary change, the pass carries only that one.
+        assert!(settled(&prep(&config, &index, &[key])), "{presence}");
+        std::fs::write(root.path().join("open.txt"), b"data").unwrap();
+        let plan = work(prep(&config, &index, &[key, "open.txt"]));
+        assert_eq!(plan.work.keys().collect::<Vec<_>>(), vec!["open.txt"]);
+        let (run, _) = execute(&config, plan, &mut remote, None).await;
+        let (result, failed) = done(run);
+        assert!(failed.is_empty(), "{presence}: {failed:?}");
+        assert_eq!(
+            (result.uploaded, result.downloaded, result.deleted),
+            (1, 0, 0),
+            "{presence}"
+        );
+
+        let state = remote.state();
+        assert!(state.downloads.is_empty(), "{presence}");
+        assert!(state.deletes.is_empty(), "{presence}");
+        assert_eq!(
+            state
+                .files
+                .get(&format!("/remote/{key}"))
+                .map(|row| row.0.as_slice()),
+            (presence == "remote only").then_some(&b"saved"[..]),
+            "{presence}"
+        );
+        drop(state);
+        assert_eq!(
+            std::fs::read(root.path().join(key)).ok().as_deref(),
+            (presence == "local only").then_some(&b"saved"[..]),
+            "{presence}"
+        );
+    }
+}
+
+/// The full scan, with an index an earlier version left: the saved version it
+/// lists, now on one side only, is not a deletion to carry to the other.
+#[test]
+fn a_full_scan_never_touches_saved_versions() {
+    let _store = StoreProofs::hold();
+    run_with_isolated_sync_index(|| async {
+        let key = ".aeroversions/a~20270101-100000.txt";
+        for presence in ["local only", "remote only"] {
+            let root = tempfile::tempdir().unwrap();
+            let config = CloudConfig {
+                preserve_remote_deletes: false,
+                ..pair(root.path())
+            };
+            let mut remote = MemRemote::new();
+            {
+                let mut state = remote.state();
+                state.lists_dirs = true;
+                state.dirs.insert("/remote/.aeroversions".to_string());
+            }
+            let mut index = empty_index(&config);
+            for name in [key, "keep-1.txt", "keep-2.txt", "keep-3.txt"] {
+                synced(&mut index, &remote, root.path(), name, b"saved");
+            }
+            // The server shows the folder and the version in it: only the rule
+            // keeps the scan out of them.
+            let listed = remote.list("/remote").await.unwrap();
+            assert!(listed.iter().any(|e| e.is_dir && e.name == ".aeroversions"));
+            let held = remote.list("/remote/.aeroversions").await.unwrap();
+            assert_eq!(held[0].path, format!("/remote/{key}"));
+            crate::sync::save_sync_index(&index).unwrap();
+            if presence == "local only" {
+                remote.state().files.remove(&format!("/remote/{key}"));
+            } else {
+                std::fs::remove_file(root.path().join(key)).unwrap();
+            }
+
+            let svc = CloudService::new();
+            svc.init(config).await;
+            let result = svc
+                .perform_full_sync_with_provider(&mut remote)
+                .await
+                .unwrap();
+
+            assert!(result.errors.is_empty(), "{presence}: {:?}", result.errors);
+            assert_eq!(
+                (result.uploaded, result.downloaded, result.deleted),
+                (0, 0, 0),
+                "{presence}"
+            );
+            let on_server = remote.state().files.contains_key(&format!("/remote/{key}"));
+            assert_eq!(on_server, presence == "remote only", "{presence}");
+            assert!(remote.state().downloads.is_empty(), "{presence}");
+            assert_eq!(
+                root.path().join(key).exists(),
+                presence == "local only",
+                "{presence}"
+            );
+        }
+    });
+}
+
+#[tokio::test]
 async fn watcher_discards_a_prepared_rename_after_retention_or_direction_changes() {
     for change in ["direction", "update", "retention", "remote", "profile"] {
         let root = tempfile::tempdir().unwrap();

@@ -2653,7 +2653,8 @@
             "intervalHoursMany": "{count} giờ",
             "resumeNeedsCompare": "Không thể tiếp tục an toàn quá trình đồng bộ đã bị gián đoạn này. Hãy so sánh lại trước khi đồng bộ.",
             "planStaleAfterBatch": "Một thao tác tệp khác đã hoàn tất sau khi kế hoạch này được tính toán. Hãy so sánh lại trước khi đồng bộ.",
-            "leftOut": "Chưa được đồng bộ, giữ nguyên ở cả hai bên: {count}. Mỗi mục là một liên kết tượng trưng, một đường dẫn không đọc được, hoặc một tên xuất hiện nhiều hơn một lần trên máy chủ."
+            "leftOut": "Chưa được đồng bộ, giữ nguyên ở cả hai bên: {count}. Mỗi mục là một liên kết tượng trưng, một đường dẫn không đọc được, hoặc một tên xuất hiện nhiều hơn một lần trên máy chủ.",
+            "savedVersions": "Các phiên bản do AeroCloud lưu không được đồng bộ. Thư mục bị bỏ qua: {count}. Để giữ chúng trong bản sao lưu, hãy sao chép thủ công."
         },
         "ui": {
             "syncing": "Đang đồng bộ...",

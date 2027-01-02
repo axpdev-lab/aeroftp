@@ -2653,7 +2653,8 @@
             "intervalHoursMany": "{count} oras",
             "resumeNeedsCompare": "Hindi ligtas na maipagpapatuloy ang naantalang pag-sync na ito. Magsagawa ng bagong paghahambing bago mag-sync.",
             "planStaleAfterBatch": "May ibang operasyon sa file na natapos matapos makalkula ang planong ito. Magsagawa ng bagong paghahambing bago mag-sync.",
-            "leftOut": "Hindi na-sync, iniwan kung ano sila sa magkabilang panig: {count}. Ang bawat isa ay symbolic link, path na hindi nabasa, o pangalang mahigit isang beses na makikita sa server."
+            "leftOut": "Hindi na-sync, iniwan kung ano sila sa magkabilang panig: {count}. Ang bawat isa ay symbolic link, path na hindi nabasa, o pangalang mahigit isang beses na makikita sa server.",
+            "savedVersions": "Hindi sini-sync ang mga bersyong na-save ng AeroCloud. Mga folder na hindi isinama: {count}. Para mapanatili ang mga ito sa backup, kopyahin ang mga ito nang mano-mano."
         },
         "ui": {
             "syncing": "Sinsi-sync...",

@@ -2653,7 +2653,8 @@
             "intervalHoursMany": "{count} hores",
             "resumeNeedsCompare": "No es pot reprendre aquesta sincronització interrompuda de manera segura. Feu una comparació nova abans de sincronitzar.",
             "planStaleAfterBatch": "Una altra operació de fitxers ha acabat després de calcular aquest pla. Feu una comparació nova abans de sincronitzar.",
-            "leftOut": "Sense sincronitzar, deixats tal com estan als dos costats: {count}. Cada element és un enllaç simbòlic, una ruta que no s'ha pogut llegir o un nom que apareix més d'una vegada al servidor."
+            "leftOut": "Sense sincronitzar, deixats tal com estan als dos costats: {count}. Cada element és un enllaç simbòlic, una ruta que no s'ha pogut llegir o un nom que apareix més d'una vegada al servidor.",
+            "savedVersions": "Les versions desades per AeroCloud no se sincronitzen. Carpetes omeses: {count}. Per conservar-les en una còpia de seguretat, copieu-les manualment."
         },
         "ui": {
             "syncing": "Sincronitzant...",

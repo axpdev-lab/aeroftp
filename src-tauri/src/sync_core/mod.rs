@@ -26,9 +26,9 @@ pub use crate::sync::{
 };
 pub use compare::{compare_trees, DiffEntry, DiffReport};
 pub use scan::{
-    scan_local_tree, scan_local_tree_checked, scan_remote_tree, scan_remote_tree_checked,
-    LocalEntry, RemoteEntry, ScanBound, ScanBoundaries, ScanCompleteness, ScanOptions, SkippedLink,
-    UnseenPath,
+    saved_versions_left_out, scan_local_tree, scan_local_tree_checked, scan_remote_tree,
+    scan_remote_tree_checked, LocalEntry, RemoteEntry, ScanBound, ScanBoundaries, ScanCompleteness,
+    ScanOptions, SkippedLink, UnseenPath,
 };
 pub use walk_scope::{
     keys_under_prefix, listing_to_remove, refused_removal, refused_search, refused_transfer,

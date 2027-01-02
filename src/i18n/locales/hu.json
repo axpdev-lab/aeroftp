@@ -2653,7 +2653,8 @@
             "intervalHoursMany": "{count} óra",
             "resumeNeedsCompare": "Ez a megszakított szinkronizálás nem folytatható biztonságosan. Szinkronizálás előtt végezzen új összehasonlítást.",
             "planStaleAfterBatch": "Egy másik fájlművelet befejeződött e terv kiszámítása után. Szinkronizálás előtt végezzen új összehasonlítást.",
-            "leftOut": "Nincs szinkronizálva, mindkét oldalon változatlanul hagyva: {count}. Mindegyik szimbolikus link, olyan útvonal, amelyet nem sikerült beolvasni, vagy olyan név, amely a kiszolgálón többször is szerepel."
+            "leftOut": "Nincs szinkronizálva, mindkét oldalon változatlanul hagyva: {count}. Mindegyik szimbolikus link, olyan útvonal, amelyet nem sikerült beolvasni, vagy olyan név, amely a kiszolgálón többször is szerepel.",
+            "savedVersions": "Az AeroCloud által mentett verziók nem szinkronizálódnak. Kihagyott mappák: {count}. Ha biztonsági mentésben szeretné megőrizni őket, másolja át őket kézzel."
         },
         "ui": {
             "syncing": "Szinkronizálás...",

@@ -325,6 +325,32 @@ pub fn scan_decision(
 mod tests {
     use super::*;
 
+    /// A `!` rule re-includes what the user excluded, never the saved versions.
+    #[test]
+    fn no_rule_brings_the_saved_versions_back_into_a_sync() {
+        let excludes = crate::sync::compile_excludes(&[]).unwrap();
+        for rules in [
+            "!.aeroversions\n",
+            "!.aeroversions/\n!.aeroversions/**\n",
+            "*\n!**/.aeroversions/keep.txt\n",
+        ] {
+            let rules = AeroIgnore::parse(rules).unwrap();
+            for (path, is_dir) in [
+                (".aeroversions", true),
+                (".aeroversions/keep.txt", false),
+                ("cloud/.aeroversions", true),
+                ("cloud/.aeroversions/keep.txt", false),
+            ] {
+                assert!(rules.should_exclude(path, is_dir, &excludes), "{path}");
+                assert_eq!(
+                    scan_decision(Some(&rules), path, is_dir, &excludes),
+                    ScanDecision::Skip,
+                    "{path}"
+                );
+            }
+        }
+    }
+
     /// A configured exclusion used to prune `build` before `!build/keep.txt`
     /// could re-include its file: the scans never listed it.
     #[test]

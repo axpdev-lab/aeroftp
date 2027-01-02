@@ -135,6 +135,16 @@ fn push_entry(report: &mut LocalSyncReport, entry: LocalSyncEntry) {
     report.entries.push(entry);
 }
 
+/// The folders of saved versions come first in the table and inside its bound:
+/// nobody asked to leave them out, so on a long run an ordinary row gives way.
+fn put_saved_versions_first(report: &mut LocalSyncReport, mut folders: Vec<LocalSyncEntry>) {
+    report.entries_truncated |= folders.len() + report.entries.len() > MAX_ENTRY_ROWS;
+    folders.truncate(MAX_ENTRY_ROWS);
+    report.entries.truncate(MAX_ENTRY_ROWS - folders.len());
+    folders.append(&mut report.entries);
+    report.entries = folders;
+}
+
 /// Copy to the caller-selected temporary path while taking process-global
 /// bandwidth credits before each write. The rename remains the caller's final,
 /// atomic commit step, preserving the interrupted-copy safety contract.
@@ -212,25 +222,45 @@ fn mirror_walk_keeps(
             .is_ok_and(|rel| excludes.is_excluded(&rel.to_string_lossy()))
 }
 
-/// Files the mirror walk visits, the progress denominator. Excluded files are
-/// counted (they are reported as skipped); files under an excluded directory
-/// are not.
+/// The relative path of a folder of saved versions the walk does not enter: the
+/// user did not exclude it, so the report names it as skipped.
+fn saved_versions_row(
+    source: &Path,
+    entry: &walkdir::DirEntry,
+    excludes: &crate::sync_exclude::ExcludeMatcher,
+) -> Option<String> {
+    let relative = entry.path().strip_prefix(source).ok()?.to_string_lossy();
+    excludes
+        .saved_versions_folder(&relative, entry.file_type().is_dir())
+        .map(str::to_string)
+}
+
+/// Rows the mirror walk reports, the progress denominator. Excluded files are
+/// counted (they are reported as skipped), and so is a folder of saved versions;
+/// files under an excluded directory are not.
 fn count_mirror_files(source: &Path, excludes: &crate::sync_exclude::ExcludeMatcher) -> u32 {
-    walkdir::WalkDir::new(source)
+    let mut total = 0;
+    let mut walk = walkdir::WalkDir::new(source)
         .follow_links(false)
-        .into_iter()
-        .filter_entry(|e| mirror_walk_keeps(source, e, excludes))
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file())
-        .count() as u32
+        .into_iter();
+    while let Some(entry) = walk.next() {
+        let Ok(entry) = entry else { continue };
+        if !mirror_walk_keeps(source, &entry, excludes) {
+            walk.skip_current_dir();
+            total += u32::from(saved_versions_row(source, &entry, excludes).is_some());
+        } else {
+            total += u32::from(entry.file_type().is_file());
+        }
+    }
+    total
 }
 
 /// Walk `source` and mirror every file into `destination`. Files at or above
 /// `DEFAULT_MIN_FILE_SIZE` (1 MiB) go through `LocalDeltaTransport` unless
 /// `no_delta` is set; smaller files fall back to plain copy.
 #[tauri::command]
-pub async fn local_sync_run(
-    app: AppHandle,
+pub async fn local_sync_run<R: tauri::Runtime>(
+    app: AppHandle<R>,
     request: LocalSyncRequest,
 ) -> Result<LocalSyncReport, String> {
     let source = PathBuf::from(&request.source);
@@ -254,7 +284,6 @@ pub async fn local_sync_run(
     // The matcher every sync surface shares: an invalid pattern is an error for
     // the dialog to show, never dropped.
     let excludes = crate::sync::compile_excludes(&request.exclude)?;
-    let keep_entry = |e: &walkdir::DirEntry| mirror_walk_keeps(&source, e, &excludes);
 
     // Pre-walk to count total files (for accurate progress denominator).
     let total_files = count_mirror_files(&source, &excludes);
@@ -282,11 +311,11 @@ pub async fn local_sync_run(
 
     let mut processed: u32 = 0;
     let mut cancelled = false;
-    for entry in walkdir::WalkDir::new(&source)
+    let mut saved_versions = Vec::new();
+    let mut walk = walkdir::WalkDir::new(&source)
         .follow_links(false)
-        .into_iter()
-        .filter_entry(keep_entry)
-    {
+        .into_iter();
+    while let Some(entry) = walk.next() {
         // Honour a cancel request at the file boundary: the bytes already
         // written stay on disk (a partial mirror), and the report status
         // flips to "cancelled" so the UI can distinguish it from a clean run.
@@ -302,6 +331,20 @@ pub async fn local_sync_run(
                 continue;
             }
         };
+        if !mirror_walk_keeps(&source, &entry, &excludes) {
+            walk.skip_current_dir();
+            if let Some(folder) = saved_versions_row(&source, &entry, &excludes) {
+                report.skipped += 1;
+                processed += 1;
+                saved_versions.push(LocalSyncEntry {
+                    name: folder,
+                    action: "skip".to_string(),
+                    bytes: 0,
+                    status: "skipped".to_string(),
+                });
+            }
+            continue;
+        }
         if !entry.file_type().is_file() {
             continue;
         }
@@ -499,6 +542,7 @@ pub async fn local_sync_run(
         );
     }
 
+    put_saved_versions_first(&mut report, saved_versions);
     report.elapsed_ms = start.elapsed().as_millis();
     report.savings_ratio = if report.total_payload_bytes > 0 {
         report.bytes_on_wire as f64 / report.total_payload_bytes as f64
@@ -545,6 +589,129 @@ mod tests {
         std::fs::write(root.join("web/app.js"), b"x").unwrap();
         let excludes = crate::sync::compile_excludes(&[]).unwrap();
         assert_eq!(count_mirror_files(root, &excludes), 1);
+    }
+
+    #[tokio::test]
+    async fn a_local_mirror_neither_copies_nor_replaces_saved_versions() {
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        // The copy of an earlier version, or one made by hand: under the name
+        // the source has, and under one it does not have.
+        let held = [
+            ".aeroversions/a~20270101-100000.txt",
+            ".aeroversions/only-here.txt",
+        ];
+        std::fs::create_dir(destination.path().join(".aeroversions")).unwrap();
+        for name in held {
+            std::fs::write(destination.path().join(name), "already here").unwrap();
+        }
+        for (name, bytes) in [
+            (".aeroversions/a~20270101-100000.txt", &b"root"[..]),
+            (
+                "cloud/.aeroversions/docs/b~20270101-100000.txt",
+                &b"nested"[..],
+            ),
+            ("ordinary.txt", &b"ordinary"[..]),
+        ] {
+            let path = source.path().join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+        let app = tauri::test::mock_app();
+
+        let report = local_sync_run(
+            app.handle().clone(),
+            LocalSyncRequest {
+                source: source.path().to_string_lossy().into_owned(),
+                destination: destination.path().to_string_lossy().into_owned(),
+                exclude: Vec::new(),
+                no_delta: true,
+                dry_run: false,
+                speed_mode: None,
+                verify_policy: None,
+                upload_limit_kbps: None,
+                download_limit_kbps: None,
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!((report.uploaded, report.errors), (1, 0));
+        // Nobody excluded them, so the report names them, and the total counts
+        // the rows the run goes through.
+        let mut skipped: Vec<(&str, &str)> = report
+            .entries
+            .iter()
+            .filter(|row| row.status == "skipped")
+            .map(|row| (row.name.as_str(), row.action.as_str()))
+            .collect();
+        skipped.sort();
+        let nested = Path::new("cloud").join(".aeroversions");
+        assert_eq!(
+            skipped,
+            [
+                (".aeroversions", "skip"),
+                (nested.to_str().unwrap(), "skip")
+            ]
+        );
+        assert_eq!(report.skipped, 2);
+        let none = crate::sync::compile_excludes(&[]).unwrap();
+        assert_eq!(count_mirror_files(source.path(), &none), 3);
+        // Excluded by the user, they stay out without a word, as any folder is.
+        let chosen = crate::sync::compile_excludes(&[".aeroversions".to_string()]).unwrap();
+        assert_eq!(count_mirror_files(source.path(), &chosen), 1);
+        assert_eq!(
+            std::fs::read(destination.path().join("ordinary.txt")).unwrap(),
+            b"ordinary"
+        );
+        for name in held {
+            let there = std::fs::read_to_string(destination.path().join(name));
+            assert_eq!(there.unwrap(), "already here", "{name}");
+        }
+        assert!(!destination.path().join("cloud/.aeroversions").exists());
+    }
+
+    /// The table of a run stays within its bound, a cut one says so, and the
+    /// folders of saved versions are not what the cut drops.
+    #[tokio::test]
+    async fn saved_versions_rows_stay_within_the_table() {
+        let over = MAX_ENTRY_ROWS + 1;
+        for (files, folders) in [(over, 1), (1, over)] {
+            let source = tempfile::tempdir().unwrap();
+            for n in 0..files {
+                std::fs::write(source.path().join(format!("{n}.txt")), b"x").unwrap();
+            }
+            for n in 0..folders {
+                let folder = source.path().join(format!("{n}/.aeroversions"));
+                std::fs::create_dir_all(folder).unwrap();
+            }
+            let app = tauri::test::mock_app();
+
+            let report = local_sync_run(
+                app.handle().clone(),
+                LocalSyncRequest {
+                    source: source.path().to_string_lossy().into_owned(),
+                    destination: source.path().join("unused").to_string_lossy().into_owned(),
+                    exclude: Vec::new(),
+                    no_delta: true,
+                    dry_run: true,
+                    speed_mode: None,
+                    verify_policy: None,
+                    upload_limit_kbps: None,
+                    download_limit_kbps: None,
+                },
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(report.entries.len(), MAX_ENTRY_ROWS);
+            assert!(report.entries_truncated);
+            assert_eq!(report.skipped as usize, folders, "every folder is counted");
+            let named = folders.min(MAX_ENTRY_ROWS);
+            let (first, rest) = report.entries.split_at(named);
+            assert!(first.iter().all(|row| row.name.ends_with(".aeroversions")));
+            assert!(rest.iter().all(|row| row.name.ends_with(".txt")));
+        }
     }
 
     /// The mirror's temporary was `<dst>.aerotmp`: a file of the user with that

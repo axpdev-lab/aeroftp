@@ -299,6 +299,8 @@ export interface RemoteSyncConfig {
     direction: SyncDirection;
     /** What the comparison left out. Stored on the journal for a resumed run, which has no comparison. */
     leftOut?: string[];
+    /** The folders of saved versions the comparison named, stored the same way. */
+    savedVersions?: string[];
     /** Optional bandwidth caps (KB/s, 0/undefined = unlimited) applied at start. */
     uploadLimitKbps?: number;
     downloadLimitKbps?: number;
@@ -1172,6 +1174,7 @@ const runSync = async (
         remote_dirs: [...dirs.remote],
         local_dirs: [...dirs.local],
         ...(config.leftOut?.length ? { left_out: [...config.leftOut] } : {}),
+        ...(config.savedVersions?.length ? { saved_versions: [...config.savedVersions] } : {}),
         direction: config.direction,
         retry_policy: config.retryPolicy,
         verify_policy: config.verifyPolicy,

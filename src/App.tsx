@@ -117,6 +117,8 @@ interface ConnectedRemoteRunOptions {
   planBatchGeneration?: number;
   /** What that comparison left out (`CompareResult.leftOut`), for the result. */
   leftOut?: string[];
+  /** The folders of saved versions it named (`CompareResult.savedVersions`), for the result. */
+  savedVersions?: string[];
   /**
    * E1, E3, P1, and #1561's target binding: the connection the plan's
    * comparison was taken on, captured by `openAeroSync`
@@ -182,6 +184,8 @@ interface LocalLocalRunOptions {
   planBatchGeneration?: number;
   /** What that comparison left out (`CompareResult.leftOut`), for the result. */
   leftOut?: string[];
+  /** The folders of saved versions it named (`CompareResult.savedVersions`), for the result. */
+  savedVersions?: string[];
   /** The folders the plan was compared on: the left one (source) and the
    *  right one (destination). The run acts on these, never on the panels'
    *  folders at launch, which may have moved since. */
@@ -1537,6 +1541,7 @@ const App: React.FC = () => {
     report: SyncRunReport;
     localLocal: boolean;
     leftOut?: string[];
+    savedVersions?: string[];
   } | null>(null);
   const remoteSyncRunningRef = useRef(false);
   const syncPreflightPendingRef = useRef<symbol | null>(null);
@@ -15677,7 +15682,7 @@ const App: React.FC = () => {
               progressId: scanProgressId,
             });
             // Both sides are local: local_info = left, remote_info = right.
-            resolved = adaptFileComparisons(report.differences, true, report.summary, report.modify_window, report.left_out);
+            resolved = adaptFileComparisons(report.differences, true, report.summary, report.modify_window, report.left_out, report.saved_versions);
           } catch (err) {
             // Stopped from the dialog, which already shows it as stopped.
             if (isCompareCancelled(err)) return;
@@ -15826,7 +15831,7 @@ const App: React.FC = () => {
             isProviderConn ? 'provider_compare_directories' : 'compare_directories',
             compareArgs,
           );
-          resolved = adaptFileComparisons(report.differences, leftLocal, report.summary, report.modify_window, report.left_out);
+          resolved = adaptFileComparisons(report.differences, leftLocal, report.summary, report.modify_window, report.left_out, report.saved_versions);
         } catch (err) {
           // Stopped from the dialog, which already shows it as stopped.
           if (isCompareCancelled(err)) return;
@@ -16047,6 +16052,7 @@ const App: React.FC = () => {
       transferBudget: opts.transferBudget ?? 0,
       direction: opts.direction,
       leftOut: opts.leftOut,
+      savedVersions: opts.savedVersions,
       uploadLimitKbps: readLimit('aerosync.bandwidth.upload'),
       downloadLimitKbps: readLimit('aerosync.bandwidth.download'),
       // GAP-9a: Maniac drops the journal and runs a post-sync verify sweep.
@@ -16133,7 +16139,7 @@ const App: React.FC = () => {
             { invoke, deltaStats, resumeJournal: opts.resumeJournal, writeIndex: true,
               remoteTarget: { epoch, assertCurrent: checkTarget, ownerBinding } },
           ));
-          setRemoteSyncResult({ report, localLocal: false, leftOut: opts.leftOut });
+          setRemoteSyncResult({ report, localLocal: false, leftOut: opts.leftOut, savedVersions: opts.savedVersions });
           if (!report.cancelled && (report.uploaded > 0 || report.downloaded > 0 || report.deleted > 0)) {
             const refreshController = new AbortController();
             syncRefreshAbortRef.current = refreshController;
@@ -16355,6 +16361,7 @@ const App: React.FC = () => {
       transferBudget: opts.transferBudget ?? 0,
       direction: opts.direction,
       leftOut: opts.leftOut,
+      savedVersions: opts.savedVersions,
       // Maniac drops the journal and runs a post-sync verify sweep.
       journalEnabled: !opts.maniac,
       postSyncVerification: opts.maniac === true,
@@ -16377,7 +16384,7 @@ const App: React.FC = () => {
           },
           { invoke, resumeJournal: opts.resumeJournal, writeIndex: true },
         ));
-        setRemoteSyncResult({ report, localLocal: true, leftOut: opts.leftOut });
+        setRemoteSyncResult({ report, localLocal: true, leftOut: opts.leftOut, savedVersions: opts.savedVersions });
         if (report.uploaded > 0 || report.downloaded > 0 || report.deleted > 0) {
           await loadLocalFiles(currentLocalPathRef.current);
           await loadLocalFiles2(currentLocalPath2Ref.current);
@@ -16414,6 +16421,7 @@ const App: React.FC = () => {
         verifyPolicy: 'size_only',
         planBatchGeneration: context.batchGeneration,
         leftOut: context.compareResult?.leftOut,
+        savedVersions: context.compareResult?.savedVersions,
         roots: comparedLocalRoots(context),
       });
       return;
@@ -16433,6 +16441,7 @@ const App: React.FC = () => {
         profileId: context.activeProfileId,
         planBatchGeneration: context.batchGeneration,
         leftOut: context.compareResult?.leftOut,
+        savedVersions: context.compareResult?.savedVersions,
         requestedConnection,
       });
     }
@@ -16459,6 +16468,7 @@ const App: React.FC = () => {
         verifyPolicy: 'size_only',
         planBatchGeneration: context.batchGeneration,
         leftOut: context.compareResult?.leftOut,
+        savedVersions: context.compareResult?.savedVersions,
         roots: comparedLocalRoots(context),
       });
       return;
@@ -16477,6 +16487,7 @@ const App: React.FC = () => {
         profileId: context.activeProfileId,
         planBatchGeneration: context.batchGeneration,
         leftOut: context.compareResult?.leftOut,
+        savedVersions: context.compareResult?.savedVersions,
         requestedConnection,
       });
     }
@@ -16515,6 +16526,7 @@ const App: React.FC = () => {
         versionedBackup: journal.backup_dir ? { dir: journal.backup_dir } : null,
         resumeJournal: journal,
         leftOut: journal.left_out,
+        savedVersions: journal.saved_versions,
         roots: comparedLocalRoots(context),
       });
       return;
@@ -16529,6 +16541,7 @@ const App: React.FC = () => {
         ...(journal.ec_max_file_size != null ? { maxFileSize: journal.ec_max_file_size } : {}) } : null,
       resumeJournal: journal,
       leftOut: journal.left_out,
+      savedVersions: journal.saved_versions,
       profileId: context.activeProfileId,
       requestedConnection,
     });
@@ -16613,6 +16626,7 @@ const App: React.FC = () => {
         maniac: runtime.speedMode === 'maniac',
         planBatchGeneration: context.batchGeneration,
         leftOut: context.compareResult?.leftOut,
+        savedVersions: context.compareResult?.savedVersions,
         roots: comparedLocalRoots(context),
       });
       return;
@@ -16651,6 +16665,7 @@ const App: React.FC = () => {
           errorCorrection: runtime.errorCorrection,
           planBatchGeneration: context.batchGeneration,
           leftOut: context.compareResult?.leftOut,
+          savedVersions: context.compareResult?.savedVersions,
           requestedConnection,
         });
       };
@@ -22991,6 +23006,7 @@ const App: React.FC = () => {
           report={remoteSyncResult?.report ?? null}
           localLocal={remoteSyncResult?.localLocal ?? false}
           leftOut={remoteSyncResult?.leftOut}
+          savedVersions={remoteSyncResult?.savedVersions}
           onClose={() => setRemoteSyncResult(null)}
         />
 

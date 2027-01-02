@@ -2653,7 +2653,8 @@
             "intervalHoursMany": "{count} val.",
             "resumeNeedsCompare": "Šio nutraukto sinchronizavimo saugiai tęsti negalima. Prieš sinchronizuodami atlikite naują palyginimą.",
             "planStaleAfterBatch": "Apskaičiavus šį planą, baigėsi kita failų operacija. Prieš sinchronizuodami atlikite naują palyginimą.",
-            "leftOut": "Nesinchronizuota, palikta nepakeista abiejose pusėse: {count}. Kiekvienas elementas yra simbolinė nuoroda, kelias, kurio nepavyko nuskaityti, arba pavadinimas, kuris serveryje pasitaiko daugiau nei vieną kartą."
+            "leftOut": "Nesinchronizuota, palikta nepakeista abiejose pusėse: {count}. Kiekvienas elementas yra simbolinė nuoroda, kelias, kurio nepavyko nuskaityti, arba pavadinimas, kuris serveryje pasitaiko daugiau nei vieną kartą.",
+            "savedVersions": "AeroCloud išsaugotos versijos nesinchronizuojamos. Praleisti aplankai: {count}. Norėdami juos išlaikyti atsarginėje kopijoje, nukopijuokite juos rankiniu būdu."
         },
         "ui": {
             "syncing": "Sinchronizuojama...",

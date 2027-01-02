@@ -4489,6 +4489,7 @@
             "reportSkipped": "Skipped",
             "keptDirs": "Folders kept",
             "leftOut": "Not synced, left as they are on both sides: {count}. Each is a symbolic link, a path that could not be read, or a name the server holds more than once.",
+            "savedVersions": "Versions saved by AeroCloud are not synced. Folders left out: {count}. To keep them in a backup, copy them by hand.",
             "keptDirUnfinished": "holds files that were not synced",
             "keptDirEntries": "holds excluded or unlisted entries",
             "keptDirServer": "not empty on the server",

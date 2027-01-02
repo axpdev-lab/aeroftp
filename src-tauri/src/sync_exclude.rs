@@ -92,6 +92,24 @@ pub(crate) fn is_vault_sync_artifact(name: &str) -> bool {
             })
 }
 
+/// The folder where AeroCloud keeps the versions of the files it replaces or
+/// deletes (`sync_versioning`). It sits in the folder it protects, so a sync of
+/// that folder, or of one above it, meets it.
+const SAVED_VERSIONS_DIR: &str = ".aeroversions";
+
+/// The names no sync compares, sends, or deletes, whatever the exclude list and
+/// `.aeroignore` say: the vault working files, and the saved versions. A mirror
+/// with deletions on took those away as files the other side did not have.
+fn is_never_synced(name: &str) -> bool {
+    is_vault_sync_artifact(name) || is_saved_versions_name(name)
+}
+
+/// Windows opens the same folder under a name that ends with dots or spaces.
+fn is_saved_versions_name(name: &str) -> bool {
+    name.trim_end_matches(['.', ' '])
+        .eq_ignore_ascii_case(SAVED_VERSIONS_DIR)
+}
+
 /// True ONLY for the sync root's top-level `desktop.ini` (case-insensitive).
 /// Nested `sub/desktop.ini` and unrelated names return `false`.
 pub fn is_packaged_root_desktop_ini_path(rel_path: &str) -> bool {
@@ -187,7 +205,7 @@ pub struct ExcludeMatcher {
     /// file called `\\`).
     as_written: Vec<GlobMatcher>,
     everything: bool,
-    exclude_vault_artifacts: bool,
+    exclude_never_synced: bool,
     exclude_packaged_root_desktop_ini: bool,
 }
 
@@ -238,16 +256,17 @@ impl ExcludeMatcher {
             patterns: compiled,
             as_written,
             everything: false,
-            exclude_vault_artifacts: false,
+            exclude_never_synced: false,
             exclude_packaged_root_desktop_ini: false,
         })
     }
 
-    /// Persistent writer locks and private vault staging directories are
-    /// outside the sync namespace, even with an empty exclude list.
+    /// Persistent writer locks, private vault staging directories and the saved
+    /// versions ([`is_never_synced`]) are outside the sync namespace, even with
+    /// an empty exclude list.
     pub fn for_sync<S: AsRef<str>>(patterns: &[S]) -> Result<Self, ExcludePatternError> {
         let mut matcher = Self::new(patterns)?;
-        matcher.exclude_vault_artifacts = true;
+        matcher.exclude_never_synced = true;
         Ok(matcher)
     }
 
@@ -268,12 +287,12 @@ impl ExcludeMatcher {
     }
 
     pub(crate) fn excludes_reserved_path(&self, rel_path: &str) -> bool {
-        self.excludes_vault_artifact_path(rel_path)
+        self.excludes_never_synced_path(rel_path)
             || self.excludes_packaged_root_desktop_ini_path(rel_path)
     }
 
-    pub(crate) fn excludes_vault_artifact_path(&self, rel_path: &str) -> bool {
-        if !self.exclude_vault_artifacts {
+    pub(crate) fn excludes_never_synced_path(&self, rel_path: &str) -> bool {
+        if !self.exclude_never_synced {
             return false;
         }
         // Scanner keys separate with `/`. A backslash is a separator only on
@@ -285,8 +304,7 @@ impl ExcludeMatcher {
             .split(separators)
             .filter(|segment| !segment.is_empty())
         {
-            if is_vault_sync_artifact(segment)
-                || in_aerovault && segment.eq_ignore_ascii_case("journals")
+            if is_never_synced(segment) || in_aerovault && segment.eq_ignore_ascii_case("journals")
             {
                 return true;
             }
@@ -302,7 +320,7 @@ impl ExcludeMatcher {
             patterns: Vec::new(),
             as_written: Vec::new(),
             everything: true,
-            exclude_vault_artifacts: false,
+            exclude_never_synced: false,
             exclude_packaged_root_desktop_ini: false,
         }
     }
@@ -311,7 +329,7 @@ impl ExcludeMatcher {
         self.patterns.is_empty()
             && self.as_written.is_empty()
             && !self.everything
-            && !self.exclude_vault_artifacts
+            && !self.exclude_never_synced
             && !self.exclude_packaged_root_desktop_ini
     }
 
@@ -329,9 +347,32 @@ impl ExcludeMatcher {
     /// a separator too, which is how the GUI read a Windows path. Excluded
     /// under either reading is excluded.
     pub fn is_excluded(&self, rel_path: &str) -> bool {
-        if self.everything || self.excludes_reserved_path(rel_path) {
-            return true;
+        self.everything || self.excludes_reserved_path(rel_path) || self.is_listed(rel_path)
+    }
+
+    /// The folder of saved versions at or above `rel_path` that only the rule of
+    /// [`is_never_synced`] leaves out. The user did not ask for that, so a run
+    /// that copies names the folder. `None` when the exclude list covers it.
+    pub fn saved_versions_folder<'a>(&self, rel_path: &'a str, is_dir: bool) -> Option<&'a str> {
+        if !self.exclude_never_synced {
+            return None;
         }
+        let separators: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+        let mut start = 0;
+        for segment in rel_path.split(separators) {
+            let end = start + segment.len();
+            // A file of that name is no folder of versions.
+            if is_saved_versions_name(segment) && (is_dir || end < rel_path.len()) {
+                let folder = &rel_path[..end];
+                return (!self.is_listed(folder)).then_some(folder);
+            }
+            start = end + 1;
+        }
+        None
+    }
+
+    /// Whether the exclude list itself, without the built-in rules, covers the path.
+    fn is_listed(&self, rel_path: &str) -> bool {
         if self.patterns.is_empty() && self.as_written.is_empty() {
             return false;
         }
@@ -353,7 +394,7 @@ impl ExcludeMatcher {
     /// matched here as well.
     pub fn is_excluded_entry(&self, rel_path: &str, name: &str) -> bool {
         self.is_excluded(rel_path)
-            || (self.exclude_vault_artifacts && is_vault_sync_artifact(name))
+            || (self.exclude_never_synced && is_never_synced(name))
             || self.matches_as_written(name)
             || (!self.patterns.is_empty()
                 && !name.is_empty()
@@ -476,6 +517,33 @@ fn pattern_matches(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only the rule is named, never a choice of the user, and only a folder.
+    #[test]
+    fn a_saved_versions_folder_is_named_unless_the_list_excludes_it() {
+        let named = |patterns: &[&str], path, is_dir| {
+            ExcludeMatcher::for_sync(patterns)
+                .unwrap()
+                .saved_versions_folder(path, is_dir)
+        };
+        assert_eq!(named(&[], ".aeroversions", true), Some(".aeroversions"));
+        assert_eq!(named(&[], ".aeroversions", false), None);
+        assert_eq!(
+            named(&[], "a/.AeroVersions/b/c.txt", false),
+            Some("a/.AeroVersions")
+        );
+        assert_eq!(named(&[], "a/b.txt", false), None);
+        assert_eq!(named(&[], "a/x.aerolock", false), None);
+        for pattern in [".aeroversions", ".aero*", "a", "a/**"] {
+            assert_eq!(
+                named(&[pattern], "a/.aeroversions", true),
+                None,
+                "{pattern}"
+            );
+        }
+        let plain = ExcludeMatcher::new::<&str>(&[]).unwrap();
+        assert_eq!(plain.saved_versions_folder(".aeroversions", true), None);
+    }
 
     /// The GUI engine before this module (`sync::should_exclude`), verbatim.
     fn old_gui(path: &str, patterns: &[&str]) -> bool {
@@ -705,6 +773,53 @@ mod tests {
         "Node_Modules/pkg/i.js",
         "a\\b\\node_modules\\c.js",
     ];
+
+    /// The versions AeroCloud saves are not content of the folder: a sync
+    /// neither sends them nor, with deletions on, takes them away. At any
+    /// depth, since the folder of AeroCloud can sit inside the one synced.
+    #[test]
+    fn a_sync_never_touches_the_saved_versions() {
+        let sync = ExcludeMatcher::for_sync::<&str>(&[]).unwrap();
+        for path in [
+            ".aeroversions",
+            ".aeroversions/a~20270101-100000.txt",
+            ".aeroversions/docs/a~20270101-100000.txt",
+            "cloud/.aeroversions/a~20270101-100000.txt",
+            ".AeroVersions/a.txt",
+            ".aeroversions. /a.txt",
+        ] {
+            assert!(sync.is_excluded(path), "{path}");
+            assert!(sync.excludes_reserved_path(path), "{path}");
+        }
+        assert!(sync.is_excluded_entry("cloud/x", ".aeroversions"));
+        for path in [
+            "aeroversions/a.txt",
+            ".aeroversions.txt",
+            ".aeroversions-old/a.txt",
+            "docs/a~20270101-100000.txt",
+        ] {
+            assert!(!sync.is_excluded(path), "{path}");
+        }
+        // A used-storage figure counts them: they do take space.
+        let counted = ExcludeMatcher::new::<&str>(&[]).unwrap();
+        assert!(!counted.is_excluded(".aeroversions/a.txt"));
+    }
+
+    /// The folder `sync_versioning` really writes to is the one excluded.
+    #[test]
+    fn the_folder_of_the_saved_versions_is_the_excluded_one() {
+        use crate::sync_versioning::{SyncVersioning, VersioningStrategy};
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("a.txt");
+        std::fs::write(&file, "old").unwrap();
+        let strategy = VersioningStrategy::TrashCan { max_age_days: 30 };
+        let saved = SyncVersioning::new(root.path(), strategy)
+            .archive(&file)
+            .unwrap();
+        let saved = saved.strip_prefix(root.path()).unwrap();
+        let sync = ExcludeMatcher::for_sync::<&str>(&[]).unwrap();
+        assert!(sync.is_excluded(&saved.to_string_lossy()), "{saved:?}");
+    }
 
     #[test]
     fn sync_engines_exclude_persistent_locks_without_error_correction_or_custom_patterns() {

@@ -2653,7 +2653,8 @@
             "intervalHoursMany": "{count} tuntia",
             "resumeNeedsCompare": "Keskeytynyttä synkronointia ei voi jatkaa turvallisesti. Tee uusi vertailu ennen synkronointia.",
             "planStaleAfterBatch": "Toinen tiedostotoiminto päättyi sen jälkeen, kun tämä suunnitelma laskettiin. Tee uusi vertailu ennen synkronointia.",
-            "leftOut": "Ei synkronoitu, jätetty ennalleen molemmilla puolilla: {count}. Jokainen kohde on symbolinen linkki, polku, jota ei voitu lukea, tai nimi, joka esiintyy palvelimella useammin kuin kerran."
+            "leftOut": "Ei synkronoitu, jätetty ennalleen molemmilla puolilla: {count}. Jokainen kohde on symbolinen linkki, polku, jota ei voitu lukea, tai nimi, joka esiintyy palvelimella useammin kuin kerran.",
+            "savedVersions": "AeroCloudin tallentamia versioita ei synkronoida. Pois jätetyt kansiot: {count}. Jos haluat säilyttää ne varmuuskopiossa, kopioi ne käsin."
         },
         "ui": {
             "syncing": "Synkronoidaan...",

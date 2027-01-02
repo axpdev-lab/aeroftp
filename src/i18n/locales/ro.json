@@ -2653,7 +2653,8 @@
             "intervalHoursMany": "{count} h",
             "resumeNeedsCompare": "Această sincronizare întreruptă nu poate fi reluată în siguranță. Efectuați o nouă comparație înainte de sincronizare.",
             "planStaleAfterBatch": "O altă operațiune cu fișiere s-a încheiat după calcularea acestui plan. Efectuați o nouă comparație înainte de sincronizare.",
-            "leftOut": "Nesincronizate, lăsate așa cum sunt pe ambele părți: {count}. Fiecare element este o legătură simbolică, o cale care nu a putut fi citită sau un nume care apare de mai multe ori pe server."
+            "leftOut": "Nesincronizate, lăsate așa cum sunt pe ambele părți: {count}. Fiecare element este o legătură simbolică, o cale care nu a putut fi citită sau un nume care apare de mai multe ori pe server.",
+            "savedVersions": "Versiunile salvate de AeroCloud nu sunt sincronizate. Dosare omise: {count}. Pentru a le păstra într-o copie de rezervă, copiați-le manual."
         },
         "ui": {
             "syncing": "Se sincronizează...",

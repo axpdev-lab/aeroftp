@@ -3094,10 +3094,10 @@ describe('the sync actions read the generation at the action (E1)', () => {
         const names = Object.keys(ctx).filter((name) => name !== 'runLocalLocalSync');
         const launch = new Function(...names, `${launcher}; return runLocalLocalSync;`)(...names.map((name) => ctx[name]));
         vi.mocked(ctx.runLocalLocalSync as () => void).mockImplementation(launch);
-        s.actions.handleResumeJournal({ ...JOURNAL, left_out: ['album/link'] });
+        s.actions.handleResumeJournal({ ...JOURNAL, left_out: ['album/link'], saved_versions: ['.aeroversions'] });
         await vi.waitFor(() => expect(ctx.setRemoteSyncResult).toHaveBeenCalledWith(
-            expect.objectContaining({ localLocal: pairKind === 'local-local', leftOut: ['album/link'] })));
-        expect(ctx.runRemoteSync.mock.calls[0][2]).toMatchObject({ leftOut: ['album/link'] });
+            expect.objectContaining({ localLocal: pairKind === 'local-local', leftOut: ['album/link'], savedVersions: ['.aeroversions'] })));
+        expect(ctx.runRemoteSync.mock.calls[0][2]).toMatchObject({ leftOut: ['album/link'], savedVersions: ['.aeroversions'] });
     });
 
     // The file at the destination of a copied row can be another row (`Foo.txt`
@@ -3856,17 +3856,22 @@ describe('remoteSyncRunner: a local file saved after the compare', () => {
 
     it('keeps in the journal what the comparison left out, also when the resumed run is stopped again', async () => {
         const leftOut = ['album/link', 'photos'];
-        const journal = await stopped(baseConfig({ leftOut }));
+        const savedVersions = ['.aeroversions'];
+        const journal = await stopped(baseConfig({ leftOut, savedVersions }));
         expect(journal.left_out).toEqual(leftOut);
+        expect(journal.saved_versions).toEqual(savedVersions);
         const { invoke, calls } = makeInvoke({ get_file_properties: () => undefined });
         // As `handleResumeJournal` launches it, up to its first file.
-        await runRemoteSync(filesFromJournal(journal), noDirs, baseConfig({ leftOut: journal.left_out }),
+        await runRemoteSync(filesFromJournal(journal), noDirs, baseConfig({ leftOut: journal.left_out, savedVersions: journal.saved_versions }),
             { isCancelled: () => calls.some((c) => c.cmd === 'download_file') }, noWaitDeps(invoke, { resumeJournal: journal }));
         const again = lastSavedJournal(calls)!;
         expect(again.completed, 'setup: stopped again').toBe(false);
         expect(again.left_out).toEqual(leftOut);
+        expect(again.saved_versions).toEqual(savedVersions);
         // Nothing left out: the journal is as it always was.
-        expect(await stopped(baseConfig({ leftOut: [] }))).not.toHaveProperty('left_out');
+        const plain = await stopped(baseConfig({ leftOut: [], savedVersions: [] }));
+        expect(plain).not.toHaveProperty('left_out');
+        expect(plain).not.toHaveProperty('saved_versions');
     });
 
     it('writes in the journal only what was seen on this computer', async () => {
