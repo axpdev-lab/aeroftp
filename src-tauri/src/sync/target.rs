@@ -9,6 +9,7 @@
 
 use crate::providers::ProviderType;
 use serde_json::Value;
+use std::collections::HashSet;
 
 /// What the folder a connection opens is to the paths it then reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -22,10 +23,10 @@ pub(crate) enum OpenedFolder {
     Root,
 }
 
-/// Read in each provider's path rule, and checked there by a test
-/// (`path_resolution_guard::assert_opened_folder`). No arm takes the types not
-/// named: a new one is to be read before it is listed, and `Root` is never
-/// wrong, it only keeps a history to the folder it was made in.
+/// `Start` and `StartAndTop` are read in each provider's path rule, and checked
+/// there by a test (`path_resolution_guard::assert_opened_folder`). No arm takes
+/// the types not named: a new one is to be read before it is listed, and `Root`
+/// is never wrong, it only keeps a history to the folder it was made in.
 pub(crate) fn opened_folder(provider: ProviderType) -> OpenedFolder {
     match provider {
         ProviderType::Ftp
@@ -168,21 +169,46 @@ impl SyncTarget {
         let Some(any) = self.any_folder_for(remote) else {
             return false;
         };
-        let made_in = |folder: Value| {
-            let mut value = any.value.clone();
-            value["root"] = folder;
-            target_id(value) == recorded
-        };
         // The first of them is the empty folder, which was recorded too.
         let parents = remote.match_indices('/').map(|(at, _)| &remote[..at]);
-        made_in(Value::Null)
+        any.made_in(Value::Null, recorded)
             || any
                 .starts
                 .iter()
-                .map(String::as_str)
+                // As saved, and as a session that stood in it names it.
+                .flat_map(|start| [start, start.trim_end_matches('/')])
                 .chain(["/", remote])
                 .chain(parents)
-                .any(|folder| made_in(folder.into()))
+                .any(|folder| any.made_in(folder.into(), recorded))
+    }
+
+    /// [`Self::owns`] for a history 4.3.1 made from a folder inside `remote`: a
+    /// tab can have reopened there and gone up before it synced. `entries` are
+    /// the history's own paths under `remote`, each with whether it is a
+    /// folder: no folder they do not name is tried.
+    pub(crate) fn owns_from_inside<'a>(
+        &self,
+        recorded: &str,
+        remote: &str,
+        entries: impl Iterator<Item = (&'a str, bool)>,
+    ) -> bool {
+        let Some(any) = self.any_folder_for(remote) else {
+            return false;
+        };
+        let parent = |path: &'a str| path.rsplit_once('/').map(|(parent, _)| parent);
+        let remote = remote.trim_end_matches('/');
+        let mut tried = HashSet::new();
+        for (path, is_dir) in entries {
+            let mut folder = if is_dir { Some(path) } else { parent(path) };
+            // A folder already tried had those above it tried too.
+            while let Some(inside) = folder.filter(|inside| tried.insert(*inside)) {
+                if any.made_in(format!("{remote}/{inside}").into(), recorded) {
+                    return true;
+                }
+                folder = parent(inside);
+            }
+        }
+        false
     }
 
     fn any_folder_for(&self, remote: &str) -> Option<&AnyFolder> {
@@ -192,7 +218,18 @@ impl SyncTarget {
     }
 }
 
-/// Whether `path` names the same folder whatever folder was opened.
+impl AnyFolder {
+    /// Whether `recorded` is this target as 4.3.1 recorded it from `folder`.
+    fn made_in(&self, folder: Value, recorded: &str) -> bool {
+        let mut value = self.value.clone();
+        value["root"] = folder;
+        target_id(value) == recorded
+    }
+}
+
+/// Whether `path` names the same folder whatever folder was opened. Not a path
+/// with a drive (`C:/docs`) on FTP: only a Windows server reads it so, any other
+/// one looks for a folder named `C:` in the folder opened.
 fn names_one_folder(path: &str, top_is_opened: bool) -> bool {
     path.starts_with('/') && !(top_is_opened && path.trim_matches('/').is_empty())
 }
@@ -286,6 +323,7 @@ mod tests {
             Some("/"),
             Some("/tab"),
             Some("/srv/"),
+            Some("/srv"),
             Some("/data/docs/2026"),
             Some("/data/docs"),
             Some("/data"),
@@ -301,6 +339,43 @@ mod tests {
                 !target.owns(&old(SFTP, Some(folder)), "/data/docs/2026"),
                 "{folder}"
             );
+        }
+    }
+
+    /// A tab reopened in `/docs/2026` and taken up to `/docs` made the history
+    /// of `/docs` from a folder that history names.
+    #[test]
+    fn an_old_history_made_inside_the_pair_is_owned_if_it_names_the_folder() {
+        let entries = [
+            ("a.txt", false),
+            ("2026/may/b.txt", false),
+            ("2026/june/c.txt", false),
+            ("empty", true),
+        ];
+        let owned = |target: &SyncTarget, recorded: &str, remote| {
+            target.owns_from_inside(recorded, remote, entries.into_iter())
+        };
+        let target = opened(SFTP, None, "");
+        for (remote, top) in [("/docs", "/docs"), ("/docs/", "/docs"), ("/", "")] {
+            for folder in ["2026", "2026/may", "2026/june", "empty"] {
+                let recorded = old(SFTP, Some(&format!("{top}/{folder}")));
+                assert!(!target.owns(&recorded, remote), "{remote} {folder}");
+                assert!(owned(&target, &recorded, remote), "{remote} {folder}");
+            }
+            for folder in ["2025", "may", "a.txt", "2026/may/b.txt", "2026/", ""] {
+                let recorded = old(SFTP, Some(&format!("{top}/{folder}")));
+                assert!(!owned(&target, &recorded, remote), "{remote} {folder}");
+            }
+        }
+        let mut bob = value(SFTP, Some("/docs/2026"));
+        bob["principal"] = json!("bob");
+        let bob = SyncTarget::of_connection(bob, SFTP, Vec::new());
+        assert!(!owned(&target, bob.connection(), "/docs"));
+        // Where the folder opened decides what a path names, none is tried.
+        for (provider, remote) in [(ProviderType::WebDav, "/docs"), (ProviderType::S3, "/")] {
+            let inside = format!("{}/2026", remote.trim_end_matches('/'));
+            let recorded = old(provider, Some(&inside));
+            assert!(!owned(&opened(provider, None, ""), &recorded, remote));
         }
     }
 
@@ -363,6 +438,10 @@ mod tests {
             assert!(target.owns(target.connection(), remote));
             assert!(!target.owns(&old(SFTP, None), remote), "{remote}");
         }
+        let ftp = ProviderType::Ftp;
+        let target = opened(ftp, Some("/photos"), "");
+        assert_eq!(target.identity_for("C:/docs"), target.connection());
+        assert!(!target.owns(&old(ftp, None), "C:/docs"));
     }
 
     /// An encrypted folder that is not named by an absolute path is the one

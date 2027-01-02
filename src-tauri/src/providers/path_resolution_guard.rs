@@ -142,8 +142,6 @@ fn assert_confined(file: &str, source: &str, needle: &str, allowed: &[&str]) {
     );
 }
 
-/// A Windows checkout with CRLF line endings has no LF-only marker: the cut
-/// found none and the guard panicked before reading a line.
 /// Checks `resolve`, the path rule of a provider of this type whose session
 /// stands in `opened`, against what a sync history takes it to be
 /// (`sync::opened_folder`): absolute paths do not depend on `opened`, and
@@ -169,6 +167,8 @@ pub(super) fn assert_opened_folder(
     assert_eq!(crate::sync::opened_folder(provider), found, "{provider}");
 }
 
+/// A Windows checkout with CRLF line endings has no LF-only marker: the cut
+/// found none and the guard panicked before reading a line.
 #[test]
 fn a_crlf_checkout_is_cut_at_its_test_module() {
     assert_eq!(

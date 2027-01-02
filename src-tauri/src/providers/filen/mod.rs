@@ -1448,11 +1448,7 @@ impl FilenProvider {
         // F-LIST-01: Filen API does not support server-side pagination for dir/content.
         // The entire folder listing is returned in a single response. This is inherent
         // to Filen's zero-knowledge design: the server cannot sort/page encrypted entries.
-        let folder_uuid = if path == "." || path.is_empty() {
-            self.current_folder_uuid.clone()
-        } else {
-            self.resolve_folder_uuid(path).await?
-        };
+        let folder_uuid = self.listed_folder(path).await?;
 
         let request = self
             .client
@@ -1594,6 +1590,15 @@ impl FilenProvider {
             entries,
             unreadable,
         })
+    }
+
+    /// The folder a listing of `path` reads: `.` is the one that was opened.
+    async fn listed_folder(&mut self, path: &str) -> Result<String, ProviderError> {
+        if path == "." || path.is_empty() {
+            Ok(self.current_folder_uuid.clone())
+        } else {
+            self.resolve_folder_uuid(path).await
+        }
     }
 
     /// Resolve a folder path to its UUID
@@ -3687,17 +3692,35 @@ async fn restore_answer(resp: reqwest::Response, what: &str) -> Result<(), Provi
 mod tests {
     /// What each path names in a tab opened in a folder, which is what a sync
     /// history of this provider relies on.
-    #[tokio::test]
-    async fn the_top_is_the_root_of_the_account_in_every_opened_folder() {
+    #[test]
+    fn an_absolute_path_is_read_from_the_same_place_in_every_opened_folder() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let mut provider = FilenProvider::new(demo_cfg());
-        provider.root_uuid = "root".to_string();
-        provider.current_path = "/opened".to_string();
-        provider.current_folder_uuid = "opened".to_string();
-        assert_eq!(provider.resolve_folder_uuid("/").await.unwrap(), "root");
-        assert_eq!(
-            crate::sync::opened_folder(crate::providers::ProviderType::Filen),
-            crate::sync::OpenedFolder::Start
-        );
+        // Each folder's id says where it is; the account root has none.
+        provider.root_uuid = String::new();
+        for path in ["docs", "docs/a b", "opened/docs", "opened/docs/a b"] {
+            let folder = DirInfo {
+                uuid: path.to_string(),
+                name: path.to_string(),
+            };
+            provider.dir_cache_insert(format!("/{path}"), folder);
+        }
+        let provider = std::cell::RefCell::new(provider);
+        for opened in ["opened", "other"] {
+            provider.borrow_mut().current_path = format!("/{opened}");
+            provider.borrow_mut().current_folder_uuid = opened.to_string();
+            crate::providers::path_resolution_guard::assert_opened_folder(
+                crate::providers::ProviderType::Filen,
+                opened,
+                |path| {
+                    let mut provider = provider.borrow_mut();
+                    runtime.block_on(provider.listed_folder(path)).unwrap()
+                },
+            );
+        }
     }
 
     /// A restore refused with a 4xx (an HTML page here) is a definite

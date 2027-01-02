@@ -4418,7 +4418,17 @@ pub fn bind_index_to_target(
     let target = target.into();
     let current = target.identity_for(&index.remote_path);
     match index.target_identity.as_deref() {
-        Some(recorded) if target.owns(recorded, &index.remote_path) => {
+        Some(recorded)
+            if target.owns(recorded, &index.remote_path)
+                || target.owns_from_inside(
+                    recorded,
+                    &index.remote_path,
+                    index.files.iter().map(|(key, entry)| {
+                        let path = index.remote_spellings.get(key).unwrap_or(key);
+                        (path.as_str(), entry.is_dir)
+                    }),
+                ) =>
+        {
             index.target_identity = Some(current);
         }
         Some(_) => {
@@ -18044,6 +18054,9 @@ mod profile_history_tests {
         let file = sync_index_dir()
             .unwrap()
             .join(index_filename(&local_root, "/docs"));
+        // A folder of the pair, which a tab can have reopened in.
+        let inside = page.files["x.txt"].clone();
+        page.files.insert("2026/y.txt".to_string(), inside);
         // What 4.3.1 wrote: the identity of the connection as it was opened.
         let saved_as = |target: &SyncTarget| {
             save_sync_index_from_page(&page, &[], &[], target.connection(), None).unwrap()
@@ -18060,6 +18073,8 @@ mod profile_history_tests {
             (Some("/docs"), None),
             (None, Some("/docs/2026")),
             (Some("/tab"), Some("/tab")),
+            (Some("/docs/2026"), None),
+            (Some("/docs/2026"), Some("/docs")),
         ] {
             let (old, now) = (alice(made_in), alice(read_in));
             saved_as(&old);
@@ -18085,6 +18100,7 @@ mod profile_history_tests {
         };
         for (old, now) in [
             (alice(Some("/tab")), alice(None)),
+            (alice(Some("/docs/2025")), alice(None)),
             (target(sftp, "other.example", "alice", None), alice(None)),
             (target(sftp, "files.example", "bob", Some("/")), alice(None)),
             (dav(Some("/")), dav(None)),
@@ -18094,6 +18110,19 @@ mod profile_history_tests {
             save_sync_index_from_page(&page, &[], &[], now.clone(), None).unwrap();
             assert_eq!(recorded(), now.identity_for("/docs"));
         }
+
+        // A folder the two sides spell differently is the one the server names.
+        let mut spelled = SyncIndex::new(local_root.clone(), "/docs".to_string());
+        let (here, there) = ("caf\u{e9}/y.txt", "cafe\u{301}/y.txt");
+        let entry = page.files["x.txt"].clone();
+        spelled.files.insert(here.to_string(), entry);
+        spelled
+            .remote_spellings
+            .insert(here.to_string(), there.to_string());
+        let made_in = alice(Some("/docs/cafe\u{301}"));
+        spelled.target_identity = Some(made_in.connection().to_string());
+        let read = bind_index_to_target(Some(spelled), alice(None)).unwrap();
+        assert!(read.files.contains_key(here));
     }
 
     /// Review on #1712 (O1, inverse): a history made before the folder was

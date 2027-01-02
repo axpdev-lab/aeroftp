@@ -1574,6 +1574,15 @@ impl MegaNativeProvider {
 
     // ─── Path resolution ──────────────────────────────────────────────
 
+    /// The path a listing of `path` reads: `.` is the folder that was opened.
+    fn listed_path<'a>(&'a self, path: &'a str) -> &'a str {
+        if path.is_empty() || path == "." {
+            &self.current_path
+        } else {
+            path
+        }
+    }
+
     /// Resolve an absolute path to a node handle.
     fn resolve_path(&self, path: &str) -> Result<String, ProviderError> {
         let root = self
@@ -1997,12 +2006,7 @@ impl StorageProvider for MegaNativeProvider {
 
     async fn list(&mut self, path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
         self.ensure_nodes_loaded().await?;
-        let target_path = if path.is_empty() || path == "." {
-            &self.current_path
-        } else {
-            path
-        };
-        let handle = self.resolve_path(target_path)?;
+        let handle = self.resolve_path(self.listed_path(path))?;
 
         let child_handles = self.children.get(&handle).cloned().unwrap_or_default();
         let mut entries = Vec::with_capacity(child_handles.len());
@@ -4441,6 +4445,45 @@ mod tests {
             add("G", "B", 0, "f.txt", vec![3u8; 32]);
         }
         (provider, commands)
+    }
+
+    /// What each path names in a tab opened in a folder, which is what a sync
+    /// history of this provider relies on.
+    #[tokio::test]
+    async fn an_absolute_path_is_read_from_the_same_place_in_every_opened_folder() {
+        let (mut provider, _) = provider_with_tree(vec![4u8; 32], false).await;
+        for (handle, parent, name) in [
+            ("DOCS", "ROOT", "docs"),
+            ("DEEP", "DOCS", "a b"),
+            ("OPENED", "ROOT", "opened"),
+            ("DECOY", "OPENED", "docs"),
+            ("DECOY2", "DECOY", "a b"),
+            ("OTHER", "ROOT", "other"),
+        ] {
+            let node = super::MegaNode {
+                handle: handle.to_string(),
+                parent: parent.to_string(),
+                node_type: 1,
+                name: name.to_string(),
+                size: 0,
+                timestamp: 0,
+                key: vec![1u8; 16],
+            };
+            provider.nodes.insert(handle.to_string(), node);
+            let children = provider.children.entry(parent.to_string()).or_default();
+            children.push(handle.to_string());
+        }
+        for opened in ["/opened", "/other"] {
+            provider.current_path = opened.to_string();
+            crate::providers::path_resolution_guard::assert_opened_folder(
+                crate::providers::ProviderType::Mega,
+                opened,
+                |path| {
+                    let handle = provider.resolve_path(provider.listed_path(path)).unwrap();
+                    provider.build_node_path(&handle)
+                },
+            );
+        }
     }
 
     #[tokio::test]

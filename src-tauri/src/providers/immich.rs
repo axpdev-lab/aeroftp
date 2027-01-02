@@ -601,6 +601,15 @@ impl ImmichProvider {
         }
     }
 
+    /// The path a listing of `path` reads: `.` is the folder that was opened.
+    fn listed_path<'a>(&'a self, path: &'a str) -> &'a str {
+        if path == "." || path.is_empty() {
+            &self.current_path
+        } else {
+            path
+        }
+    }
+
     /// Parse a path to extract the top-level segment (album name or virtual
     /// folder) and the remaining filename, if any.
     ///
@@ -1028,11 +1037,7 @@ impl StorageProvider for ImmichProvider {
     }
 
     async fn list(&mut self, path: &str) -> Result<Vec<RemoteEntry>, ProviderError> {
-        let effective_path = if path == "." || path.is_empty() {
-            self.current_path.clone()
-        } else {
-            path.to_string()
-        };
+        let effective_path = self.listed_path(path).to_string();
 
         let (folder, _filename) = Self::parse_path(&effective_path);
 
@@ -1721,6 +1726,24 @@ impl StorageProvider for ImmichProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What each path names in a tab opened in a folder, which is what a sync
+    /// history of this provider relies on.
+    #[test]
+    fn an_absolute_path_is_read_from_the_same_place_in_every_opened_folder() {
+        let mut provider = ImmichProvider::new(ImmichConfig::new("https://immich.test", "key"));
+        for opened in ["/opened", "/other"] {
+            provider.current_path = opened.to_string();
+            crate::providers::path_resolution_guard::assert_opened_folder(
+                crate::providers::ProviderType::Immich,
+                opened,
+                |path| match ImmichProvider::parse_path(provider.listed_path(path)) {
+                    (Some(album), Some(file)) => format!("{album}/{file}"),
+                    (album, _) => album.unwrap_or_default().to_string(),
+                },
+            );
+        }
+    }
 
     fn connect_account_for_test(provider: &mut ImmichProvider, account_id: &str) {
         provider.connected = true;
