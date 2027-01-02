@@ -11,10 +11,6 @@ import { Clock, Play, Pause, CalendarDays } from 'lucide-react';
 import { logger } from '../utils/logger';
 import { Checkbox } from './ui/Checkbox';
 
-interface SyncSchedulerProps {
-    disabled?: boolean;
-}
-
 const ALL_DAYS: Weekday[] = ['mon', 'tue', 'wed', 'thu', 'fri', 'sat', 'sun'];
 
 /** Minute intervals carry a unit label; hour intervals are worded through i18n. */
@@ -37,7 +33,7 @@ function formatCountdown(secs: number): string {
     return `${h}h ${m}m`;
 }
 
-export const SyncScheduler: React.FC<SyncSchedulerProps> = ({ disabled }) => {
+export const SyncScheduler: React.FC = () => {
     const t = useTranslation();
     const dayLabels: Record<Weekday, string> = {
         mon: t('syncPanel.dayMon'),
@@ -148,7 +144,6 @@ export const SyncScheduler: React.FC<SyncSchedulerProps> = ({ disabled }) => {
                 <Checkbox
                     checked={schedule.enabled}
                     onChange={toggleEnabled}
-                    disabled={disabled}
                     label={<span className="text-xs text-gray-500">{t('syncPanel.schedulerEnabled')}</span>}
                 />
             </div>
@@ -161,7 +156,6 @@ export const SyncScheduler: React.FC<SyncSchedulerProps> = ({ disabled }) => {
                             className="text-xs bg-transparent border border-gray-300 dark:border-gray-600 rounded px-1 py-0.5 flex-1"
                             value={schedule.interval_secs}
                             onChange={e => setInterval(Number(e.target.value))}
-                            disabled={disabled}
                         >
                             {INTERVAL_OPTIONS.map(opt => (
                                 <option key={opt.value} value={opt.value}>{opt.hours !== undefined ? t(opt.hours === 1 ? 'syncPanel.intervalHoursOne' : 'syncPanel.intervalHoursMany', { count: opt.hours }) : opt.label}</option>
@@ -174,7 +168,6 @@ export const SyncScheduler: React.FC<SyncSchedulerProps> = ({ disabled }) => {
                                     : 'bg-gray-500/20 text-gray-400 hover:bg-gray-500/30'
                             }`}
                             onClick={togglePaused}
-                            disabled={disabled}
                         >
                             {schedule.paused ? <Play size={12} /> : <Pause size={12} />}
                             {schedule.paused ? t('syncPanel.schedulerResume') : t('syncPanel.schedulerPause')}
@@ -194,7 +187,6 @@ export const SyncScheduler: React.FC<SyncSchedulerProps> = ({ disabled }) => {
                         <Checkbox
                             checked={showTimeWindow}
                             onChange={toggleTimeWindow}
-                            disabled={disabled}
                             label={<span className="text-xs text-gray-500">{t('syncPanel.schedulerTimeWindow')}</span>}
                         />
                     </div>
@@ -212,7 +204,6 @@ export const SyncScheduler: React.FC<SyncSchedulerProps> = ({ disabled }) => {
                                         const [h, m] = e.target.value.split(':').map(Number);
                                         updateTimeWindow({ ...schedule.time_window!, start_hour: h, start_minute: m });
                                     }}
-                                    disabled={disabled}
                                 />
                                 <span className="text-gray-500">{t('syncPanel.schedulerTo')}:</span>
                                 <input
@@ -223,7 +214,6 @@ export const SyncScheduler: React.FC<SyncSchedulerProps> = ({ disabled }) => {
                                         const [h, m] = e.target.value.split(':').map(Number);
                                         updateTimeWindow({ ...schedule.time_window!, end_hour: h, end_minute: m });
                                     }}
-                                    disabled={disabled}
                                 />
                             </div>
                             <div className="flex items-center gap-1">
@@ -239,7 +229,6 @@ export const SyncScheduler: React.FC<SyncSchedulerProps> = ({ disabled }) => {
                                                     : 'bg-gray-500/10 text-gray-500'
                                             }`}
                                             onClick={() => toggleDay(day)}
-                                            disabled={disabled}
                                         >
                                             {dayLabels[day]}
                                         </button>

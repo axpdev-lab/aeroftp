@@ -5,10 +5,10 @@ import type { CompareResult, CompareResultEntry } from '../../utils/compareEndpo
 import type { PresetPlan } from '../../utils/syncPresets';
 import type { ProviderType, RetryPolicy, SyncJournal } from '../../types';
 
-export type AeroSyncToolTab = 'templates' | 'multiPath' | 'rollback' | 'history' | 'scheduler';
+export type AeroSyncToolTab = 'templates' | 'rollback' | 'history';
 export type AeroSyncTab = 'compare' | 'plan' | 'sync' | AeroSyncToolTab;
 
-export const AERO_SYNC_TOOL_TABS: readonly AeroSyncToolTab[] = ['templates', 'multiPath', 'rollback', 'history', 'scheduler'];
+export const AERO_SYNC_TOOL_TABS: readonly AeroSyncToolTab[] = ['templates', 'rollback', 'history'];
 
 export type AeroSyncPairKind = 'local-local' | 'local-remote' | 'remote-local';
 
@@ -132,7 +132,7 @@ export interface AeroSyncContext {
     /**
      * Optional rich-sync context (SLICE 3+). When the dialog is opened
      * against a connected remote, these fields enable the tool
-     * tabs (Templates, Multi-Path, Rollback, Journals, Scheduler) and the Verify /
+     * tabs (Templates, Rollback, Journals) and the Verify /
      * Speed-mode controls in the Plan tab. They are populated by
      * App.tsx based on the active remote profile; for local-only or
      * disconnected sessions they remain undefined and the tool tabs

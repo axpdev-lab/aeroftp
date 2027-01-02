@@ -26853,63 +26853,6 @@ async fn sftp_probe_delta_eligibility(
     ))
 }
 
-// ======================// Multi-Path Sync Commands (#52)
-// ======================
-#[tauri::command]
-async fn get_multi_path_config() -> Result<sync::MultiPathConfig, String> {
-    tokio::task::spawn_blocking(get_multi_path_config_blocking)
-        .await
-        .unwrap_or_else(|err| Err(format!("get_multi_path_config task failed: {err}")))
-}
-
-/// The body of `get_multi_path_config`, kept synchronous and run on the blocking pool.
-/// Strict, as `get_cloud_config_blocking`.
-fn get_multi_path_config_blocking() -> Result<sync::MultiPathConfig, String> {
-    sync::load_multi_path_config_strict()
-}
-
-#[tauri::command]
-async fn save_multi_path_config_cmd(config: sync::MultiPathConfig) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || save_multi_path_config_cmd_blocking(config))
-        .await
-        .unwrap_or_else(|err| Err(format!("save_multi_path_config_cmd task failed: {err}")))
-}
-
-/// The body of `save_multi_path_config_cmd`, kept synchronous and run on the blocking pool.
-fn save_multi_path_config_cmd_blocking(config: sync::MultiPathConfig) -> Result<(), String> {
-    sync::save_multi_path_config(&config)
-}
-
-#[tauri::command]
-async fn add_path_pair(pair: sync::PathPair) -> Result<sync::MultiPathConfig, String> {
-    tokio::task::spawn_blocking(move || add_path_pair_blocking(pair))
-        .await
-        .unwrap_or_else(|err| Err(format!("add_path_pair task failed: {err}")))
-}
-
-/// The body of `add_path_pair`, kept synchronous and run on the blocking pool.
-fn add_path_pair_blocking(pair: sync::PathPair) -> Result<sync::MultiPathConfig, String> {
-    sync::with_multi_path_config_mut(|config| {
-        config.pairs.push(pair);
-        Ok(config.clone())
-    })
-}
-
-#[tauri::command]
-async fn remove_path_pair(pair_id: String) -> Result<sync::MultiPathConfig, String> {
-    tokio::task::spawn_blocking(move || remove_path_pair_blocking(pair_id))
-        .await
-        .unwrap_or_else(|err| Err(format!("remove_path_pair task failed: {err}")))
-}
-
-/// The body of `remove_path_pair`, kept synchronous and run on the blocking pool.
-fn remove_path_pair_blocking(pair_id: String) -> Result<sync::MultiPathConfig, String> {
-    sync::with_multi_path_config_mut(|config| {
-        config.pairs.retain(|p| p.id != pair_id);
-        Ok(config.clone())
-    })
-}
-
 // ======================// Sync Template Commands (#153)
 // ======================
 #[tauri::command]
@@ -44792,10 +44735,6 @@ pub fn run() {
             get_watcher_status_cmd,
             get_transfer_optimization_hints,
             sftp_probe_delta_eligibility,
-            get_multi_path_config,
-            save_multi_path_config_cmd,
-            add_path_pair,
-            remove_path_pair,
             export_sync_template_cmd,
             import_sync_template_cmd,
             export_sync_script_cmd,
