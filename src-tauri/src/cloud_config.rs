@@ -45,7 +45,8 @@ thread_local! {
 /// One order, for every process: the profile-list lock first, then at most
 /// one settings file lock, and nothing else while that is held. A settings
 /// file lock is a leaf: its holder reads, merges and writes one file and
-/// takes no other lock, so no two processes can wait on each other. A second
+/// takes no other lock but the one of the answers on old versions, whose holder
+/// takes none, so no two processes can wait on each other. A second
 /// settings file lock in the same thread is refused ([`SETTINGS_LOCK_ORDER`]);
 /// a source check pins the rest (no profile-list lock, no other settings
 /// write, no await inside a mutation).

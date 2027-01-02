@@ -153,6 +153,12 @@ impl Record {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Run once by [`confirm`], after what it checks and before the yes.
+    static BEFORE_YES: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// The file with the answer for the folders of `config`. A pair turned off and
 /// on again keeps it.
 fn file_of(config: &CloudConfig) -> Result<PathBuf, String> {
@@ -180,6 +186,20 @@ fn lock_file(config: &CloudConfig) -> Result<std::fs::File, String> {
 
 fn lock(config: &CloudConfig) -> Result<std::fs::File, String> {
     let file = lock_file(config)?;
+    file.lock().map_err(|e| e.to_string())?;
+    Ok(file)
+}
+
+/// Held for the moment in which a yes is written or an answer is forgotten, and
+/// never while the versions folder is read: the settings are saved meanwhile,
+/// and its disk can be slow. Who holds it takes no other lock.
+fn lock_answers() -> Result<std::fs::File, String> {
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(sync_index_dir()?.join("versions-answers.lock"))
+        .map_err(|e| e.to_string())?;
     file.lock().map_err(|e| e.to_string())?;
     Ok(file)
 }
@@ -301,6 +321,22 @@ pub fn confirm(config: &CloudConfig, shown: &Waiting) -> Result<Confirmed, Strin
     let (expired, _) = versioning.expired(shown.as_of)?;
     let found = (expired.len() as u64, expired.iter().map(|c| c.size).sum());
     if found != (shown.count, shown.bytes) {
+        // Asked anew, also where as many of the same size have expired since.
+        Record {
+            waiting: None,
+            ..record
+        }
+        .save(&path)?;
+        return changed();
+    }
+    #[cfg(test)]
+    if let Some(run) = BEFORE_YES.take() {
+        run();
+    }
+    let answers = lock_answers()?;
+    // The settings can have been changed since, and the question forgotten.
+    if !matches!(Stored::read(&path), Stored::Record(now) if now == record) {
+        drop(answers);
         return changed();
     }
     // The yes first: a yes that cannot be kept deletes nothing.
@@ -312,6 +348,7 @@ pub fn confirm(config: &CloudConfig, shown: &Waiting) -> Result<Confirmed, Strin
         ..record
     };
     record.save(&path)?;
+    drop(answers);
     Ok(Confirmed {
         deleted: Some(versioning.delete(expired)?),
         state: CleanupState::of(config, Some(&record)),
@@ -377,6 +414,12 @@ fn clean(config: &CloudConfig, now: DateTime<Utc>) -> Result<Option<CleanupStats
         Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
         Err(std::fs::TryLockError::Error(e)) => return Err(e.to_string()),
     }
+    // A cycle can end with the rule it began with, changed meanwhile. What the
+    // user answered about the new one stays: only [`state`], with the settings
+    // just read, replaces an answer about others.
+    if matches!(Stored::read(&path), Stored::Record(record) if !record.is_about(config)) {
+        return Ok(None);
+    }
     // Read under the lock, right before anything is deleted.
     match look(config, &path, now)? {
         Some(found) if found.record.confirmed => {
@@ -399,6 +442,12 @@ fn remove(path: &Path) -> Result<(), String> {
     }
 }
 
+fn forget(path: &Path) -> Result<(), String> {
+    let _answers = lock_answers().inspect_err(|e| tracing::warn!("Not locked: {e}"));
+    // An empty answer is a damaged one, which is no yes.
+    remove(path).or_else(|e| std::fs::write(path, b"").map_err(|_| e))
+}
+
 /// Forget the answer for each setup of `before` that `after` does not have with
 /// the same folders and rule: versions turned off and on again are asked about
 /// again, and so is a folder that was removed and comes back.
@@ -412,7 +461,7 @@ pub(crate) fn forget_changed(before: &[CloudConfig], after: &[CloudConfig]) {
         if after.iter().any(|now| same(config, now)) {
             continue;
         }
-        if let Err(e) = file_of(config).and_then(|path| remove(&path)) {
+        if let Err(e) = file_of(config).and_then(|path| forget(&path)) {
             tracing::warn!("The answer on old versions was not forgotten: {e}");
         }
     }
@@ -671,6 +720,123 @@ mod tests {
             save(&config.versioning_strategy);
             assert_eq!(cleaned_at(&config, in_days(40)), None);
             assert!(made_since.exists());
+        });
+    }
+
+    /// The same while a confirmation runs: what it read is forgotten meanwhile.
+    #[test]
+    fn a_yes_to_a_question_forgotten_meanwhile_deletes_nothing() {
+        with_isolated_index(async {
+            let (_local, config) = setup();
+            let old = version(&config, 40);
+            let shown = state(&config).unwrap().waiting.unwrap();
+            let off = CloudConfig {
+                versioning_strategy: VersioningStrategy::Disabled,
+                ..config.clone()
+            };
+            let setting = config.clone();
+            BEFORE_YES.set(Some(Box::new(move || forget_changed(&[setting], &[off]))));
+            assert!(confirm(&config, &shown).unwrap().deleted.is_none());
+            assert!(old.exists() && !state(&config).unwrap().automatic);
+        });
+    }
+
+    /// Nobody forgets an answer between the check and the yes, nor the reverse.
+    #[test]
+    fn an_answer_is_confirmed_or_forgotten_one_at_a_time() {
+        with_isolated_index(async {
+            let (_local, config) = setup();
+            let old = version(&config, 40);
+            let shown = state(&config).unwrap().waiting.unwrap();
+            let (done, ended) = std::sync::mpsc::channel();
+            for forget in [false, true] {
+                let other = lock_answers().unwrap();
+                let (config, shown, done) = (config.clone(), shown.clone(), done.clone());
+                let at_it = std::thread::spawn(move || {
+                    if forget {
+                        forget_changed(&[config], &[]);
+                    } else {
+                        confirm(&config, &shown).unwrap();
+                    }
+                    done.send(()).unwrap();
+                });
+                let early = ended.recv_timeout(Duration::from_millis(300));
+                assert!(early.is_err(), "did not wait, forget: {forget}");
+                assert_eq!(old.exists(), !forget);
+                drop(other);
+                at_it.join().unwrap();
+                ended.recv().unwrap();
+            }
+            version(&config, 40);
+            assert!(!state(&config).unwrap().automatic);
+        });
+    }
+
+    /// An answer that cannot be removed is emptied, and an empty one is no yes.
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_that_cannot_be_removed_does_not_hold() {
+        use std::os::unix::fs::PermissionsExt;
+        with_isolated_index(async {
+            let (_local, config) = setup();
+            assert_eq!(cleaned(&config), Some(0));
+            let made_since = version(&config, -1);
+            let index = sync_index_dir().unwrap();
+            let allow = |mode| {
+                std::fs::set_permissions(&index, std::fs::Permissions::from_mode(mode)).unwrap();
+            };
+            allow(0o500);
+            if std::fs::write(index.join("probe"), b"").is_ok() {
+                allow(0o700);
+                return; // root writes anywhere
+            }
+            forget_changed(std::slice::from_ref(&config), &[]);
+            allow(0o700);
+            assert_eq!(cleaned_at(&config, in_days(40)), None);
+            assert!(made_since.exists());
+        });
+    }
+
+    /// A cycle can end with the rule it began with, changed meanwhile: what the
+    /// user answered about the new one stays.
+    #[test]
+    fn a_cycle_with_an_earlier_rule_leaves_the_answer_about_the_new_one() {
+        with_isolated_index(async {
+            let (_local, earlier) = setup();
+            let mut config = earlier.clone();
+            config.versioning_strategy = VersioningStrategy::TrashCan { max_age_days: 90 };
+            let old = version(&config, 100);
+            let shown = state(&config).unwrap().waiting.unwrap();
+            assert!(confirm(&config, &shown).unwrap().deleted.is_some());
+            assert!(!old.exists());
+
+            let kept = version(&config, 40);
+            assert_eq!(cleaned(&earlier), None);
+            assert!(kept.exists());
+            assert_eq!(stands(&config), (None, true));
+        });
+    }
+
+    /// The versions that were counted are gone, and as many of the same size have
+    /// expired since: the question is about these, and can be answered.
+    #[test]
+    fn a_question_about_versions_that_are_gone_is_asked_anew() {
+        with_isolated_index(async {
+            let (_local, config) = setup();
+            let (gone, old) = (version(&config, 50), version(&config, 32));
+            let counted = state_at(&config, in_days(-3)).unwrap().waiting.unwrap();
+            assert_eq!(counted.count, 1);
+            std::fs::remove_file(gone).unwrap();
+            let shown = state(&config).unwrap().waiting.unwrap();
+
+            let asked = match confirm(&config, &shown).unwrap() {
+                done if done.deleted.is_some() => panic!("{done:?}"),
+                done => done.state.waiting.unwrap(),
+            };
+            assert!(old.exists());
+            let done = confirm(&config, &asked).unwrap();
+            assert_eq!(done.deleted.unwrap().deleted_count, 1);
+            assert!(!old.exists());
         });
     }
 

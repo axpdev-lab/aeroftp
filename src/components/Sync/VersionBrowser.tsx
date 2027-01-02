@@ -123,7 +123,7 @@ export const VersionBrowser: React.FC<VersionBrowserProps> = ({ filePath, onClos
         <VersionsCleanupQuestion
             refreshKey={cleanupResult}
             onPending={countPending}
-            onDeleted={() => { loadDiskUsage(); loadVersions(); }}
+            onChanged={() => { loadDiskUsage(); loadVersions(); }}
         />
     );
 
@@ -154,7 +154,7 @@ function VersionBrowserContent({ question, filePath, diskUsage, versions, loadin
     const t = useTranslation();
     return (
         <div className="space-y-3">
-            <div className="flex items-center justify-between">
+            <div className="flex items-center justify-between pr-6">
                 <div className="flex items-center gap-2 text-sm font-medium">
                     <History size={16} className="text-cyan-500" />
                     {t('cloud.versionHistory')}

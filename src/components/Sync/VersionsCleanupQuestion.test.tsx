@@ -44,15 +44,15 @@ afterEach(async () => { await act(async () => root.unmount()); host.remove(); })
 
 it('says how many versions, how large and by which rule, and deletes only after a yes', async () => {
     answer({ get_versions_cleanup: [state()], confirm_versions_cleanup: { deleted: deleted({ deleted_count: 120, freed_bytes: 2048 }), state: state({ automatic: true, waiting: null }) } });
-    const onDeleted = vi.fn();
-    await show(createElement(VersionsCleanupQuestion, { onDeleted }));
+    const onChanged = vi.fn();
+    await show(createElement(VersionsCleanupQuestion, { onChanged }));
     expect(host.textContent).toContain('Versions older than 30 days in /docs: 120, 2.0 KB.');
     expect(host.textContent).toContain(texts.versionsCleanupAsk);
     expect(calls('confirm_versions_cleanup')).toEqual([]);
 
     await press(texts.versionsCleanupDelete);
     expect(calls('confirm_versions_cleanup')).toEqual([{ scope: 'one', shown: waiting }]);
-    expect(onDeleted).toHaveBeenCalledTimes(1);
+    expect(onChanged).toHaveBeenCalledTimes(1);
     expect(host.textContent).toBe('');
 });
 
@@ -73,12 +73,31 @@ it('asks nothing where nothing waits', async () => {
 
 it('shows the new count when the versions changed meanwhile, and says nothing was deleted', async () => {
     answer({ get_versions_cleanup: [state()], confirm_versions_cleanup: { deleted: null, state: state({ waiting: { ...waiting, count: 121 } }) } });
-    const onDeleted = vi.fn();
-    await show(createElement(VersionsCleanupQuestion, { onDeleted }));
+    const onChanged = vi.fn();
+    await show(createElement(VersionsCleanupQuestion, { onChanged }));
     await press(texts.versionsCleanupDelete);
     expect(host.textContent).toContain('in /docs: 121,');
     expect(host.querySelector('[role="alert"]')?.textContent).toBe(texts.versionsCleanupChanged);
-    expect(onDeleted).not.toHaveBeenCalled();
+    // The list beside it is out of date as well.
+    expect(onChanged).toHaveBeenCalledTimes(1);
+});
+
+it('a count asked for before "Not now" does not bring the question back', async () => {
+    const counts: ((states: unknown[]) => void)[] = [];
+    vi.mocked(invoke).mockImplementation(command => command === 'get_versions_cleanup'
+        ? new Promise(resolve => { counts.push(resolve); })
+        : Promise.resolve(state({ not_now: true })));
+    const onShowVersions = vi.fn();
+    await show(createElement(VersionsCleanupQuestion, { onShowVersions, refreshKey: 1 }));
+    await act(async () => counts[0]([state()]));
+    await show(createElement(VersionsCleanupQuestion, { onShowVersions, refreshKey: 2 }));
+    await press(texts.versionsCleanupNotNow);
+    await act(async () => counts[1]([state()]));
+    expect(host.textContent).toBe('');
+    // It is asked for again: other folders can have changed.
+    await act(async () => counts[2]([state({ not_now: true }), state({ scope: 'two', folder: '/other' })]));
+    expect(host.textContent).toContain('in /other: 120,');
+    expect(host.textContent).not.toContain('/docs');
 });
 
 it('says why a cleanup failed, and the question stays', async () => {

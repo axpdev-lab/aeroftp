@@ -3,7 +3,7 @@
  * deletes them, by folder (`cloud_versions_cleanup` in Rust). Renders nothing
  * where there is nothing to ask.
  */
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { AlertTriangle, Trash2 } from 'lucide-react';
 import { useTranslation } from '../../i18n';
@@ -39,29 +39,43 @@ export const notDeleted = (stats: CleanupStats): string | null =>
 interface VersionsCleanupQuestionProps {
     /** Opens the versions window. Where it is given, "Not now" hides the question. */
     onShowVersions?: () => void;
-    /** Versions were deleted. */
-    onDeleted?: () => void;
+    /** Versions were deleted, or are not the ones that were shown. */
+    onChanged?: () => void;
     /** A request was sent (+1) or ended (-1). */
     onPending?: (change: 1 | -1) => void;
     /** Asked again when this changes. */
     refreshKey?: unknown;
 }
 
-export const VersionsCleanupQuestion: React.FC<VersionsCleanupQuestionProps> = ({ onShowVersions, onDeleted, onPending, refreshKey }) => {
+export const VersionsCleanupQuestion: React.FC<VersionsCleanupQuestionProps> = ({ onShowVersions, onChanged, onPending, refreshKey }) => {
     const t = useTranslation();
     const [states, setStates] = useState<CleanupState[]>([]);
     const [busy, setBusy] = useState(false);
     const [notice, setNotice] = useState<string | null>(null);
 
+    // How many answers were given: a count asked for before one is out of date.
+    const answers = useRef(0);
+
     useEffect(() => {
         let gone = false;
-        invoke<CleanupState[]>('get_versions_cleanup')
-            .then(found => { if (!gone && Array.isArray(found)) setStates(found); })
-            .catch(e => console.error('Failed to count the old versions:', e));
+        const read = async () => {
+            for (;;) {
+                const before = answers.current;
+                const found = await invoke<CleanupState[]>('get_versions_cleanup');
+                if (gone) return;
+                if (before !== answers.current) continue;
+                if (Array.isArray(found)) setStates(found);
+                return;
+            }
+        };
+        read().catch(e => console.error('Failed to count the old versions:', e));
         return () => { gone = true; };
     }, [refreshKey]);
 
-    const replace = (state: CleanupState) => setStates(all => all.map(one => one.scope === state.scope ? state : one));
+    const replace = (state: CleanupState) => {
+        answers.current += 1;
+        setStates(all => all.map(one => one.scope === state.scope ? state : one));
+    };
 
     const send = useCallback(async (request: () => Promise<void>) => {
         setBusy(true);
@@ -80,13 +94,13 @@ export const VersionsCleanupQuestion: React.FC<VersionsCleanupQuestionProps> = (
     const confirm = (state: CleanupState) => send(async () => {
         const done = await invoke<{ deleted: CleanupStats | null; state: CleanupState }>('confirm_versions_cleanup', { scope: state.scope, shown: state.waiting });
         replace(done.state);
+        onChanged?.();
         if (!done.deleted) {
             setNotice(t('cloud.versionsCleanupChanged'));
             return;
         }
         const error = notDeleted(done.deleted);
         if (error) setNotice(t('cloud.versionsCleanupFailed', { error }));
-        onDeleted?.();
     });
 
     const notNow = (state: CleanupState) => send(async () => {
