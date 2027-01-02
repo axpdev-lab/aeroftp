@@ -6,7 +6,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (c) 2024-2026 axpnet: AI-assisted (see AI-TRANSPARENCY.md)
 
-use russh::client::{self, Config, Handler};
+use russh::client::{Config, Handler};
 use russh::keys::{self, known_hosts, HashAlg, PublicKey, PublicKeyOrCertificate};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -173,9 +173,13 @@ impl Handler for ProbeHandler {
 /// Returns the key status, fingerprint, and algorithm.
 #[tauri::command]
 pub async fn sftp_check_host_key(host: String, port: u16) -> Result<HostKeyInfo, String> {
+    probe_host_key(&host, port, Duration::from_secs(10)).await
+}
+
+async fn probe_host_key(host: &str, port: u16, timeout: Duration) -> Result<HostKeyInfo, String> {
     let result = Arc::new(Mutex::new(None::<HostKeyInfo>));
     let handler = ProbeHandler {
-        host: host.clone(),
+        host: host.to_string(),
         port,
         result: result.clone(),
     };
@@ -192,8 +196,8 @@ pub async fn sftp_check_host_key(host: String, port: u16) -> Result<HostKeyInfo,
     // Probe connection: may fail for unknown/changed keys (handler returns false)
     // or succeed for known keys (we drop the handle immediately)
     let probe = tokio::time::timeout(
-        Duration::from_secs(10),
-        client::connect(Arc::new(config), &*addr, handler),
+        timeout,
+        crate::ssh_shell::connect_guarded(Arc::new(config), &*addr, handler),
     )
     .await;
 
@@ -201,9 +205,12 @@ pub async fn sftp_check_host_key(host: String, port: u16) -> Result<HostKeyInfo,
     let outcome = match probe {
         Ok(Ok(_)) => Ok(()),
         Ok(Err(error)) => Err(format!("SSH handshake failed: {error}")),
-        Err(_) => Err("connection timed out after 10 seconds".to_string()),
+        Err(_) => Err(format!(
+            "connection timed out after {} seconds",
+            timeout.as_secs()
+        )),
     };
-    resolve_host_key_probe(info, outcome, &host, port)
+    resolve_host_key_probe(info, outcome, host, port)
 }
 
 fn resolve_host_key_probe(
@@ -676,6 +683,44 @@ mod tests {
         assert!(
             out.is_empty(),
             "removing the only line must yield empty content (no stray newline); got {out:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn probe_timeout_during_kex_closes_socket_and_task() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer_closed = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.write_all(b"SSH-2.0-OpenSSH_8.9\r\n").await.unwrap();
+            stream.flush().await.unwrap();
+            // Its greeting and, after the line, its key exchange.
+            let mut received = Vec::new();
+            while !received
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .is_some_and(|end| received.len() > end + 1)
+            {
+                assert!(
+                    stream.read_buf(&mut received).await.unwrap() > 0,
+                    "the client left before the key exchange"
+                );
+            }
+            let close = async { while matches!(stream.read_buf(&mut received).await, Ok(1..)) {} };
+            tokio::time::timeout(Duration::from_secs(5), close)
+                .await
+                .is_ok()
+        });
+
+        let err = probe_host_key("127.0.0.1", port, Duration::from_secs(1))
+            .await
+            .expect_err("mid-KEX stalled peer must time out");
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            peer_closed.await.unwrap(),
+            "peer socket must close promptly when host-key probe times out during KEX"
         );
     }
 }

@@ -2792,7 +2792,7 @@ pub(crate) async fn ssh_login_pinned(
         host_key_sha256_hex,
         private_key,
         auth_method,
-        |ssh_config, handler| client::connect(ssh_config, addr, handler),
+        |ssh_config, handler| crate::ssh_shell::connect_guarded(ssh_config, addr, handler),
     )
     .await
 }
@@ -12560,5 +12560,64 @@ mod tests {
 
         let (landed, _) = download_over_a_part(&v2, at_v2, &recorded, &v1).await;
         assert!(landed == v2, "the old version was published unread");
+    }
+
+    #[tokio::test]
+    async fn ssh_login_dropped_during_kex_closes_socket_and_task() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (exchanging, reached) = tokio::sync::oneshot::channel();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peer_closed = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            stream.write_all(b"SSH-2.0-OpenSSH_8.9\r\n").await.unwrap();
+            stream.flush().await.unwrap();
+            // Its greeting and, after the line, its key exchange.
+            let mut received = Vec::new();
+            while !received
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .is_some_and(|end| received.len() > end + 1)
+            {
+                assert!(
+                    stream.read_buf(&mut received).await.unwrap() > 0,
+                    "the client left before the key exchange"
+                );
+            }
+            let _ = exchanging.send(());
+            let close = async { while matches!(stream.read_buf(&mut received).await, Ok(1..)) {} };
+            tokio::time::timeout(std::time::Duration::from_secs(5), close)
+                .await
+                .is_ok()
+        });
+
+        let config = SftpConfig {
+            host: "127.0.0.1".to_string(),
+            port,
+            username: "test".to_string(),
+            password: Some(secrecy::SecretString::from("pw".to_string())),
+            private_key_path: None,
+            key_passphrase: None,
+            timeout_secs: 30,
+            initial_path: None,
+            trust_unknown_hosts: true,
+        };
+        // The login is dropped once the peer has read its key exchange.
+        tokio::select! {
+            _ = ssh_login_pinned(
+                &config,
+                false,
+                Arc::new(std::sync::OnceLock::new()),
+                Arc::new(std::sync::OnceLock::new()),
+                Arc::new(std::sync::OnceLock::new()),
+            ) => panic!("a stalled key exchange must not end the login"),
+            signal = reached => signal.unwrap(),
+        }
+        assert!(
+            peer_closed.await.unwrap(),
+            "peer socket must close promptly when ssh_login_pinned is dropped during KEX"
+        );
     }
 }
