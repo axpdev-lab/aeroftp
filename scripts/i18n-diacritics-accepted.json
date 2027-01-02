@@ -115,13 +115,6 @@
       "twin": "kurį",
       "reason": "Lithuanian case endings fold together: these are correct nominative, instrumental and accusative forms, and the twins are other cases."
     },
-    "lv\u001fprotocol.megaS4Desc\u001fMEGA S4 Object Storage (Pro plan, 4 regions)": {
-      "locale": "lv",
-      "key": "protocol.megaS4Desc",
-      "folded": "regions",
-      "twin": "reģions",
-      "reason": "Untranslated English rather than a stripped Latvian string, which is a different defect tracked separately."
-    },
     "lv\u001flocalTabs.newTab\u001fJauna cilne": {
       "locale": "lv",
       "key": "localTabs.newTab",
@@ -319,20 +312,6 @@
       "folded": "eliminase",
       "twin": "elimínase",
       "reason": "\"pode que se eliminase\" is the imperfect subjunctive, which has no accent; \"elimínase\" is the present with an enclitic pronoun."
-    },
-    "cs\u001fprotocol.megaS4Desc\u001fMEGA S4 Object Storage (Pro plan, 4 regions)": {
-      "locale": "cs",
-      "key": "protocol.megaS4Desc",
-      "folded": "plan",
-      "twin": "plán",
-      "reason": "The description is MEGA's English product text (\"Pro plan\"); \"plan\" is the English word, not a stripped Czech \"plán\"."
-    },
-    "sk\u001fprotocol.megaS4Desc\u001fMEGA S4 Object Storage (Pro plan, 4 regions)": {
-      "locale": "sk",
-      "key": "protocol.megaS4Desc",
-      "folded": "plan",
-      "twin": "plán",
-      "reason": "The description is MEGA's English product text (\"Pro plan\"); \"plan\" is the English word, not a stripped Slovak \"plán\"."
     },
     "cs\u001fai.mcpClient.tokenValue\u001fHodnota tokenu": {
       "locale": "cs",

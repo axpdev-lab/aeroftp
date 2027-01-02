@@ -41,6 +41,7 @@ const PROVIDER_ID_TO_SLUG: Record<string, string> = {
     'edge-storage': 'edge-storage',
     'altare-u3': 'altare',
     scaleway: 'scaleway',
+    'linode-object-storage': 'linode-object-storage',
     'gmx-webdav': 'gmx',
     'mailcom-webdav': 'mailcom',
     minio: 'minio',

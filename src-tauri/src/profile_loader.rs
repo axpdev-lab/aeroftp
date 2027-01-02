@@ -14,6 +14,11 @@ use std::collections::HashMap;
 pub const S3_PROVIDER_ID_META_KEY: &str = "_aeroftp_s3_provider_id";
 pub const S3_ENDPOINT_SOURCE_META_KEY: &str = "_aeroftp_s3_endpoint_source";
 pub const S3_REGION_SOURCE_META_KEY: &str = "_aeroftp_s3_region_source";
+/// The region an S3 config named in its sync target before the one of its
+/// endpoint replaced it for signing; blank when it named none. The bucket is
+/// the same, so the target keeps the old name and with it the sync history
+/// made under it.
+pub const S3_TARGET_REGION_META_KEY: &str = "_aeroftp_s3_target_region";
 pub const S3_PATH_STYLE_SOURCE_META_KEY: &str = "_aeroftp_s3_path_style_source";
 
 /// Per-profile vault key for an imported AWS STS session token (AWS-11).
@@ -1017,12 +1022,15 @@ fn region_from_s3_template(template: &str, endpoint: &str) -> Option<String> {
     // The host alone, of the template as of the endpoint: a template that
     // names its port (`s3.{region}.coritan.com:7337`) kept the port in its
     // suffix while the endpoint's port was cut, so no endpoint ever matched.
+    // The final dot of a fully qualified name is not part of it either, as in
+    // the shared host table that picked the preset.
     fn host_of(value: &str) -> Option<&str> {
         without_scheme(value.trim())
             .split(['/', '?', '#'])
             .next()?
             .split(':')
             .next()
+            .map(|host| host.trim_end_matches('.'))
     }
     let template = host_of(template)?;
     let (prefix, suffix) = template.split_once("{region}")?;
@@ -1174,6 +1182,16 @@ pub fn apply_s3_profile_defaults(
             let source = if stored.as_deref() == Some(named.as_str()) {
                 "profile"
             } else {
+                // Versions up to 4.3.1 had no Akamai preset: they signed with
+                // the stored region, and the sync history names it.
+                if crate::connection_manifest::canonical_preset_id(provider_id)
+                    == "linode-object-storage"
+                {
+                    extra.insert(
+                        S3_TARGET_REGION_META_KEY.to_string(),
+                        stored.unwrap_or_default(),
+                    );
+                }
                 "endpoint"
             };
             extra.insert("region".to_string(), named);
@@ -2019,6 +2037,70 @@ mod tests {
     }
 
     #[test]
+    fn akamai_preset_resolves_region_path_style_and_endpoint() {
+        // Akamai Cloud (Linode): `https://{region}.linodeobjects.com`, where
+        // the label is the S3 endpoint id, not the Akamai region id.
+        let mut extra = HashMap::new();
+        let endpoint = apply_s3_profile_defaults(&mut extra, Some("linode-object-storage"), "");
+        assert_eq!(
+            endpoint.as_deref(),
+            Some("https://us-iad-18.linodeobjects.com")
+        );
+        assert_eq!(extra.get("region").map(String::as_str), Some("us-iad-18"));
+        assert_eq!(extra.get("path_style").map(String::as_str), Some("true"));
+
+        // Every alias answers as the preset.
+        for alias in ["akamai", "akamai-cloud", "akamai-object-storage", "linode"] {
+            let mut explicit = HashMap::new();
+            explicit.insert("region".to_string(), "de-fra-1".to_string());
+            let endpoint = apply_s3_profile_defaults(&mut explicit, Some(alias), "");
+            assert_eq!(
+                endpoint.as_deref(),
+                Some("https://de-fra-1.linodeobjects.com"),
+                "{alias}"
+            );
+        }
+
+        let mut imported = HashMap::new();
+        apply_s3_profile_defaults(
+            &mut imported,
+            Some("linode-object-storage"),
+            "https://fr-par-1.linodeobjects.com",
+        );
+        assert_eq!(imported.get("region").map(String::as_str), Some("fr-par-1"));
+        assert_eq!(
+            imported.get(S3_REGION_SOURCE_META_KEY).map(String::as_str),
+            Some("endpoint")
+        );
+    }
+
+    #[test]
+    fn akamai_profile_imported_by_4_3_1_signs_with_its_endpoint_region() {
+        // 4.3.1 stored an rclone Linode remote without a region as
+        // `us-east-1`, which is a real Akamai endpoint id (Newark).
+        let mut extra = HashMap::new();
+        extra.insert("region".to_string(), "us-east-1".to_string());
+        extra.insert(
+            "endpoint".to_string(),
+            "https://de-fra-1.linodeobjects.com".to_string(),
+        );
+        let endpoint = apply_s3_profile_defaults(
+            &mut extra,
+            Some("linode-object-storage"),
+            "de-fra-1.linodeobjects.com",
+        );
+        assert_eq!(
+            endpoint.as_deref(),
+            Some("https://de-fra-1.linodeobjects.com")
+        );
+        assert_eq!(extra.get("region").map(String::as_str), Some("de-fra-1"));
+        assert_eq!(
+            extra.get(S3_REGION_SOURCE_META_KEY).map(String::as_str),
+            Some("endpoint")
+        );
+    }
+
+    #[test]
     fn dosya_preset_resolves_static_endpoint_region_and_path_style() {
         // Dosya: one static endpoint `https://api.dosya.dev/s3`, region
         // us-east-1, path-style. No template, so no region is read back
@@ -2332,6 +2414,21 @@ mod tests {
             ("scaleway", "https://s3.fr-par.scw.cloud", Some("fr-par")),
             ("scaleway", "s3.nl-ams.scw.cloud/bucket", Some("nl-ams")),
             ("scaleway", "https://bucket.s3.fr-par.scw.cloud", None),
+            (
+                "linode-object-storage",
+                "https://de-fra-1.linodeobjects.com",
+                Some("de-fra-1"),
+            ),
+            (
+                "linode-object-storage",
+                "US-ORD-10.linodeobjects.com:443/bucket",
+                Some("us-ord-10"),
+            ),
+            (
+                "linode-object-storage",
+                "https://bucket.de-fra-1.linodeobjects.com",
+                None,
+            ),
             // Static presets have no template: nothing to read back.
             ("dosya-s3", "https://api.dosya.dev/s3", None),
             ("edge-storage", "https://storage.edge.network", None),
@@ -2341,6 +2438,52 @@ mod tests {
                 s3_region_from_endpoint(preset, endpoint).as_deref(),
                 region,
                 "{preset} {endpoint}"
+            );
+        }
+    }
+
+    /// The same cases as `the final dot of an endpoint host` in
+    /// src/providers/s3ProfileLocation.test.ts.
+    #[test]
+    fn s3_region_ignores_the_final_dot_of_the_endpoint_host() {
+        for (preset, endpoint, region) in [
+            (
+                "linode-object-storage",
+                "https://us-east-1.linodeobjects.com.",
+                Some("us-east-1"),
+            ),
+            (
+                "linode-object-storage",
+                "us-east-1.linodeobjects.com.:443",
+                Some("us-east-1"),
+            ),
+            ("coritan", "https://s3.fra.coritan.com.:7337/", Some("fra")),
+            (
+                "mega-s4",
+                "https://s3.eu-central-1.s4.mega.io.",
+                Some("eu-central-1"),
+            ),
+            ("strg", "s3.us-east-1.strg.com..", Some("us-east-1")),
+            (
+                "linode-object-storage",
+                "bucket.us-east-1.linodeobjects.com.",
+                None,
+            ),
+        ] {
+            let mut extra = HashMap::from([
+                ("region".to_string(), "stored-1".to_string()),
+                ("endpoint".to_string(), endpoint.to_string()),
+            ]);
+            apply_s3_profile_defaults(&mut extra, Some(preset), "");
+            assert_eq!(
+                extra.get("region").map(String::as_str),
+                region.or(Some("stored-1")),
+                "{preset} {endpoint}"
+            );
+            assert_eq!(
+                extra.get("endpoint").map(String::as_str),
+                Some(endpoint),
+                "the stored endpoint is used as written"
             );
         }
     }

@@ -12,8 +12,9 @@
  */
 
 import type { ProviderConfig, ProviderCategory, BaseProtocol, ProviderRegistry } from './types';
+import type { ProviderOptions } from '../types';
 import { getConnectionPreset } from './connectionManifest';
-import { s3ProviderForEndpoint } from './s3HostMap';
+import { s3ProviderForEndpoint, withoutTrailingDots } from './s3HostMap';
 
 // ============================================================================
 // Cloudflare R2 jurisdictions
@@ -47,6 +48,15 @@ export const jurisdictionSegment = (value?: string | null): string =>
     R2_JURISDICTIONS.find(j => j.value === (value || '').trim().toLowerCase())?.segment ?? '';
 
 /**
+ * The host of an S3 endpoint, or of an endpoint template: no scheme, port,
+ * path or query, and no final dot of a fully qualified name, which the shared
+ * host table ignores too. Mirrors `host_of` of `region_from_s3_template` in
+ * src-tauri/src/profile_loader.rs.
+ */
+const s3EndpointHost = (endpoint: string): string =>
+    withoutTrailingDots(endpoint.trim().replace(/^https?:\/\//i, '').split(/[/?#]/)[0].split(':')[0]);
+
+/**
  * Read back, from an endpoint host, the template parameters that produced it.
  *
  * The inverse of `resolveS3Endpoint` for the parameters a saved profile may be
@@ -70,7 +80,7 @@ export const parseS3EndpointParams = (
     const template = providerRegistry.getById(providerId)?.defaults?.endpointTemplate;
     if (!template) return {};
 
-    const host = endpoint.replace(/^https?:\/\//i, '').replace(/[/?#].*$/, '');
+    const host = s3EndpointHost(endpoint);
     const escape = (v: string) => v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const segments = R2_JURISDICTIONS.map(j => j.segment).filter(Boolean);
 
@@ -1233,6 +1243,78 @@ export const PROVIDERS: ProviderConfig[] = [
         healthCheckUrl: 'https://s3.fr-par.scw.cloud',
         helpUrl: 'https://www.scaleway.com/en/docs/object-storage/',
         signupUrl: 'https://console.scaleway.com/register',
+    },
+    {
+        id: 'linode-object-storage',
+        name: 'Akamai Cloud Object Storage',
+        description: 'S3-compatible object storage by Akamai Cloud, formerly Linode (paid plan)',
+        protocol: 's3',
+        category: 's3',
+        icon: 'Cloud',
+        color: '#009BDE',
+        stable: true,
+        fields: [
+            { ...COMMON_FIELDS.accessKeyId, helpText: 'Akamai Cloud Manager → Object Storage → Access Keys → Create Access Key' },
+            { ...COMMON_FIELDS.secretAccessKey, helpText: 'Shown once when the access key is created' },
+            { ...COMMON_FIELDS.bucket, helpText: 'A limited access key lists every bucket of its regions, but opens only the ones it was granted' },
+            {
+                key: 'region',
+                label: 'Region',
+                type: 'select',
+                required: true,
+                // The 32 endpoints Akamai publishes, with their endpoint type
+                // (E0 to E3). The value is the id in the endpoint host, which
+                // is not always the region id of the console (Frankfurt 2 is
+                // region de-fra-2, endpoint de-fra-1). akamaiRegions.test.ts
+                // pins the list.
+                options: [
+                    // Open to new customers.
+                    { value: 'us-iad-18', label: 'Washington, DC 2 (us-iad-18, E3)' },
+                    { value: 'us-ord-10', label: 'Chicago (us-ord-10, E3)' },
+                    { value: 'us-lax-4', label: 'Los Angeles (us-lax-4, E3)' },
+                    { value: 'us-sea-1', label: 'Seattle (us-sea-1, E1)' },
+                    { value: 'br-gru-1', label: 'Sao Paulo (br-gru-1, E1)' },
+                    { value: 'de-fra-1', label: 'Frankfurt 2 (de-fra-1, E3)' },
+                    { value: 'gb-lon-1', label: 'London 2 (gb-lon-1, E3)' },
+                    { value: 'fr-par-1', label: 'Paris (fr-par-1, E1)' },
+                    { value: 'in-maa-5', label: 'Chennai (in-maa-5, E3)' },
+                    { value: 'id-cgk-1', label: 'Jakarta (id-cgk-1, E1)' },
+                    { value: 'jp-osa-3', label: 'Osaka (jp-osa-3, E3)' },
+                    { value: 'jp-tyo-1', label: 'Tokyo 3 (jp-tyo-1, E3)' },
+                    { value: 'sg-sin-1', label: 'Singapore 2 (sg-sin-1, E3)' },
+                    // Limited availability: kept for existing buckets and imported profiles.
+                    { value: 'fr-par-13', label: 'Paris 2 (fr-par-13, E3)' },
+                    { value: 'eu-central-1', label: 'Frankfurt (eu-central-1, E0)' },
+                    { value: 'it-mil-1', label: 'Milan (it-mil-1, E1)' },
+                    { value: 'es-mad-1', label: 'Madrid (es-mad-1, E1)' },
+                    { value: 'nl-ams-1', label: 'Amsterdam (nl-ams-1, E1)' },
+                    { value: 'se-sto-1', label: 'Stockholm (se-sto-1, E1)' },
+                    { value: 'us-sea-9', label: 'Seattle (us-sea-9, E3)' },
+                    { value: 'us-ord-1', label: 'Chicago (us-ord-1, E1)' },
+                    { value: 'us-lax-1', label: 'Los Angeles (us-lax-1, E1)' },
+                    { value: 'us-iad-1', label: 'Washington, DC (us-iad-1, E1)' },
+                    { value: 'us-iad-10', label: 'Washington, DC (us-iad-10, E1)' },
+                    { value: 'us-mia-1', label: 'Miami (us-mia-1, E1)' },
+                    { value: 'us-east-1', label: 'Newark (us-east-1, E0)' },
+                    { value: 'us-southeast-1', label: 'Atlanta (us-southeast-1, E0)' },
+                    { value: 'in-maa-1', label: 'Chennai (in-maa-1, E1)' },
+                    { value: 'jp-osa-1', label: 'Osaka (jp-osa-1, E1)' },
+                    { value: 'in-bom-1', label: 'Mumbai 2 (in-bom-1, E3)' },
+                    { value: 'ap-south-1', label: 'Singapore (ap-south-1, E0)' },
+                    { value: 'au-mel-1', label: 'Melbourne (au-mel-1, E2)' },
+                ],
+                group: 'server',
+                helpText: 'The id in the endpoint of the bucket, such as de-fra-1 in de-fra-1.linodeobjects.com. An access key works only in the regions chosen when it was created',
+            },
+        ],
+        features: {
+            shareLink: true,
+            sync: true,
+        },
+        // An S3 endpoint of type E3 answers 405 to HEAD; the public region list answers 200.
+        healthCheckUrl: 'https://api.linode.com/v4/regions',
+        helpUrl: 'https://techdocs.akamai.com/cloud-computing/docs/object-storage',
+        signupUrl: 'https://login.linode.com/signup',
     },
     {
         id: 'storj',
@@ -2944,10 +3026,9 @@ const regionFromS3Template = (template: string, endpoint: string): string | unde
     // suffix while the endpoint's port was cut, so no endpoint ever matched.
     // The same rule as region_from_s3_template in Rust, down to its ASCII-only
     // lowercase: a Kelvin sign does not fold to `k` there.
-    const hostOf = (v: string) => v.trim().replace(/^https?:\/\//i, '').split(/[/?#]/)[0].split(':')[0];
-    const [prefix, suffix, ...rest] = hostOf(template).split('{region}');
+    const [prefix, suffix, ...rest] = s3EndpointHost(template).split('{region}');
     if (suffix === undefined || rest.length || prefix.includes('{') || suffix.includes('{')) return undefined;
-    const host = hostOf(endpoint).replace(/[A-Z]/g, c => c.toLowerCase());
+    const host = s3EndpointHost(endpoint).replace(/[A-Z]/g, c => c.toLowerCase());
     if (!host.startsWith(prefix) || !host.endsWith(suffix)) return undefined;
     // An internal endpoint names its region with a suffix and an accelerate
     // endpoint names none (Greptile on #1525); the same lists as
@@ -3015,4 +3096,93 @@ export const resolveProfileS3Location = (
     if (isExplicitS3Host(host)) return explicit(host!.trim());
     const region = storedRegion || presetDefaultS3Region(providerId);
     return { endpoint: resolveS3Endpoint(providerId, region, s3TemplateParams(options)), region, signingRegion: signing(region) };
+};
+
+/**
+ * A saved S3 profile's options as the edit form loads them: the template
+ * parameters and the endpoint the profile is missing are filled in, and the
+ * region and R2 parameters follow the endpoint the profile connects with.
+ */
+export const s3OptionsForEdit = (
+    providerId: string,
+    saved: ProviderOptions,
+    host?: string | null,
+): ProviderOptions => {
+    const provider = getProviderById(providerId);
+    if (!provider) return saved;
+    let options = saved;
+    // Resolve endpoint if missing, with the rule the connect path
+    // uses: an endpoint carried only in the host (Cyberduck /
+    // restic imports) is kept, not replaced by the template. First, so that
+    // the steps below read that endpoint too.
+    if (!options.endpoint) {
+        const location = resolveProfileS3Location(provider.id, options, host);
+        if (location.endpoint) {
+            options = { ...options, endpoint: location.endpoint };
+            if (location.region && !options.region) {
+                options = { ...options, region: location.region };
+            }
+        }
+    }
+    // Recover template parameters from the endpoint (Cloudflare R2 account id
+    // and jurisdiction). An endpoint the R2 template parses wins over stored
+    // values that contradict it, because the connection uses the endpoint:
+    // no jurisdiction segment names the default placement, so a stored one is
+    // dropped. A host the template does not parse (custom host) keeps stored
+    // values.
+    if (provider.defaults?.endpointTemplate?.includes('{accountId}') && options.endpoint) {
+        const recovered = parseS3EndpointParams(provider.id, options.endpoint);
+        if (recovered.accountId) {
+            options = {
+                ...options,
+                accountId: recovered.accountId,
+                jurisdiction: recovered.jurisdiction,
+            };
+        }
+    }
+    // The region the endpoint names wins on every preset, as it does on the
+    // connection (resolveProfileS3Location): an importer's `us-east-1` (4.3.1
+    // imported rclone Linode remotes with it next to their real endpoint)
+    // otherwise shows one region in the menu while signing with another. An
+    // endpoint that names no region keeps the stored region.
+    if (options.endpoint) {
+        const named = regionFromS3Endpoint(provider.id, options.endpoint);
+        if (named && named !== options.region) options = { ...options, region: named };
+    }
+    return options;
+};
+
+/**
+ * Entries of a preset's region menu, plus the profile's own region when the
+ * list lacks it (a region the provider opened later, a retired one): without
+ * it the menu reads as if no region were chosen.
+ */
+export const regionMenuOptions = (
+    menu: readonly { value: string; label: string }[],
+    region: unknown,
+): readonly { value: string; label: string }[] =>
+    typeof region !== 'string' || !region.trim() || menu.some(o => o.value === region)
+        ? menu
+        : [...menu, { value: region, label: region }];
+
+/**
+ * Options after the user types an endpoint by hand: the typed endpoint, plus
+ * the region it names when that region is one of the preset menu's options.
+ * Otherwise (a half-typed host or custom host that names no region, or a label
+ * the menu does not offer) only the endpoint is written, as before.
+ */
+export const s3OptionsWithTypedEndpoint = (
+    providerId: string | undefined,
+    options: ProviderOptions,
+    endpoint: string,
+): ProviderOptions => {
+    const updated = { ...options, endpoint };
+    const canonicalId = providerId ? getConnectionPreset(providerId)?.id ?? providerId : undefined;
+    const named = endpoint.trim() ? regionFromS3Endpoint(canonicalId, endpoint) : undefined;
+    if (!named) return updated;
+    const regionField = canonicalId
+        ? getProviderById(canonicalId)?.fields.find(f => f.key === 'region')
+        : undefined;
+    const menu = regionField?.type === 'select' ? regionField.options : undefined;
+    return menu?.some(o => o.value === named) ? { ...updated, region: named } : updated;
 };

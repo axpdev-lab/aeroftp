@@ -3451,6 +3451,7 @@
             "discoverEdgeStorage": "Edge Storage: S3-compatible storage on one endpoint (5 GB free)",
             "discoverAltareU3": "Altare U3: S3-compatible storage in the US, EU and Asia, free egress (10 GB free, no card)",
             "discoverScaleway": "Scaleway Object Storage: S3-compatible storage in Paris, Amsterdam, Warsaw and Milan (90-day trial)",
+            "discoverAkamaiCloud": "Akamai Cloud Object Storage (formerly Linode): S3-compatible storage in Europe, the Americas and Asia (paid plan)",
             "discoverWasabi": "Hot cloud storage, no egress fees",
             "discoverStorj": "Decentralized S3-compatible cloud storage",
             "discoverAlibabaOSS": "S3-compatible object storage (China & global)",

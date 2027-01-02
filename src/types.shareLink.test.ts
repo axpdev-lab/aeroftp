@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { s3OffersShareLinks, sharesFoldersByLink, supportsNativeShareLink } from './types';
 import appSource from './App.tsx?raw';
+import dialogSource from './components/ProvidersDialog.tsx?raw';
+import { PROVIDER_CATALOG } from './components/providerCatalog';
 
 describe('supportsNativeShareLink', () => {
     it('does not offer native Filen links while creation fails closed', () => {
@@ -56,6 +58,7 @@ describe('s3OffersShareLinks', () => {
         for (const [id, server] of [
             ['amazon-s3', 'https://s3.amazonaws.com'],
             ['scaleway', 'https://s3.fr-par.scw.cloud'],
+            ['linode-object-storage', 'https://de-fra-1.linodeobjects.com'],
             ['custom-s3', 'https://nottelnyxcloudstorage.com'],
             ['custom-s3', 'https://telnyxcloudstorage.com.example.org'],
             [null, null],
@@ -68,5 +71,20 @@ describe('s3OffersShareLinks', () => {
         expect(appSource).toMatch(
             /const hasNativeShareLink = currentProtocol && supportsNativeShareLink\(currentProtocol\)\s*&& \(currentProtocol !== 's3' \|\| s3OffersShareLinks\(liveConnectionParams\.providerId, liveConnectionParams\.server, liveConnectionParams\.options\?\.endpoint\)\)/,
         );
+    });
+
+    it('is what the S3 rows of Help > Providers say', () => {
+        const section = dialogSource.slice(dialogSource.indexOf("section: 's3'"), dialogSource.indexOf("section: 'webdav'"));
+        const start = dialogSource.lastIndexOf('{ name:', dialogSource.indexOf("section: 's3'"));
+        const rows = [...(dialogSource.slice(start, start + 100).split("section: 's3'")[0] + section)
+            .matchAll(/\{ name: '([^']+)', logoId: '([^']+)'(?:, catalogId: '([^']+)')?[^[]*\[([^\]]*)\]/g)];
+        expect(rows.length).toBeGreaterThan(20);
+        for (const [, name, logoId, catalogId, base] of rows) {
+            const refs = PROVIDER_CATALOG.flatMap(c => c.protocols
+                .filter(ref => ref.protocol === 's3' && (catalogId ? ref.providerId === catalogId : c.logoId === logoId)));
+            // A row whose preset is unknown would pass as an S3 service with links.
+            expect(refs.map(ref => ref.providerId), name).toEqual([expect.any(String)]);
+            expect(base.includes("'shareLink'"), `${name} (${refs[0].providerId})`).toBe(s3OffersShareLinks(refs[0].providerId));
+        }
     });
 });

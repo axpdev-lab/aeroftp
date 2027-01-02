@@ -367,6 +367,7 @@ pub struct S3cmdExportServer {
 fn unwritable_s3cmd_value(
     server: &S3cmdExportServer,
     passwords: &HashMap<String, String>,
+    region: &str,
 ) -> Result<(), String> {
     let option = |key: &str| {
         server
@@ -382,8 +383,27 @@ fn unwritable_s3cmd_value(
         "secret",
         crate::bridge_shared::export_secret(passwords, &server.id).unwrap_or(""),
     )?;
-    line("region", option("region"))?;
+    line("region", region)?;
     line("bucket host template", option("hostBucket"))
+}
+
+/// The region `bucket_location` writes: the one the endpoint names, else the
+/// stored region as today (including a blank one when none is named).
+fn s3cmd_export_region(server: &S3cmdExportServer) -> String {
+    crate::bridge_shared::s3_export_region(
+        &server.host,
+        server.options.as_ref(),
+        server.provider_id.as_deref(),
+    )
+    .unwrap_or_else(|| {
+        server
+            .options
+            .as_ref()
+            .and_then(|o| o.get("region"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string()
+    })
 }
 
 pub fn export_s3cmd(
@@ -430,7 +450,7 @@ pub fn export_s3cmd(
             if ep.as_ref().is_some_and(|ep| !ep.path.is_empty()) {
                 return Err("s3cmd cannot preserve an S3 endpoint base path".to_string());
             }
-            unwritable_s3cmd_value(s, passwords).map(|()| ep)
+            unwritable_s3cmd_value(s, passwords, &s3cmd_export_region(s)).map(|()| ep)
         }) {
             Ok(ep) => chosen = Some((s, ep)),
             Err(reason) => outcome.skip(&s.name, reason),
@@ -454,7 +474,7 @@ pub fn export_s3cmd(
     let opt_bool = |k: &str| opts.and_then(|m| m.get(k)).and_then(|v| v.as_bool());
 
     let secret = crate::bridge_shared::export_secret(passwords, &server.id).unwrap_or_default();
-    let region = opt_str("region").unwrap_or_default();
+    let region = s3cmd_export_region(server);
 
     // No endpoint of its own: the profile is on AWS, s3cmd's default.
     let (host_base, use_https, path_style) = match &endpoint {
@@ -1057,6 +1077,52 @@ bucket_location = us-east-1
                 "{body}"
             );
             assert!(body.contains("bucket_location = région-1\n"), "{body}");
+        }
+    }
+
+    #[test]
+    fn wasabi_export_writes_the_endpoint_region_and_keeps_custom_host_region() {
+        for (stored, endpoint, expected_region) in [
+            (
+                "us-east-1",
+                "https://s3.eu-central-1.wasabisys.com",
+                "eu-central-1",
+            ),
+            (
+                "us-west-1",
+                "https://s3.custom-proxy.example.test",
+                "us-west-1",
+            ),
+        ] {
+            let server: S3cmdExportServer = serde_json::from_value(serde_json::json!({
+                "id": "w", "name": "wasabi", "host": "", "port": 443,
+                "username": "AKW", "protocol": "s3", "providerId": "wasabi",
+                "options": { "bucket": "b", "region": stored, "endpoint": endpoint }
+            }))
+            .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("s3cfg");
+            let outcome = export_s3cmd(
+                &[server],
+                &HashMap::from([("w".to_string(), "secret".to_string())]),
+                &path,
+            )
+            .unwrap();
+            assert!(outcome.skipped.is_empty(), "{:?}", outcome.skipped);
+            let body = std::fs::read_to_string(&path).unwrap();
+            assert_eq!(body.matches("bucket_location = ").count(), 1, "{body}");
+            assert!(
+                body.contains(&format!("bucket_location = {expected_region}\n")),
+                "{body}"
+            );
+            let authority = endpoint.trim_start_matches("https://");
+            assert!(
+                body.contains(&format!("host_base = {authority}\n")),
+                "{body}"
+            );
+            if expected_region != stored {
+                assert!(!body.contains(stored), "{body}");
+            }
         }
     }
 }

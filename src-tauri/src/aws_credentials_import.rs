@@ -2167,7 +2167,12 @@ pub fn export_aws_credentials(
 
         let secret = crate::bridge_shared::export_secret(passwords, &server.id);
         let token = opt_str("sessionToken");
-        let region = opt_str("region");
+        let region = crate::bridge_shared::s3_export_region(
+            &server.host,
+            server.options.as_ref(),
+            server.provider_id.as_deref(),
+        )
+        .or_else(|| opt_str("region"));
         // Every string written below, before any of it is: a line break in
         // one would add keys of its own (a `credential_process` the AWS tools
         // run) to the profile or to another section.
@@ -6684,5 +6689,51 @@ region = eu-west-1
             !cred.exists(),
             "the active credentials path must stay untouched"
         );
+    }
+
+    #[test]
+    fn wasabi_export_writes_the_endpoint_region_and_keeps_custom_host_region() {
+        let _env = crate::test_env::lock();
+        for (stored, endpoint, expected_region) in [
+            (
+                "us-east-1",
+                "https://s3.eu-central-1.wasabisys.com",
+                "eu-central-1",
+            ),
+            (
+                "us-west-1",
+                "https://s3.custom-proxy.example.test",
+                "us-west-1",
+            ),
+        ] {
+            let server: AwsExportServer = serde_json::from_value(serde_json::json!({
+                "id": "w", "name": "wasabi", "host": "", "port": 443,
+                "username": "AKW", "protocol": "s3", "providerId": "wasabi",
+                "options": { "bucket": "b", "region": stored, "endpoint": endpoint }
+            }))
+            .unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let out = dir.path().join("credentials");
+            let outcome = export_aws_credentials(
+                &[server],
+                &HashMap::from([("w".to_string(), "secret".to_string())]),
+                &out,
+            )
+            .unwrap();
+            assert!(outcome.skipped.is_empty(), "{:?}", outcome.skipped);
+            let config = std::fs::read_to_string(dir.path().join("config")).unwrap();
+            assert_eq!(config.matches("region = ").count(), 1, "{config}");
+            assert!(
+                config.contains(&format!("region = {expected_region}\n")),
+                "{config}"
+            );
+            assert!(
+                config.contains(&format!("endpoint_url = {endpoint}\n")),
+                "{config}"
+            );
+            if expected_region != stored {
+                assert!(!config.contains(stored), "{config}");
+            }
+        }
     }
 }

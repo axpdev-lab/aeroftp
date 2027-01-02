@@ -1180,7 +1180,7 @@
             "imagePreviewBgCustom": "ផ្ទាល់ខ្លួន",
             "showTransferProgress": "បង្ហាញរបារវឌ្ឍនភាពនៃការផ្ទេរ",
             "aerocloudCompress": "បើកការបង្ហាប់ (AeroCompress zstd)",
-            "aerocloudCompressLevel": "កម្រិតបង្ហាប់ (1-22, 3 មានតុល្យភាព)",
+            "aerocloudCompressLevel": "កម្រិតបង្ហាប់ (1-22, 3 = មានតុល្យភាព)",
             "fileAssociations": "ការភ្ជាប់ឯកសារ",
             "fileAssociationsDesc": "ជ្រើសរើសប្រភេទឯកសារណាមួយដែលបើកជាមួយ AeroFTP តាមលំនាំដើម។ OS គឺជាប្រភពនៃការពិត។",
             "fileAssociationsAeroFormats": "ទ្រង់ទ្រាយ AeroFTP",
@@ -2334,7 +2334,8 @@
             "dosyaDesc": "ឃ្លាំងផ្ទុកលើពពក ដែលមានធុងសំរាម កំណែ និងតំណចែករំលែក (5 GB ឥតគិតថ្លៃ, មិនត្រូវការកាត)",
             "dosyaTooltip": "API ដើមរបស់ Dosya: ភ្ជាប់ដោយប្រើសោ API dos_ ពី ប្រវត្តិរូប > សោ API",
             "discoverDosyaApi": "Dosya តាម API ដើមរបស់វា ជាមួយសោ API: ធុងសំរាម កំណែ និងតំណចែករំលែក (5 GB ឥតគិតថ្លៃ, មិនត្រូវការកាត)",
-            "sponsorProgram": "{provider} គាំទ្រ AeroFTP តាមរយៈ {program}។"
+            "sponsorProgram": "{provider} គាំទ្រ AeroFTP តាមរយៈ {program}។",
+            "discoverAkamaiCloud": "Akamai Cloud Object Storage (ពីមុនជា Linode): ឃ្លាំងផ្ទុកត្រូវគ្នា S3 នៅអឺរ៉ុប អាមេរិកខាងជើង និងខាងត្បូង និងអាស៊ី (គម្រោងបង់ប្រាក់)"
         },
         "shortcuts": {
             "title": "ផ្លូវកាត់ក្តារចុច",
