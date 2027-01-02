@@ -8,7 +8,11 @@ abstract: >-
   encrypts files across FTP, FTPS, SFTP, WebDAV, S3, Azure Blob, OpenStack
   Swift and native cloud storage services. The same functions are available
   from a graphical interface, a command line and a Model Context Protocol
-  (MCP) server for AI agents.
+  (MCP) server for AI agents. Beyond the application, the project publishes
+  the material needed to study and reproduce its behaviour: the design of its
+  graph-based transfer engine, the specifications of the AeroVault encrypted
+  container format, and a documented test methodology with comparative
+  benchmark reports.
 authors:
   - family-names: "P."
     given-names: "A."
