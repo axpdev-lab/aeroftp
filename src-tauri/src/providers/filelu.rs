@@ -205,6 +205,7 @@ struct FileInfoEntry {
     filecode: Option<String>,
     #[serde(default, deserialize_with = "deserialize_stated_size")]
     size: Option<u64>,
+    hash: Option<String>,
 }
 
 /// `folder/list` by folder id.
@@ -702,6 +703,8 @@ pub struct FileLuProvider {
     current_fld_id: u64,
     /// Cache: virtual path → entry metadata
     path_cache: HashMap<String, CacheEntry>,
+    /// The path of the last lookup, when two items or more were listed there.
+    shared_path: Option<String>,
     /// The file code of each file this session moved to the trash, by path.
     /// The trash lists a deleted file by name and code only, with no folder,
     /// so the code is the one way to name the right file there again.
@@ -747,6 +750,7 @@ impl FileLuProvider {
             current_path: "/".to_string(),
             current_fld_id: 0,
             path_cache: HashMap::new(),
+            shared_path: None,
             trashed_codes: HashMap::new(),
             #[cfg(test)]
             api_origin_override: None,
@@ -1129,7 +1133,9 @@ impl FileLuProvider {
             // the first answer stated is not checked by anything.
             let other = sized.remove(code);
             file.size = other.as_ref().and_then(|other| other.size);
-            file.is_public = other.and_then(|other| other.is_public);
+            file.is_public = other.as_ref().and_then(|other| other.is_public);
+            // FileLu documents the hash only here.
+            file.hash = file.hash.take().or(other.and_then(|other| other.hash));
             agree &= file.size.is_some();
         }
         Ok(agree)
@@ -1145,10 +1151,11 @@ impl FileLuProvider {
             let rows: Vec<FileInfoEntry> =
                 Self::parse_api(self.get_with_retry(&url).await?).await?;
             for file in files {
-                file.size = rows
+                let row = rows
                     .iter()
-                    .find(|row| row.filecode.is_some() && row.filecode == file.file_code)
-                    .and_then(|row| row.size);
+                    .find(|row| row.filecode.is_some() && row.filecode == file.file_code);
+                file.size = row.and_then(|row| row.size);
+                file.hash = file.hash.take().or(row.and_then(|row| row.hash.clone()));
             }
         }
         Ok(listing.files.iter().all(|f| f.size.is_some()))
@@ -1222,6 +1229,14 @@ impl FileLuProvider {
             self.path_cache.remove(wanted);
         }
         let mut wanted_entry = None;
+        // Of several folders with one name the path is the one with the lowest
+        // id, in every answer: FileLu can list them in another order between
+        // the content shown and a later upload.
+        let mut at_path: HashMap<Option<&str>, u64> = HashMap::new();
+        for folder in &result.folders {
+            let id = at_path.entry(folder.name.as_deref()).or_insert(u64::MAX);
+            *id = folder.fld_id.min(*id);
+        }
 
         for folder in &result.folders {
             let name = folder.name.clone().unwrap_or_else(|| "unnamed".to_string());
@@ -1237,10 +1252,12 @@ impl FileLuProvider {
                 hash: None,
                 read_at,
             };
-            if cache_only == Some(child_norm.as_str()) {
-                wanted_entry = Some(entry.clone());
+            if at_path.get(&folder.name.as_deref()) == Some(&folder.fld_id) {
+                if cache_only == Some(child_norm.as_str()) {
+                    wanted_entry = Some(entry.clone());
+                }
+                self.cache_insert(child_norm.clone(), entry);
             }
-            self.cache_insert(child_norm.clone(), entry);
 
             let mut metadata = HashMap::new();
             if let Some(is_password_protected) = folder.password_protected {
@@ -1333,6 +1350,10 @@ impl FileLuProvider {
                 metadata,
             });
         }
+
+        self.shared_path = cache_only
+            .filter(|wanted| entries.iter().filter(|e| e.path == *wanted).count() > 1)
+            .map(str::to_string);
 
         // Last, so that a listing that fills the bounded cache leaves it there.
         if let (Some(wanted), Some(entry)) = (cache_only, wanted_entry) {
@@ -1478,14 +1499,34 @@ impl FileLuProvider {
     /// The item at `path` for a change, read again from the root. A folder in
     /// the trash still answers by its id, and what is uploaded or moved there
     /// is lost to view; a file code still names its file after that file, or a
-    /// folder above it, was moved and another took the path.
+    /// folder above it, was moved and another took the path. FileLu keeps items
+    /// with one name side by side: the path names none of them, so nothing is
+    /// changed there.
     async fn resolve_now(&mut self, path: &str) -> Result<CacheEntry, ProviderError> {
-        self.resolve_path_entry_with(path, false, false).await
+        let entry = self.resolve_path_entry_with(path, false, false).await?;
+        self.refuse_shared(path)?;
+        Ok(entry)
     }
 
-    /// The id of the folder that an upload, a copy or a move goes into.
+    /// An error when the lookup just made of `path` found several items there.
+    fn refuse_shared(&self, path: &str) -> Result<(), ProviderError> {
+        if self.shared_path.as_deref() == Some(Self::normalize_path(path).as_str()) {
+            return Err(Self::several_items_at(path));
+        }
+        Ok(())
+    }
+
+    fn several_items_at(path: &str) -> ProviderError {
+        ProviderError::InvalidPath(format!(
+            "FileLu holds more than one item at {path}, and the path does not say which one is \
+             meant. Rename or remove the others on filelu.com first."
+        ))
+    }
+
+    /// The id of the folder that an upload, a copy or a move goes into: of two
+    /// with one name, the one whose content is shown.
     async fn destination_id(&mut self, path: &str) -> Result<u64, ProviderError> {
-        let entry = self.resolve_now(path).await?;
+        let entry = self.resolve_path_entry_with(path, false, false).await?;
         if !entry.is_dir {
             return Err(ProviderError::InvalidPath(format!(
                 "Not a directory: {path}"
@@ -2137,6 +2178,23 @@ impl FileLuProvider {
             None => "/".to_string(),
         };
         let source_parent_fld_id = self.destination_id(&source_parent).await?;
+        // FileLu would put the clone beside an item of the same name.
+        let there = self.list_folder(source_parent_fld_id).await?;
+        let taken: HashSet<&str> = there
+            .files
+            .iter()
+            .filter_map(|f| f.name.as_deref())
+            .chain(there.folders.iter().filter_map(|d| d.name.as_deref()))
+            .collect();
+        let names: Vec<&String> = names
+            .iter()
+            .filter(|name| !taken.contains(name.as_str()))
+            .collect();
+        if names.is_empty() {
+            return Err(ProviderError::AlreadyExists(format!(
+                "every name for a copy of {norm}"
+            )));
+        }
 
         let url = self.api_url_with("file/clone", &[("file_code", &file_code)]);
         let resp = self.get_after_refusal(&url).await?;
@@ -2158,7 +2216,7 @@ impl FileLuProvider {
 
             // Keep cloned file path-unique in AeroFTP model (FileLu may allow same-name duplicates).
             let mut refused = ProviderError::Other("no name was tried".to_string());
-            for candidate_name in names {
+            for candidate_name in &names {
                 let rename_url = self.api_url_with(
                     "file/rename",
                     &[("file_code", &new_code), ("name", candidate_name)],
@@ -2299,6 +2357,21 @@ impl FileLuProvider {
         }
         let norm = self.resolve_path(dest_path);
         let fld_id = self.destination_id(&norm).await?;
+        // FileLu names the file, usually after the end of the address. That
+        // part can be a token, so the error does not repeat it.
+        let expected = reqwest::Url::parse(remote_url).ok().and_then(|url| {
+            let last = url.path_segments()?.next_back()?;
+            Some(urlencoding::decode(last).ok()?.into_owned())
+        });
+        if let Some(name) = expected {
+            let there = self.list_folder(fld_id).await?;
+            if there.refuse_a_folder_named(&name, &norm).is_err() {
+                return Err(ProviderError::InvalidPath(format!(
+                    "{norm} holds a folder with the name this address gives the file: a file \
+                     cannot take its name"
+                )));
+            }
+        }
         // URL-encode the remote URL ourselves via api_url_with
         let url = self.api_url_with(
             "upload/url",
@@ -2758,11 +2831,14 @@ impl StorageProvider for FileLuProvider {
         // upload: going on could leave a second file with the name.
         let before = self.list_folder(fld_id).await?.require_complete()?;
         before.refuse_a_folder_named(&filename, &norm)?;
-        let replaced_code = before
+        let mut replaced = before
             .files
             .iter()
-            .find(|f| f.name.as_deref() == Some(filename.as_str()))
-            .and_then(|f| f.file_code.clone());
+            .filter(|f| f.name.as_deref() == Some(filename.as_str()));
+        let replaced_code = replaced.next().and_then(|f| f.file_code.clone());
+        if replaced.next().is_some() {
+            return Err(Self::several_items_at(&norm));
+        }
 
         // Step 1: Get upload server
         // FileLu response: { status, sess_id, result: "<upload_url>", msg }
@@ -3154,6 +3230,7 @@ impl StorageProvider for FileLuProvider {
             Err(ProviderError::NotFound(_)) => return self.rename(from, to).await,
             Err(e) => return Err(e),
         };
+        self.refuse_shared(&norm_to)?;
         // The source must be there before anything changes.
         let source = self.resolve_now(&norm_from).await?;
         super::refuse_replace_across_types(to, source.is_dir, occupant.is_dir)?;
@@ -5101,6 +5178,192 @@ mod tests {
         }
     }
 
+    /// A second step that fails leaves the item half way: the error says what
+    /// was done and where to look for it, in either order.
+    #[tokio::test]
+    async fn a_move_stopped_after_its_first_step_says_where_the_file_can_be() {
+        let plain: &[(&str, &str)] = &[("/src", "11"), ("/dst", "22"), ("/src/a.txt", "AAA")];
+        let taken: &[(&str, &str)] = &[
+            ("/src", "11"),
+            ("/dst", "22"),
+            ("/src/a.txt", "AAA"),
+            ("/dst/a.txt", "OTHER"),
+        ];
+        for (tree, refused, said) in [
+            (
+                plain,
+                "/api/file/rename",
+                "moved /src/a.txt to /dst/a.txt, but its rename to b.txt was not confirmed",
+            ),
+            (
+                taken,
+                "/api/file/set_folder",
+                "renamed /src/a.txt to /src/b.txt, but its move to /dst was not confirmed",
+            ),
+        ] {
+            let (mut provider, calls) = provider_with_cached_tree_refusing(tree, refused).await;
+            let error = provider
+                .rename("/src/a.txt", "/dst/b.txt")
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains(said), "{refused}: {error}");
+            assert_eq!(calls.lock().unwrap().len(), 2, "{refused}");
+        }
+    }
+
+    /// Two items at one path: the path does not say which one is meant, so no
+    /// change is sent. A folder beside a file of its name counts too.
+    #[tokio::test]
+    async fn nothing_is_changed_at_a_path_two_items_share() {
+        for twin in ["BBB", "44"] {
+            let (mut provider, calls) = provider_with_cached_tree(&[
+                ("/d", "11"),
+                ("/d/a.txt", "AAA"),
+                ("/d/a.txt", twin),
+                ("/d/new.txt", "NEW"),
+            ])
+            .await;
+            let local = tempfile::NamedTempFile::new().unwrap();
+            let source = local.path().to_string_lossy().into_owned();
+            let outcomes = [
+                provider.delete("/d/a.txt").await,
+                provider.rmdir("/d/a.txt").await,
+                provider.rename("/d/a.txt", "/d/b.txt").await,
+                provider.set_file_privacy("/d/a.txt", true).await,
+                provider.upload(&source, "/d/a.txt", None).await,
+                provider.replace("/d/new.txt", "/d/a.txt").await,
+            ];
+            for outcome in outcomes {
+                assert!(
+                    matches!(outcome, Err(ProviderError::InvalidPath(_))),
+                    "{twin}: {outcome:?}"
+                );
+            }
+            assert_eq!(*calls.lock().unwrap(), Vec::<String>::new(), "{twin}");
+        }
+        // The mark belongs to that lookup: another path is changed as before.
+        let (mut provider, calls) = provider_with_cached_tree(&[
+            ("/d", "11"),
+            ("/d/a.txt", "AAA"),
+            ("/d/a.txt", "BBB"),
+            ("/d/c.txt", "CCC"),
+        ])
+        .await;
+        provider.delete("/d/a.txt").await.unwrap_err();
+        provider.delete("/d/c.txt").await.unwrap();
+        assert_eq!(calls.lock().unwrap().len(), 1);
+
+        // Of two folders with one name, files go into the one that is shown.
+        let (mut provider, calls) = provider_with_cached_tree(&[
+            ("/d", "11"),
+            ("/d", "22"),
+            ("/d/shown.txt", "SHOWN"),
+            ("/a.txt", "AAA"),
+        ])
+        .await;
+        provider.path_cache.clear();
+        let shown = provider.resolve_fld_id("/d").await.unwrap();
+        provider.rename("/a.txt", "/d/a.txt").await.unwrap();
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [format!("/api/file/set_folder?file_code=AAA&fld_id={shown}")]
+        );
+    }
+
+    /// FileLu can list two folders with one name in another order the next
+    /// time: a file still goes into the one whose content was shown.
+    #[tokio::test]
+    async fn files_go_into_the_folder_shown_whatever_the_order_of_the_answer() {
+        for first in [11, 22] {
+            let root_reads = std::sync::atomic::AtomicUsize::new(0);
+            let (mut provider, calls) = provider_against(move |_, path, query| {
+                let result = match (path, query.get("fld_id").map_or("", String::as_str)) {
+                    (LISTING, "0") => {
+                        // The other order from the second answer on.
+                        let again =
+                            root_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0;
+                        let id = if again { 33 - first } else { first };
+                        serde_json::json!({"files": [{"name": "a.txt", "file_code": "AAA"}],
+                            "folders": [{"name": "d", "fld_id": id},
+                                        {"name": "d", "fld_id": 33 - id}]})
+                    }
+                    (LISTING, id) => serde_json::json!({"folders": [],
+                        "files": [{"name": id, "file_code": format!("IN{id}")}]}),
+                    _ => return r#"{"status":200}"#.to_string(),
+                };
+                serde_json::json!({"status": 200, "result": result}).to_string()
+            })
+            .await;
+            let fld_id = provider.resolve_fld_id("/d").await.unwrap();
+            let shown = provider.list("/d").await.unwrap().remove(0).name;
+            assert_eq!(shown, fld_id.to_string(), "{first}");
+            provider.rename("/a.txt", "/d/a.txt").await.unwrap();
+            assert_eq!(
+                *calls.lock().unwrap(),
+                [format!("/api/file/set_folder?file_code=AAA&fld_id={shown}")],
+                "{first}"
+            );
+        }
+    }
+
+    /// The names a clone may take skip what the folder holds, folders too.
+    #[tokio::test]
+    async fn a_clone_takes_the_first_name_nothing_has() {
+        let (mut provider, calls) = provider_against(move |_, path, _| {
+            if path.ends_with("/file/clone") {
+                return r#"{"status":200,"result":{"filecode":"NEW"}}"#.into();
+            }
+            if path != LISTING {
+                return r#"{"status":200,"msg":"OK"}"#.into();
+            }
+            serde_json::json!({"status": 200, "result": {
+                "files": [
+                    {"name": "a.txt", "file_code": "SRC"},
+                    {"name": "a_copy2.txt", "file_code": "TWO"}
+                ],
+                "folders": [{"name": "a_copy.txt", "fld_id": 7}]
+            }})
+            .to_string()
+        })
+        .await;
+        let names = FileLuProvider::clone_names("a.txt");
+        provider.clone_file("/a.txt", &names).await.unwrap();
+        let seen = calls.lock().unwrap().clone();
+        let renamed: Vec<_> = seen.iter().filter(|c| c.contains("/file/rename")).collect();
+        assert_eq!(
+            renamed,
+            ["/api/file/rename?file_code=NEW&name=a_copy3.txt"],
+            "{seen:?}"
+        );
+        // With none left nothing is cloned.
+        calls.lock().unwrap().clear();
+        let error = provider
+            .clone_file("/a.txt", &names[..2])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, ProviderError::AlreadyExists(_)),
+            "{error:?}"
+        );
+        assert_eq!(*calls.lock().unwrap(), Vec::<String>::new());
+    }
+
+    /// A file fetched from an address is refused when its folder holds a folder
+    /// of that name; the name can be a token, so the error keeps it out.
+    #[tokio::test]
+    async fn a_remote_upload_does_not_take_the_name_of_a_folder() {
+        let (mut provider, calls) =
+            provider_with_cached_tree(&[("/d", "7"), ("/d/a b", "8")]).await;
+        let error = provider
+            .remote_url_upload("https://example.invalid/x/a%20b?k=1", "/d")
+            .await
+            .unwrap_err();
+        assert!(matches!(error, ProviderError::InvalidPath(_)), "{error:?}");
+        assert!(!error.to_string().contains("a b"), "{error}");
+        assert_eq!(*calls.lock().unwrap(), Vec::<String>::new());
+    }
+
     /// `replace` is the verb for "put this over that" (CLI `edit`, MCP
     /// `remote_edit`, the AeroCrypt marker publish), and the trait default
     /// forwards it to `rename`, which refuses an occupied destination. The
@@ -6519,6 +6782,33 @@ mod tests {
             assert_eq!(sums.get("md5").map(String::as_str), expected, "{hash}");
         }
         assert!(provider.supports_checksum());
+    }
+
+    /// The listing by folder id is documented without the hash: it comes with
+    /// the sizes, from `file/list` and, for the root, from `file/info`.
+    #[tokio::test]
+    async fn a_hash_that_comes_with_the_sizes_is_the_checksum() {
+        const MD5: &str = "73b6231c2379602a2266fbb0b94e9f30";
+        let (mut provider, _) = raw_provider_against(|_, path, query| {
+            let folder = query.get("fld_id").map_or("", String::as_str);
+            let result = match (path, folder) {
+                ("/api/file/info", _) => serde_json::json!([
+                    {"filecode": "ROOT", "size": 3, "hash": format!("{MD5}3")}]),
+                ("/api/folder/list", "0") => serde_json::json!({"total_files": 1,
+                    "folders": [{"name": "d", "fld_id": 7}],
+                    "files": [{"name": "f.bin", "file_code": "ROOT", "fld_id": 0}]}),
+                ("/api/folder/list", _) => serde_json::json!({"total_files": 1, "folders": [],
+                    "files": [{"name": "f.bin", "file_code": "F", "fld_id": 7}]}),
+                _ => serde_json::json!({"files": [{"name": "f.bin", "file_code": "F",
+                    "fld_id": 7, "size": 3, "hash": format!("{MD5}7")}]}),
+            };
+            serde_json::json!({"status": 200, "result": result}).to_string()
+        })
+        .await;
+        for path in ["/d/f.bin", "/f.bin"] {
+            let sums = provider.checksum(path).await.unwrap();
+            assert_eq!(sums.get("md5").map(String::as_str), Some(MD5), "{path}");
+        }
     }
 
     /// A download of a file that is not there names its path and says

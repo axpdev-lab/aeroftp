@@ -1946,9 +1946,11 @@ impl ZohoWorkdriveProvider {
 
     /// Move the item `id`, found at `path`, to the trash and forget the path.
     async fn trash_at(&mut self, path: &str, id: &str) -> Result<(), ProviderError> {
-        self.trash_by_id(id).await?;
-        info!("Moved to trash: {}", path);
+        let trashed = self.trash_by_id(id).await;
+        // Also after an error: the answer can be lost after the move was made.
         self.forget_folder(path);
+        trashed?;
+        info!("Moved to trash: {}", path);
         // The live root must stop offering this team folder. Its id stays
         // available to the trash scan, which lists teamfolders/{id}/trashedfiles.
         self.retire_discovered_team_folder(id);
@@ -2882,9 +2884,13 @@ impl ZohoWorkdriveProvider {
         if !resp.status().is_success() && resp.status().as_u16() != 404 {
             let status = resp.status();
             let text = resp.text().await.unwrap_or_default();
+            let outcome = if is_server_failure(status) {
+                "Delete not confirmed, the item may be in the trash already"
+            } else {
+                "Delete failed"
+            };
             return Err(ProviderError::Other(format!(
-                "Delete failed ({}): {}",
-                status,
+                "{outcome} ({status}): {}",
                 sanitize_api_error(&text)
             )));
         }
@@ -2894,8 +2900,9 @@ impl ZohoWorkdriveProvider {
     /// Check that the folder just created in `parent_id` has the name asked
     /// for. Beside `Docs`, Zoho answers a create of `docs` with a folder named
     /// `docs <date and time>`: under that name nothing finds it again, so it
-    /// is moved to the trash, by its id and only while it is empty, and the
-    /// create fails. An answer without the name is settled by the parent's
+    /// is moved to the trash, by its id and only if it lists empty, and the
+    /// create fails (what is added to it after that listing goes to the trash
+    /// with it, where it can be restored). An answer without the name is settled by the parent's
     /// listing. Only a folder that the parent lists now and did not list
     /// `before` the create is this create's own, and nothing else is removed.
     async fn confirm_created_name(
@@ -4761,7 +4768,26 @@ impl StorageProvider for ZohoWorkdriveProvider {
             );
             tokio::time::sleep(wait).await;
             failures += 1;
-            match self.find_by_name(folder_name, &parent_id).await? {
+            let siblings = self.list_folder(&parent_id).await?;
+            // Made under another name (see `confirm_created_name`): without an
+            // answer it may be someone else's, so it is named, not removed, and
+            // the create is not sent again, which would make one more.
+            let wanted = format!("{} ", folder_name.to_lowercase());
+            let renamed = siblings.iter().find(|entry| {
+                entry.is_folder()
+                    && !before.contains(&entry.id)
+                    && entry.attributes.name.to_lowercase().starts_with(&wanted)
+            });
+            let found = siblings.iter().find(|f| f.attributes.name == folder_name);
+            if let (None, Some(renamed)) = (found, renamed) {
+                return Err(ProviderError::ServerError(format!(
+                    "Zoho WorkDrive answered {status} to the create of the folder {path}, and now \
+                     lists the new folder '{}'. It may be the one asked for under another name: \
+                     look at it before trying again. Nothing was removed.",
+                    renamed.attributes.name
+                )));
+            }
+            match found {
                 Some(found) if found.is_folder() => {
                     info!("Created folder: {} (found after a {} answer)", path, status);
                     return Ok(());
@@ -8219,12 +8245,70 @@ mod tests {
         server.abort();
         assert_eq!((listings.load(SeqCst), creates.load(SeqCst)), (5, 4));
 
+        // Made as `fresh <date and time>`: one more create would make another.
+        let (mut provider, _, creates, server) = mkdir_fixture(
+            |nth| match nth {
+                0 => listing_json(&[("F", "Fresh", true), ("O", "fresh old", true)], None),
+                _ => listing_json(
+                    &[
+                        ("F", "Fresh", true),
+                        ("O", "fresh old", true),
+                        ("N", "fresh 02-01-2027 05:43:05:238", true),
+                    ],
+                    None,
+                ),
+            },
+            |_| 502,
+        )
+        .await;
+        let error = provider.mkdir("/fresh").await.unwrap_err().to_string();
+        server.abort();
+        assert!(error.contains("'fresh 02-01-2027 05:43:05:238'"), "{error}");
+        assert_eq!(creates.load(SeqCst), 1);
+
         let (mut provider, listings, creates, server) =
             mkdir_fixture(|_| listing_json(&[], None), |_| 503).await;
         let error = provider.mkdir("/fresh").await.unwrap_err();
         server.abort();
         assert!(error.to_string().contains("mkdir failed"), "{error}");
         assert_eq!((listings.load(SeqCst), creates.load(SeqCst)), (5, 4));
+    }
+
+    /// The answer to a delete can be lost after the folder was moved to the
+    /// trash: the error says so, and the path is looked up again.
+    #[tokio::test]
+    async fn a_delete_that_is_not_confirmed_forgets_the_folder() {
+        let app = axum::Router::new()
+            .route(
+                "/workdrive/api/v1/privatespace/ROOT/files",
+                axum::routing::get(|| async { listing_json(&[("D", "docs", true)], None) }),
+            )
+            .route(
+                "/workdrive/api/v1/files/D",
+                axum::routing::patch(|| async { axum::http::StatusCode::BAD_GATEWAY }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let mut provider = ZohoWorkdriveProvider::new(config("com"));
+        provider.endpoint_override = Some(format!("http://{addr}"));
+        provider.test_access_token = Some("test-token".into());
+        provider.connected = true;
+        provider.privatespace_id = Some("ROOT".into());
+        provider.current_folder_id = "ROOT".into();
+        provider.retry = HttpRetryConfig {
+            base_delay_ms: 1,
+            max_delay_ms: 5,
+            ..HttpRetryConfig::default()
+        };
+        for (path, id) in [("/", "ROOT"), ("/docs", "D"), ("/docs/sub", "S")] {
+            provider.folder_cache.insert(path.into(), id.into());
+        }
+        let error = provider.delete("/docs").await.unwrap_err().to_string();
+        server.abort();
+        assert!(error.contains("may be in the trash already"), "{error}");
+        assert!(!provider.folder_cache.contains_key("/docs"));
+        assert!(!provider.folder_cache.contains_key("/docs/sub"));
     }
 
     /// Beside `Docs`, Zoho makes `docs <date and time>` for a create of `docs`
@@ -8315,7 +8399,7 @@ mod tests {
     }
 
     /// A provider over a WorkDrive stand-in where every folder is empty but
-    /// the root, which lists `root(calls so far)`; `answer` is that to a
+    /// `FULL` and the root, which lists `root(calls so far)`; `answer` is that to a
     /// create, and every call is recorded. With `loses_patches` a change
     /// arrives and its answer does not.
     async fn recorded_root(
@@ -8338,6 +8422,9 @@ mod tests {
                 };
                 let text = match call.as_str() {
                     "GET /workdrive/api/v1/privatespace/ROOT/files" => root(&so_far),
+                    "GET /workdrive/api/v1/files/FULL/files" => {
+                        listing_json(&[("X", "x", false)], None)
+                    }
                     _ if method == "GET" => listing_json(&[], None),
                     _ => answer.to_string(),
                 };
@@ -8435,6 +8522,26 @@ mod tests {
         .await;
         provider.rmdir("/a").await.unwrap();
         assert_eq!(patches(&calls), ["PATCH /workdrive/api/v1/files/A"]);
+        // Zoho takes the content along: the folder was read before.
+        let calls = calls.lock().unwrap();
+        let at = |call: &str| calls.iter().position(|seen| seen == call);
+        let read = at("GET /workdrive/api/v1/files/A/files");
+        assert!(
+            read.is_some() && read < at("PATCH /workdrive/api/v1/files/A"),
+            "{calls:?}"
+        );
+    }
+
+    /// Neither a folder that holds something nor a file is removed.
+    #[tokio::test]
+    async fn an_rmdir_of_a_full_folder_or_a_file_changes_nothing() {
+        let full: fn(&[String]) -> String = |_| listing_json(&[("FULL", "a", true)], None);
+        let file: fn(&[String]) -> String = |_| listing_json(&[("F", "a", false)], None);
+        for (what, root) in [("a full folder", full), ("a file", file)] {
+            let (mut provider, calls) = recorded_root(root, serde_json::json!({}), false).await;
+            assert!(provider.rmdir("/a").await.is_err(), "{what}");
+            assert!(patches(&calls).is_empty(), "{what}: {calls:?}");
+        }
     }
 
     /// After `/a` moved to `/b`, the cache still mapped `/a` (and `/a/sub`)
