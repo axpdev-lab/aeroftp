@@ -1180,7 +1180,7 @@
             "imagePreviewBgCustom": "Pasirinktinis",
             "showTransferProgress": "Rodyti perdavimo eigos juostą",
             "aerocloudCompress": "Įjungti glaudinimą (AeroCompress zstd)",
-            "aerocloudCompressLevel": "Glaudinimo lygis (1-22, 3 subalansuotas)",
+            "aerocloudCompressLevel": "Glaudinimo lygis (1-22, 3 = subalansuotas)",
             "fileAssociations": "Failų susiejimai",
             "fileAssociationsDesc": "Pasirinkite, kurie failų tipai atidaromi AeroFTP pagal numatytuosius nustatymus. OS yra tiesos šaltinis.",
             "fileAssociationsAeroFormats": "AeroFTP formatai",

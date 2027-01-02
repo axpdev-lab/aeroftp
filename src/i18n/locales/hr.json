@@ -1180,7 +1180,7 @@
             "imagePreviewBgCustom": "Prilagođeno",
             "showTransferProgress": "Prikaži traku napretka prijenosa",
             "aerocloudCompress": "Omogući sažimanje (AeroCompress zstd)",
-            "aerocloudCompressLevel": "Razina sažimanja (1-22, 3 uravnoteženo)",
+            "aerocloudCompressLevel": "Razina sažimanja (1-22, 3 = uravnoteženo)",
             "fileAssociations": "Povezivanje datoteka",
             "fileAssociationsDesc": "Odaberite koje vrste datoteka se otvaraju AeroFTP-om prema zadanim postavkama. OS je izvor istine.",
             "fileAssociationsAeroFormats": "AeroFTP formati",

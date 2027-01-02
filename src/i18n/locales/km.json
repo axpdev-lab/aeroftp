@@ -1180,7 +1180,7 @@
             "imagePreviewBgCustom": "ផ្ទាល់ខ្លួន",
             "showTransferProgress": "បង្ហាញរបារវឌ្ឍនភាពនៃការផ្ទេរ",
             "aerocloudCompress": "បើកការបង្ហាប់ (AeroCompress zstd)",
-            "aerocloudCompressLevel": "កម្រិតបង្ហាប់ (1-22, 3 មានតុល្យភាព)",
+            "aerocloudCompressLevel": "កម្រិតបង្ហាប់ (1-22, 3 = មានតុល្យភាព)",
             "fileAssociations": "ការភ្ជាប់ឯកសារ",
             "fileAssociationsDesc": "ជ្រើសរើសប្រភេទឯកសារណាមួយដែលបើកជាមួយ AeroFTP តាមលំនាំដើម។ OS គឺជាប្រភពនៃការពិត។",
             "fileAssociationsAeroFormats": "ទ្រង់ទ្រាយ AeroFTP",

@@ -1180,7 +1180,7 @@
             "imagePreviewBgCustom": "কাস্টম",
             "showTransferProgress": "স্থানান্তর অগ্রগতি বার দেখান",
             "aerocloudCompress": "সংকোচন সক্ষম করুন (AeroCompress zstd)",
-            "aerocloudCompressLevel": "সংকোচন স্তর (1-22, 3 ভারসাম্যপূর্ণ)",
+            "aerocloudCompressLevel": "সংকোচন স্তর (1-22, 3 = ভারসাম্যপূর্ণ)",
             "fileAssociations": "ফাইল অ্যাসোসিয়েশন",
             "fileAssociationsDesc": "কোন ফাইল টাইপগুলো ডিফল্টভাবে AeroFTP দিয়ে খুলবে তা বেছে নিন। OS হল সত্যের উৎস।",
             "fileAssociationsAeroFormats": "AeroFTP ফরম্যাট",

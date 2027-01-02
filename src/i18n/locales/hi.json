@@ -1180,7 +1180,7 @@
             "imagePreviewBgCustom": "कस्टम",
             "showTransferProgress": "स्थानांतरण प्रगति बार दिखाएं",
             "aerocloudCompress": "संपीड़न सक्षम करें (AeroCompress zstd)",
-            "aerocloudCompressLevel": "संपीड़न स्तर (1-22, 3 संतुलित)",
+            "aerocloudCompressLevel": "संपीड़न स्तर (1-22, 3 = संतुलित)",
             "fileAssociations": "फ़ाइल संबद्धताएँ",
             "fileAssociationsDesc": "चुनें कि कौन से फ़ाइल प्रकार डिफ़ॉल्ट रूप से AeroFTP के साथ खुलें। OS सत्य का स्रोत है।",
             "fileAssociationsAeroFormats": "AeroFTP प्रारूप",

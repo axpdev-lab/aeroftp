@@ -1180,7 +1180,7 @@
             "imagePreviewBgCustom": "Pertsonalizatua",
             "showTransferProgress": "Erakutsi transferentziaren aurrerapen-barra",
             "aerocloudCompress": "Gaitu konpresioa (AeroCompress zstd)",
-            "aerocloudCompressLevel": "Konpresio-maila (1-22, 3 orekatua)",
+            "aerocloudCompressLevel": "Konpresio-maila (1-22, 3 = orekatua)",
             "fileAssociations": "Fitxategien elkarketak",
             "fileAssociationsDesc": "Aukeratu zer fitxategi mota irekitzen diren AeroFTP-rekin lehenetsi gisa. Sistema eragilea da egiaren iturria.",
             "fileAssociationsAeroFormats": "AeroFTP formatuak",

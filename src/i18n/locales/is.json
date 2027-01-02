@@ -1180,7 +1180,7 @@
             "imagePreviewBgCustom": "Sérsniðið",
             "showTransferProgress": "Sýna framvindustiku fyrir flutning",
             "aerocloudCompress": "Virkja þjöppun (AeroCompress zstd)",
-            "aerocloudCompressLevel": "Þjöppunarstig (1-22, 3 í jafnvægi)",
+            "aerocloudCompressLevel": "Þjöppunarstig (1-22, 3 = í jafnvægi)",
             "fileAssociations": "Skráartengsl",
             "fileAssociationsDesc": "Veldu hvaða skráartegundir opnast sjálfgefið með AeroFTP. Stýrikerfið hefur lokaorðið.",
             "fileAssociationsAeroFormats": "AeroFTP snið",
