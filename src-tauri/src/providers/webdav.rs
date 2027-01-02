@@ -32,6 +32,10 @@ mod owncloud_tests;
 #[path = "webdav_nextcloud_purge_tests.rs"]
 mod nextcloud_purge_tests;
 
+#[cfg(test)]
+#[path = "webdav_nextcloud_user_id_tests.rs"]
+mod nextcloud_user_id_tests;
+
 use super::{
     MultipartHandle, ProviderError, ProviderListExecutorKind, ProviderTransferExecutorKind,
     ProviderType, RemoteEntry, ShareLinkCapabilities, ShareLinkOptions, ShareLinkResult,
@@ -1165,6 +1169,8 @@ pub struct WebDavProvider {
     /// ownCloud behind a bare server address), not the start folder the user
     /// wrote. Only there does `cd` read a short path under the root.
     root_found_at_connect: bool,
+    /// The account's user id, where no address this connection uses names it.
+    nextcloud_account: NextcloudAccount,
     /// Multi-thread concurrent-Range download (rclone `--multi-thread-streams`).
     /// `1` = disabled (default). Set via `set_multi_thread_download`.
     multi_thread_streams: usize,
@@ -1607,11 +1613,13 @@ fn response_status_succeeded(status: &str) -> bool {
 /// (`/remote.php/dav/versions/<user>/versions/<fileid>/`). Each version is a
 /// child named by the Unix time it was superseded; `nc:version-author` is
 /// present from Nextcloud 28 on.
-/// What a Nextcloud with the Versions app off answers: 404 on the
-/// versions collection of a file it lists (measured on Murena and Felicloud,
-/// 2026-11-16, while their trashbin answered).
+/// Said where the versions collection of a file the server lists answers 404:
+/// a Nextcloud with the Versions app off does (measured on Murena and
+/// Felicloud, 2026-11-16, while their trashbin answered), and so does ownCloud
+/// 10, whose versions are at another address. The 404 does not tell them
+/// apart, so the message names the address and no cause.
 const NEXTCLOUD_VERSIONS_OFF: &str =
-    "Versions are not enabled on this Nextcloud server: /remote.php/dav/versions/ answers 404 (the Versions app is off)";
+    "This server does not offer file versions at /remote.php/dav/versions/: it answers 404";
 
 /// Largest versions listing read into memory (one PROPFIND of one file's
 /// versions collection). A row is a few hundred bytes, so this holds tens of
@@ -2049,6 +2057,7 @@ impl WebDavProvider {
             digest_auth: None,
             server_root: None,
             root_found_at_connect: false,
+            nextcloud_account: NextcloudAccount::NotAsked,
             download_time: Default::default(),
             multi_thread_streams: 1,
             multi_thread_cutoff: 8 * 1024 * 1024,
@@ -3456,7 +3465,7 @@ impl WebDavProvider {
         if let Some(idx) = before_query.find("/remote.php/") {
             return Some(before_query[..idx].trim_end_matches('/').to_string());
         }
-        if self.is_nextcloud_for_dav() {
+        if self.is_nextcloud_for_dav() || self.found_legacy_nextcloud_root() {
             // The Nextcloud routes (`/remote.php/...`) go on the URL's path:
             // a query or fragment of the profile URL would otherwise end up
             // in front of them.
@@ -3527,41 +3536,115 @@ impl WebDavProvider {
                 return true;
             }
         }
-        false
+        // An account that signed in with its email opens on the legacy root;
+        // the server naming its id shows the same server.
+        matches!(self.nextcloud_account, NextcloudAccount::Id(_))
     }
 
-    /// Nextcloud user id used in the `/uploads/<userid>/` and
-    /// `/files/<userid>/` paths.
-    ///
-    /// Resolution order:
-    /// 1. Parsed from `server_root` (`/remote.php/dav/files/<userid>/...`)
-    ///    when the well-known path was auto-detected at connect time. This is
-    ///    the most accurate source because Nextcloud may differ between the
-    ///    login username and the storage user id (federated logins, LDAP DN
-    ///    aliases). The server-resolved well-known path always carries the
-    ///    canonical storage id.
-    /// 2. Parsed from the configured URL when the user typed the full
-    ///    `/remote.php/dav/files/<userid>/` form by hand.
-    /// 3. Falls back to `config.username`, which is what the connect path
-    ///    uses to probe `/remote.php/dav/files/<username>/` when PROPFIND `/`
-    ///    returns 405.
-    fn nextcloud_userid(&self) -> Option<String> {
-        if let Some(id) = self
-            .server_root
-            .as_deref()
-            .and_then(extract_nextcloud_userid)
+    /// Whether the connect found the files at `/remote.php/webdav/`, which is
+    /// what a name that is no user id leaves.
+    fn found_legacy_nextcloud_root(&self) -> bool {
+        self.root_found_at_connect
+            && self
+                .server_root
+                .as_deref()
+                .is_some_and(|root| root.starts_with("/remote.php/webdav/"))
+    }
+
+    /// Asks the server which user id this account has, once per connection
+    /// and only where neither the address nor the root found names it. An
+    /// account opens its files without the id, so a server that does not
+    /// answer does not fail the connection: [`Self::nextcloud_user_segment`]
+    /// refuses what needs it. An anonymous connection has no account to ask
+    /// about.
+    async fn learn_nextcloud_account(&mut self) {
+        if self.nextcloud_userid().is_some() || self.nextcloud_base_url().is_none() {
+            return;
+        }
+        if self.config.anonymous {
+            self.nextcloud_account = NextcloudAccount::Unknown;
+            return;
+        }
+        self.nextcloud_account = match self.ask_nextcloud_account().await {
+            Some(id) => NextcloudAccount::Id(id),
+            None => {
+                tracing::warn!(
+                    "[WebDAV] The server did not name the account's user id: trash, versions and chunked uploads are off"
+                );
+                NextcloudAccount::Unknown
+            }
+        };
+    }
+
+    async fn ask_nextcloud_account(&self) -> Option<String> {
+        let base = self.nextcloud_base_url()?;
+        let principal = self
+            .request_url(
+                webdav_methods::propfind(),
+                &format!("{base}/remote.php/dav/"),
+            )
+            .header("Depth", "0")
+            .header("Content-Type", "application/xml")
+            .body(
+                r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:current-user-principal/></d:prop></d:propfind>"#,
+            );
+        if let Some(id) = successful_body(principal)
+            .await
+            .and_then(|xml| nextcloud_principal_id(&xml))
         {
             return Some(id);
         }
-        if let Some(id) = extract_nextcloud_userid(&self.config.url) {
-            return Some(id);
+        // ownCloud Infinite Scale has the same addresses and answers this
+        // second question alone, but has no chunked uploads or trash of this
+        // kind: its answer counts only where the profile says which server
+        // this is.
+        if !self.is_nextcloud_for_dav() {
+            return None;
         }
-        let u = self.config.username.trim();
-        if u.is_empty() {
-            None
-        } else {
-            Some(u.to_string())
-        }
+        let user = self
+            .request_url(
+                Method::GET,
+                &format!("{base}/ocs/v1.php/cloud/user?format=json"),
+            )
+            .header("OCS-APIREQUEST", "true")
+            .header("Accept", "application/json");
+        successful_body(user)
+            .await
+            .and_then(|json| nextcloud_ocs_id(&json))
+    }
+
+    /// The user id the account's files, trash, versions and uploads are filed
+    /// under, decoded: the one in the root the connect found, else the one in
+    /// the configured address, else the one the server named
+    /// ([`Self::learn_nextcloud_account`]). The sign-in name is never taken
+    /// for it: it can be an email or another alias of the account.
+    fn nextcloud_userid(&self) -> Option<String> {
+        self.server_root
+            .as_deref()
+            .and_then(extract_nextcloud_userid)
+            .or_else(|| {
+                extract_nextcloud_userid(Self::url_path_component(&self.config.url))
+                    .map(|id| decode_one_segment(&id))
+            })
+            .or_else(|| match &self.nextcloud_account {
+                NextcloudAccount::Id(id) => Some(id.clone()),
+                NextcloudAccount::NotAsked | NextcloudAccount::Unknown => None,
+            })
+            .filter(|id| nextcloud_trash_id_is_one_segment(id))
+    }
+
+    /// [`Self::nextcloud_userid`] as one segment of an address, or why what
+    /// needs it is refused.
+    fn nextcloud_user_segment(&self) -> Result<String, ProviderError> {
+        self.nextcloud_userid()
+            .map(|id| encode_nextcloud_trash_segment(&id))
+            .ok_or_else(|| {
+                ProviderError::NotSupported(
+                    "trash, versions and chunked uploads need the account's user id, which is \
+                     not known. Use the address https://<server>/remote.php/dav/files/<user id>/"
+                        .to_string(),
+                )
+            })
     }
 
     /// Absolute base URL for the chunked uploads endpoint (no trailing slash).
@@ -3586,11 +3669,11 @@ impl WebDavProvider {
     /// Build the URL of the chunked upload folder for `transfer_id`.
     fn nextcloud_chunked_folder_url(&self, transfer_id: &str) -> Option<String> {
         let base = self.nextcloud_chunked_base_url()?;
-        let user = self.nextcloud_userid()?;
+        let user = self.nextcloud_user_segment().ok()?;
         Some(format!(
             "{}/remote.php/dav/uploads/{}/{}/",
             base,
-            Self::encode_path(&user),
+            user,
             Self::encode_path(transfer_id),
         ))
     }
@@ -3647,8 +3730,18 @@ impl WebDavProvider {
     /// Nextcloud preset) keeps it. Composing the path onto the bare origin
     /// dropped that root and moved the file to `https://host/<path>`.
     fn nextcloud_chunked_destination_url(&self, final_path: &str) -> Option<String> {
-        self.nextcloud_chunked_base_url()?;
-        Some(self.build_url(final_path))
+        let base = self.nextcloud_chunked_base_url()?;
+        let url = self.build_url(final_path);
+        // The server refuses to move a file from `/remote.php/dav/` to the
+        // legacy root: the same file has its address under the files root.
+        let legacy = format!("{base}/remote.php/webdav/");
+        match url.strip_prefix(&legacy) {
+            Some(rest) => Some(format!(
+                "{base}/remote.php/dav/files/{}/{rest}",
+                self.nextcloud_user_segment().ok()?
+            )),
+            None => Some(url),
+        }
     }
 
     /// Make an authenticated request to an arbitrary URL (for OCS / trashbin endpoints
@@ -3974,9 +4067,15 @@ impl WebDavProvider {
             .ok_or_else(|| ProviderError::NotSupported("Not a Nextcloud instance".into()))?;
         let url = format!("{}/ocs/v2.php/apps/files_sharing/api/v1/shares", base);
 
+        // The server takes the path from the account's files root, which is not
+        // where the profile's address starts when it names a folder or stops
+        // at `/remote.php/dav/`.
+        let shared = self
+            .nextcloud_files_relative_location(path)
+            .map_or_else(|| path.to_string(), |rest| format!("/{rest}"));
         let mut form_body = format!(
             "path={}&shareType=3&permissions=1",
-            urlencoding::encode(path)
+            urlencoding::encode(&shared)
         );
         if let Some(secs) = options.expires_in_secs {
             let days = (secs / 86400).max(1);
@@ -4151,7 +4250,7 @@ impl WebDavProvider {
         let url = format!(
             "{}/remote.php/dav/trashbin/{}/trash/",
             base,
-            encode_nextcloud_trash_segment(&self.config.username)
+            self.nextcloud_user_segment()?
         );
 
         let propfind_body = r#"<?xml version="1.0" encoding="utf-8"?>
@@ -4357,7 +4456,7 @@ impl WebDavProvider {
         let base = self
             .nextcloud_base_url()
             .ok_or_else(|| ProviderError::NotSupported("Not a Nextcloud instance".into()))?;
-        let username = encode_nextcloud_trash_segment(&self.config.username);
+        let username = self.nextcloud_user_segment()?;
         let id = encode_nextcloud_trash_segment(id);
         let from = format!("{}/remote.php/dav/trashbin/{}/trash/{}", base, username, id);
         let dest = format!(
@@ -4394,7 +4493,7 @@ impl WebDavProvider {
         let url = format!(
             "{}/remote.php/dav/trashbin/{}/trash/{}",
             base,
-            encode_nextcloud_trash_segment(&self.config.username),
+            self.nextcloud_user_segment()?,
             encode_nextcloud_trash_segment(id)
         );
 
@@ -4422,7 +4521,7 @@ impl WebDavProvider {
         let url = format!(
             "{}/remote.php/dav/trashbin/{}/trash",
             base,
-            encode_nextcloud_trash_segment(&self.config.username)
+            self.nextcloud_user_segment()?
         );
 
         let resp = self
@@ -4553,15 +4652,10 @@ impl WebDavProvider {
         let base = self
             .nextcloud_base_url()
             .ok_or_else(|| ProviderError::NotSupported("Not a Nextcloud instance".into()))?;
-        let user = self.nextcloud_userid().ok_or_else(|| {
-            ProviderError::Other(
-                "Cannot resolve Nextcloud user id from server_root / config".into(),
-            )
-        })?;
         Ok(format!(
             "{}/remote.php/dav/versions/{}/",
             base,
-            encode_nextcloud_trash_segment(&decode_one_segment(&user))
+            self.nextcloud_user_segment()?
         ))
     }
 
@@ -4979,7 +5073,7 @@ impl WebDavProvider {
     fn nextcloud_files_relative_location(&self, path: &str) -> Option<String> {
         let url = self.build_url(path);
         let segments = Self::dav_path_segments(Self::url_path_component(&url), &[]);
-        let userid = self.nextcloud_userid().map(|id| decode_one_segment(&id));
+        let userid = self.nextcloud_userid();
         nextcloud_location_rest(&segments, userid.as_deref())
     }
 
@@ -6121,6 +6215,100 @@ fn nextcloud_chunk_filename(chunk_index: u32) -> String {
     )
 }
 
+/// What the server said about the account this connection signed in with. An
+/// account signs in with its email too, but its files, trash, versions and
+/// uploads are filed under its user id alone.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NextcloudAccount {
+    /// Not asked: an address names the id, or this is no Nextcloud.
+    NotAsked,
+    /// The server named this id.
+    Id(String),
+    /// Asked and the server named none, or an anonymous connection.
+    Unknown,
+}
+
+/// The user id in the `DAV:current-user-principal` of a PROPFIND answer:
+/// `<...>/principals/users/<id>/`, decoded. `None` for an answer that names
+/// another kind of principal, more than one, or none.
+fn nextcloud_principal_id(xml: &str) -> Option<String> {
+    use quick_xml::name::ResolveResult;
+    use quick_xml::reader::NsReader;
+    inspect_propfind_document(xml).ok()?;
+    const SHAPE: [&str; 6] = [
+        "multistatus",
+        "response",
+        "propstat",
+        "prop",
+        "current-user-principal",
+        "href",
+    ];
+    let mut reader = NsReader::from_str(xml);
+    reader.config_mut().trim_text(false);
+    let is_href = |stack: &[Option<String>]| {
+        stack.len() == SHAPE.len()
+            && stack
+                .iter()
+                .zip(SHAPE)
+                .all(|(open, want)| open.as_deref() == Some(want))
+    };
+    let mut stack: Vec<Option<String>> = Vec::new();
+    let mut hrefs: Vec<String> = Vec::new();
+    loop {
+        let (namespace, event) = reader.read_resolved_event().ok()?;
+        let dav = matches!(namespace, ResolveResult::Bound(ns) if ns.into_inner() == "DAV:");
+        let in_href = is_href(&stack);
+        match event {
+            Event::Eof => break,
+            Event::Start(ref element) => {
+                stack.push(dav.then(|| element.local_name().into_inner().to_string()));
+                if is_href(&stack) {
+                    hrefs.push(String::new());
+                }
+            }
+            Event::End(_) => {
+                stack.pop();
+            }
+            Event::Text(ref text) if in_href => hrefs.last_mut()?.push_str(text.as_ref()),
+            Event::CData(ref text) if in_href => hrefs.last_mut()?.push_str(text.as_ref()),
+            Event::GeneralRef(ref reference) if in_href => hrefs
+                .last_mut()?
+                .push_str(&super::xml_text::xml_entity_to_str(reference.as_ref())?),
+            _ => {}
+        }
+    }
+    let [href] = hrefs.as_slice() else {
+        return None;
+    };
+    let segments = WebDavProvider::dav_path_segments(href.trim(), &[]);
+    let at = find_segment_sequence(&segments, &["principals", "users"])?;
+    match &segments[at + 2..] {
+        [id] => nextcloud_id_as_named(id),
+        _ => None,
+    }
+}
+
+/// The body of a 2xx answer to `request`, bounded; `None` for anything else.
+async fn successful_body(request: reqwest::RequestBuilder) -> Option<String> {
+    let response = request.send().await.ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    read_discovery_body(response).await.ok()
+}
+
+/// The user id in an OCS `cloud/user` answer.
+fn nextcloud_ocs_id(json: &str) -> Option<String> {
+    let answer: serde_json::Value = serde_json::from_str(json).ok()?;
+    nextcloud_id_as_named(answer.pointer("/ocs/data/id")?.as_str()?)
+}
+
+/// A user id the server sent, if it can be one segment of an address.
+fn nextcloud_id_as_named(id: &str) -> Option<String> {
+    (nextcloud_trash_id_is_one_segment(id) && !id.chars().any(|c| c.is_control() || c == '\\'))
+        .then(|| id.to_string())
+}
+
 /// Parse a Nextcloud user id out of a path containing the canonical
 /// `/remote.php/dav/files/<userid>/` prefix.
 ///
@@ -6621,6 +6809,7 @@ impl StorageProvider for WebDavProvider {
     async fn connect(&mut self) -> Result<(), ProviderError> {
         self.reset_infinity_memory();
         self.root_found_at_connect = false;
+        self.nextcloud_account = NextcloudAccount::NotAsked;
         // #389: the Filen Desktop WebDAV bridge protocol (HTTP vs HTTPS) is a
         // user setting in the Filen app, independent of the scheme saved in
         // this profile. Reconcile the base URL against the live bridge so the
@@ -6810,6 +6999,7 @@ impl StorageProvider for WebDavProvider {
                     .to_string();
                 self.current_path = resolved_root.clone();
                 self.server_root = Some(resolved_root);
+                self.learn_nextcloud_account().await;
                 Ok(())
             }
             StatusCode::UNAUTHORIZED => {
@@ -6856,6 +7046,7 @@ impl StorageProvider for WebDavProvider {
                                 .to_string();
                             self.current_path = resolved_root.clone();
                             self.server_root = Some(resolved_root);
+                            self.learn_nextcloud_account().await;
                             Ok(())
                         }
                         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
@@ -6943,6 +7134,7 @@ impl StorageProvider for WebDavProvider {
                             self.current_path = starting_path;
                             self.server_root = Some(wk_path.clone());
                             self.root_found_at_connect = true;
+                            self.learn_nextcloud_account().await;
                             return Ok(());
                         }
                     }
@@ -6968,6 +7160,7 @@ impl StorageProvider for WebDavProvider {
                         .to_string();
                     self.current_path = resolved_root.clone();
                     self.server_root = Some(resolved_root);
+                    self.learn_nextcloud_account().await;
                     Ok(())
                 } else {
                     Err(ProviderError::ConnectionFailed(format!(
@@ -6987,6 +7180,7 @@ impl StorageProvider for WebDavProvider {
         self.connected = false;
         self.server_root = None;
         self.root_found_at_connect = false;
+        self.nextcloud_account = NextcloudAccount::NotAsked;
         self.single_file_mode = None;
         Ok(())
     }
@@ -8441,9 +8635,7 @@ impl StorageProvider for WebDavProvider {
         }
 
         let user_id = self.nextcloud_userid().ok_or_else(|| {
-            ProviderError::Other(
-                "Cannot resolve Nextcloud user id from server_root / config".to_string(),
-            )
+            ProviderError::Other("The Nextcloud user id of this account is unknown".to_string())
         })?;
         let mtime = match local_source_path {
             Some(path) => local_mtime_unix_secs(
@@ -8836,9 +9028,10 @@ impl StorageProvider for WebDavProvider {
         // Nextcloud-class servers advertise chunked v2 multipart so the
         // shaped-graph builder can fan out into N parallel `UploadPart`
         // nodes. Vanilla WebDAV (`is_nextcloud_for_dav() == false`) keeps
-        // the legacy single-PUT path.
+        // the legacy single-PUT path, and so does an account whose user id the
+        // server did not name.
         let (supports_multipart, multipart_threshold, multipart_part_size, multipart_max_parallel) =
-            if self.is_nextcloud_for_dav() {
+            if self.is_nextcloud_for_dav() && self.nextcloud_account != NextcloudAccount::Unknown {
                 (
                     true,
                     NEXTCLOUD_DAG_THRESHOLD,
@@ -12026,9 +12219,10 @@ mod tests {
     }
 
     /// The versions collection of a listed file answers 404 (no route for
-    /// file 44 in the fixture): the Versions app is off, and the error says so.
+    /// file 44 in the fixture): the error names the address, and no cause the
+    /// 404 does not show (ownCloud 10 answers the same with its versions on).
     #[tokio::test]
-    async fn a_nextcloud_without_the_versions_app_says_versions_are_not_enabled() {
+    async fn a_server_without_the_versions_address_is_said_to_lack_it_and_no_more() {
         let (base, _log, server) = serve_nextcloud_versions().await;
         let mut provider = nextcloud_versions_provider(&base);
         let outcome = provider.list_versions("/off.txt").await;
@@ -12037,7 +12231,11 @@ mod tests {
             matches!(&outcome, Err(ProviderError::NotSupported(m)) if m == super::NEXTCLOUD_VERSIONS_OFF),
             "{outcome:?}"
         );
-        assert!(super::NEXTCLOUD_VERSIONS_OFF.contains("not enabled"));
+        let said = super::NEXTCLOUD_VERSIONS_OFF;
+        assert!(said.contains("/remote.php/dav/versions/"), "{said}");
+        for cause in ["Nextcloud", "app", "not enabled"] {
+            assert!(!said.contains(cause), "{cause}: {said}");
+        }
     }
 
     /// The versions route also answers 404 when the file id no longer
@@ -16895,9 +17093,9 @@ exit 1
         .expect("provider");
         assert_eq!(p.nextcloud_userid(), Some("url-id".to_string()));
 
-        // Neither: fall back to config.username.
+        // Neither: the sign-in name can be an alias, so it is not the id.
         let p = WebDavProvider::new(test_config("https://cloud.example.com")).expect("provider");
-        assert_eq!(p.nextcloud_userid(), Some("user".to_string()));
+        assert_eq!(p.nextcloud_userid(), None);
     }
 
     /// Hint advertisement is gated by Nextcloud detection. Vanilla WebDAV
