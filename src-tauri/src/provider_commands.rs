@@ -24114,12 +24114,15 @@ mod tests {
     #[test]
     fn a_saved_secret_goes_only_to_the_server_its_profile_names() {
         use crate::profile_loader::PROFILE_MOVED;
+        // On Windows the vault does not follow XDG_CONFIG_HOME: only the
+        // child's own folder keeps this test off the real one.
+        if !crate::provider_commands::isolated_account_fixture::in_isolated_child(
+            "provider_commands::tests::a_saved_secret_goes_only_to_the_server_its_profile_names",
+        ) {
+            return;
+        }
         let _env = crate::test_env::lock();
         let _partition = crate::user_partitions::test_lock();
-        let dir = tempfile::TempDir::new().unwrap();
-        let previous_xdg = std::env::var_os("XDG_CONFIG_HOME");
-        let previous_passphrase = std::env::var_os("AEROFTP_USER_PASSPHRASE");
-        std::env::set_var("XDG_CONFIG_HOME", dir.path());
         std::env::remove_var("AEROFTP_USER_PASSPHRASE");
         crate::credential_store::CredentialStore::clear_cache();
         crate::credential_store::CredentialStore::bootstrap_master_password("target-master")
@@ -24194,16 +24197,6 @@ mod tests {
                 };
                 assert_eq!(config.extra.get(key).map(String::as_str), Some(secret));
             }
-        }
-
-        crate::credential_store::CredentialStore::clear_cache();
-        match previous_xdg {
-            Some(v) => std::env::set_var("XDG_CONFIG_HOME", v),
-            None => std::env::remove_var("XDG_CONFIG_HOME"),
-        }
-        match previous_passphrase {
-            Some(v) => std::env::set_var("AEROFTP_USER_PASSPHRASE", v),
-            None => std::env::remove_var("AEROFTP_USER_PASSPHRASE"),
         }
     }
 

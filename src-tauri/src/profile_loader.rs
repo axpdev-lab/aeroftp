@@ -963,6 +963,11 @@ fn target_field(field: Option<&serde_json::Value>) -> String {
 /// them then (`savedProfileTarget` in the page), before it filled in a default
 /// port or a preset's host: only fields of the same form are compared. Its
 /// name, its folder and its password may change.
+///
+/// The provider is compared when both sides name one. An older profile may be
+/// saved without, and My Servers sends the one its address stands for; or it
+/// was saved with one after the connection was made. The other fields say the
+/// server then, unless only the provider does ([`provider_names_the_server`]).
 fn still_points_to(
     profiles: &[serde_json::Value],
     profile_id: &str,
@@ -979,10 +984,40 @@ fn still_points_to(
     let endpoint = now
         .get("options")
         .and_then(|options| options.get("endpoint"));
-    target_field(sent.get("endpoint")) == target_field(endpoint)
-        && ["protocol", "providerId", "host", "port", "username"]
+    let same_address = target_field(sent.get("endpoint")) == target_field(endpoint)
+        && ["protocol", "host", "port", "username"]
             .iter()
-            .all(|key| target_field(sent.get(key)) == target_field(now.get(key)))
+            .all(|key| target_field(sent.get(key)) == target_field(now.get(key)));
+    let (then, today) = (
+        target_field(sent.get("providerId")),
+        target_field(now.get("providerId")),
+    );
+    same_address
+        && match (then.is_empty(), today.is_empty()) {
+            (true, false) => !provider_names_the_server(now, &today),
+            (false, true) => !provider_names_the_server(now, &then),
+            _ => then == today,
+        }
+}
+
+/// Whether `profile` holds no address of its own, so that on `provider` it
+/// connects to the server of that preset: no host, or for S3 no endpoint and
+/// Amazon's host or none ([`apply_s3_profile_defaults`]). A provider that is
+/// the protocol itself adds nothing to it.
+fn provider_names_the_server(profile: &serde_json::Value, provider: &str) -> bool {
+    let protocol = target_field(profile.get("protocol"));
+    let host = target_field(profile.get("host"));
+    let endpoint = target_field(profile.pointer("/options/endpoint"));
+    if provider == protocol || !endpoint.trim().is_empty() {
+        return false;
+    }
+    if protocol == "s3" {
+        return crate::bridge_shared::map_s3_provider_from_endpoint(host.trim()) == "amazon-s3"
+            && crate::connection_manifest::s3_preset_needs_endpoint(provider);
+    }
+    host.trim().is_empty()
+        && crate::connection_manifest::preset(provider)
+            .is_some_and(|preset| preset.defaults.contains_key("server"))
 }
 
 /// A saved secret read by `read`, given only while its profile still points to
@@ -1474,7 +1509,6 @@ mod tests {
 
         for (key, value) in [
             ("protocol", serde_json::json!("webdav")),
-            ("providerId", serde_json::json!("backblaze")),
             ("host", serde_json::json!("b.example")),
             ("port", serde_json::json!(8443)),
             ("username", serde_json::json!("other")),
@@ -1502,6 +1536,69 @@ mod tests {
         let unread = secret_for_target("srv_1", Some(&sent), || Ok(Some("pw".into())), locked);
         assert_eq!(unread, Err("the list is locked".to_string()));
         assert!(!PROFILE_MOVED.contains("example"));
+    }
+
+    /// A profile saved without a provider, and the one My Servers finds for its
+    /// address: the same server, whichever side names it. Two providers are
+    /// two servers, and so is a missing one where nothing else names a server.
+    #[test]
+    fn a_missing_provider_moves_a_profile_only_where_nothing_else_names_the_server() {
+        let give = |address: &serde_json::Value, then: Option<&str>, today: Option<&str>| {
+            let mut sent = address.clone();
+            sent["providerId"] = then.into();
+            let mut saved = serde_json::json!({
+                "id": "srv_1", "protocol": address["protocol"], "host": address["host"],
+                "port": 443, "username": "u",
+                "options": { "endpoint": address["endpoint"] },
+            });
+            // Missing in an older profile, not null.
+            if let Some(provider) = today {
+                saved["providerId"] = provider.into();
+            }
+            let secret = || Ok(Some("pw".to_string()));
+            secret_for_target("srv_1", Some(&sent), secret, || Ok(vec![saved]))
+        };
+        let address = |protocol: &str, host: &str, endpoint: &str| {
+            serde_json::json!({
+                "protocol": protocol, "host": host, "port": 443, "username": "u",
+                "endpoint": endpoint,
+            })
+        };
+        let given = Ok(Some("pw".to_string()));
+        let moved = Err(PROFILE_MOVED.to_string());
+
+        for (place, provider) in [
+            (address("s3", "s3.eu-central-1.wasabisys.com", ""), "wasabi"),
+            (address("s3", "", "https://s3.wasabisys.com"), "wasabi"),
+            (address("s3", "s3.amazonaws.com", ""), "amazon-s3"),
+            (address("s3", "", ""), "amazon-s3"),
+            (
+                address("webdav", "https://app.koofr.net/dav/Koofr", ""),
+                "koofr",
+            ),
+            (address("sftp", "sftp.dosya.dev", ""), "dosya-sftp"),
+            (address("filen", "", ""), "filen"),
+            (address("cloudinary", "", ""), "cloudinary"),
+        ] {
+            for (then, today) in [(Some(provider), None), (None, Some(provider))] {
+                let result = give(&place, then, today);
+                assert_eq!(result, given, "{place}: {then:?}, {today:?}");
+            }
+            let other = give(&place, Some(provider), Some("another"));
+            assert_eq!(other, moved, "{place}: two providers");
+        }
+        for (place, provider) in [
+            (address("s3", "", ""), "wasabi"),
+            (address("s3", "s3.amazonaws.com", ""), "wasabi"),
+            (address("webdav", "", ""), "koofr"),
+            (address("swift", "", ""), "blomp"),
+        ] {
+            for (then, today) in [(Some(provider), None), (None, Some(provider))] {
+                let result = give(&place, then, today);
+                assert_eq!(result, moved, "{place}: {then:?}, {today:?}");
+            }
+            assert_eq!(give(&place, Some(provider), Some(provider)), given);
+        }
     }
 
     /// The vault is asked for a saved password only when the connect asks

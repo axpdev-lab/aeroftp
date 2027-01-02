@@ -13,6 +13,7 @@ const state = vi.hoisted(() => ({
     invoke: vi.fn<(name: string, args?: Record<string, unknown>) => Promise<unknown>>(),
     refreshDevices: vi.fn<() => Promise<MtpDeviceInfo[]>>(async () => []),
     status: { isUnlocked: true, activeUserId: 1, unlockedUserId: 1 },
+    card: null as { server: ServerProfile; onConnect: (server: ServerProfile) => Promise<unknown> } | null,
 }));
 vi.mock('@tauri-apps/api/core', () => ({ invoke: state.invoke }));
 vi.mock('../../i18n', () => ({ useTranslation: () => (key: string) => key }));
@@ -38,7 +39,7 @@ vi.mock('../../hooks/useMyServersBreakdown', () => ({ useMyServersBreakdown: () 
 vi.mock('../../hooks/useResponsiveColumns', () => ({ useResponsiveColumns: () => [3, vi.fn()] }));
 vi.mock('./MyServersToolbar', () => ({ MyServersToolbar: () => null }));
 vi.mock('./MyServersSidebar', () => ({ MyServersSidebar: () => null }));
-vi.mock('./ServerCard', () => ({ ServerCard: () => null }));
+vi.mock('./ServerCard', () => ({ ServerCard: (props: typeof state.card) => { state.card = props; return null; } }));
 vi.mock('./MyServersTable', () => ({ MyServersTable: () => null }));
 vi.mock('./MyServersTableFooter', () => ({ MyServersTableFooter: () => null }));
 let root: Root; let host: HTMLDivElement; let connector: ProfileConnector;
@@ -189,4 +190,27 @@ it('still reads and sends the saved password of an InfiniCloud profile', async (
     expect(connect).toHaveBeenCalledOnce();
     expect(connect.mock.calls[0][0]).toMatchObject({ password: 'saved-secret', savedServerId: 'fixture', useSavedCredential: false });
     expect(state.invoke.mock.calls.map(([name]) => name)).toContain('get_credential');
+});
+
+// Older profiles have no provider: the card shows the one their address stands
+// for, and its click sends it. Rust takes it for the same server
+// (`a_missing_provider_moves_a_profile_only_where_nothing_else_names_the_server`).
+it.each([
+    ['s3', 's3.eu-central-1.wasabisys.com', 'wasabi'],
+    ['s3', 's3.amazonaws.com', 'amazon-s3'],
+    ['webdav', 'https://app.koofr.net/dav/Koofr', 'koofr-webdav'],
+    ['filen', '', 'filen'],
+    // Nothing names a server: no provider is made up, and Rust compares none.
+    ['s3', '', null],
+    ['webdav', '', null],
+] as const)('sends where a profile saved without a provider points: %s %s', async (protocol, address, providerId) => {
+    state.card = null;
+    state.profiles = [{ id: 'fixture', name: 'Old', protocol, host: address, port: 443, username: 'u' } as ServerProfile];
+    await mount();
+    await until(() => state.card !== null);
+    await act(async () => { await state.card!.onConnect(state.card!.server); });
+    expect(connect).toHaveBeenCalledWith(expect.objectContaining({
+        useSavedCredential: true,
+        profileTarget: { protocol, providerId, host: address, port: 443, username: 'u', endpoint: null },
+    }), undefined, undefined, undefined, expect.anything());
 });
