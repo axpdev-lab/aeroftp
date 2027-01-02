@@ -1074,26 +1074,51 @@ fn restic_and_duplicacy_still_export_an_s3_endpoint_without_a_path() {
     }
 }
 
-/// s3cmd sends its requests under the path of `host_base`, so the import keeps
-/// it: without it the profile sends the keys to another address.
+/// s3cmd sends its requests under the path of the host it connects to, so the
+/// import keeps it: without it the profile sends the keys to another address.
+/// For a bucket that is `host_bucket` when it names the bucket.
 #[test]
-fn s3cmd_import_keeps_the_path_of_host_base() {
+fn s3cmd_import_keeps_the_path_the_requests_go_under() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("s3cfg");
-    for (host_base, use_https, endpoint) in [
-        ("api.dosya.dev/s3", "True", "https://api.dosya.dev/s3"),
-        ("api.dosya.dev/s3/", "True", "https://api.dosya.dev/s3"),
+    for (host_base, host_bucket, use_https, endpoint) in [
+        (
+            "api.dosya.dev/s3",
+            "api.dosya.dev/s3",
+            "True",
+            "https://api.dosya.dev/s3",
+        ),
+        ("api.dosya.dev/s3/", "", "True", "https://api.dosya.dev/s3"),
+        (
+            "s3.example.test/gateway",
+            "%(bucket)s.s3.example.test",
+            "True",
+            "https://s3.example.test",
+        ),
+        (
+            "s3.example.test",
+            "%(bucket)s.s3.example.test/gateway/",
+            "True",
+            "https://s3.example.test/gateway",
+        ),
+        (
+            "s3.example.test",
+            "s3.example.test/gateway/%(bucket)s",
+            "True",
+            "https://s3.example.test/gateway",
+        ),
         (
             "https://u:p@s3.example.test:9000/gateway/v1?token=t#f",
+            "s3.example.test:9000",
             "False",
             "http://s3.example.test:9000/gateway/v1",
         ),
-        ("s3.example.test/", "True", "https://s3.example.test"),
+        ("s3.example.test/", "", "True", "https://s3.example.test"),
     ] {
         std::fs::write(
             &path,
             format!(
-                "[default]\naccess_key = AK\nsecret_key = SK\nhost_base = {host_base}\nhost_bucket = {host_base}\nuse_https = {use_https}\n"
+                "[default]\naccess_key = AK\nsecret_key = SK\nhost_base = {host_base}\nhost_bucket = {host_bucket}\nuse_https = {use_https}\n"
             ),
         )
         .unwrap();
@@ -1103,7 +1128,7 @@ fn s3cmd_import_keeps_the_path_of_host_base() {
         assert_eq!(
             server.options.as_ref().unwrap()["endpoint"],
             endpoint,
-            "{host_base}"
+            "{host_base} {host_bucket}"
         );
     }
 }
