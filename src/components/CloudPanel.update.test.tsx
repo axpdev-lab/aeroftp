@@ -457,7 +457,7 @@ describe('AeroCloud Update settings and cycle reporting', () => {
         mocks.invoke.mockImplementation(async (command: string) => command === 'get_versions_cleanup'
             ? [{ scope: 'one', folder: '/local', rule: { type: 'trash_can', max_age_days: 30 }, automatic: false, not_now: false, waiting: { count: 1, bytes: 3, code: 'c0de', as_of: '' } }]
             : command === 'cleanup_versions' ? { deleted_count: 1, freed_bytes: 3, failed_count: 0, error: null }
-            : command === 'list_versions_folders' ? [{ scope: 'one', folder: '/local', remote: '/' }]
+            : command === 'list_versions_folders' ? [{ id: null, scope: 'one', folder: '/local', remote: '/' }]
             : command === 'list_all_file_versions' ? [] : others(command));
         for (const isOpen of [false, true]) await React.act(async () => root!.render(<CloudPanel isOpen={isOpen} onClose={onClose} />));
         const press = async (find: (button: HTMLButtonElement) => boolean) => React.act(async () => { [...host.querySelectorAll('button')].find(find)!.click(); });
@@ -481,7 +481,7 @@ describe('AeroCloud Update settings and cycle reporting', () => {
     it('opens the versions window on the folder whose question was pressed', async () => {
         await mount([], vi.fn());
         const others = mocks.invoke.getMockImplementation()!;
-        const folders = ['/a', '/b'].map(folder => ({ scope: folder, folder, remote: '/' }));
+        const folders = ['/a', '/b'].map(folder => ({ id: folder, scope: folder, folder, remote: '/' }));
         mocks.invoke.mockImplementation(async (command: string) => command === 'get_versions_cleanup'
             ? folders.map(pair => ({ ...pair, rule: { type: 'staggered' }, automatic: false, not_now: false, waiting: { count: 1, bytes: 3, code: pair.folder, as_of: '' } }))
             : command === 'list_versions_folders' ? folders

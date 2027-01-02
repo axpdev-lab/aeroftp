@@ -28920,7 +28920,10 @@ fn update_excluded_folders_blocking(excluded_folders: Vec<String>) -> Result<(),
 /// A folder whose versions can be browsed.
 #[derive(serde::Serialize)]
 struct VersionsFolder {
-    /// The pair, as the cleanup of its old versions names it.
+    /// The pair, also after a change of its folders or server. `None`: the main
+    /// configuration, where there are no pairs.
+    id: Option<String>,
+    /// The pair as it is now, as the cleanup of its old versions names it.
     scope: String,
     folder: std::path::PathBuf,
     remote: String,
@@ -28931,15 +28934,13 @@ struct VersionsFolder {
 #[tauri::command]
 async fn list_versions_folders() -> Result<Vec<VersionsFolder>, String> {
     let list = || {
-        let of = |config: cloud_config::CloudConfig| VersionsFolder {
+        let of = |(id, config): SavedCloudConfig| VersionsFolder {
+            id,
             scope: cloud_service::CloudService::review_scope(&config),
             folder: config.local_folder,
             remote: config.remote_folder,
         };
-        cloud_configs_of_this_account()
-            .into_iter()
-            .map(of)
-            .collect()
+        cloud_pairs_of_this_account().into_iter().map(of).collect()
     };
     tokio::task::spawn_blocking(list)
         .await
@@ -29139,14 +29140,19 @@ async fn cleanup_versions(scope: String) -> Result<sync_versioning::CleanupStats
     .unwrap_or_else(|err| Err(format!("cleanup_versions task failed: {err}")))
 }
 
-/// The config of each pair of this account, on or off.
-fn cloud_configs_of_this_account() -> Vec<cloud_config::CloudConfig> {
+/// The pairs of this account, on or off.
+fn cloud_pairs_of_this_account() -> Vec<SavedCloudConfig> {
     let Some(store) = credential_store::CredentialStore::from_cache() else {
         return Vec::new();
     };
-    let mut configs = with_saved_profiles(saved_cloud_configs);
-    configs.retain(|config| !cloud_account::waits(&store, config));
-    configs
+    let mut pairs = with_saved_profiles(saved_cloud_configs);
+    pairs.retain(|(_, config)| !cloud_account::waits(&store, config));
+    pairs
+}
+
+/// Their configs.
+fn cloud_configs_of_this_account() -> Vec<cloud_config::CloudConfig> {
+    configs_of(cloud_pairs_of_this_account())
 }
 
 /// Those that are on: only their cycles clean up old versions.
@@ -31160,22 +31166,31 @@ const WATCHER_CHANNEL_CAPACITY: usize = 1024;
 /// scan. The id keys the pair in the scheduler
 /// ([`cloud_scan_schedule::pair_key`]), as the connect then keys it.
 fn enabled_cloud_configs() -> Vec<cloud_config::CloudConfig> {
-    with_saved_profiles(saved_enabled_cloud_configs)
+    configs_of(with_saved_profiles(|| {
+        let mut pairs = saved_cloud_configs();
+        pairs.retain(|(_, config)| config.enabled);
+        pairs
+    }))
+}
+
+/// A pair as a sync config, with its id. `None`: the main configuration.
+type SavedCloudConfig = (Option<String>, cloud_config::CloudConfig);
+
+fn configs_of(pairs: Vec<SavedCloudConfig>) -> Vec<cloud_config::CloudConfig> {
+    pairs.into_iter().map(|(_, config)| config).collect()
 }
 
 /// What `saved` reads, with the account and the saved profile of each once the
 /// vault is open.
-fn with_saved_profiles(
-    saved: fn() -> Vec<cloud_config::CloudConfig>,
-) -> Vec<cloud_config::CloudConfig> {
+fn with_saved_profiles(saved: fn() -> Vec<SavedCloudConfig>) -> Vec<SavedCloudConfig> {
     if let Some(store) = credential_store::CredentialStore::from_cache() {
         if let Err(e) = cloud_account::record_known_accounts(&store) {
             warn!("AeroCloud: the accounts of its folders were not recorded: {e}");
         }
     }
-    let mut configs = saved();
+    let mut pairs = saved();
     if let Some(store) = credential_store::CredentialStore::from_cache() {
-        for config in &mut configs {
+        for (_, config) in &mut pairs {
             // The active account's list says nothing of a config that waits
             // for another one: its protocol and its key stay as saved.
             if cloud_account::waits(&store, config) {
@@ -31200,18 +31215,18 @@ fn with_saved_profiles(
 /// The pairs that are on, or the main configuration without any, as they are
 /// saved: the vault and the scan ledger are not read.
 pub(crate) fn saved_enabled_cloud_configs() -> Vec<cloud_config::CloudConfig> {
-    let mut configs = saved_cloud_configs();
+    let mut configs = configs_of(saved_cloud_configs());
     configs.retain(|config| config.enabled);
     configs
 }
 
 /// The same, with the pairs that are off.
-fn saved_cloud_configs() -> Vec<cloud_config::CloudConfig> {
+fn saved_cloud_configs() -> Vec<SavedCloudConfig> {
     let pc = cloud_pairs::load_cloud_pairs_config();
     if pc.pairs.is_empty() {
         let legacy = cloud_config::load_cloud_config();
         if legacy.enabled {
-            vec![legacy]
+            vec![(None, legacy)]
         } else {
             vec![]
         }
@@ -31222,7 +31237,7 @@ fn saved_cloud_configs() -> Vec<cloud_config::CloudConfig> {
         pc.pairs
             .iter()
             .filter(|p| !p.local_path.as_os_str().is_empty())
-            .map(|p| p.to_cloud_config())
+            .map(|p| (Some(p.id.clone()), p.to_cloud_config()))
             .collect()
     }
 }
@@ -35359,8 +35374,10 @@ mod background_sync_quit_guard_tests {
                 folders(saved_enabled_cloud_configs()),
                 [std::path::PathBuf::from("/a")]
             );
-            let all = saved_cloud_configs();
-            assert_eq!(all.len(), 2);
+            let pairs = saved_cloud_configs();
+            let ids: Vec<_> = pairs.iter().map(|(id, _)| id.as_deref()).collect();
+            assert_eq!(ids, [Some("/a"), Some("/b")]);
+            let all = configs_of(pairs);
             for config in &all {
                 let scope = cloud_service::CloudService::review_scope(config);
                 let found = in_scope(all.clone(), &scope).unwrap();

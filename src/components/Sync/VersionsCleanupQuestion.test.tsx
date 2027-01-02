@@ -33,7 +33,7 @@ const show = async (el: React.ReactElement) => {
 const button = (text: string) => [...host.querySelectorAll('button')].find(b => b.textContent?.trim() === text);
 const press = async (text: string) => { await act(async () => { button(text)!.click(); }); };
 const calls = (command: string) => vi.mocked(invoke).mock.calls.filter(([name]) => name === command).map(([, args]) => args);
-const pair = (folder: string, remote = folder) => ({ scope: `${folder}>${remote}`, folder, remote });
+const pair = (folder: string, remote = folder, id = folder) => ({ id, scope: `${folder}>${remote}`, folder, remote });
 const noVersions = { get_versions_cleanup: [], list_versions_folders: [pair('/docs')], list_all_file_versions: [], versions_disk_usage: 0 };
 /** What each command replies. An `Error` is thrown, as its message. */
 const answer = (replies: Record<string, unknown>) => vi.mocked(invoke).mockImplementation(async command => {
@@ -208,16 +208,17 @@ it('says that the old versions could not be counted at all, until they are', asy
 });
 
 const version = { archive_path: '/b/.aeroversions/f~1.txt', original_relative: 'f.txt', archived_at: '1', size: 1 };
-const choose = async (scope: string) => {
+const restore = () => act(async () => { host.querySelector<HTMLButtonElement>(`button[title="${texts.restoreVersion}"]`)!.click(); });
+const choose = async (id: string) => {
     const select = host.querySelector('select')!;
-    await act(async () => { select.value = scope; select.dispatchEvent(new Event('change', { bubbles: true })); });
+    await act(async () => { select.value = id; select.dispatchEvent(new Event('change', { bubbles: true })); });
 };
 
 it('the versions window lists, restores and cleans up the folder it was opened on, and then the one chosen', async () => {
     const [a, b] = [pair('/a'), pair('/b')];
     answer({ ...noVersions, list_versions_folders: [a, b], list_all_file_versions: [version], cleanup_versions: deleted({ deleted_count: 7 }) });
     await show(createElement(VersionBrowser, { initialScope: b.scope }));
-    await act(async () => { host.querySelector<HTMLButtonElement>(`button[title="${texts.restoreVersion}"]`)!.click(); });
+    await restore();
     await press(texts.cleanupVersions);
     expect(calls('restore_file_version')).toEqual([{ scope: b.scope, archivePath: version.archive_path, originalRelative: 'f.txt' }]);
     expect(host.textContent).toContain('7 files');
@@ -225,7 +226,7 @@ it('the versions window lists, restores and cleans up the folder it was opened o
         expect(new Set(calls(command).map(args => (args as { scope: string }).scope)), command).toEqual(new Set([b.scope]));
     }
 
-    await choose(a.scope);
+    await choose(a.id);
     // What was done in the other folder is not said of this one.
     expect(host.textContent).not.toContain('7 files');
     await press(texts.cleanupVersions);
@@ -234,7 +235,8 @@ it('the versions window lists, restores and cleans up the folder it was opened o
 
 it('the versions window keeps its folder while something runs in it, and when a sync places its remote folder', async () => {
     let finish!: (value: unknown) => void;
-    const [a, b, placed] = [pair('/a'), pair('/b', '~/b'), pair('/b', '/home/u/b')];
+    // Two pairs of one local folder, each with its rule.
+    const [a, b, placed] = [pair('/x', '/a', 'a'), pair('/x', '~/b', 'b'), pair('/x', '/home/u/b', 'b')];
     answer({ ...noVersions, list_versions_folders: [a, b] });
     await show(createElement(VersionBrowser, { initialScope: b.scope, refreshKey: 1 }));
     const replies = vi.mocked(invoke).getMockImplementation()!;
@@ -247,8 +249,38 @@ it('the versions window keeps its folder while something runs in it, and when a 
 
     answer({ ...noVersions, list_versions_folders: [a, placed] });
     await show(createElement(VersionBrowser, { initialScope: b.scope, refreshKey: 2 }));
-    expect(host.querySelector('select')!.value).toBe(placed.scope);
+    expect(host.querySelector('select')!.value).toBe('b');
     expect(calls('list_all_file_versions').pop()).toEqual({ scope: placed.scope });
+});
+
+it('a restore that fails after a sync placed the remote folder still says so', async () => {
+    let refuse!: (reason: string) => void;
+    const [a, b, placed] = [pair('/x', '/a', 'a'), pair('/x', '~/b', 'b'), pair('/x', '/home/u/b', 'b')];
+    answer({ ...noVersions, list_versions_folders: [a, b], list_all_file_versions: [version] });
+    await show(createElement(VersionBrowser, { initialScope: b.scope, refreshKey: 1 }));
+    const replies = vi.mocked(invoke).getMockImplementation()!;
+    vi.mocked(invoke).mockImplementation((command, args) => command === 'restore_file_version'
+        ? new Promise((_, reject) => { refuse = reject; })
+        : command === 'list_versions_folders' ? Promise.resolve([a, placed]) : replies(command, args));
+    await restore();
+    await show(createElement(VersionBrowser, { initialScope: b.scope, refreshKey: 2 }));
+    await act(async () => refuse('disk full'));
+    expect(alerts().join()).toContain('f.txt: disk full');
+});
+
+it('the versions window moves to no other folder by itself once its own is gone', async () => {
+    const [a, b] = [pair('/a'), pair('/b')];
+    answer({ ...noVersions, list_versions_folders: [a, b] });
+    await show(createElement(VersionBrowser, { initialScope: b.scope, refreshKey: 1 }));
+    for (const refreshKey of [2, 3]) {
+        answer({ ...noVersions, list_versions_folders: [a] });
+        await show(createElement(VersionBrowser, { initialScope: b.scope, refreshKey }));
+        expect(button(texts.cleanupVersions)).toBeUndefined();
+        expect(host.querySelector('select')!.value).toBe('');
+    }
+    expect(calls('list_all_file_versions')).not.toContainEqual({ scope: a.scope });
+    await choose(a.id);
+    expect(calls('list_all_file_versions').pop()).toEqual({ scope: a.scope });
 });
 
 it('the versions window names its folder, and reads everything again after a cycle', async () => {

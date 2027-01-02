@@ -18,6 +18,9 @@ interface VersionEntry {
 
 /** A folder whose versions can be browsed: a pair, on or off. */
 interface VersionsFolder {
+    /** The pair, also after a change of its folders. `null`: the main configuration, which is then the only one. */
+    id: string | null;
+    /** The pair as it is now. */
     scope: string;
     folder: string;
     remote: string;
@@ -34,6 +37,8 @@ interface VersionBrowserProps {
     onClose?: () => void;
 }
 
+const keyOf = ({ id }: VersionsFolder): string => id ?? 'main';
+
 const messageOf = (e: unknown): string => e instanceof Error ? e.message : String(e);
 
 function formatSize(bytes: number): string {
@@ -45,8 +50,9 @@ function formatSize(bytes: number): string {
 
 export const VersionBrowser: React.FC<VersionBrowserProps> = ({ filePath, initialScope, refreshKey, onClose }) => {
     const t = useTranslation();
-    const [folders, setFolders] = useState<VersionsFolder[] | null>(null);
-    const [shown, setShown] = useState<Partial<VersionsFolder> | undefined>({ scope: initialScope });
+    // The folders, and the one in view: none once that one is gone, so that the
+    // buttons never move to another folder by themselves.
+    const [view, setView] = useState<{ folders: VersionsFolder[]; shown?: VersionsFolder } | null>(null);
     const [unread, setUnread] = useState<string | null>(null);
     // Counts the changes made to the versions here: what shows them reads again.
     const [changes, setChanges] = useState(0);
@@ -64,18 +70,20 @@ export const VersionBrowser: React.FC<VersionBrowserProps> = ({ filePath, initia
         invoke<VersionsFolder[]>('list_versions_folders').then(
             found => {
                 if (gone) return;
-                setFolders(found);
                 setUnread(null);
-                // A sync can place the remote folder, and the pair then has another scope.
-                setShown(last => found.find(one => one.scope === last?.scope)
-                    ?? found.find(one => one.folder === last?.folder)
-                    ?? found[0]);
+                // By id: a sync can place the remote folder, which changes the scope.
+                setView(last => ({
+                    folders: found,
+                    shown: last ? found.find(one => one.id === last.shown?.id)
+                        : initialScope ? found.find(one => one.scope === initialScope) : found[0],
+                }));
             },
             e => { if (!gone) setUnread(messageOf(e)); },
         );
         return () => { gone = true; };
-    }, [refreshKey]);
+    }, [refreshKey, initialScope]);
 
+    const { folders = [], shown } = view ?? {};
     const round = `${refreshKey} ${changes}`;
 
     const content = (
@@ -84,24 +92,25 @@ export const VersionBrowser: React.FC<VersionBrowserProps> = ({ filePath, initia
                 <History size={16} className="text-cyan-500" />
                 {t('cloud.versionHistory')}
             </div>
-            {folders?.length === 1 && <p className="text-xs text-gray-500 dark:text-gray-400 break-words">{folders[0].folder}</p>}
-            {folders && folders.length > 1 && (
+            {folders.length === 1 && shown && <p className="text-xs text-gray-500 dark:text-gray-400 break-words">{shown.folder}</p>}
+            {folders.length > (shown ? 1 : 0) && (
                 <select
                     aria-label={t('cloud.localFolder')}
-                    value={shown?.scope ?? ''}
+                    value={shown ? keyOf(shown) : ''}
                     // What was sent for this folder ends in its own view.
                     disabled={pendingOps > 0}
-                    onChange={e => setShown(folders.find(one => one.scope === e.target.value))}
+                    onChange={e => setView({ folders, shown: folders.find(one => keyOf(one) === e.target.value) })}
                     className="w-full px-2 py-1 text-sm rounded border border-gray-300 dark:border-gray-600 bg-white dark:bg-gray-700 text-gray-900 dark:text-gray-100 disabled:opacity-50"
                 >
-                    {folders.map(({ scope, folder, remote }) => <option key={scope} value={scope}>{`${folder} ↔ ${remote}`}</option>)}
+                    {!shown && <option value="" disabled />}
+                    {folders.map(one => <option key={keyOf(one)} value={keyOf(one)}>{`${one.folder} ↔ ${one.remote}`}</option>)}
                 </select>
             )}
             {/* The cleanup that waits for a yes is of whole folders, not of one file. */}
             {!filePath && <VersionsCleanupQuestion refreshKey={round} onPending={countPending} onChanged={countChange} />}
             {unread && <p role="alert" className="text-xs text-red-600 dark:text-red-400 break-words">{unread}</p>}
-            {folders && shown?.scope && <FolderVersions key={`${shown.scope} ${filePath}`} scope={shown.scope} filePath={filePath} round={round} onPending={countPending} onChanged={countChange} />}
-            {folders?.length === 0 && <p className="text-xs text-gray-500 text-center py-4">{t('cloud.noVersions')}</p>}
+            {shown && <FolderVersions key={`${keyOf(shown)} ${filePath}`} scope={shown.scope} filePath={filePath} round={round} onPending={countPending} onChanged={countChange} />}
+            {view && folders.length === 0 && <p className="text-xs text-gray-500 text-center py-4">{t('cloud.noVersions')}</p>}
         </div>
     );
     if (!onClose) return content;

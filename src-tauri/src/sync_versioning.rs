@@ -303,11 +303,12 @@ impl SavedCopy {
         &self.path
     }
 
-    /// When its contents were last written, in nanoseconds since 1970. 0 where
-    /// the disk does not say.
-    pub(crate) fn modified(&self) -> u128 {
-        let since = |time: SystemTime| time.duration_since(SystemTime::UNIX_EPOCH).ok();
-        self.modified.and_then(since).map_or(0, |d| d.as_nanos())
+    /// When its contents were last written, in nanoseconds since 1970, negative
+    /// before it. `None` where the disk does not say.
+    pub(crate) fn modified(&self) -> Option<i128> {
+        let nanos = |since: std::time::Duration| since.as_nanos() as i128;
+        let time = self.modified?.duration_since(SystemTime::UNIX_EPOCH);
+        Some(time.map_or_else(|before| -nanos(before.duration()), nanos))
     }
 }
 

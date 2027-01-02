@@ -71,7 +71,7 @@ impl Waiting {
         for (path, size, modified) in named {
             add(path);
             add(&size.to_le_bytes());
-            add(&modified.to_le_bytes());
+            add(&modified.map_or_else(Vec::new, |nanos| nanos.to_le_bytes().to_vec()));
         }
         (!copies.is_empty()).then(|| Self {
             count: copies.len() as u64,
@@ -1093,17 +1093,21 @@ mod tests {
     #[test]
     fn a_file_in_the_place_of_a_version_is_not_deleted() {
         with_isolated_index(async {
-            let replace = |old: &Path| {
-                std::fs::write(old, b"new").unwrap();
-                let now = filetime::FileTime::from_unix_time(1_800_000_000, 0);
-                filetime::set_file_mtime(old, now).unwrap();
-            };
-            let (_local, config) = setup();
-            let old = version(&config, 40);
-            let shown = state(&config).unwrap().waiting.unwrap();
-            replace(&old);
-            let asked = confirm(&config, &shown).unwrap();
-            assert!(asked.deleted.is_none() && old.exists());
+            // Before 1970 too, where a file can have a date.
+            for (was, is) in [(1_700_000_000, 1_800_000_000), (-300_000_000, -200_000_000)] {
+                let (_local, config) = setup();
+                let old = version(&config, 40);
+                let dated = |seconds| {
+                    let time = filetime::FileTime::from_unix_time(seconds, 0);
+                    filetime::set_file_mtime(&old, time).unwrap();
+                };
+                dated(was);
+                let shown = state(&config).unwrap().waiting.unwrap();
+                std::fs::write(&old, b"new").unwrap();
+                dated(is);
+                let asked = confirm(&config, &shown).unwrap();
+                assert!(asked.deleted.is_none() && old.exists(), "{was} to {is}");
+            }
         });
     }
 
